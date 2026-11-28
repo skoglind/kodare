@@ -512,7 +512,9 @@ fn unclear_gh(dir: &Path, on_mutation: &str, thread: &str) -> PathBuf {
     fake_gh(
         dir,
         &format!(
-            "case \"$*\" in *mutation*) {on_mutation} ;; *) echo '{{\"data\":{{\"viewer\":{{\"login\":\"me\"}},\"node\":{thread}}}}}' ;; esac"
+            // printf, not echo: dash's echo (Ubuntu's /bin/sh, the CI runners) turns the `\r\n` in a thread into
+            // real control characters, which is not JSON.
+            "case \"$*\" in *mutation*) {on_mutation} ;; *) printf '%s\\n' '{{\"data\":{{\"viewer\":{{\"login\":\"me\"}},\"node\":{thread}}}}}' ;; esac"
         ),
     )
 }

@@ -3,7 +3,7 @@
 User-facing changes in each release of Kodare. Releases and their packages:
 <https://github.com/skoglind/kodare/releases>.
 
-## 26.4.0371 — first public release (beta, 2026-11-28)
+## 26.4.0373 — first public release (beta, 2026-11-28)
 
 The first public release of Kodare, a Linux IDE built around Claude Code. It is a beta: please report what does not
 work in the [issue tracker](https://github.com/skoglind/kodare/issues). Packages for x86_64 and aarch64: RPM
