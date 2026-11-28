@@ -32,7 +32,8 @@ describe("third-party licences of the bundle (D-047)", () => {
   });
 });
 
-describe("third-party Rust crates of the backend (T-M4-08)", () => {
+// `cargo metadata` fetches the crates on a fresh checkout (the CI's frontend job has no cargo cache): minutes, not 5 s.
+describe("third-party Rust crates of the backend (T-M4-08)", { timeout: 120_000 }, () => {
   const manifest = join(import.meta.dirname, "..", "src-tauri", "Cargo.toml");
 
   it("lists the crates the binary links, without build- or test-only ones and without Kodare itself", () => {
