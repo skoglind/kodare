@@ -38,7 +38,7 @@ jobs:
             arch: aarch64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The version's build number counts the commits (build/version.sh, D-153): the full history is needed.
           fetch-depth: 0
@@ -83,7 +83,7 @@ jobs:
       contents: write
     steps:
       # Only for build/rpm-repo.sh: this job runs no npm or cargo code.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The write token is used by gh through GH_TOKEN only, never left in .git/config.
           persist-credentials: false
@@ -145,7 +145,7 @@ jobs:
       group: dnf-repo
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: rpmsign and createrepo_c
@@ -187,7 +187,7 @@ jobs:
         run: |
           test -n "$SITE_REPOSITORY" || { echo "::error::The variable SITE_REPOSITORY is not set"; exit 1; }
           test "$HAS_DEPLOY_KEY" = true || { echo "::error::The secret SITE_DEPLOY_KEY is not set"; exit 1; }
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ vars.SITE_REPOSITORY }}
           ssh-key: ${{ secrets.SITE_DEPLOY_KEY }}
@@ -227,7 +227,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
