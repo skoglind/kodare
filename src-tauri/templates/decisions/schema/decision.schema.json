@@ -1,0 +1,168 @@
+{"$comment": "Kodare template decision-schema v1. Kodare creates this file when it is missing and never changes it.",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kodare.app/schema/decision/v1",
+  "title": "Kodare decision file (DEC-NNNNNN.decision.yaml)",
+  "description": "A decision of the Kodare decision protocol v1 (see ../README.md). Kodare's validator (kodare-decision validate) also checks what a schema cannot: id equals the file name, unique question and option IDs, min_select <= max_select <= the option count, recommendations naming known questions and options in the shape of their question's type, supersedes and related not naming the decision itself. Text limits are counted in characters here; Kodare counts 16 KiB fields in UTF-8 bytes.",
+  "type": "object",
+  "required": ["schema_version", "id", "created_at", "title", "category", "priority", "blocking", "context", "questions"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "id": { "$ref": "#/$defs/decisionId" },
+    "created_at": { "$ref": "#/$defs/time" },
+    "title": { "$ref": "#/$defs/text", "maxLength": 200 },
+    "category": {
+      "enum": ["product", "architecture", "security", "data_model", "persistence", "interface", "dependency",
+        "compatibility", "requirements", "maintenance", "other"]
+    },
+    "priority": { "enum": ["blocking", "normal"] },
+    "blocking": { "type": "array", "maxItems": 50, "uniqueItems": true, "items": { "$ref": "#/$defs/taskId" } },
+    "context": { "$ref": "#/$defs/context" },
+    "questions": { "type": "array", "minItems": 1, "maxItems": 20, "items": { "$ref": "#/$defs/question" } },
+    "recommendation": { "type": "array", "maxItems": 20, "items": { "$ref": "#/$defs/recommendation" } },
+    "supersedes": { "$ref": "#/$defs/decisionIds" },
+    "related": { "$ref": "#/$defs/decisionIds" },
+    "requires_human": { "type": "boolean" }
+  },
+  "patternProperties": { "^x_": true },
+  "additionalProperties": false,
+  "if": { "required": ["priority"], "properties": { "priority": { "const": "blocking" } } },
+  "then": { "properties": { "blocking": { "minItems": 1 } } },
+  "else": { "properties": { "blocking": { "maxItems": 0 } } },
+  "$defs": {
+    "text": {
+      "type": "string",
+      "pattern": "\\S",
+      "not": { "pattern": "[\\x00-\\x08\\x0b-\\x1f]" }
+    },
+    "markdown": { "$ref": "#/$defs/text", "maxLength": 16384 },
+    "short": { "$ref": "#/$defs/text", "maxLength": 1000 },
+    "decisionId": { "type": "string", "pattern": "^DEC-[0-9]{6}$", "not": { "const": "DEC-000000" } },
+    "decisionIds": { "type": "array", "maxItems": 50, "uniqueItems": true, "items": { "$ref": "#/$defs/decisionId" } },
+    "identifier": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" },
+    "taskId": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" },
+    "time": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:([0-5][0-9]|60)(\\.[0-9]+)?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$"
+    },
+    "context": {
+      "type": "object",
+      "required": ["description", "why_human_input", "impact"],
+      "properties": {
+        "description": { "$ref": "#/$defs/markdown" },
+        "why_human_input": { "$ref": "#/$defs/markdown" },
+        "impact": { "$ref": "#/$defs/markdown" },
+        "task_id": { "$ref": "#/$defs/taskId" },
+        "alternatives": { "$ref": "#/$defs/markdown" },
+        "files": { "type": "array", "maxItems": 50, "items": { "$ref": "#/$defs/fileLink" } }
+      },
+      "patternProperties": { "^x_": true },
+      "additionalProperties": false
+    },
+    "fileLink": {
+      "type": "object",
+      "required": ["path"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "maxLength": 16384,
+          "pattern": "^([^/.\\x00-\\x08\\x0b-\\x1f]|\\.[^/.\\x00-\\x08\\x0b-\\x1f]|\\.\\.[^/\\x00-\\x08\\x0b-\\x1f])[^/\\x00-\\x08\\x0b-\\x1f]*(/([^/.\\x00-\\x08\\x0b-\\x1f]|\\.[^/.\\x00-\\x08\\x0b-\\x1f]|\\.\\.[^/\\x00-\\x08\\x0b-\\x1f])[^/\\x00-\\x08\\x0b-\\x1f]*)*$"
+        },
+        "line": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "note": { "$ref": "#/$defs/short" }
+      },
+      "patternProperties": { "^x_": true },
+      "additionalProperties": false
+    },
+    "question": {
+      "type": "object",
+      "required": ["id", "header", "prompt", "type"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "header": { "$ref": "#/$defs/text", "maxLength": 16 },
+        "prompt": { "$ref": "#/$defs/short" },
+        "type": { "enum": ["single", "multiple", "yes_no", "text"] },
+        "required": { "type": "boolean" },
+        "options": { "type": "array", "items": { "$ref": "#/$defs/option" } },
+        "allow_other": { "type": "boolean" },
+        "min_select": { "type": "integer", "minimum": 0 },
+        "max_select": { "type": "integer", "minimum": 1 },
+        "multiline": { "type": "boolean" },
+        "max_length": { "type": "integer", "minimum": 1, "maximum": 16384 },
+        "placeholder": { "$ref": "#/$defs/short" }
+      },
+      "patternProperties": { "^x_": true },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "required": ["type"], "properties": { "type": { "const": "text" } } },
+          "then": { "properties": { "options": false, "allow_other": false, "min_select": false, "max_select": false } }
+        },
+        {
+          "if": { "required": ["type"], "properties": { "type": { "enum": ["single", "multiple", "yes_no"] } } },
+          "then": { "properties": { "multiline": false, "max_length": false, "placeholder": false } }
+        },
+        {
+          "if": { "required": ["type"], "properties": { "type": { "enum": ["single", "yes_no"] } } },
+          "then": { "properties": { "min_select": false, "max_select": false } }
+        },
+        {
+          "if": { "required": ["type"], "properties": { "type": { "enum": ["single", "multiple"] } } },
+          "then": { "required": ["options"], "properties": { "options": { "minItems": 2, "maxItems": 20 } } }
+        },
+        {
+          "if": { "required": ["type"], "properties": { "type": { "const": "yes_no" } } },
+          "then": {
+            "properties": {
+              "options": {
+                "minItems": 2,
+                "maxItems": 2,
+                "prefixItems": [
+                  { "properties": { "id": { "const": "yes" } } },
+                  { "properties": { "id": { "const": "no" } } }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "option": {
+      "type": "object",
+      "required": ["id", "label"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "label": { "$ref": "#/$defs/short" },
+        "description": { "$ref": "#/$defs/markdown" },
+        "preview": { "$ref": "#/$defs/preview" }
+      },
+      "patternProperties": { "^x_": true },
+      "additionalProperties": false
+    },
+    "preview": {
+      "type": "object",
+      "required": ["kind", "content"],
+      "properties": {
+        "kind": { "enum": ["markdown", "code"] },
+        "language": { "type": "string", "pattern": "^[a-z0-9_+#-]{1,32}$" },
+        "content": { "$ref": "#/$defs/text", "maxLength": 32768 }
+      },
+      "patternProperties": { "^x_": true },
+      "additionalProperties": false,
+      "if": { "required": ["kind"], "properties": { "kind": { "const": "markdown" } } },
+      "then": { "properties": { "language": false } }
+    },
+    "recommendation": {
+      "type": "object",
+      "required": ["question_id", "rationale"],
+      "properties": {
+        "question_id": { "$ref": "#/$defs/identifier" },
+        "option_ids": { "type": "array", "maxItems": 20, "uniqueItems": true, "items": { "$ref": "#/$defs/identifier" } },
+        "text": { "$ref": "#/$defs/text", "maxLength": 16384 },
+        "rationale": { "$ref": "#/$defs/markdown" }
+      },
+      "patternProperties": { "^x_": true },
+      "additionalProperties": false,
+      "oneOf": [{ "required": ["option_ids"] }, { "required": ["text"] }]
+    }
+  }
+}

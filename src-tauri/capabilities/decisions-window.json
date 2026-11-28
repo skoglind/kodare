@@ -1,0 +1,23 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "decisions-window",
+  "description": "Permissions for the Decision Inbox window only (T-M7-06, ADR-0001 least privilege): reading and answering decisions, auto mode's countdown and pause, its own window commands, its unsent answers (for the close question) and file links handed to the main window (T-M7-07). No files, terminals, settings, network or core window permissions. Every entry is listed and justified in tests/config.test.ts.",
+  "webviews": ["decisions"],
+  "permissions": [
+    "allow-decisions-listen",
+    "allow-decisions-list",
+    "allow-decision-show",
+    "allow-decision-answer",
+    "allow-decision-commit-proposal",
+    "allow-decision-auto-status",
+    "allow-decision-proposal-pause",
+    "allow-decision-proposals-paused",
+    "allow-diagnostics-log",
+    "allow-inbox-listen",
+    "allow-inbox-showing",
+    "allow-inbox-options-set",
+    "allow-inbox-close",
+    "allow-inbox-drafts",
+    "allow-inbox-open-file"
+  ]
+}

@@ -1,0 +1,26 @@
+[package]
+name = "kodare-decision"
+version = "0.1.0"
+description = "Kodare's decision CLI: Claude Code's side of the decision protocol"
+authors = ["Fredrik Skoglind <info@kodare.app>"]
+edition = "2021"
+rust-version = "1.85"
+# MIT with the Commons Clause (no selling), D-067: not an SPDX expression, so the file is named.
+license-file = "../../../LICENSE"
+publish = false
+
+# A small binary that ships next to `kodare` (T-DEC-02, J7): it links `kodare-core` only — no Tauri, GTK, WebKit,
+# D-Bus or single-instance plugin, so it never starts or focuses the GUI (tests/no_gui.rs checks the tree and `ldd`).
+# The arguments are parsed by hand (D-169): no CLI crate.
+[[bin]]
+name = "kodare-decision"
+path = "src/main.rs"
+
+[dependencies]
+kodare-core = { path = "../kodare-core" }
+libc = "0.2"
+serde_json = { version = "1", features = ["preserve_order"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"

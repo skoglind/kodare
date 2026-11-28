@@ -1,0 +1,117 @@
+# Snap of Kodare (T-PUB-08): classic confinement on core24, built from source.
+#
+# UNTESTED SKETCH: never built (no snapcraft / LXD on the machine it was written on). What still has to be proven
+# is listed in T-PUB-08a..e (roadmap) and workspace/quality/flatpak-feasibility-2026-11-28.md, "Snap Store".
+#
+# Why classic: Kodare's terminals run the user's own shell, Claude Code (`claude`), git and gh, and Claude Code runs
+# Kodare's helpers (kodare-statusline, kodare-decision) by path — a strictly confined snap sees neither the host's
+# programs nor gives the host a usable path to its own. "IDEs" and "AI agent/assistant that runs arbitrary
+# user-directed code" are categories the Snap Store grants classic for, after a request in the forum's
+# store-requests category (readiness doc, "Snap Store").
+#
+# A classic snap cannot use the gnome extension or its content snap (no interfaces under classic), so WebKitGTK 4.1
+# and GTK come from core24's archive as stage packages, and every ELF file is patched to load them from the snap
+# (enable-patchelf). WebKitGTK starts its helper processes from a path compiled into the library
+# (/usr/lib/<triplet>/webkit2gtk-4.1); T-PUB-08b points that at the snap (as Tauri's AppImage bundler does).
+#
+# Build: `snapcraft pack` (LXD or Multipass), or snapcore/action-build in the release workflow (job `snap`).
+name: kodare
+title: Kodare
+base: core24
+adopt-info: kodare
+summary: Terminal-centric workspace around Claude Code
+description: |
+  Kodare is a project-based workspace around Claude Code: a project Explorer, two real terminals (the upper one runs
+  Claude Code, the lower one is yours) and a docked Documents panel for code, Markdown, diffs, images and PDFs, all in
+  project tabs.
+
+  Kodare runs the programs installed on your computer: Claude Code (the `claude` command, installed and signed in
+  separately), your shell, Git and the GitHub CLI. It is an independent project, not affiliated with, endorsed by or
+  sponsored by Anthropic; "Claude" and "Claude Code" are Anthropic's names for their products.
+
+  Licence: MIT with the Commons Clause (source-available, not OSI open source): https://github.com/skoglind/kodare
+# MIT with the Commons Clause is no SPDX expression; the store's non-SPDX value for licences that are not open source.
+license: Proprietary
+contact: mailto:info@kodare.app
+issues: https://github.com/skoglind/kodare/issues
+source-code: https://github.com/skoglind/kodare
+website: https://kodare.app
+icon: src-tauri/icons/icon.svg
+grade: stable
+confinement: classic
+
+platforms:
+  amd64:
+  arm64:
+
+apps:
+  kodare:
+    command: usr/bin/kodare
+    desktop: usr/share/applications/kodare.desktop
+    common-id: app.kodare.Kodare
+    # GTK's data inside the snap. These variables reach the programs Kodare starts in its terminals unless Kodare
+    # removes them there (T-PUB-08c).
+    environment:
+      GSETTINGS_SCHEMA_DIR: $SNAP/usr/share/glib-2.0/schemas
+      GDK_PIXBUF_MODULE_FILE: $SNAP/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/gdk-pixbuf-2.0/2.10.0/loaders.cache
+      GIO_MODULE_DIR: $SNAP/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/gio/modules
+  # `kodare.decision` on the host; Claude Code reaches it through the PATH Kodare gives its terminals (the
+  # executable's own folder), so this is for running it by hand.
+  decision:
+    command: usr/bin/kodare-decision
+
+parts:
+  kodare:
+    plugin: nil
+    source: .
+    build-attributes:
+      - enable-patchelf
+    build-snaps:
+      - node/22/stable
+      - rustup
+    build-packages:
+      - build-essential
+      - curl
+      - file
+      - pkg-config
+      - libwebkit2gtk-4.1-dev
+      - libgtk-3-dev
+      - librsvg2-dev
+      - libdbus-1-dev
+    stage-packages:
+      - libwebkit2gtk-4.1-0
+      - libjavascriptcoregtk-4.1-0
+      - libgtk-3-0t64
+      - libgtk-3-common
+      - librsvg2-common
+      - libdbus-1-3
+      - gsettings-desktop-schemas
+      - shared-mime-info
+    override-pull: |
+      craftctl default
+      # The public repository's export pins the version (build/version-pin, read by build/version.sh).
+      craftctl set version="$(build/version.sh)"
+    override-build: |
+      rustup toolchain install stable --profile minimal
+      rustup default stable
+      npm ci
+      v=$(build/version.sh)
+      KODARE_VERSION="$v" cargo build --release --locked --manifest-path src-tauri/Cargo.toml -p kodare-decision
+      KODARE_VERSION="$v" npm run tauri build -- --no-bundle --config "{\"version\":\"$v\"}"
+      install -Dm755 -t "$CRAFT_PART_INSTALL/usr/bin" src-tauri/target/release/kodare \
+        src-tauri/target/release/kodare-statusline src-tauri/target/release/kodare-decision
+      install -Dm644 flatpak/app.kodare.Kodare.metainfo.xml \
+        "$CRAFT_PART_INSTALL/usr/share/metainfo/app.kodare.Kodare.metainfo.xml"
+      install -Dm644 LICENSE "$CRAFT_PART_INSTALL/usr/share/doc/kodare/LICENSE"
+      install -Dm644 dist/third-party-licenses.txt "$CRAFT_PART_INSTALL/usr/share/doc/kodare/third-party-licenses.txt"
+      # The menu entry: the Flatpak's, with the snap's command and icon.
+      sed -e '/--decisions/!s|^Exec=.*|Exec=kodare %F|' -e 's|^Icon=.*|Icon=${SNAP}/meta/gui/icon.svg|' \
+        flatpak/app.kodare.Kodare.desktop > kodare.desktop
+      install -Dm644 kodare.desktop "$CRAFT_PART_INSTALL/usr/share/applications/kodare.desktop"
+    override-prime: |
+      craftctl default
+      glib-compile-schemas usr/share/glib-2.0/schemas
+      # The pixbuf loaders' cache with the snap's paths (/snap/kodare/current/...).
+      loaders="usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/gdk-pixbuf-2.0/2.10.0"
+      "/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders" "$CRAFT_PRIME/$loaders"/loaders/*.so |
+        sed "s|$CRAFT_PRIME|/snap/kodare/current|g" > "$loaders/loaders.cache"

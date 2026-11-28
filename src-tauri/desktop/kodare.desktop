@@ -1,0 +1,20 @@
+[Desktop Entry]
+Categories={{categories}}
+{{#if comment}}
+Comment={{comment}}
+{{/if}}
+Exec={{exec}}
+StartupWMClass={{exec}}
+Icon={{icon}}
+Name={{name}}
+Terminal=false
+Type=Application
+{{#if mime_type}}
+MimeType={{mime_type}}
+{{/if}}
+# The Decision Inbox window of the running Kodare (T-M7-06): a second start hands --decisions over to it.
+Actions=decisions;
+
+[Desktop Action decisions]
+Name=Decision Inbox
+Exec={{exec}} --decisions

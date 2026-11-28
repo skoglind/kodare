@@ -1,0 +1,59 @@
+[package]
+name = "kodare"
+version = "0.1.0"
+description = "Terminal-centric engineering workspace"
+# The .deb's Maintainer field (T-PUB-06, D-148).
+authors = ["Fredrik Skoglind <info@kodare.app>"]
+edition = "2021"
+rust-version = "1.85"
+# MIT with the Commons Clause (no selling), D-067: not an SPDX expression, so the file is named.
+license-file = "../LICENSE"
+publish = false
+# Two binaries: the app and the small statusline hook (D-090).
+default-run = "kodare"
+
+# The app, its Tauri-free core (T-DEC-01, D-167) and the decision CLI (T-DEC-02, D-169): `kodare-core` holds what the
+# `kodare-decision` binary shares with the app, without Tauri, GTK or WebKit. Test, lint and format with `--workspace`
+# / `--all`.
+[workspace]
+members = [".", "crates/kodare-core", "crates/kodare-decision"]
+
+[lib]
+name = "kodare_lib"
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+kodare-core = { path = "crates/kodare-core" }
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+libc = "0.2"
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+portable-pty = "0.9"
+gtk = "0.18"
+globset = "0.4"
+ignore = "0.4"
+sha2 = "0.10"
+regex = "1"
+zbus = "5"
+# Already in the tree through zbus (async-signal); the SIGTERM handler of S-B5.
+signal-hook-registry = "1"
+notify = { version = "8", default-features = false }
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+zeroize = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+tokio = { version = "1", default-features = false, features = ["time", "rt-multi-thread"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = true

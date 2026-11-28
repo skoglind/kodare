@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Kodare website
+    url: https://kodare.app
+    about: Downloads, installation and an overview of Kodare.
+  - name: Security problem
+    url: https://github.com/skoglind/kodare/blob/main/SECURITY.md
+    about: Please report security problems privately by e-mail, not in a public issue.

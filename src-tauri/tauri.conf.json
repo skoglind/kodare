@@ -1,0 +1,97 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Kodare",
+  "mainBinaryName": "kodare",
+  "version": "0.1.0",
+  "identifier": "se.kodare.app",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Kodare",
+        "width": 1400,
+        "height": 900,
+        "minWidth": 800,
+        "minHeight": 500,
+        "visible": false,
+        "backgroundColor": "#0b1017"
+      }
+    ],
+    "security": {
+      "csp": {
+        "default-src": "'self'",
+        "script-src": "'self'",
+        "style-src": "'self' 'unsafe-inline'",
+        "img-src": "'self' blob: data:",
+        "font-src": "'self' data:",
+        "connect-src": "'self' ipc: http://ipc.localhost",
+        "object-src": "'none'",
+        "frame-src": "kodare-page://localhost",
+        "base-uri": "'none'",
+        "form-action": "'none'"
+      },
+      "devCsp": {
+        "default-src": "'self'",
+        "script-src": "'self' 'unsafe-inline'",
+        "style-src": "'self' 'unsafe-inline'",
+        "img-src": "'self' blob: data:",
+        "font-src": "'self' data:",
+        "connect-src": "'self' ipc: http://ipc.localhost ws://127.0.0.1:1420",
+        "object-src": "'none'",
+        "frame-src": "kodare-page://localhost",
+        "base-uri": "'none'",
+        "form-action": "'none'"
+      },
+      "freezePrototype": true
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["rpm", "deb", "appimage"],
+    "linux": {
+      "rpm": {
+        "desktopTemplate": "desktop/kodare.desktop",
+        "depends": ["curl", "dbus-libs"],
+        "files": {
+          "/usr/share/licenses/kodare/LICENSE": "../LICENSE",
+          "/usr/share/licenses/kodare/third-party-licenses.txt": "../dist/third-party-licenses.txt"
+        }
+      },
+      "deb": {
+        "desktopTemplate": "desktop/kodare.desktop",
+        "depends": ["curl", "libdbus-1-3"],
+        "section": "devel",
+        "priority": "optional",
+        "files": {
+          "/usr/share/doc/kodare/LICENSE": "../LICENSE",
+          "/usr/share/doc/kodare/third-party-licenses.txt": "../dist/third-party-licenses.txt"
+        }
+      },
+      "appimage": {
+        "bundleMediaFramework": false,
+        "files": {
+          "/usr/share/doc/kodare/LICENSE": "../LICENSE",
+          "/usr/share/doc/kodare/third-party-licenses.txt": "../dist/third-party-licenses.txt"
+        }
+      }
+    },
+    "category": "DeveloperTool",
+    "license": "MIT with Commons Clause",
+    "licenseFile": "../LICENSE",
+    "shortDescription": "Terminal-centric engineering workspace",
+    "longDescription": "Kodare is a project-based workspace around Claude Code: a project Explorer, two real terminals (one for Claude Code, one for your own work) and a docked Documents panel, in workspace tabs.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/64x64.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png"
+    ]
+  }
+}

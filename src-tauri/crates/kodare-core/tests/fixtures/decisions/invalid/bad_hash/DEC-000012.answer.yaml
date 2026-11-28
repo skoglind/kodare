@@ -1,0 +1,14 @@
+schema_version: 1
+decision_id: DEC-000012
+decision_sha256: D3DEE04CB91C89907505423185D21EFC37EBAB782AA6C76B82E6B98ADB1CA8A1
+answered_at: 2026-11-28T15:20:41+01:00
+answer_version: 1
+answered_by: user
+answers:
+  - question_id: format
+    option_ids: [csv]
+  - question_id: targets
+    option_ids: [disk, clipboard]
+    comment: Clipboard only for small reports.
+  - question_id: naming
+    text: report-{title}-{date}

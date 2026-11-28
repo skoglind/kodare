@@ -1,0 +1,76 @@
+{"$comment": "Kodare template answer-schema v1. Kodare creates this file when it is missing and never changes it.",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kodare.app/schema/answer/v1",
+  "title": "Kodare answer file (DEC-NNNNNN.answer.yaml, DEC-NNNNNN.answer.<n>.yaml)",
+  "description": "An answer version of the Kodare decision protocol v1 (see ../README.md); written by Kodare only. Kodare's validator also checks what a schema cannot: decision_id and answer_version against the file name, decision_sha256 against the decision file, every question and option known, each question answered at most once and in the shape of its type, every required question answered, other_text only where allow_other, texts within max_length, the version chain (replaces_sha256), and an automatic answer against its proposal.",
+  "type": "object",
+  "required": ["schema_version", "decision_id", "decision_sha256", "answered_at", "answer_version", "answered_by", "answers"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "decision_id": { "$ref": "#/$defs/decisionId" },
+    "decision_sha256": { "$ref": "#/$defs/sha256" },
+    "answered_at": { "$ref": "#/$defs/time" },
+    "answer_version": { "type": "integer", "minimum": 1, "maximum": 9999 },
+    "replaces_sha256": { "$ref": "#/$defs/sha256" },
+    "answered_by": { "enum": ["user", "claude_auto"] },
+    "proposal_sha256": { "$ref": "#/$defs/sha256" },
+    "countdown_seconds": { "type": "integer", "minimum": 3, "maximum": 120 },
+    "answers": { "$ref": "#/$defs/answers" },
+    "note": { "$ref": "#/$defs/markdown" }
+  },
+  "patternProperties": { "^x_": true },
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": { "required": ["answer_version"], "properties": { "answer_version": { "const": 1 } } },
+      "then": { "properties": { "replaces_sha256": false } }
+    },
+    {
+      "if": { "required": ["answer_version"], "properties": { "answer_version": { "type": "integer", "minimum": 2 } } },
+      "then": { "required": ["replaces_sha256"] }
+    },
+    {
+      "if": { "required": ["answered_by"], "properties": { "answered_by": { "const": "claude_auto" } } },
+      "then": { "required": ["proposal_sha256", "countdown_seconds"], "properties": { "answer_version": { "const": 1 } } }
+    },
+    {
+      "if": { "required": ["answered_by"], "properties": { "answered_by": { "const": "user" } } },
+      "then": { "properties": { "countdown_seconds": false } }
+    }
+  ],
+  "$defs": {
+    "text": {
+      "type": "string",
+      "pattern": "\\S",
+      "not": { "pattern": "[\\x00-\\x08\\x0b-\\x1f]" }
+    },
+    "markdown": { "$ref": "#/$defs/text", "maxLength": 16384 },
+    "decisionId": { "type": "string", "pattern": "^DEC-[0-9]{6}$", "not": { "const": "DEC-000000" } },
+    "identifier": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$" },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "time": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:([0-5][0-9]|60)(\\.[0-9]+)?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$"
+    },
+    "answers": { "type": "array", "maxItems": 20, "items": { "$ref": "#/$defs/questionAnswer" } },
+    "questionAnswer": {
+      "type": "object",
+      "required": ["question_id"],
+      "properties": {
+        "question_id": { "$ref": "#/$defs/identifier" },
+        "option_ids": { "type": "array", "maxItems": 20, "uniqueItems": true, "items": { "$ref": "#/$defs/identifier" } },
+        "other_text": { "$ref": "#/$defs/markdown" },
+        "text": { "$ref": "#/$defs/text", "maxLength": 16384 },
+        "comment": { "$ref": "#/$defs/markdown" }
+      },
+      "patternProperties": { "^x_": true },
+      "additionalProperties": false,
+      "anyOf": [
+        { "required": ["option_ids"] },
+        { "required": ["other_text"] },
+        { "required": ["text"] },
+        { "required": ["comment"] }
+      ]
+    }
+  }
+}

@@ -1,0 +1,89 @@
+# Flatpak manifest for Kodare (T-PUB-07): a build from source, offline, on the GNOME runtime.
+#
+# NOT FOR FLATHUB AS IT STANDS. This file was written with an AI assistant. Flathub's generative AI policy says that
+# "Flathub manifests must not contain AI-generated or AI-assisted content" and that AI tools must not open or
+# automate the submission pull request, its description or the replies to reviewers. A manifest for the Flathub
+# submission is written by the maintainer by hand (the readiness doc, "Flathub"). This one is for local test builds
+# and for a Flatpak repository Kodare hosts itself (T-PUB-07h), where that policy does not apply.
+#
+# Before building:
+#   flatpak/generate-sources.sh          # writes flatpak/generated/{cargo,node}-sources.json from the lock files
+#   flatpak install --user flathub org.gnome.Sdk//51 org.freedesktop.Sdk.Extension.rust-stable//26.08 \
+#     org.freedesktop.Sdk.Extension.node22//26.08 org.flatpak.Builder
+#   flatpak run --command=flathub-build org.flatpak.Builder --install flatpak/app.kodare.Kodare.yml
+#   flatpak run --command=flatpak-builder-lint org.flatpak.Builder manifest flatpak/app.kodare.Kodare.yml
+#   flatpak run app.kodare.Kodare
+#
+# Kodare needs code changes before it works in the sandbox (terminals, Claude Code's hooks and statusline, the
+# kodare-decision command run by Claude Code on the host): T-PUB-07a..h in the roadmap. Until they are in, this
+# builds and starts, but the terminals run inside the sandbox.
+id: app.kodare.Kodare
+runtime: org.gnome.Platform
+runtime-version: "51"
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  - org.freedesktop.Sdk.Extension.node22
+command: kodare
+
+finish-args:
+  # Display: Wayland with X11 as the fallback; GPU for WebKitGTK; shared memory for X11.
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Jira, the GitHub API, Claude usage and link previews (reqwest), and what the terminals run.
+  - --share=network
+  # Projects are folders anywhere in the home directory, opened by path (command line, recent projects, the
+  # AI workspace beside a project) and watched with inotify; Claude Code's settings in ~/.claude and
+  # ~/.claude.json are read and the statusline entry is installed there.
+  - --filesystem=home
+  # Claude Code's hook settings and state files for each terminal ($XDG_RUNTIME_DIR/kodare/pty): Kodare writes
+  # them, Claude Code (on the host) reads and writes them.
+  - --filesystem=xdg-run/kodare:create
+  # The terminals run the user's shell, claude, git and gh on the host (flatpak-spawn --host), as an IDE must.
+  - --talk-name=org.freedesktop.Flatpak
+  # The Jira API token in the Secret Service (keyring crate).
+  - --talk-name=org.freedesktop.secrets
+  # The single-instance hand-over (tauri-plugin-single-instance) until its name follows the app ID (T-PUB-07c).
+  - --own-name=se.kodare.app.SingleInstance
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/node22/bin
+  env:
+    CARGO_HOME: /run/build/kodare/cargo
+    CARGO_NET_OFFLINE: "true"
+    npm_config_offline: "true"
+    npm_config_cache: /run/build/kodare/flatpak-node/npm-cache
+    XDG_CACHE_HOME: /run/build/kodare/flatpak-node/cache
+
+modules:
+  - name: kodare
+    buildsystem: simple
+    sources:
+      # The public repository at a release tag; the export writes build/version-pin, which build/version.sh reads,
+      # so no Git history is needed for the version.
+      - type: git
+        url: https://github.com/skoglind/kodare.git
+        tag: v26.4.352
+      # Generated from Cargo.lock and package-lock.json by flatpak/generate-sources.sh (flatpak-builder-tools).
+      - generated/cargo-sources.json
+      - generated/node-sources.json
+    build-commands:
+      - npm ci --offline --ignore-scripts
+      # The decision CLI is its own workspace member (build/release.sh); the app and kodare-statusline come from
+      # `tauri build`, which also runs `npm run build` (beforeBuildCommand) for the frontend.
+      - >-
+        v=$(build/version.sh) &&
+        KODARE_VERSION="$v" cargo build --offline --release --locked --manifest-path src-tauri/Cargo.toml
+        -p kodare-decision &&
+        KODARE_VERSION="$v" npm run tauri build -- --no-bundle --config "{\"version\":\"$v\"}"
+      - install -Dm755 -t /app/bin src-tauri/target/release/kodare src-tauri/target/release/kodare-statusline
+        src-tauri/target/release/kodare-decision
+      - install -Dm644 flatpak/app.kodare.Kodare.desktop /app/share/applications/app.kodare.Kodare.desktop
+      - install -Dm644 flatpak/app.kodare.Kodare.metainfo.xml /app/share/metainfo/app.kodare.Kodare.metainfo.xml
+      - install -Dm644 src-tauri/icons/icon.svg /app/share/icons/hicolor/scalable/apps/app.kodare.Kodare.svg
+      - install -Dm644 src-tauri/icons/128x128.png /app/share/icons/hicolor/128x128/apps/app.kodare.Kodare.png
+      - install -Dm644 src-tauri/icons/128x128@2x.png /app/share/icons/hicolor/256x256/apps/app.kodare.Kodare.png
+      - install -Dm644 LICENSE /app/share/licenses/app.kodare.Kodare/LICENSE
+      - install -Dm644 dist/third-party-licenses.txt /app/share/licenses/app.kodare.Kodare/third-party-licenses.txt

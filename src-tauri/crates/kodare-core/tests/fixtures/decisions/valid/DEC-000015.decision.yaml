@@ -1,0 +1,68 @@
+schema_version: 1
+id: DEC-000015
+created_at: 2026-11-28T16:55:00Z
+title: Empty states across all views
+category: interface
+priority: blocking
+blocking: [T-50, ui.empty_states-2]
+requires_human: true
+x_origin: split out of DEC-000013
+context:
+  description: |
+    Every list view needs an empty state; DEC-000013 decided only one.
+  why_human_input: Tone of voice is the product owner's call.
+  impact: All list views (T-50).
+  task_id: T-49
+  alternatives: Decide per view (inconsistent).
+  files:
+    - path: src/views/list.tsx
+    - path: .github/CODEOWNERS
+      line: 3
+      note: who reviews UI text
+    - path: docs/...odd name
+  x_reviewed: false
+supersedes: [DEC-000013]
+related: [DEC-000012, DEC-000014]
+questions:
+  - id: illustrate
+    header: Illustration
+    prompt: Show an illustration above the message?
+    type: yes_no
+    allow_other: true
+    options:
+      - id: "yes"
+        label: Yes, a small one
+        preview:
+          kind: markdown
+          content: "![empty](empty.svg) *Nothing here yet.*"
+      - id: "no"
+        label: No, text only
+  - id: views
+    header: Views
+    prompt: Which views get the new empty state first?
+    type: multiple
+    required: false
+    allow_other: false
+    min_select: 0
+    options:
+      - id: tasks
+        label: Tasks
+      - id: notes
+        label: Notes
+        x_hint: rarely empty
+  - id: message
+    header: Message
+    prompt: The message for all views
+    type: text
+    max_length: 80
+    placeholder: Nothing here yet.
+recommendation:
+  - question_id: message
+    text: Nothing here yet — add the first one.
+    rationale: Friendly and short, as in DEC-000013.
+  - question_id: views
+    option_ids: []
+    rationale: Roll out all at once.
+  - question_id: illustrate
+    option_ids: ["no"]
+    rationale: Illustrations need a designer.

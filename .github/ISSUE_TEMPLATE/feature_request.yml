@@ -1,0 +1,21 @@
+name: Feature request
+description: Suggest something Kodare could do.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What would you like to do?
+      description: The task or problem in your own words — what you are trying to get done and what is in the way.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea
+      description: How Kodare could help, if you have something in mind.
+  - type: textarea
+    id: context
+    attributes:
+      label: Anything else
+      description: Alternatives you considered, other tools that do it well, screenshots.

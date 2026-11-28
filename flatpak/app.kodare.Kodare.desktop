@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=Kodare
+GenericName=Integrated Development Environment
+Comment=Terminal-centric workspace around Claude Code
+Exec=kodare %F
+Icon=app.kodare.Kodare
+Terminal=false
+Categories=Development;IDE;
+Keywords=Claude;terminal;editor;IDE;AI;
+StartupNotify=true
+StartupWMClass=se.kodare.app
+Actions=decisions;
+
+[Desktop Action decisions]
+Name=Decision Inbox
+Exec=kodare --decisions

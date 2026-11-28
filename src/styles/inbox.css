@@ -1,0 +1,212 @@
+/* The Decision Inbox window (T-M7-06): a header bar (the project, its waiting count, the window options), then the
+   list beside the selected decision. The list and the decision are the history view and the decision view of
+   shell.css; only the frame and the selected row are styled here. Colours come from theme.css tokens only. */
+.inbox {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.inbox__bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 8px 14px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+
+.inbox__where {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.inbox__title {
+  margin: 0 4px 0 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.inbox__label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.inbox__select {
+  max-width: min(60vw, 420px);
+  font: inherit;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 3px 6px;
+}
+
+.inbox__select:focus-visible,
+.inbox__option input:focus-visible,
+.inbox__back button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.inbox__waiting {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.inbox__waiting--blocking {
+  color: var(--danger);
+}
+
+.inbox__options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+
+.inbox__option {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.inbox__option:hover {
+  color: var(--text);
+}
+
+.inbox__option input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.inbox__notice {
+  margin: 0;
+  padding: 6px 14px;
+  font-size: 12px;
+  color: var(--text);
+  background: color-mix(in srgb, var(--warning) 16%, var(--panel));
+  border-bottom: 1px solid var(--border);
+}
+
+.inbox__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.inbox__panes {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(300px, 36%) 1fr;
+}
+
+.inbox__panes--narrow {
+  grid-template-columns: 1fr;
+}
+
+.inbox__list,
+.inbox__detail {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.inbox__list {
+  border-right: 1px solid var(--border);
+  background: var(--panel-2);
+}
+
+.inbox__panes--narrow .inbox__list {
+  border-right: none;
+}
+
+.inbox__list > .decision,
+.inbox__detail > .decision {
+  flex: 1;
+  min-height: 0;
+}
+
+/* The list pane's own heading would repeat the window's ("Decisions"); its counts stay. */
+.inbox__list .decision-history > .decision__head > .decision__title {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.inbox__list .decision {
+  padding: 12px 12px 16px;
+}
+
+.inbox__list .decision-row {
+  background: var(--panel);
+}
+
+.decision-row--selected,
+.inbox__list .decision-row--selected {
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel));
+  border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
+}
+
+.decision-row--selected.decision-row--blocking {
+  border-left-color: var(--danger);
+}
+
+.inbox__back {
+  padding: 8px 14px 0;
+}
+
+.inbox__back button {
+  padding: 3px 10px;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.inbox__back button:hover {
+  background: color-mix(in srgb, var(--accent) 8%, var(--panel));
+}
+
+.inbox__empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 24px;
+  text-align: center;
+  color: var(--muted);
+}
+
+.inbox__empty p {
+  margin: 0;
+  max-width: 440px;
+}
+
+.inbox__empty-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+/* Closing with unsent answers (T-M7-07): the decisions, one per line. */
+.inbox__close-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}

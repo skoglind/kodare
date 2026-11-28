@@ -1,0 +1,86 @@
+import { describe, expect, it } from "vitest";
+import { delimiterOf, parseCsv } from "./csv";
+
+describe("parseCsv (RFC 4180, AC-M3-24)", () => {
+  it.each([
+    [
+      "simple records, CRLF",
+      "a,b,c\r\n1,2,3\r\n",
+      [
+        ["a", "b", "c"],
+        ["1", "2", "3"],
+      ],
+    ],
+    [
+      "LF and a last record without a line break",
+      "a,b\n1,2",
+      [
+        ["a", "b"],
+        ["1", "2"],
+      ],
+    ],
+    ["a lone CR ends a record", "a\rb", [["a"], ["b"]]],
+    ["quoted fields with commas", '"x, y",z', [["x, y", "z"]]],
+    ["escaped quotes", '"say ""hi""",2', [['say "hi"', "2"]]],
+    ["embedded line breaks", '"line 1\r\nline 2",x\n', [["line 1\r\nline 2", "x"]]],
+    ["empty fields", ",a,,\n", [["", "a", "", ""]]],
+    ["an empty quoted field", '"",x', [["", "x"]]],
+    ["spaces are data", " a , b ", [[" a ", " b "]]],
+    ["a quote inside an unquoted field stays", 'a"b,c', [['a"b', "c"]]],
+    ["text after a closing quote is appended", '"a"b,c', [["ab", "c"]]],
+    ["an unclosed quote runs to the end", '"a,b\nc', [["a,b\nc"]]],
+    ["a byte order mark is dropped", "﻿a,b", [["a", "b"]]],
+    ["an empty file has no rows", "", []],
+    ["blank lines are not records", "a\n\nb\r\n\r\n", [["a"], ["b"]]],
+    ["a quoted empty field is a record", 'a\n""\n', [["a"], [""]]],
+    ["ragged rows are kept as they are", "a,b,c\n1\n", [["a", "b", "c"], ["1"]]],
+  ])("%s", (_name, text, rows) => {
+    expect(parseCsv(text)).toMatchObject({ rows, truncated: false, widerThanShown: false });
+  });
+
+  it("stops after the row cap and says more follow", () => {
+    const text = Array.from({ length: 7 }, (_, i) => `r${i},"x\ny"`).join("\n");
+    const t = parseCsv(text, ",", 5);
+    expect(t.rows).toHaveLength(5);
+    expect(t.rows[4]).toEqual(["r4", "x\ny"]);
+    expect(t.truncated).toBe(true);
+    expect(parseCsv("a\nb\n", ",", 2)).toMatchObject({
+      rows: [["a"], ["b"]],
+      truncated: false,
+      widerThanShown: false,
+    });
+    // Trailing blank lines are not more records (F-T-M3-10-06).
+    expect(parseCsv("a\nb\n\n\r\n", ",", 2).truncated).toBe(false);
+    expect(parseCsv("a\nb", ",", 2).truncated).toBe(false);
+    expect(parseCsv("a\nb\nc", ",", 2).truncated).toBe(true);
+  });
+
+  it("is fast on a large file because it stops at the cap", () => {
+    const text = "a,b,c,d\n".repeat(500_000); // 4 MB
+    let best = Infinity;
+    for (let k = 0; k < 3; k++) {
+      const start = performance.now();
+      expect(parseCsv(text).rows).toHaveLength(5001); // the header and 5 000 rows
+      best = Math.min(best, performance.now() - start);
+    }
+    expect(best).toBeLessThan(200); // the best of a few runs (F-M3-T-11)
+  });
+
+  it("keeps at most the column cap per record (F-T-M3-10-03)", () => {
+    const wide = Array.from({ length: 20_000 }, (_, i) => `c${i}`).join(",");
+    const t = parseCsv(`${wide}\na,b\n`, ",", 10, 200);
+    expect(t.rows.map((r) => r.length)).toEqual([200, 2]);
+    expect(t.widerThanShown).toBe(true);
+    expect(parseCsv("a,b", ",", 10, 2).widerThanShown).toBe(false);
+  });
+
+  it("records where each record starts (the table's scroll position)", () => {
+    expect(parseCsv('h,i\r\n\n"x\ny",1\nlast').starts).toEqual([0, 6, 14]);
+  });
+
+  it("TSV uses tabs", () => {
+    expect(delimiterOf("data.tsv")).toBe("\t");
+    expect(delimiterOf("data.CSV")).toBe(",");
+    expect(parseCsv('a\t"b\tc"\n', "\t").rows).toEqual([["a", "b\tc"]]);
+  });
+});

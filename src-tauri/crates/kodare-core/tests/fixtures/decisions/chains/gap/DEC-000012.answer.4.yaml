@@ -1,0 +1,18 @@
+schema_version: 1
+decision_id: DEC-000012
+decision_sha256: d3dee04cb91c89907505423185d21efc37ebab782aa6c76b82e6b98adb1ca8a1
+answered_at: 2026-12-01T08:00:00+01:00
+answer_version: 4
+replaces_sha256: 5e109cea4043ae6df245ee0da78edd2c1069d2b3822fd4d5636b1b6e387eb48c
+answered_by: user
+answers:
+  - question_id: format
+    option_ids: [json]
+  - question_id: targets
+    option_ids: [disk, clipboard]
+    comment: Clipboard only for small reports.
+  - question_id: compress
+    option_ids: ["yes"]
+  - question_id: naming
+    text: report-{title}-{date}
+note: CSV cannot hold the nested totals; I had missed that.

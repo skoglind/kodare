@@ -1,0 +1,245 @@
+//! Registry of open projects (REQ-PRJ-01, REQ-PRJ-04) and `.kodare/` lifecycle (REQ-PER-01..03, REQ-PER-09). The
+//! names and the creation of `.kodare/` live in [`kodare_core::project::registry`] (T-DEC-01) and are re-exported
+//! here; opening a project (which writes `project.json`) stays in the app.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use serde::Serialize;
+
+use super::state::{ProjectFile, ProjectState};
+use crate::error::{AppError, AppResult};
+use crate::persist::{load_app_state, save_versioned, Source};
+
+pub use kodare_core::project::registry::*;
+
+#[derive(Debug, Clone)]
+struct Project {
+    root: PathBuf,
+    project_id: uuid::Uuid,
+    /// False when `.kodare/` cannot be used; state is then kept in memory only.
+    persistent: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenResult {
+    /// Session id used by all later IPC calls for this project.
+    pub id: String,
+    pub root: String,
+    pub name: String,
+    pub project_id: uuid::Uuid,
+    pub persistent: bool,
+    /// True when the root was already open; `state` is then `None` and the frontend activates the existing tab.
+    pub already_open: bool,
+    pub state: Option<ProjectState>,
+    pub notices: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct Registry {
+    projects: Mutex<HashMap<String, Project>>,
+}
+
+impl Registry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Opens (or finds) the project whose canonical root is `path`. `path` must be absolute (relative paths are
+    /// resolved by the caller, e.g. the CLI, against the right working directory).
+    ///
+    /// File I/O happens without holding the registry lock; the dedupe check is repeated before inserting.
+    pub fn open(&self, path: &Path) -> AppResult<OpenResult> {
+        if !path.is_absolute() {
+            return Err(AppError::Invalid(format!(
+                "project path must be absolute: {}",
+                path.display()
+            )));
+        }
+        let root = canonical_dir(path)?;
+        let root_str = root
+            .to_str()
+            .ok_or_else(|| AppError::Invalid(format!("{} is not a UTF-8 path", root.display())))?
+            .to_owned();
+        let name = display_name(&root);
+
+        if let Some(found) = self.find_open(&root, &root_str, &name) {
+            return Ok(found);
+        }
+        let (file, persistent, notices) = load_project(&root);
+
+        let mut projects = self.projects.lock().expect("registry poisoned");
+        if let Some(found) = find_in(&projects, &root, &root_str, &name) {
+            return Ok(found); // opened concurrently while we were loading
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        projects.insert(
+            id.clone(),
+            Project {
+                root,
+                project_id: file.project_id,
+                persistent,
+            },
+        );
+        Ok(OpenResult {
+            id,
+            root: root_str,
+            name,
+            project_id: file.project_id,
+            persistent,
+            already_open: false,
+            state: Some(file.state),
+            notices,
+        })
+    }
+
+    /// Saves frontend state to `.kodare/project.json`, keeping version and project identity backend-owned.
+    /// `.kodare/` is re-checked first: recreated if it was deleted, refused if it was replaced by a symlink.
+    pub fn save(&self, id: &str, state: ProjectState) -> AppResult<()> {
+        let p = self.get(id)?;
+        if !p.persistent {
+            return Err(AppError::NotWritable(format!(
+                "project state for {} cannot be saved",
+                p.root.display()
+            )));
+        }
+        prepare_project_kodare_dir(&p.root)?;
+        let file = ProjectFile {
+            project_id: p.project_id,
+            state,
+            ..ProjectFile::default()
+        };
+        save_versioned(&p.root.join(KODARE_DIR).join(PROJECT_FILE), &file)
+    }
+
+    pub fn close(&self, id: &str) -> AppResult<()> {
+        self.projects
+            .lock()
+            .expect("registry poisoned")
+            .remove(id)
+            .map(|_| ())
+            .ok_or(AppError::UnknownProject)
+    }
+
+    /// Every open project: its session id and canonical root.
+    pub fn roots(&self) -> Vec<(String, PathBuf)> {
+        self.projects
+            .lock()
+            .expect("registry poisoned")
+            .iter()
+            .map(|(id, p)| (id.clone(), p.root.clone()))
+            .collect()
+    }
+
+    /// Canonical root of an open project.
+    pub fn root(&self, id: &str) -> AppResult<PathBuf> {
+        Ok(self.get(id)?.root)
+    }
+
+    /// The UUID of an open project (`.kodare/project.json`, REQ-PER-02).
+    pub fn project_id(&self, id: &str) -> AppResult<uuid::Uuid> {
+        Ok(self.get(id)?.project_id)
+    }
+
+    fn get(&self, id: &str) -> AppResult<Project> {
+        self.projects
+            .lock()
+            .expect("registry poisoned")
+            .get(id)
+            .cloned()
+            .ok_or(AppError::UnknownProject)
+    }
+
+    fn find_open(&self, root: &Path, root_str: &str, name: &str) -> Option<OpenResult> {
+        find_in(
+            &self.projects.lock().expect("registry poisoned"),
+            root,
+            root_str,
+            name,
+        )
+    }
+}
+
+fn find_in(
+    projects: &HashMap<String, Project>,
+    root: &Path,
+    root_str: &str,
+    name: &str,
+) -> Option<OpenResult> {
+    projects
+        .iter()
+        .find(|(_, p)| p.root == root)
+        .map(|(id, p)| OpenResult {
+            id: id.clone(),
+            root: root_str.to_owned(),
+            name: name.to_owned(),
+            project_id: p.project_id,
+            persistent: p.persistent,
+            already_open: true,
+            state: None,
+            notices: vec![],
+        })
+}
+
+/// Loads `.kodare/project.json` and decides whether state can be persisted (AC-M1-15..17, AC-M1-25).
+/// Existing state is read even when `.kodare/` is not writable, unless `.kodare` is not a real directory.
+fn load_project(root: &Path) -> (ProjectFile, bool, Vec<String>) {
+    let mut notices = Vec::new();
+    let dir = root.join(KODARE_DIR);
+    let mut problem = prepare_project_kodare_dir(root)
+        .err()
+        .map(|e| e.to_string());
+    let mut file = ProjectFile::default();
+    if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        let path = dir.join(PROJECT_FILE);
+        let loaded = load_app_state::<ProjectFile>(&path, Source::Project);
+        notices.extend(loaded.notice);
+        file = loaded.value;
+        // Keep the identity of a file that was rejected (corrupt format, newer version) when it is recoverable.
+        if let Some(id) = loaded
+            .salvage
+            .as_ref()
+            .and_then(|v| v.get("projectId"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| uuid::Uuid::parse_str(s).ok())
+        {
+            file.project_id = id;
+        }
+        if !loaded.writable && problem.is_none() {
+            problem = Some("the existing project.json could not be preserved".into());
+        }
+        if problem.is_none() {
+            // Written on every open so a new or recovered identity is on disk from the first open (AC-M1-25).
+            if let Err(e) = save_versioned(&path, &file) {
+                problem = Some(e.to_string());
+            }
+        }
+    }
+    if let Some(p) = &problem {
+        notices.push(format!(
+            "Project state for {} cannot be saved ({p}). Layout and tabs will not persist.",
+            root.display()
+        ));
+    }
+    (file, problem.is_none(), notices)
+}
+
+fn canonical_dir(path: &Path) -> AppResult<PathBuf> {
+    let root = fs::canonicalize(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => AppError::NotFound(path.display().to_string()),
+        _ => AppError::io_at(path, e),
+    })?;
+    if !root.is_dir() {
+        return Err(AppError::NotADirectory(root.display().to_string()));
+    }
+    Ok(root)
+}
+
+fn display_name(root: &Path) -> String {
+    root.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.display().to_string())
+}

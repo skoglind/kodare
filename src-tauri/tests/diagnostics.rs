@@ -1,0 +1,36 @@
+//! The panic hook writes to the diagnostics log (REQ-DIAG-01, AC-M4-31). A file of its own: the hook is process-wide.
+
+use std::sync::Arc;
+
+use kodare_lib::diagnostics::{install_panic_hook, Log};
+
+#[test]
+fn a_panic_is_logged_once_without_secrets_or_home_paths() {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().to_str().unwrap().to_owned();
+    let log = Arc::new(Log::new(t.path().join("state/kodare"), Some(home.clone())));
+    install_panic_hook(Some(log.clone()));
+    // Put together at run time: the source holds no token shape (the export check, secret scanners).
+    let canary = ["sk-", "ant-CANARY0123456789abcdef"].concat();
+    let caught = std::thread::Builder::new()
+        .name("worker".into())
+        .spawn({
+            let (home, canary) = (home.clone(), canary.clone());
+            move || panic!("forced panic reading {home}/project/x.txt with {canary}")
+        })
+        .unwrap()
+        .join();
+    assert!(caught.is_err());
+    let entries = log.tail(10);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let e = &entries[0];
+    assert!(
+        e.contains(" panic: thread 'worker' at tests/diagnostics.rs:"),
+        "{e}"
+    );
+    assert!(
+        e.ends_with("forced panic reading ~/project/x.txt with [redacted]"),
+        "{e}"
+    );
+    assert!(!e.contains(&canary) && !e.contains(&home));
+}

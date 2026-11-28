@@ -1,0 +1,82 @@
+schema_version: 1
+id: DEC-000012
+created_at: 2026-11-28T14:05:00+01:00
+title: Storage format for exported reports
+category: data_model
+priority: blocking
+blocking: [T-42, T-43]
+context:
+  description: |
+    Reports are exported from the **report view**. Today they are written as
+    ad-hoc text; the new exporter needs one format before T-42 starts.
+
+    ```rust
+    pub fn export(report: &Report) -> Result<Vec<u8>, ExportError>
+    ```
+  why_human_input: The format is visible to users and hard to change once files exist.
+  impact: |
+    Decides the exporter (T-42) and the import tool (T-43). Changing it later
+    means converting existing files.
+  task_id: T-41
+  alternatives: Keep plain text (no tooling, but nothing can read it back).
+  files:
+    - path: src/report/export.rs
+      line: 12
+      note: the current exporter
+    - path: docs/reports.md
+related: [DEC-000009]
+questions:
+  - id: format
+    header: Format
+    prompt: Which file format should exported reports use?
+    type: single
+    options:
+      - id: json
+        label: JSON
+        description: Easy to read back; larger files.
+        preview:
+          kind: code
+          language: json
+          content: |
+            { "title": "Q3", "rows": [ { "name": "a", "value": 1 } ] }
+      - id: csv
+        label: CSV
+        description: Opens in spreadsheets; no nested data.
+        preview:
+          kind: code
+          language: csv
+          content: |
+            name,value
+            a,1
+  - id: targets
+    header: Targets
+    prompt: Where may reports be exported to?
+    type: multiple
+    min_select: 1
+    max_select: 2
+    options:
+      - id: disk
+        label: Local disk
+      - id: clipboard
+        label: Clipboard
+      - id: email
+        label: E-mail draft
+  - id: compress
+    header: Compress
+    prompt: Compress exports larger than 1 MiB?
+    type: yes_no
+    required: false
+  - id: naming
+    header: File name
+    prompt: How should exported files be named?
+    type: text
+    multiline: false
+    max_length: 200
+    placeholder: e.g. report-{date}.json
+recommendation:
+  - question_id: format
+    option_ids: [json]
+    rationale: Round-trips without loss, and the import tool (T-43) gets it for free.
+  - question_id: targets
+    option_ids: [disk]
+    rationale: The only target every platform supports today.

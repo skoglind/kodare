@@ -1,0 +1,281 @@
+//! The Claude Code CLI outside the terminal (REQ-AGT-01, -02, REQ-SET-03, ADR-0012 and its addendum, T-M10-01):
+//! where `claude` is, its version, and a test that `claude agents --json` works.
+//!
+//! Discovery has one order, the launcher's (`pty/claude.rs`): the global `claude.path` (never a project's), else
+//! `claude` on the login shell's `PATH` (its absolute entries only: a desktop session's `PATH` often lacks npm / nvm
+//! / mise directories, and a relative entry could name a program in a project), else `~/.local/bin/claude` (the
+//! official installer's target). A configured path that is not an executable file is "not found" with that path —
+//! never a fallback (F-T-M2-09-04). The CLI runs through [`crate::proc`]: no shell, arguments as a vector, a timeout
+//! and an output cap, off the async runtime.
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use serde::Serialize;
+
+use crate::proc::{self, ProcError, Spec};
+
+/// Timeout of a CLI call (ADR-0012).
+pub const TIMEOUT: Duration = Duration::from_secs(10);
+/// Output kept of a CLI call (ADR-0012).
+pub const MAX_OUTPUT: usize = 2 * 1024 * 1024;
+
+/// Where `claude` was found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum Discovery {
+    Found {
+        path: String,
+        source: Source,
+    },
+    /// Not found; with a configured path, that path.
+    NotFound {
+        configured: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Source {
+    Setting,
+    Path,
+    Installer,
+}
+
+fn is_executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// Finds `claude`: `configured` (global `claude.path`), else on `search_path`, else `installed`.
+pub fn discover_in(
+    configured: Option<&str>,
+    search_path: &OsStr,
+    installed: Option<&Path>,
+) -> Discovery {
+    if let Some(c) = configured.filter(|c| !c.is_empty()) {
+        return if Path::new(c).is_absolute() && is_executable(Path::new(c)) {
+            Discovery::Found {
+                path: c.to_owned(),
+                source: Source::Setting,
+            }
+        } else {
+            Discovery::NotFound {
+                configured: Some(c.to_owned()),
+            }
+        };
+    }
+    if let Some(p) = std::env::split_paths(search_path)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join("claude"))
+        .find(|p| is_executable(p))
+    {
+        return Discovery::Found {
+            path: p.to_string_lossy().into_owned(),
+            source: Source::Path,
+        };
+    }
+    if let Some(p) = installed.filter(|p| is_executable(p)) {
+        return Discovery::Found {
+            path: p.to_string_lossy().into_owned(),
+            source: Source::Installer,
+        };
+    }
+    Discovery::NotFound { configured: None }
+}
+
+/// The login shell's `PATH`, asked once per run (the profile may extend it); the process's own `PATH` when the shell
+/// does not answer.
+pub fn login_path() -> std::ffi::OsString {
+    static CACHED: OnceLock<std::ffi::OsString> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let shell = crate::pty::session::passwd_shell();
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let cwd = home.as_deref().unwrap_or(Path::new("/"));
+            let marker = "__KODARE_PATH__";
+            let script = format!("printf '{marker}%s{marker}' \"$PATH\"");
+            let out = proc::run(&Spec {
+                program: shell.as_os_str(),
+                args: vec![OsStr::new("-l"), OsStr::new("-c"), OsStr::new(&script)],
+                cwd,
+                env: vec![],
+                env_remove: vec![],
+                timeout: Duration::from_secs(5),
+                max_stdout: 64 * 1024,
+            });
+            // The profile may print things: the value is between the markers.
+            out.ok()
+                .and_then(|o| {
+                    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+                    let start = text.find(marker)? + marker.len();
+                    let end = start + text[start..].find(marker)?;
+                    Some(std::ffi::OsString::from(&text[start..end]))
+                })
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default())
+        })
+        .clone()
+}
+
+/// [`discover_in`] with the global settings, the login shell's `PATH` and `~/.local/bin/claude`.
+pub fn discover(configured: Option<&str>) -> Discovery {
+    let installed = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin/claude"));
+    discover_in(configured, &login_path(), installed.as_deref())
+}
+
+/// Runs `claude` (absolute path) with `args`, in the home folder, off nothing (callers use `spawn_blocking`).
+pub fn run(claude: &Path, args: &[&str]) -> Result<proc::Output, ProcError> {
+    run_capped(claude, args, MAX_OUTPUT)
+}
+
+/// [`run`] with another output cap.
+pub fn run_capped(claude: &Path, args: &[&str], cap: usize) -> Result<proc::Output, ProcError> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let cwd = home.as_deref().unwrap_or(Path::new("/"));
+    let path = login_path();
+    let path = path.to_string_lossy();
+    proc::run(&Spec {
+        program: claude.as_os_str(),
+        args: args.iter().map(OsStr::new).collect(),
+        cwd,
+        // Node-based CLIs find `node` through PATH: the login shell's.
+        env: vec![("PATH", &path), ("NO_COLOR", "1")],
+        env_remove: vec![],
+        timeout: TIMEOUT,
+        max_stdout: cap,
+    })
+}
+
+/// The first version number in `claude --version` output ("2.1.331 (Claude Code)" → "2.1.331").
+pub fn parse_version(out: &str) -> Option<String> {
+    out.split_whitespace()
+        .map(|w| w.trim_start_matches('v'))
+        .find(|w| {
+            w.split('.').count() >= 2
+                && w.split('.')
+                    .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        })
+        .map(str::to_owned)
+}
+
+/// What Settings shows about the CLI (AC-M10-01).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeInfo {
+    pub discovery: Discovery,
+    pub version: Option<String>,
+    /// Why the version could not be read.
+    pub problem: Option<String>,
+}
+
+pub fn info(configured: Option<&str>) -> ClaudeInfo {
+    let discovery = discover(configured);
+    let Discovery::Found { path, .. } = &discovery else {
+        return ClaudeInfo {
+            discovery,
+            version: None,
+            problem: None,
+        };
+    };
+    let (version, problem) = version_at(Path::new(path));
+    ClaudeInfo {
+        discovery,
+        version,
+        problem,
+    }
+}
+
+/// The version of the `claude` at `claude`, or why it could not be read.
+pub fn version_at(claude: &Path) -> (Option<String>, Option<String>) {
+    match run(claude, &["--version"]) {
+        Ok(o) if o.success() => match parse_version(&String::from_utf8_lossy(&o.stdout)) {
+            Some(v) => (Some(v), None),
+            None => (None, Some("its version could not be read".to_owned())),
+        },
+        Ok(o) => (None, Some(failure(&o))),
+        Err(e) => (None, Some(e.to_string())),
+    }
+}
+
+fn failure(o: &proc::Output) -> String {
+    let line = o.stderr_line();
+    match o.code {
+        Some(code) if line.is_empty() => format!("it exited with code {code}"),
+        Some(code) => format!("it exited with code {code}: {line}"),
+        None => "it was ended by a signal".to_owned(),
+    }
+}
+
+/// The result of "Test" (AC-M10-01).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClaudeTest {
+    pub ok: bool,
+    pub message: String,
+}
+
+/// Runs `claude agents --json` and says whether it answered with a list.
+pub fn test(configured: Option<&str>) -> ClaudeTest {
+    match discover(configured) {
+        Discovery::Found { path, .. } => test_at(Path::new(&path)),
+        Discovery::NotFound { .. } => ClaudeTest {
+            ok: false,
+            message: "Claude Code was not found.".into(),
+        },
+    }
+}
+
+/// "Test" with the `claude` at `claude`.
+pub fn test_at(claude: &Path) -> ClaudeTest {
+    match run(claude, &["agents", "--json"]) {
+        Ok(o) if o.success() => match serde_json::from_slice::<serde_json::Value>(&o.stdout) {
+            Ok(serde_json::Value::Array(list)) => ClaudeTest {
+                ok: true,
+                message: format!(
+                    "claude agents --json answered: {} session{}.",
+                    list.len(),
+                    if list.len() == 1 { "" } else { "s" }
+                ),
+            },
+            _ => ClaudeTest {
+                ok: false,
+                message: "claude agents --json did not answer with a list (an older Claude Code?)."
+                    .into(),
+            },
+        },
+        Ok(o) => ClaudeTest {
+            ok: false,
+            message: format!("claude agents --json failed: {}.", failure(&o)),
+        },
+        Err(e) => ClaudeTest {
+            ok: false,
+            message: format!("claude agents --json failed: {e}."),
+        },
+    }
+}
+
+/// The global `claude.path` (never a project's).
+pub fn configured_path() -> Option<String> {
+    let dir = crate::paths::config_dir()?;
+    let mut notices = Vec::new();
+    crate::settings::load_global(&crate::settings::global_settings_path(&dir), &mut notices)
+        .claude
+        .path
+}
+
+#[tauri::command]
+pub async fn claude_info() -> crate::error::AppResult<ClaudeInfo> {
+    tauri::async_runtime::spawn_blocking(|| info(configured_path().as_deref()))
+        .await
+        .map_err(|e| crate::error::AppError::Io(e.to_string()))
+}
+
+#[tauri::command]
+pub async fn claude_test() -> crate::error::AppResult<ClaudeTest> {
+    tauri::async_runtime::spawn_blocking(|| test(configured_path().as_deref()))
+        .await
+        .map_err(|e| crate::error::AppError::Io(e.to_string()))
+}

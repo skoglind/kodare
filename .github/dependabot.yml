@@ -1,0 +1,9 @@
+# Keeps the GitHub Actions in .github/workflows/ current (PR-B-10). The workflows pin every action to a full commit
+# SHA with its release in a comment; Dependabot proposes the new SHA and comment as a pull request. Runs only in the
+# public repository.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

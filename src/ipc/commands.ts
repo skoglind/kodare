@@ -1,0 +1,621 @@
+// Typed wrappers for the backend commands. The only module that calls `invoke` (architecture.md "Boundaries").
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { toIpcError } from "./errors";
+import type {
+  CloseReason,
+  FileDiff,
+  FileBlame,
+  GithubInbox,
+  PullRequestResult,
+  GithubWrite,
+  ActivityView,
+  StatuslineStatus,
+  UsageSnapshot,
+  ChangelogView,
+  AppSession,
+  AppStateLoaded,
+  DirListing,
+  ExitInfo,
+  FileContent,
+  DropMessage,
+  WatchBatch,
+  DecisionDetail,
+  DecisionsSummary,
+  DecisionsUpdate,
+  RootKind,
+  FileList,
+  ImportResult,
+  SearchDone,
+  SearchHit,
+  Baseline,
+  FileStat,
+  WriteOutcome,
+  OpenResult,
+  ProjectState,
+  SessionStatus,
+  SettingsLoaded,
+  ShareableSetting,
+  SettingPatch,
+  ProjectSettingPatch,
+  GitStatus,
+  ClaudeInfo,
+  AgentsList,
+  TokenStatus,
+  ProjectTrust,
+  JiraSearch,
+  JiraTest,
+  JiraIssueResult,
+  JiraTransitions,
+  JiraCommentResult,
+  ClaudeTest,
+  SpawnResult,
+  TerminalRole,
+  WorklogInfo,
+  AiwsStatus,
+  AiwsInitReport,
+  BackupInfo,
+  Draft,
+  DecisionAnswerForm,
+  DecisionAnswerExpected,
+  DecisionAnswerOutcome,
+  DecisionAutoLevel,
+  DecisionPausedProposal,
+  DecisionAutoSettings,
+  InboxProject,
+  DesktopNote,
+  InboxDraft,
+  InboxMainEvent,
+  InboxSnapshot,
+} from "./types";
+
+/** Receivers for one terminal session's channel: output in order, then the exit once. */
+export interface PtyHandlers {
+  onData(bytes: Uint8Array): void;
+  onExit(info: ExitInfo): void;
+}
+
+export { toIpcError };
+
+/** The backend surface used by the frontend; injected so state logic can be tested without Tauri. */
+export interface Ipc {
+  projectOpen(path: string): Promise<OpenResult>;
+  projectSave(id: string, state: ProjectState): Promise<void>;
+  projectClose(id: string): Promise<void>;
+  appStateLoad(): Promise<AppStateLoaded>;
+  appStateSave(session: AppSession): Promise<void>;
+  settingsLoad(id?: string): Promise<SettingsLoaded>;
+  /**
+   * Registers the handler the backend calls when the window is asked to close. The window stays open until
+   * `windowCloseReady` (or the backend's timeout), so pending state can be written first (AC-M1-20). `sessionEnd`:
+   * logout, shutdown or a signal (S-B5) — nothing can be asked; the backend closes after a short deadline.
+   */
+  windowCloseListen(onClose: (reason: CloseReason) => void): Promise<void>;
+  windowCloseReady(): Promise<void>;
+  /**
+   * `true`: the user is being asked before the close (unsaved documents, running jobs): the backend's timeout waits.
+   * `false`: the user answered and the close goes on: the timeout applies again to the flush.
+   */
+  windowCloseHold(hold: boolean): Promise<boolean>;
+  /** The user cancelled the close: the window stays open. */
+  windowCloseCancel(): Promise<void>;
+  /** The page is alive (about once a second): a held close is forced only after these stop for 10 s (J2). */
+  windowHeartbeat(): Promise<void>;
+  /**
+   * Registers the handler for directories to open from `kodare [dir]`: the first start's arguments and those of
+   * later `kodare` invocations handed over to this instance (AC-M1-21, AC-M1-22). Queued ones arrive at once.
+   */
+  cliListen(onOpen: (dir: string) => void): Promise<void>;
+  /** Starts the project's `role` terminal (replacing a running one) in `cwd` (relative to the root) or the root. */
+  ptySpawn(
+    id: string,
+    role: TerminalRole,
+    cwd: string | null,
+    cols: number,
+    rows: number,
+    handlers: PtyHandlers,
+  ): Promise<SpawnResult>;
+  ptyWrite(sessionId: string, data: string): Promise<void>;
+  /**
+   * Kodare's own input into Claude Code (a line, its Enter): the backend writes it only while Claude Code is the
+   * terminal's foreground program, checked in the same call (S-A2); rejects otherwise and nothing is written.
+   */
+  ptyWriteClaude(sessionId: string, data: string): Promise<void>;
+  /** Input that is not text (xterm binary mouse reports). */
+  ptyWriteBinary(sessionId: string, data: Uint8Array): Promise<void>;
+  ptyResize(sessionId: string, cols: number, rows: number): Promise<void>;
+  ptyKill(sessionId: string): Promise<void>;
+  /** Whether a foreground job other than the shell runs. */
+  ptyBusy(sessionId: string): Promise<boolean>;
+  /** The shell's directory relative to the project root, or null when unknown or outside it. */
+  ptyCwd(id: string, sessionId: string): Promise<string | null>;
+  /** Foreground program and directory of many terminals in one call (the single status poller). */
+  ptyStatus(sessionIds: string[]): Promise<SessionStatus[]>;
+  /** xterm has written `bytes` more of the session's output (flow control). */
+  ptyAck(sessionId: string, bytes: number): Promise<void>;
+  /** Text of the clipboard or the primary selection (null when it holds no text). */
+  clipboardRead(which: ClipboardKind): Promise<string | null>;
+  clipboardWrite(which: ClipboardKind, text: string): Promise<void>;
+  /** Stores the terminal font size in the global settings (REQ-TERM-14). */
+  settingsSetFontSize(size: number): Promise<void>;
+  /**
+   * Writes Kodare-owned global keys, keeping everything else in the file (AC-M9-03). Refused with `Changed` when the
+   * file is no longer the one read (`baseline`: `SettingsLoaded.globalVersion`), with `Invalid` for a value the
+   * settings would not accept.
+   */
+  settingsWriteGlobal(patch: SettingPatch[], baseline: string | null): Promise<string>;
+  /** Writes keys of project `id`'s settings (D-103): each into the file its value comes from, a shareable key set
+   * nowhere into `.kodare/config.json` (Q2, D-147); resolves to the two files' new version. */
+  settingsWriteProject(
+    id: string,
+    patch: ProjectSettingPatch[],
+    baseline: string | null,
+  ): Promise<string>;
+  /** Moves shareable keys from project `id`'s `.kodare/settings.json` into its `.kodare/config.json` (Q2, D-147). */
+  settingsShareProject(
+    id: string,
+    keys: ShareableSetting[],
+    baseline: string | null,
+  ): Promise<string>;
+  /** Adds the `config.json` exception to `.kodare/.gitignore` after the user saw `current` (Q2, D-147). */
+  projectGitignoreShare(id: string, current: string | null): Promise<void>;
+  /** The project's Git status (read-only, REQ-GIT-03); `Unavailable` when Git failed. */
+  gitStatus(id: string): Promise<GitStatus>;
+  /** A project file's diff against HEAD (F14-12). */
+  gitDiff(id: string, path: string): Promise<FileDiff>;
+  /** Who last changed each line of a project file (inline blame, D-097). */
+  gitBlame(id: string, path: string): Promise<FileBlame>;
+  /** Project `id`'s review requests, mentions, own open pull requests and unread notifications, its github.com
+   * repositories only, through `gh` (T-CHG-13, D-098, H9, D-145). */
+  githubInbox(id: string): Promise<GithubInbox>;
+  /** One pull request for its document; `id` is the project it opens in (its remotes decide file links). */
+  githubPr(id: string, repo: string, number: number): Promise<PullRequestResult>;
+  /** Posts a reply in a review thread, on GitHub as the user: one `gh` run, never repeated (T-SAFE-04). */
+  githubReply(thread: string, body: string): Promise<GithubWrite>;
+  /** Resolves or unresolves a review thread on GitHub: one `gh` run, never repeated (T-SAFE-04). */
+  githubResolve(thread: string, resolved: boolean): Promise<GithubWrite>;
+  /** The project's Activity: stored events, the last 100 commits, the worklog's place (T-M12-02). */
+  activityRead(id: string): Promise<ActivityView>;
+  /** The project's Changelog: the authored file's place and the commits since the last tag (T-M12-03). */
+  changelogRead(id: string): Promise<ChangelogView>;
+  /** Where `claude` is and its version (T-M10-01). */
+  claudeInfo(): Promise<ClaudeInfo>;
+  /** Runs `claude agents --json` once and says whether it works. */
+  claudeTest(): Promise<ClaudeTest>;
+  /** `claude agents --json` (`all`: with completed background jobs), matched to the open projects (T-M10-02). */
+  agentsList(all: boolean): Promise<AgentsList>;
+  /** Stores the Jira token in the credential store (write-only, T-M11-01); answers where the token now comes from.
+   * The token of project `projectId`'s Jira site (D-111; the global file's site without one); `host` is the site the
+   * user saw: refused when the site is another one now (TOCTOU, J4), and before a project's site is confirmed. */
+  jiraTokenSet(token: string, host: string, projectId?: string): Promise<TokenStatus>;
+  jiraTokenDelete(projectId?: string): Promise<TokenStatus>;
+  jiraTokenStatus(projectId?: string): Promise<TokenStatus>;
+  /** Confirms the Jira site `host` that project `projectId`'s own file names (J4, T-SAFE-06): refused when the site
+   * is another one now. Answers the token status after it. */
+  jiraSiteConfirm(projectId: string, host: string): Promise<TokenStatus>;
+  /** Whether the user trusts project `id` at its current root (D-135, T-TRUST-01). */
+  projectTrustStatus(id: string): Promise<ProjectTrust>;
+  /** Trusts (or stops trusting) project `id`: only on the user's click (the notice, Settings › Project). */
+  projectTrustSet(id: string, trusted: boolean): Promise<ProjectTrust>;
+  /** Claude Code's statusline and Kodare's usage hook (T-M13-02). */
+  statuslineStatus(): Promise<StatuslineStatus>;
+  /** The latest usage snapshot; null without one (T-M13-03). */
+  usageRead(): Promise<UsageSnapshot | null>;
+  /** Installs / removes the hook if `~/.claude/settings.json` is still at `version` (the preview's). */
+  statuslineInstall(version: string | null): Promise<StatuslineStatus>;
+  statuslineUninstall(version: string | null): Promise<StatuslineStatus>;
+  /** The user's issues (T-M11-02); a failure is an answer (`failed`), each kind its own state. */
+  /** The user's issues, with project `projectId`'s filters when given (D-109). */
+  jiraSearch(projectId?: string): Promise<JiraSearch>;
+  /** "Test connection": the account's display name, or why not. */
+  jiraTest(projectId?: string): Promise<JiraTest>;
+  /** One issue for its document (T-M11-04). */
+  jiraIssue(key: string, projectId?: string | null): Promise<JiraIssueResult>;
+  /** The transitions the issue's workflow offers now (T-M11-05). */
+  jiraTransitions(key: string, projectId?: string | null): Promise<JiraTransitions>;
+  /** Moves the issue through transition `id`; `project` (the active project) records it in its Activity with the
+   * target status `to` as its label (T-M12-01). */
+  jiraTransition(
+    key: string,
+    id: string,
+    project: string | null,
+    to: string | null,
+  ): Promise<JiraTransitions>;
+  /** Posts a plain-text comment on the issue (T-CHG-14), on Jira as the user: one POST, never retried (T-SAFE-04). */
+  jiraComment(key: string, body: string, projectId?: string | null): Promise<JiraCommentResult>;
+  /** A comment as the issue will show it (escaped Markdown, as posted comments are rendered); no request. */
+  jiraCommentPreview(body: string): Promise<string>;
+  /*
+   * The fs commands take an optional last `root` (D-114, T-M5-02): the root `path` is relative to — absent, the
+   * project's; `aiWorkspace`, the AI workspace outside the project, usable only when `aiwsStatus` says it is `ok`
+   * (`notWritable`: reading only); otherwise they fail with `Unavailable` (or `NotWritable`).
+   */
+  /** One directory of the project (`""` = the root); excluded entries only with `showExcluded` (AC-M3-06). */
+  fsListDir(id: string, path: string, showExcluded: boolean, root?: RootKind): Promise<DirListing>;
+  /** A file for Documents: text with its baseline, or why it is not shown as text (AC-M3-07). */
+  /** `asText`: an SVG is read as text (its View / Edit modes, D-044); other files ignore it. */
+  fsReadFile(id: string, path: string, asText?: boolean, root?: RootKind): Promise<FileContent>;
+  /** The bytes of an image file, for a `blob:` URL (REQ-DOC-10). */
+  fsReadImage(id: string, path: string, root?: RootKind): Promise<ArrayBuffer>;
+  fsStat(id: string, path: string, root?: RootKind): Promise<FileStat>;
+  /**
+   * Saves `content` to `path`. With `expected` (the baseline it was read or last saved with) and without `force`, a
+   * file changed on disk is not overwritten: the outcome is a conflict (AC-M3-08, ADR-0004).
+   */
+  fsWriteFile(
+    id: string,
+    path: string,
+    content: string,
+    expected: Baseline | null,
+    force: boolean,
+    root?: RootKind,
+    /** The one save the user confirmed after the backup failed (J15, D-144): no backup is made. */
+    noBackup?: boolean,
+  ): Promise<WriteOutcome>;
+  /** These return the new entry's path. */
+  fsCreateFile(id: string, dir: string, name: string, root?: RootKind): Promise<string>;
+  fsCreateDir(id: string, dir: string, name: string, root?: RootKind): Promise<string>;
+  /**
+   * Creates the project's `<aiws>/worklog/README.md` and `worklog.md` where missing (REQ-WLOG-02), only in an AI
+   * workspace that exists: null, with nothing created, when it does not (D-118, AC-M5-04).
+   */
+  worklogEnsure(id: string): Promise<WorklogInfo | null>;
+  /**
+   * The project's effective AI workspace: value, source, path and state, and the location used before the setting
+   * changed (D-119); creates nothing (REQ-AIW-04).
+   */
+  aiwsStatus(id: string): Promise<AiwsStatus>;
+  /** Confirms the AI workspace at `path` (as `aiwsStatus` returned it) for this project (D-112). */
+  aiwsConfirm(id: string, path: string): Promise<AiwsStatus>;
+  /**
+   * "Take ownership" (T-M5-03): the owner record of the AI workspace at `path` (as `aiwsStatus` returned it) names
+   * this project from now on; only `<aiws>/.kodare/owner.json` is rewritten.
+   */
+  aiwsTakeOwnership(id: string, path: string): Promise<AiwsStatus>;
+  /**
+   * "Create" (T-M5-04): creates the missing AI workspace at `path` (as `aiwsStatus` returned it) and its owner
+   * marker — the only way it is created. Refused unless its state is `missing`.
+   */
+  aiwsCreate(id: string, path: string): Promise<AiwsStatus>;
+  /** Stops showing the previous location `path` (`aiwsStatus().previous`, D-119); the folder is not touched. */
+  aiwsDismissPrevious(id: string, path: string): Promise<AiwsStatus>;
+  /**
+   * "Initialize structure" (T-M5-05): creates the standard folders and Kodare's templates where missing in the AI
+   * workspace at `path` (as `aiwsStatus` returned it; it must be `ok` — a missing one is created by `aiwsCreate`
+   * first), never overwriting anything, and writes its owner marker. Reports what was created and what was left
+   * alone.
+   */
+  aiwsInitStructure(id: string, path: string): Promise<AiwsInitReport>;
+  /** The backups of a file, newest first (REQ-DOC-25). */
+  fsBackups(id: string, path: string, root?: RootKind): Promise<BackupInfo[]>;
+  /** One backup of a file, as text. */
+  fsBackupRead(id: string, path: string, name: string, root?: RootKind): Promise<string>;
+  /** Drafts of unsaved documents (J12, D-144): written while `documents.keepDrafts` is on. */
+  draftsWrite(id: string, draft: Draft): Promise<void>;
+  /** The project's drafts, oldest first. */
+  draftsList(id: string): Promise<Draft[]>;
+  draftsDelete(id: string, key: string): Promise<void>;
+  /** Deletes every draft of every project (the setting was turned off). */
+  draftsClear(): Promise<void>;
+  /** The project's token in the rendered HTML view's addresses (`kodare-page://localhost/<token>/…`, T-M4-12). */
+  pageToken(id: string): Promise<string>;
+  /** Opens a project's HTML or PDF file in the system's default application ("Open in browser"). */
+  pageOpenExternal(id: string, path: string): Promise<void>;
+  fsRename(id: string, path: string, newName: string, root?: RootKind): Promise<string>;
+  /** `toDir` is under `toRoot` (absent = the project); a move or copy between the project and the AI workspace
+   * outside it is refused with `Invalid` (D-116). */
+  fsMove(
+    id: string,
+    path: string,
+    toDir: string,
+    root?: RootKind,
+    toRoot?: RootKind,
+  ): Promise<string>;
+  fsCopy(
+    id: string,
+    path: string,
+    toDir: string,
+    root?: RootKind,
+    toRoot?: RootKind,
+  ): Promise<string>;
+  fsDuplicate(id: string, path: string, root?: RootKind): Promise<string>;
+  /** Moves to the desktop trash; never deletes (AC-M3-05). */
+  fsTrash(id: string, path: string, root?: RootKind): Promise<void>;
+  /** Every file under the project root (Ctrl+P), breadth-first, following the Explorer filter (AC-M3-32); not the
+   * AI workspace outside it (D-115). */
+  fsListFiles(id: string, showExcluded: boolean): Promise<FileList>;
+  /**
+   * Starts a content search (cancelling the project's previous one); returns its id. Hits stream to `handlers`
+   * (AC-M3-31). A query that matches an empty string (`*`) is refused with `Invalid`.
+   */
+  searchStart(
+    id: string,
+    query: string,
+    showExcluded: boolean,
+    handlers: SearchHandlers,
+  ): Promise<string>;
+  searchCancel(searchId: string): Promise<void>;
+  /** Receives batches of changed paths of watched directories (T-M4-02, ADR-0005). */
+  watchListen(onBatch: (batch: WatchBatch) => void): Promise<void>;
+  /** Replaces a project's watch set: expanded directories and open documents (relative wire paths). Resolves to how
+   * many folders could not be watched (a system limit). `root: "aiWorkspace"`: the separate set of the AI workspace
+   * outside the project (T-M5-02); its changes arrive with that `root`. */
+  watchSet(id: string, dirs: string[], files: string[], root?: RootKind): Promise<number>;
+  /** Receives every open project's new decisions summary whenever anything derived changed (T-M6-06). */
+  decisionsListen(onUpdate: (update: DecisionsUpdate) => void): Promise<void>;
+  /** A project's decisions summary: counts and entries (initial load, or re-sync). */
+  decisionsList(id: string): Promise<DecisionsSummary>;
+  /** One decision in full; `NotFound` when there is none, `Unavailable` when the folder cannot be read. */
+  decisionShow(id: string, decisionId: string): Promise<DecisionDetail>;
+  /** Receives native drag positions and drops (AC-M3-30). */
+  dropListen(onMessage: (m: DropMessage) => void): Promise<void>;
+  /** Copies the files of a drop into `toDir` (relative); the backend knows the sources. */
+  fsImportDrop(id: string, token: string, toDir: string, root?: RootKind): Promise<ImportResult>;
+  /** Forgets a drop that missed the tree. */
+  dropDiscard(token: string): Promise<void>;
+  /** Shows the entry in the system file manager (D-Bus FileManager1, else its folder) (AC-M3-37). */
+  revealInFileManager(id: string, path: string, root?: RootKind): Promise<void>;
+  /** Types `cd` to folder `path` into the idle lower terminal (AC-M3-37); `Unavailable` when it is busy. */
+  terminalCd(id: string, path: string): Promise<void>;
+  /** Opens an http(s) / mailto link with the desktop's handler, after a click in a preview (REQ-SEC-06). */
+  openUrl(url: string): Promise<void>;
+  /** An unhandled window error into Kodare's local log, redacted there (REQ-DIAG-01). */
+  diagnosticsLog(message: string): Promise<void>;
+  /** The redacted "Copy diagnostics" text: `version` (the window's build line), the system, the newest log entries. */
+  diagnosticsReport(version: string): Promise<string>;
+  /**
+   * Saves the user's answer to decision `decisionId` (T-M6-04) — a first answer, or a correction of the active one
+   * (D-163) — as a new answer version, only after the user confirmed it (AC-M7-10). `expected` is what the form was
+   * opened with; anything else on disk refuses with nothing written. Never retried automatically.
+   */
+  decisionAnswer(
+    id: string,
+    decisionId: string,
+    form: DecisionAnswerForm,
+    expected: DecisionAnswerExpected,
+  ): Promise<DecisionAnswerOutcome>;
+  /**
+   * Auto mode (D-165): commits Claude's proposal (its file's SHA-256 as shown) as the answer once the countdown ran
+   * out without the user stepping in. The backend checks the level, the decision and the proposal again.
+   */
+  decisionCommitProposal(
+    id: string,
+    decisionId: string,
+    proposalSha256: string,
+  ): Promise<DecisionAnswerOutcome>;
+  /** The project's auto mode (level and countdown) from Kodare's own config (D-166). */
+  decisionAutoStatus(id: string): Promise<DecisionAutoSettings>;
+  /** Sets the project's auto mode (Settings › Project, the user's choice); answers it as stored. */
+  decisionAutoSet(
+    id: string,
+    level: DecisionAutoLevel,
+    countdownSeconds: number,
+  ): Promise<DecisionAutoSettings>;
+  /** Pauses Claude's proposal (its file's SHA-256) for good: the user stepped in (§7.3, F-M6-02). The backend then
+   * refuses to commit it. */
+  decisionProposalPause(id: string, decisionId: string, proposalSha256: string): Promise<void>;
+  /** The project's paused proposals (the countdown never starts for them). */
+  decisionProposalsPaused(id: string): Promise<DecisionPausedProposal[]>;
+  /** Main window: opens (or focuses) the Decision Inbox window on project `projectId`, else the active one (T-M7-06);
+   * with `decisionId`, that decision selected (an unsent answer in the close question, T-M7-07). */
+  inboxOpen(projectId: string | null, decisionId?: string | null): Promise<void>;
+  /** Main window: the Inbox window's unsent answers (at once and on change) and its file links (T-M7-07). */
+  inboxMainListen(onEvent: (event: InboxMainEvent) => void): Promise<void>;
+  /** Main window: its open projects in tab order and the active one, for the Inbox window to follow. */
+  inboxSync(projects: InboxProject[], active: string | null): Promise<void>;
+  /** Inbox window: receives the projects, open requests and its options (the current ones at once). */
+  inboxListen(onChange: (snapshot: InboxSnapshot) => void): Promise<void>;
+  /** Inbox window: the project it shows (its title names it). */
+  inboxShowing(projectId: string | null): Promise<void>;
+  /** Inbox window: "Always on top" and "Open at start", applied and saved. */
+  inboxOptionsSet(alwaysOnTop: boolean, reopenAtStart: boolean): Promise<void>;
+  /** Inbox window: closes it (Ctrl+W); Kodare goes on. With unsent answers the backend asks the page first. */
+  inboxClose(): Promise<void>;
+  /** Main window: a new pending decision on the desktop while no Kodare window is focused (D-187); true when sent. */
+  decisionDesktopNotify(note: DesktopNote): Promise<boolean>;
+  /** Inbox window: the decisions it holds an unsent answer for now (the whole list, T-M7-07). */
+  inboxDrafts(drafts: InboxDraft[]): Promise<void>;
+  /** Inbox window: opens a project file named in a decision in the main window's Documents (T-M7-07). */
+  inboxOpenFile(projectId: string, path: string, line: number | null): Promise<void>;
+}
+
+/** Receivers for one search's channel: hit batches in order, then the end once. */
+export interface SearchHandlers {
+  onHits(hits: SearchHit[]): void;
+  onDone(done: SearchDone): void;
+}
+
+/** "clipboard" for Ctrl+Shift+C/V, "primary" for select / middle-click (REQ-TERM-05, -06). */
+export type ClipboardKind = "clipboard" | "primary";
+
+/** Routes a message of a terminal's output channel: raw bytes are output, `{ exit }` is the exit. */
+export function routePtyMessage(message: unknown, handlers: PtyHandlers): void {
+  if (message instanceof ArrayBuffer) handlers.onData(new Uint8Array(message));
+  else if (message instanceof Uint8Array) handlers.onData(message);
+  else if (Array.isArray(message)) handlers.onData(Uint8Array.from(message as number[]));
+  else if (typeof message === "object" && message !== null && "exit" in message)
+    handlers.onExit((message as { exit: ExitInfo }).exit);
+}
+
+/** Routes one message of a search channel (AC-M3-31). */
+export function routeSearchMessage(message: unknown, handlers: SearchHandlers): void {
+  if (typeof message !== "object" || message === null) return;
+  if ("hits" in message) handlers.onHits((message as { hits: SearchHit[] }).hits);
+  else if ("done" in message) handlers.onDone((message as { done: SearchDone }).done);
+}
+
+async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  try {
+    return await invoke<T>(cmd, args);
+  } catch (e) {
+    throw toIpcError(e);
+  }
+}
+
+export const tauriIpc: Ipc = {
+  projectOpen: (path) => call("project_open", { path }),
+  projectSave: (id, state) => call("project_save", { id, state }),
+  projectClose: (id) => call("project_close", { id }),
+  appStateLoad: () => call("app_state_load"),
+  appStateSave: (session) => call("app_state_save", { session }),
+  settingsLoad: (id) => call("settings_load", { id: id ?? null }),
+  windowCloseListen: (onClose) => {
+    const channel = new Channel<CloseReason | null>();
+    channel.onmessage = (reason) => onClose(reason === "sessionEnd" ? "sessionEnd" : "user");
+    return call("window_close_listen", { onClose: channel });
+  },
+  windowCloseReady: () => call("window_close_ready"),
+  windowCloseHold: (hold) => call("window_close_hold", { hold }),
+  windowCloseCancel: () => call("window_close_cancel"),
+  windowHeartbeat: () => call("window_heartbeat"),
+  cliListen: (onOpen) => {
+    const channel = new Channel<string>();
+    channel.onmessage = (dir) => onOpen(dir);
+    return call("cli_listen", { onOpen: channel });
+  },
+  ptySpawn: (id, role, cwd, cols, rows, handlers) => {
+    const channel = new Channel<unknown>();
+    channel.onmessage = (m) => routePtyMessage(m, handlers);
+    return call("pty_spawn", { id, role, cwd, cols, rows, onOutput: channel });
+  },
+  ptyWrite: (sessionId, data) => call("pty_write", { sessionId, data }),
+  ptyWriteClaude: (sessionId, data) => call("pty_write_claude", { sessionId, data }),
+  ptyWriteBinary: (sessionId, data) => call("pty_write_binary", { sessionId, data: [...data] }),
+  ptyResize: (sessionId, cols, rows) => call("pty_resize", { sessionId, cols, rows }),
+  ptyKill: (sessionId) => call("pty_kill", { sessionId }),
+  ptyBusy: (sessionId) => call("pty_busy", { sessionId }),
+  ptyCwd: (id, sessionId) => call("pty_cwd", { id, sessionId }),
+  ptyStatus: (sessionIds) => call("pty_status", { sessionIds }),
+  ptyAck: (sessionId, bytes) => call("pty_ack", { sessionId, bytes }),
+  clipboardRead: (which) => call("clipboard_read", { which }),
+  clipboardWrite: (which, text) => call("clipboard_write", { which, text }),
+  settingsSetFontSize: (size) => call("settings_set_font_size", { size }),
+  settingsWriteGlobal: (patch, baseline) => call("settings_write_global", { patch, baseline }),
+  settingsWriteProject: (id, patch, baseline) =>
+    call("settings_write_project", { id, patch, baseline }),
+  settingsShareProject: (id, keys, baseline) =>
+    call("settings_share_project", { id, keys, baseline }),
+  projectGitignoreShare: (id, current) => call("project_gitignore_share", { id, current }),
+  gitStatus: (id) => call("git_status", { id }),
+  gitDiff: (id, path) => call("git_diff", { id, path }),
+  gitBlame: (id, path) => call("git_blame", { id, path }),
+  githubInbox: (id) => call("github_inbox", { id }),
+  githubPr: (id, repo, number) => call("github_pr", { id, repo, number }),
+  githubReply: (thread, body) => call("github_reply", { thread, body }),
+  githubResolve: (thread, resolved) => call("github_resolve", { thread, resolved }),
+  activityRead: (id) => call("activity_read", { id }),
+  changelogRead: (id) => call("changelog_read", { id }),
+  claudeInfo: () => call("claude_info"),
+  claudeTest: () => call("claude_test"),
+  agentsList: (all) => call("agents_list", { all }),
+  jiraTokenSet: (token, host, projectId) =>
+    call("jira_token_set", { token, host, projectId: projectId ?? null }),
+  jiraTokenDelete: (projectId) => call("jira_token_delete", { projectId: projectId ?? null }),
+  jiraTokenStatus: (projectId) => call("jira_token_status", { projectId: projectId ?? null }),
+  jiraSiteConfirm: (projectId, host) => call("jira_site_confirm", { projectId, host }),
+  projectTrustStatus: (id) => call("project_trust_status", { id }),
+  projectTrustSet: (id, trusted) => call("project_trust_set", { id, trusted }),
+  statuslineStatus: () => call("statusline_status"),
+  usageRead: () => call("usage_read"),
+  statuslineInstall: (version) => call("statusline_install", { version }),
+  statuslineUninstall: (version) => call("statusline_uninstall", { version }),
+  jiraSearch: (projectId) => call("jira_search", { projectId: projectId ?? null }),
+  jiraTest: (projectId) => call("jira_test", { projectId: projectId ?? null }),
+  jiraIssue: (key, projectId) => call("jira_issue", { key, projectId: projectId ?? null }),
+  jiraTransitions: (key, projectId) =>
+    call("jira_transitions", { key, projectId: projectId ?? null }),
+  jiraComment: (key, body, projectId) =>
+    call("jira_comment", { key, body, projectId: projectId ?? null }),
+  jiraCommentPreview: (body) => call("jira_comment_preview", { body }),
+  jiraTransition: (key, id, project, to) => call("jira_transition", { key, id, project, to }),
+  // `root` undefined is left out of the message: the backend takes the project (D-114).
+  fsListDir: (id, path, showExcluded, root) =>
+    call("fs_list_dir", { id, path, showExcluded, root }),
+  fsReadFile: (id, path, asText = false, root) => call("fs_read_file", { id, path, asText, root }),
+  fsReadImage: (id, path, root) => call("fs_read_image", { id, path, root }),
+  fsStat: (id, path, root) => call("fs_stat", { id, path, root }),
+  fsWriteFile: (id, path, content, expected, force, root, noBackup) =>
+    call("fs_write_file", { id, path, content, expected, force, root, noBackup }),
+  fsCreateFile: (id, dir, name, root) => call("fs_create_file", { id, path: dir, name, root }),
+  fsCreateDir: (id, dir, name, root) => call("fs_create_dir", { id, path: dir, name, root }),
+  worklogEnsure: (id) => call("worklog_ensure", { id }),
+  aiwsStatus: (id) => call("aiws_status", { id }),
+  aiwsConfirm: (id, path) => call("aiws_confirm", { id, path }),
+  aiwsTakeOwnership: (id, path) => call("aiws_take_ownership", { id, path }),
+  aiwsCreate: (id, path) => call("aiws_create", { id, path }),
+  aiwsDismissPrevious: (id, path) => call("aiws_dismiss_previous", { id, path }),
+  aiwsInitStructure: (id, path) => call("aiws_init_structure", { id, path }),
+  fsBackups: (id, path, root) => call("fs_backups", { id, path, root }),
+  fsBackupRead: (id, path, name, root) => call("fs_backup_read", { id, path, name, root }),
+  draftsWrite: (id, draft) => call("drafts_write", { id, draft }),
+  draftsList: (id) => call("drafts_list", { id }),
+  draftsDelete: (id, key) => call("drafts_delete", { id, key }),
+  draftsClear: () => call("drafts_clear"),
+  pageToken: (id) => call("page_token", { id }),
+  pageOpenExternal: (id, path) => call("page_open_external", { id, path }),
+  fsRename: (id, path, newName, root) => call("fs_rename", { id, path, newName, root }),
+  fsMove: (id, path, toDir, root, toRoot) => call("fs_move", { id, path, toDir, root, toRoot }),
+  fsCopy: (id, path, toDir, root, toRoot) => call("fs_copy", { id, path, toDir, root, toRoot }),
+  fsDuplicate: (id, path, root) => call("fs_duplicate", { id, path, root }),
+  fsTrash: (id, path, root) => call("fs_trash", { id, path, root }),
+  fsListFiles: (id, showExcluded) => call("fs_list_files", { id, showExcluded }),
+  searchStart: (id, query, showExcluded, handlers) => {
+    const channel = new Channel<unknown>();
+    channel.onmessage = (m) => routeSearchMessage(m, handlers);
+    return call("search_start", { id, query, showExcluded, onHits: channel });
+  },
+  searchCancel: (searchId) => call("search_cancel", { searchId }),
+  watchListen: (onBatch) => {
+    const channel = new Channel<WatchBatch>();
+    channel.onmessage = onBatch;
+    return call("watch_listen", { onChange: channel });
+  },
+  watchSet: (id, dirs, files, root) => call("watch_set", { id, dirs, files, root }),
+  decisionsListen: (onUpdate) => {
+    const channel = new Channel<DecisionsUpdate>();
+    channel.onmessage = onUpdate;
+    return call("decisions_listen", { onChange: channel });
+  },
+  decisionsList: (id) => call("decisions_list", { id }),
+  decisionShow: (id, decisionId) => call("decision_show", { id, decisionId }),
+  dropListen: (onMessage) => {
+    const channel = new Channel<DropMessage>();
+    channel.onmessage = onMessage;
+    return call("drop_listen", { onDrop: channel });
+  },
+  fsImportDrop: (id, token, toDir, root) => call("fs_import_drop", { id, token, toDir, root }),
+  dropDiscard: (token) => call("drop_discard", { token }),
+  revealInFileManager: (id, path, root) => call("reveal_in_file_manager", { id, path, root }),
+  terminalCd: (id, path) => call("terminal_cd", { id, path }),
+  openUrl: (url) => call("open_url", { url }),
+  diagnosticsLog: (message) => call("diagnostics_log", { message }),
+  diagnosticsReport: (version) => call("diagnostics_report", { version }),
+  decisionAnswer: (id, decisionId, form, expected) =>
+    call("decision_answer", { id, decisionId, form, expected }),
+  decisionCommitProposal: (id, decisionId, proposalSha256) =>
+    call("decision_commit_proposal", { id, decisionId, proposalSha256 }),
+  decisionAutoStatus: (id) => call("decision_auto_status", { id }),
+  decisionAutoSet: (id, level, countdownSeconds) =>
+    call("decision_auto_set", { id, level, countdownSeconds }),
+  decisionProposalPause: (id, decisionId, proposalSha256) =>
+    call("decision_proposal_pause", { id, decisionId, proposalSha256 }),
+  decisionProposalsPaused: (id) => call("decision_proposals_paused", { id }),
+  inboxOpen: (projectId, decisionId = null) => call("inbox_open", { projectId, decisionId }),
+  inboxMainListen: (onEvent) => {
+    const channel = new Channel<InboxMainEvent>();
+    channel.onmessage = onEvent;
+    return call("inbox_main_listen", { onEvent: channel });
+  },
+  inboxSync: (projects, active) => call("inbox_sync", { projects, active }),
+  inboxListen: (onChange) => {
+    const channel = new Channel<InboxSnapshot>();
+    channel.onmessage = onChange;
+    return call("inbox_listen", { onChange: channel });
+  },
+  inboxShowing: (projectId) => call("inbox_showing", { projectId }),
+  inboxOptionsSet: (alwaysOnTop, reopenAtStart) =>
+    call("inbox_options_set", { alwaysOnTop, reopenAtStart }),
+  inboxClose: () => call("inbox_close"),
+  inboxDrafts: (drafts) => call("inbox_drafts", { drafts }),
+  decisionDesktopNotify: (note) => call("decision_desktop_notify", { note }),
+  inboxOpenFile: (projectId, path, line) => call("inbox_open_file", { projectId, path, line }),
+};

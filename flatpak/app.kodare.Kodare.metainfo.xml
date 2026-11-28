@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata for Kodare (T-PUB-07). Installed as share/metainfo/app.kodare.Kodare.metainfo.xml by the
+     Flatpak (flatpak/app.kodare.Kodare.yml) and usable by the other packages. Before each release: add a <release>
+     entry at the top of <releases> (newest first, never a future date) and point the screenshot at that release's tag.
+     Validate with: appstreamcli validate flatpak/app.kodare.Kodare.metainfo.xml -->
+<component type="desktop-application">
+  <id>app.kodare.Kodare</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <!-- MIT with the Commons Clause (LICENSE): source-available, not OSI open source and not an SPDX expression, so
+       it is declared the way Flathub asks for licences that are not free software. -->
+  <project_license>LicenseRef-proprietary=https://github.com/skoglind/kodare/blob/main/LICENSE</project_license>
+
+  <name>Kodare</name>
+  <summary>Terminal-centric workspace around Claude Code</summary>
+  <developer id="app.kodare">
+    <name>Fredrik Skoglind</name>
+  </developer>
+
+  <description>
+    <p>
+      Kodare is a project-based workspace around Claude Code: a project Explorer, two real terminals (the upper one
+      runs Claude Code, the lower one is yours) and a docked Documents panel for code, Markdown, diffs, images and
+      PDFs, all in project tabs.
+    </p>
+    <ul>
+      <li>Real PTY terminals; every key except a short list of Kodare's own goes to the program in the terminal</li>
+      <li>Each folder is a project tab with its own terminals, open documents and layout, restored at the next start</li>
+      <li>An editor with syntax highlighting, Markdown preview, Git diff and blame, images, PDFs, CSV and JSON views</li>
+      <li>Widgets for Git, Claude Code sessions and usage, GitHub pull requests and Jira issues</li>
+      <li>An optional AI workspace folder for plans, decisions and a worklog</li>
+      <li>No telemetry and no account of its own</li>
+    </ul>
+    <p>
+      Kodare runs the programs installed on your computer: Claude Code (the <code>claude</code> command, installed
+      and signed in separately), your shell, Git and the GitHub CLI. It is an independent project, not affiliated
+      with, endorsed by or sponsored by Anthropic; "Claude" and "Claude Code" are Anthropic's names for their
+      products.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">app.kodare.Kodare.desktop</launchable>
+  <provides>
+    <binary>kodare</binary>
+    <binary>kodare-decision</binary>
+  </provides>
+
+  <url type="homepage">https://kodare.app</url>
+  <url type="bugtracker">https://github.com/skoglind/kodare/issues</url>
+  <url type="vcs-browser">https://github.com/skoglind/kodare</url>
+  <url type="contact">https://kodare.app</url>
+
+  <categories>
+    <category>Development</category>
+    <category>IDE</category>
+  </categories>
+  <keywords>
+    <keyword>Claude</keyword>
+    <keyword>terminal</keyword>
+    <keyword>editor</keyword>
+    <keyword>IDE</keyword>
+    <keyword>AI</keyword>
+  </keywords>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>A project: the Explorer, Claude Code above, a shell below and a document</caption>
+      <!-- A PNG from a release tag (Flathub: from a tag or a commit, not a branch); docs/images/overview.png is
+           added before the first release (T-PUB-07g). -->
+      <image type="source" width="1600" height="1000">https://raw.githubusercontent.com/skoglind/kodare/v26.4.352/docs/images/overview.png</image>
+    </screenshot>
+  </screenshots>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#38bdf8</color>
+    <color type="primary" scheme_preference="dark">#1e293b</color>
+  </branding>
+
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+
+  <content_rating type="oars-1.1"/>
+
+  <releases>
+    <!-- Placeholder for the first public release: version and date are set when it is tagged (readiness doc,
+         "Flathub / Snap Store"). -->
+    <release version="26.4.352" date="2026-11-28">
+      <description>
+        <p>First public release (beta).</p>
+      </description>
+      <url type="details">https://github.com/skoglind/kodare/releases/tag/v26.4.352</url>
+    </release>
+  </releases>
+</component>

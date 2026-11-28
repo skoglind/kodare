@@ -1,0 +1,241 @@
+# Release packages for a tag v* (T-PUB-06): RPM, .deb and AppImage for x86_64 and aarch64, uploaded to the GitHub
+# release of the tag with one SHA256SUMS. Only the public repository runs it (every job is guarded with
+# `github.repository == 'skoglind/kodare'`). Asset names: see build/release.sh; the stable, version-less names
+# (kodare-x86_64.rpm, kodare-amd64.deb, kodare-x86_64.AppImage, and the aarch64 / arm64 ones) are what
+# https://github.com/skoglind/kodare/releases/latest/download/<name> links use.
+#
+# The dnf repository (T-PUB-04, D-157): the publish job signs the RPMs before they are uploaded (the key never
+# reaches the build jobs, which run npm and cargo code); the dnf-repo job then writes the signed repository metadata
+# for the newest releases (build/rpm-repo.sh) and pushes it to the website repository, whose push deploys
+# https://kodare.app/rpm/<arch>/repodata/. The packages stay on GitHub Releases (xml:base in the metadata).
+# Needs, in this repository's settings: the secrets RPM_GPG_PRIVATE_KEY (ASCII-armoured secret key),
+# RPM_GPG_PASSPHRASE and SITE_DEPLOY_KEY (an SSH deploy key with write access to the website repository), and the
+# variable SITE_REPOSITORY (owner/name of the website repository).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  # Added to the release title ("Kodare <version> (beta)") while the project is beta (D-155); empty it to drop the
+  # label. Not a GitHub pre-release: releases/latest/download/<name> skips pre-releases (PR-B-12).
+  RELEASE_LABEL: beta
+
+jobs:
+  build:
+    if: github.repository == 'skoglind/kodare'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The version's build number counts the commits (build/version.sh, D-153): the full history is needed.
+          fetch-depth: 0
+          # No token left in .git/config for the steps after (npm ci runs dependencies' install scripts).
+          persist-credentials: false
+      - name: The tag matches the version and the tagged commit is on main
+        # A v* tag on a branch commit must not publish packages (PR-B-11); the tag must also name the commit's
+        # version (build/version.sh, the pin in the export).
+        run: |
+          v=$(build/version.sh)
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, but the commit's version is $v" >&2; exit 1; }
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main ||
+            { echo "::error::The tagged commit $GITHUB_SHA is not on main"; exit 1; }
+      - name: System libraries (Tauri 2 on Ubuntu 22.04, plus FUSE for linuxdeploy and rpm to list the RPM)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libdbus-1-dev pkg-config \
+            build-essential curl wget file libfuse2 rpm
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: stable
+      - run: npm ci
+      - name: Build the packages
+        # The version comes from the tagged commit (build/version.sh, T-UI-03).
+        run: build/release.sh --out release-assets
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: packages-${{ matrix.arch }}
+          path: release-assets/
+          if-no-files-found: error
+
+  publish:
+    if: github.repository == 'skoglind/kodare'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      # Only for build/rpm-repo.sh: this job runs no npm or cargo code.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # The write token is used by gh through GH_TOKEN only, never left in .git/config.
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: packages-*
+          path: release-assets
+          merge-multiple: true
+      - name: rpmsign
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm
+      - name: Import the RPM signing key
+        env:
+          RPM_GPG_PRIVATE_KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
+          RPM_GPG_PASSPHRASE: ${{ secrets.RPM_GPG_PASSPHRASE }}
+        run: |
+          test -n "$RPM_GPG_PRIVATE_KEY" || { echo "::error::The secret RPM_GPG_PRIVATE_KEY is not set"; exit 1; }
+          umask 077
+          printf '%s\n' "$RPM_GPG_PRIVATE_KEY" | gpg --batch --quiet --import
+          printf '%s' "$RPM_GPG_PASSPHRASE" >"$RUNNER_TEMP/rpm-passphrase"
+          fpr=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr/ { print $10; exit }')
+          echo "RPM_SIGN_KEY=$fpr" >>"$GITHUB_ENV"
+          echo "RPM_SIGN_PASSPHRASE_FILE=$RUNNER_TEMP/rpm-passphrase" >>"$GITHUB_ENV"
+      - name: Sign the RPMs
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          for arch in x86_64 aarch64; do
+            build/rpm-repo.sh sign "release-assets/kodare-$v-1.$arch.rpm"
+            install -m 644 "release-assets/kodare-$v-1.$arch.rpm" "release-assets/kodare-$arch.rpm"
+          done
+      - name: Forget the passphrase
+        if: always()
+        run: rm -f "$RUNNER_TEMP/rpm-passphrase"
+      - name: One SHA256SUMS over both architectures
+        working-directory: release-assets
+        run: |
+          rm -f SHA256SUMS
+          find . -maxdepth 1 -type f -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS
+          cat SHA256SUMS
+      - name: Upload to the release of the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "Kodare ${GITHUB_REF_NAME#v}${RELEASE_LABEL:+ ($RELEASE_LABEL)}" \
+              --generate-notes
+          gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber
+
+  dnf-repo:
+    if: github.repository == 'skoglind/kodare'
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    # One metadata push at a time: a later release's run waits instead of racing this one.
+    concurrency:
+      group: dnf-repo
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: rpmsign and createrepo_c
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm createrepo-c
+      - name: Import the RPM signing key
+        env:
+          RPM_GPG_PRIVATE_KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
+          RPM_GPG_PASSPHRASE: ${{ secrets.RPM_GPG_PASSPHRASE }}
+        run: |
+          test -n "$RPM_GPG_PRIVATE_KEY" || { echo "::error::The secret RPM_GPG_PRIVATE_KEY is not set"; exit 1; }
+          umask 077
+          printf '%s\n' "$RPM_GPG_PRIVATE_KEY" | gpg --batch --quiet --import
+          printf '%s' "$RPM_GPG_PASSPHRASE" >"$RUNNER_TEMP/rpm-passphrase"
+          fpr=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr/ { print $10; exit }')
+          echo "RPM_SIGN_KEY=$fpr" >>"$GITHUB_ENV"
+          echo "RPM_SIGN_PASSPHRASE_FILE=$RUNNER_TEMP/rpm-passphrase" >>"$GITHUB_ENV"
+      - name: The RPMs of the newest five releases (this one included)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir rpms
+          { echo "$GITHUB_REF_NAME"; gh release list --exclude-drafts --limit 30 --json tagName --jq '.[].tagName'; } |
+            grep '^v' | awk '!seen[$0]++' | head -n 5 | while read -r tag; do
+              gh release download "$tag" --dir rpms --pattern 'kodare-*-1.x86_64.rpm' --pattern 'kodare-*-1.aarch64.rpm'
+            done
+          ls -l rpms
+      - name: Repository metadata (signed repomd.xml)
+        run: build/rpm-repo.sh metadata --keep 5 rpms repo-out
+      - name: Forget the passphrase
+        if: always()
+        run: rm -f "$RUNNER_TEMP/rpm-passphrase"
+      - name: The website repository is configured
+        env:
+          SITE_REPOSITORY: ${{ vars.SITE_REPOSITORY }}
+          HAS_DEPLOY_KEY: ${{ secrets.SITE_DEPLOY_KEY != '' }}
+        run: |
+          test -n "$SITE_REPOSITORY" || { echo "::error::The variable SITE_REPOSITORY is not set"; exit 1; }
+          test "$HAS_DEPLOY_KEY" = true || { echo "::error::The secret SITE_DEPLOY_KEY is not set"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ vars.SITE_REPOSITORY }}
+          ssh-key: ${{ secrets.SITE_DEPLOY_KEY }}
+          path: site
+      - name: Push the metadata to the website (its push deploys kodare.app)
+        working-directory: site
+        run: |
+          mkdir -p public/rpm
+          rm -rf public/rpm/x86_64 public/rpm/aarch64
+          cp -r ../repo-out/. public/rpm/
+          git add public/rpm
+          if git diff --cached --quiet; then echo "The metadata is unchanged"; exit 0; fi
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit --quiet -m "dnf repository: Kodare ${GITHUB_REF_NAME#v}"
+          branch=$(git rev-parse --abbrev-ref HEAD)
+          for attempt in 1 2 3; do
+            git push origin "HEAD:$branch" && exit 0
+            git pull --rebase origin "$branch"
+          done
+          exit 1
+
+  # The Snap Store (T-PUB-08, sketch): builds the classic snap (snap/snapcraft.yaml) for amd64 and arm64 and uploads
+  # it to the store's beta channel. Off until the name `kodare` is registered, classic confinement is granted and the
+  # snap has been built and tried by hand (T-PUB-08a..e): then set the repository variable SNAP_PUBLISH to `true` and
+  # the secret SNAPCRAFT_STORE_CREDENTIALS (`snapcraft export-login --snaps=kodare
+  # --acls=package_access,package_push,package_update,package_release -`). The build job's tag and version checks
+  # come first (needs: build).
+  snap:
+    if: github.repository == 'skoglind/kodare' && vars.SNAP_PUBLISH == 'true'
+    needs: build
+    strategy:
+      fail-fast: true
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: snapcore/action-build@3bdaa03e1ba6bf59a65f84a751d943d549a54e79 # v1.3.0
+        id: build
+      - uses: snapcore/action-publish@214b86e5ca036ead1668c79afb81e550e6c54d40 # v1.2.0
+        env:
+          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+        with:
+          snap: ${{ steps.build.outputs.snap }}
+          release: beta

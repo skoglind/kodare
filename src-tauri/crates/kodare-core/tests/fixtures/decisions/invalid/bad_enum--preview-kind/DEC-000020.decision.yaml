@@ -1,0 +1,24 @@
+schema_version: 1
+id: DEC-000020
+created_at: 2026-11-28T10:00:00Z
+title: Minimal
+category: other
+priority: normal
+blocking: []
+context:
+  description: d
+  why_human_input: w
+  impact: i
+questions:
+  - id: q
+    header: Q
+    prompt: Pick one?
+    type: single
+    options:
+      - id: a
+        label: A
+        preview:
+          kind: html
+          content: <b>A</b>
+      - id: b
+        label: B

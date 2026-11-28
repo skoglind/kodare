@@ -1,0 +1,22 @@
+/*
+ * Kodare theme tokens — values taken verbatim from kodare.se (style.css).
+ * Single source of truth for colours; components reference these variables only.
+ */
+:root {
+  --bg: #0b1017;
+  --panel: #111923;
+  --panel-2: #0d151e;
+  --border: #263443;
+  --text: #e8edf3;
+  --muted: #8795a6;
+  --accent: #4ea1ff;
+  --accent-2: #77b9ff;
+  --success: #39d98a;
+  --danger: #ff626d;
+  --warning: #f4b740;
+
+  --font-ui: Inter, "Adwaita Sans", Cantarell, system-ui, sans-serif;
+  --font-mono: monospace;
+
+  color-scheme: dark;
+}

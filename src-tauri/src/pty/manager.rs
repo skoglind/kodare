@@ -1,0 +1,308 @@
+//! All terminal sessions, keyed by project and role (ADR-0003; REQ-TERM-09, REQ-TERM-10, REQ-PRJ-05, REQ-PRJ-06).
+//!
+//! Each project has at most one session per role. Starting a role again (restart after an exit, or "Restart shell")
+//! replaces the previous session and kills it if it still runs. Closing a project kills exactly its sessions; at
+//! application exit `RunEvent::Exit` calls [`PtyManager::kill_all`] (`Drop` does not run when Tauri exits).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::hooks::{ClaudeStatus, HookFiles};
+use super::session::{FlowControl, KillPlan, Session, SessionEvent, SpawnSpec, KILL_GRACE};
+use crate::error::{AppError, AppResult};
+
+/// The two terminals of a project (same type as in `project.json`).
+pub use crate::project::state::TerminalRole as Role;
+
+/// What runs in the foreground of a terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Foreground {
+    /// The shell itself (at its prompt).
+    Shell,
+    /// Claude Code (REQ-TERM-17).
+    Claude,
+    /// Any other program.
+    Other,
+    /// The shell has exited.
+    Exited,
+}
+
+/// How long a captured working directory is reused before `/proc` is read again.
+pub const CWD_CACHE: Duration = Duration::from_secs(1);
+
+struct Entry {
+    id: String,
+    project: String,
+    role: Role,
+    session: Session,
+    /// Output pacing: the frontend acknowledges what xterm has written (`pty_ack`, AC-M2-11).
+    flow: Arc<FlowControl>,
+    cwd: Mutex<Option<(Instant, Option<PathBuf>)>>,
+    /// The program's file name (the shell), for commands typed into the terminal (`cd.rs`).
+    program: String,
+    /// Claude Code's hooks in a Claude terminal Kodare started it in (T-HOOK-02); removed with the entry.
+    hooks: Option<HookFiles>,
+}
+
+fn foreground_of(session: &Session) -> Foreground {
+    match session.foreground_group() {
+        None if session.has_exited() => Foreground::Exited,
+        None => Foreground::Shell,
+        Some(group) if group == session.pid() => Foreground::Shell,
+        Some(group) if super::claude::runs_claude(group) => Foreground::Claude,
+        Some(_) => Foreground::Other,
+    }
+}
+
+#[derive(Default)]
+pub struct PtyManager {
+    sessions: Mutex<HashMap<String, Arc<Entry>>>,
+}
+
+impl PtyManager {
+    /// Starts a session for `(project, role)`, replacing (and killing) an earlier one. Returns the session id.
+    pub fn spawn(
+        &self,
+        project: &str,
+        role: Role,
+        spec: SpawnSpec,
+        sink: impl Fn(SessionEvent) + Send + 'static,
+    ) -> AppResult<String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.spawn_with(id, project, role, spec, sink, None)
+    }
+
+    /// [`PtyManager::spawn`] with the session id chosen by the caller (it names the terminal to Claude Code's hooks
+    /// before the process starts) and the terminal's hook files, kept until the session is forgotten.
+    pub fn spawn_with(
+        &self,
+        id: String,
+        project: &str,
+        role: Role,
+        spec: SpawnSpec,
+        sink: impl Fn(SessionEvent) + Send + 'static,
+        hooks: Option<HookFiles>,
+    ) -> AppResult<String> {
+        let flow = Arc::new(FlowControl::default());
+        let program = spec
+            .program
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let session = Session::spawn_with_flow(spec, sink, Some(flow.clone()))?;
+        let entry = Arc::new(Entry {
+            id: id.clone(),
+            project: project.to_string(),
+            role,
+            session,
+            flow,
+            cwd: Mutex::new(None),
+            program,
+            hooks,
+        });
+        let replaced: Vec<Arc<Entry>> = {
+            let mut map = self.sessions.lock().expect("pty sessions poisoned");
+            let old: Vec<String> = map
+                .values()
+                .filter(|e| e.project == project && e.role == role)
+                .map(|e| e.id.clone())
+                .collect();
+            let removed = old.iter().filter_map(|k| map.remove(k)).collect();
+            map.insert(id.clone(), entry);
+            removed
+        };
+        for old in replaced {
+            old.session.kill();
+        }
+        Ok(id)
+    }
+
+    /// The file name of the program a session runs (its shell).
+    pub fn program(&self, id: &str) -> AppResult<String> {
+        Ok(self.get(id)?.program.clone())
+    }
+
+    /// The session id of `(project, role)`, if that terminal runs.
+    pub fn session_of(&self, project: &str, role: Role) -> Option<String> {
+        self.sessions
+            .lock()
+            .expect("pty sessions poisoned")
+            .values()
+            .find(|e| e.project == project && e.role == role)
+            .map(|e| e.id.clone())
+    }
+
+    fn get(&self, id: &str) -> AppResult<Arc<Entry>> {
+        self.sessions
+            .lock()
+            .expect("pty sessions poisoned")
+            .get(id)
+            .cloned()
+            .ok_or(AppError::UnknownSession)
+    }
+
+    /// The user's own input. An Esc or Ctrl+C on its way to a Claude terminal with hooks is noted: Claude Code may end a
+    /// turn or a dialog on it without any hook event (T-HOOK-02).
+    pub fn write(&self, id: &str, bytes: &[u8]) -> AppResult<()> {
+        let entry = self.get(id)?;
+        if let Some(hooks) = &entry.hooks {
+            hooks.input(bytes);
+        }
+        entry.session.write(bytes)
+    }
+
+    /// Claude Code's state from its hooks, in a terminal where Kodare started it with them; None otherwise.
+    pub fn claude_status(&self, id: &str) -> AppResult<Option<ClaudeStatus>> {
+        Ok(self.get(id)?.hooks.as_ref().map(HookFiles::status))
+    }
+
+    /// The runtime settings file of a terminal's hooks (tests and diagnostics).
+    pub fn hook_settings(&self, id: &str) -> AppResult<Option<std::path::PathBuf>> {
+        Ok(self
+            .get(id)?
+            .hooks
+            .as_ref()
+            .map(|h| h.settings_path().to_path_buf()))
+    }
+
+    pub fn resize(&self, id: &str, cols: u16, rows: u16) -> AppResult<()> {
+        self.get(id)?.session.resize(cols, rows)
+    }
+
+    /// Whether a foreground job other than the shell runs — any program, Claude Code included (AC-M2-08). Callers
+    /// that must tell Claude apart (tab marker, "send only when the shell is idle") use [`PtyManager::foreground`].
+    pub fn busy(&self, id: &str) -> AppResult<bool> {
+        Ok(self.get(id)?.session.busy())
+    }
+
+    /// What runs in the foreground of the terminal (one read of the foreground process group, F-M2-A-01).
+    pub fn foreground(&self, id: &str) -> AppResult<Foreground> {
+        Ok(foreground_of(&self.get(id)?.session))
+    }
+
+    /// Writes Kodare's own input (a line, its Enter) only while Claude Code is the terminal's foreground program,
+    /// checked in the same call right before the bytes are queued (S-A2, T-SAFE-02): when Claude Code has exited,
+    /// nothing reaches the shell that took its place. The same classification as `pty_status`.
+    pub fn write_if_claude(&self, id: &str, bytes: &[u8]) -> AppResult<()> {
+        let entry = self.get(id)?;
+        match foreground_of(&entry.session) {
+            Foreground::Claude => entry.session.write(bytes),
+            _ => Err(AppError::Unavailable(
+                "Claude Code is no longer running in this terminal; nothing was typed".into(),
+            )),
+        }
+    }
+
+    /// The frontend has written `bytes` more of the session's output.
+    pub fn ack(&self, id: &str, bytes: u64) -> AppResult<()> {
+        self.get(id)?.flow.ack(bytes);
+        Ok(())
+    }
+
+    /// Output sent but not yet acknowledged (tests and diagnostics).
+    pub fn unacknowledged(&self, id: &str) -> AppResult<u64> {
+        Ok(self.get(id)?.flow.unacknowledged())
+    }
+
+    /// The project a session belongs to.
+    pub fn project_of(&self, id: &str) -> AppResult<String> {
+        Ok(self.get(id)?.project.clone())
+    }
+
+    /// The shell's current working directory from `/proc/<pid>/cwd`, read at most once per [`CWD_CACHE`]. `None`
+    /// when it cannot be read (e.g. the shell has exited).
+    pub fn cwd(&self, id: &str) -> AppResult<Option<PathBuf>> {
+        let entry = self.get(id)?;
+        if entry.session.has_exited() {
+            // The pid may belong to another process by now (F-T-M2-02-01).
+            return Ok(None);
+        }
+        let mut cache = entry.cwd.lock().expect("cwd cache poisoned");
+        if let Some((at, cwd)) = cache.as_ref() {
+            if at.elapsed() < CWD_CACHE {
+                return Ok(cwd.clone());
+            }
+        }
+        let cwd = std::fs::read_link(format!("/proc/{}/cwd", entry.session.pid())).ok();
+        *cache = Some((Instant::now(), cwd.clone()));
+        Ok(cwd)
+    }
+
+    /// The shell's process id (tests and diagnostics).
+    pub fn pid(&self, id: &str) -> AppResult<i32> {
+        Ok(self.get(id)?.session.pid())
+    }
+
+    /// Kills one session and forgets it.
+    pub fn kill(&self, id: &str) -> AppResult<()> {
+        let entry = self
+            .sessions
+            .lock()
+            .expect("pty sessions poisoned")
+            .remove(id)
+            .ok_or(AppError::UnknownSession)?;
+        entry.session.kill();
+        Ok(())
+    }
+
+    /// Kills every session of `project` (on `project_close`).
+    pub fn kill_project(&self, project: &str) {
+        let removed: Vec<Arc<Entry>> = {
+            let mut map = self.sessions.lock().expect("pty sessions poisoned");
+            let ids: Vec<String> = map
+                .values()
+                .filter(|e| e.project == project)
+                .map(|e| e.id.clone())
+                .collect();
+            ids.iter().filter_map(|k| map.remove(k)).collect()
+        };
+        for e in removed {
+            e.session.kill();
+        }
+    }
+
+    /// Kills every session and waits (at most [`KILL_GRACE`]) before the final SIGKILL, so nothing survives even
+    /// when the process exits right afterwards (application exit, AC-M2-12). Signals are sent after the lock is
+    /// released, and each session is marked so its `Drop` does not signal again (F-T-M2-02-02).
+    pub fn kill_all(&self) {
+        let all: Vec<Arc<Entry>> = self
+            .sessions
+            .lock()
+            .expect("pty sessions poisoned")
+            .drain()
+            .map(|(_, e)| e)
+            .collect();
+        if all.is_empty() {
+            return;
+        }
+        let plans: Vec<KillPlan> = all.iter().map(|e| e.session.kill_plan()).collect();
+        for plan in &plans {
+            plan.hangup();
+        }
+        let deadline = Instant::now() + KILL_GRACE;
+        while Instant::now() < deadline && plans.iter().any(|p| !p.remaining().is_empty()) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for plan in &plans {
+            plan.finish();
+        }
+    }
+
+    /// Number of live entries (tests).
+    pub fn len(&self) -> usize {
+        self.sessions.lock().expect("pty sessions poisoned").len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Drop for PtyManager {
+    fn drop(&mut self) {
+        self.kill_all();
+    }
+}

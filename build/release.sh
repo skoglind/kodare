@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# Builds the release packages of Kodare for the host architecture and collects them with SHA256SUMS (T-PUB-06):
+#
+#   build/release.sh [--skip-build] [--bundles rpm,deb,appimage] [--out <dir>] [--sign <key>]
+#
+# The version <v> is YY.Q.BBBB in its semver form, 26.4.307, derived from the checked-out commit by build/version.sh
+# (T-UI-03, D-153; BBBB counts the commits, so it needs the full history, not a shallow clone). It is passed to the
+# build as the Tauri config's version (the committed tauri.conf.json / Cargo.toml / package.json keep a placeholder)
+# and in KODARE_VERSION; the packages are <v>-1 (RPM) and <v> (deb). Nothing is committed. A release tag is v<v>.
+#
+# Each package is written under two names: a versioned one and a stable, version-less one that download links can
+# use (https://github.com/skoglind/kodare/releases/latest/download/<stable name>):
+#
+#   x86_64:   kodare-<v>-1.x86_64.rpm    kodare_<v>_amd64.deb    kodare_<v>_x86_64.AppImage
+#             kodare-x86_64.rpm          kodare-amd64.deb        kodare-x86_64.AppImage
+#   aarch64:  kodare-<v>-1.aarch64.rpm   kodare_<v>_arm64.deb    kodare_<v>_aarch64.AppImage
+#             kodare-aarch64.rpm         kodare-arm64.deb        kodare-aarch64.AppImage
+#
+# Tauri's own names (Kodare-<v>-1.<arch>.rpm, Kodare_<v>_<debarch>.deb, Kodare_<v>_{amd64,aarch64}.AppImage) stay in
+# <target>/release/bundle/. The AppImage step downloads linuxdeploy and its plugins from GitHub on the first build
+# (cached in ~/.cache/tauri). Building a .deb needs no dpkg: Tauri's bundler writes it itself.
+# The full release profile (Cargo.toml: fat LTO, one codegen unit) is used; CARGO_TARGET_DIR and CARGO_BUILD_JOBS are
+# honoured. Default output: <target>/release-assets.
+#
+# --sign <key> signs the RPM with that GnuPG key (fingerprint or user ID; build/rpm-repo.sh sign, rpmsign from
+# rpm-sign), as the release workflow does with the dnf repository's key (T-PUB-04, D-157). Without it the RPM is
+# unsigned; the workflow signs it in its publish job instead, away from the build's npm/cargo code.
+set -euo pipefail
+
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$repo"
+bundles=rpm,deb,appimage
+build=1
+target="${CARGO_TARGET_DIR:-$repo/src-tauri/target}"
+out=""
+sign=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --skip-build) build=0 ;;
+    --bundles) bundles=${2:?--bundles needs a list}; shift ;;
+    --out) out=${2:?--out needs a directory}; shift ;;
+    --sign) sign=${2:?--sign needs a key}; shift ;;
+    *)
+      echo "usage: build/release.sh [--skip-build] [--bundles rpm,deb,appimage] [--out <dir>] [--sign <key>]" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+out="${out:-$target/release-assets}"
+
+version=$(build/version.sh)
+arch=$(uname -m)
+case "$arch" in
+  x86_64) debarch=amd64 ;;
+  aarch64) debarch=arm64 ;;
+  *) echo "unsupported architecture: $arch" >&2; exit 1 ;;
+esac
+
+# The binaries every package carries in /usr/bin (the AppImage in its usr/bin): the app, the statusline hook (D-090;
+# a bin of the app's package, which Tauri bundles itself) and the decision CLI (T-DEC-02, D-169; its own workspace
+# member, built here first and added through the bundle's `files`, which take an absolute path).
+binaries=(kodare kodare-statusline kodare-decision)
+decision="$target/release/kodare-decision"
+if [ "$build" = 1 ]; then
+  echo "Building Kodare $version ($(build/version.sh display))"
+  KODARE_VERSION="$version" CARGO_TARGET_DIR="$target" \
+    cargo build --release --locked --manifest-path src-tauri/Cargo.toml -p kodare-decision
+  # It must start without the GUI stack (AC-M6-09; also crates/kodare-decision/tests/no_gui.rs).
+  if ldd "$decision" | grep -E 'lib(gtk|gdk|webkit2gtk|javascriptcore|soup|dbus)'; then
+    echo "$decision links a GUI or D-Bus library" >&2
+    exit 1
+  fi
+  extra="{\"/usr/bin/kodare-decision\":\"$decision\"}"
+  KODARE_VERSION="$version" CARGO_TARGET_DIR="$target" npm run tauri build -- --bundles "$bundles" \
+    --config "{\"version\":\"$version\",\"bundle\":{\"linux\":{\"rpm\":{\"files\":$extra},\"deb\":{\"files\":$extra},\"appimage\":{\"files\":$extra}}}}"
+fi
+
+# Lists a package's files and fails unless every one of $binaries is in its usr/bin.
+check_contents() { # <kind> <package>
+  local files tmp pkg
+  pkg=$(realpath "$2")
+  tmp=$(mktemp -d)
+  case "$1" in
+    rpm) files=$(rpm -qlp "$pkg") ;;
+    deb) files=$(cd "$tmp" && ar x "$pkg" && tar -tf data.tar.* | sed -E 's|^(\./)?|/|') ;;
+    # Extracting needs no FUSE; it runs the AppImage's own runtime, which this script just built.
+    appimage) files=$(cd "$tmp" && "$pkg" --appimage-extract >/dev/null && cd squashfs-root && find . | sed 's|^\./|/|') ;;
+  esac
+  rm -rf "$tmp"
+  for b in "${binaries[@]}"; do
+    grep -qx "/usr/bin/$b" <<<"$files" || {
+      echo "$2 has no /usr/bin/$b" >&2
+      exit 1
+    }
+  done
+  echo "  $(basename "$2"): /usr/bin/{$(IFS=,; echo "${binaries[*]}")}"
+}
+
+bundle="$target/release/bundle"
+mkdir -p "$out"
+copy() { # <source> <versioned name> <stable name>
+  [ -f "$1" ] || { echo "missing $1 (was it built?)" >&2; exit 1; }
+  install -m 644 "$1" "$out/$2"
+  install -m 644 "$1" "$out/$3"
+  echo "  $2, $3"
+}
+echo "Release assets of Kodare $version ($arch) in $out:"
+for b in ${bundles//,/ }; do
+  case "$b" in
+    rpm) copy "$bundle/rpm/Kodare-$version-1.$arch.rpm" "kodare-$version-1.$arch.rpm" "kodare-$arch.rpm" ;;
+    deb) copy "$bundle/deb/Kodare_${version}_$debarch.deb" "kodare_${version}_$debarch.deb" "kodare-$debarch.deb" ;;
+    appimage)
+      # Tauri names it amd64 on x86_64 but aarch64 on ARM.
+      app=$(compgen -G "$bundle/appimage/Kodare_${version}_*.AppImage" | head -1 || true)
+      copy "${app:-$bundle/appimage/Kodare_${version}_$debarch.AppImage}" "kodare_${version}_$arch.AppImage" \
+        "kodare-$arch.AppImage"
+      chmod 755 "$out/kodare_${version}_$arch.AppImage" "$out/kodare-$arch.AppImage"
+      ;;
+    *) echo "unknown bundle: $b" >&2; exit 1 ;;
+  esac
+done
+echo "Contents (T-DEC-02):"
+for b in ${bundles//,/ }; do
+  case "$b" in
+    rpm) check_contents rpm "$out/kodare-$arch.rpm" ;;
+    deb) check_contents deb "$out/kodare-$debarch.deb" ;;
+    appimage) check_contents appimage "$out/kodare-$arch.AppImage" ;;
+  esac
+done
+if [ -n "$sign" ] && [ -f "$out/kodare-$version-1.$arch.rpm" ]; then
+  RPM_SIGN_KEY="$sign" build/rpm-repo.sh sign "$out/kodare-$version-1.$arch.rpm"
+  install -m 644 "$out/kodare-$version-1.$arch.rpm" "$out/kodare-$arch.rpm"
+fi
+# One SHA256SUMS over everything in the directory (several architectures can be collected in the same one).
+(cd "$out" && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs -r sha256sum >SHA256SUMS)
+echo "  SHA256SUMS"

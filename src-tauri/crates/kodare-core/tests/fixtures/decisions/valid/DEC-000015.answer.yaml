@@ -1,0 +1,16 @@
+schema_version: 1
+decision_id: DEC-000015
+decision_sha256: f75450e3b5b6eadb2da3fb78a7e25c25073e9e19f9ff2a3796eb641f049fa857
+answered_at: 2026-11-28T19:00:00+01:00
+answer_version: 1
+answered_by: user
+proposal_sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+answers:
+  - question_id: illustrate
+    other_text: Only on the start page.
+  - question_id: views
+    comment: Decide later.
+  - question_id: message
+    text: Nothing here yet.
+    comment: As the placeholder said.
+x_client: kodare 26.4

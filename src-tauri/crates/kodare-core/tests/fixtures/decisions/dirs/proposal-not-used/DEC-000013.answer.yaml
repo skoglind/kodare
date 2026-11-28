@@ -1,0 +1,10 @@
+schema_version: 1
+decision_id: DEC-000013
+decision_sha256: 33bfe4d19905f4738c6e53983c0c60b9546e41d40123139601a7e9ce64bb8f8b
+answered_at: 2026-11-28T16:31:00Z
+answer_version: 1
+answered_by: user
+proposal_sha256: 1e339b0c3870608d52bbeb9e22c747f3998cb28c64dea72001fbf526e24fa9d5
+answers:
+  - question_id: wording
+    option_ids: [friendly]

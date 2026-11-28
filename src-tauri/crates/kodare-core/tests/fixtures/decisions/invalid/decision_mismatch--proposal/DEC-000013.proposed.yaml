@@ -1,0 +1,8 @@
+schema_version: 1
+decision_id: DEC-000013
+decision_sha256: d3dee04cb91c89907505423185d21efc37ebab782aa6c76b82e6b98adb1ca8a1
+proposed_at: 2026-11-28T16:29:50Z
+answers:
+  - question_id: wording
+    other_text: Nothing to show yet.
+rationale: Shorter than both options and fits the narrow list column.

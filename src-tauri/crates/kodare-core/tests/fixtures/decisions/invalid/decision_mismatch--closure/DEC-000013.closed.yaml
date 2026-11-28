@@ -1,0 +1,7 @@
+schema_version: 1
+decision_id: DEC-000013
+decision_sha256: d3dee04cb91c89907505423185d21efc37ebab782aa6c76b82e6b98adb1ca8a1
+closed_at: 2026-11-28T17:00:00Z
+status: superseded
+superseded_by: DEC-000015
+reason: Empty states are now decided for all views together in DEC-000015.

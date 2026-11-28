@@ -1,0 +1,37 @@
+schema_version: 1
+id: DEC-000013
+created_at: 2026-11-28T16:00:00Z
+title: Wording of the empty-state message
+category: product
+priority: normal
+blocking: []
+context:
+  description: The list view shows nothing when it is empty.
+  why_human_input: Tone of voice is the product owner's call.
+  impact: One string; easy to change later, so work continues with the recommendation.
+questions:
+  - id: wording
+    header: Wording
+    prompt: Which message should the empty list show?
+    type: single
+    options:
+      - id: plain
+        label: Plain
+        preview:
+          kind: markdown
+          content: "*No items yet.*"
+      - id: friendly
+        label: Friendly
+        preview:
+          kind: markdown
+          content: "*Nothing here yet — add your first item.*"
+  - id: notes
+    header: Notes
+    prompt: Anything else about empty states?
+    type: text
+    multiline: true
+    required: false
+recommendation:
+  - question_id: wording
+    option_ids: [friendly]
+    rationale: Matches the tone of the rest of the app.

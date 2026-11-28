@@ -1,0 +1,57 @@
+name: Bug report
+description: Something in Kodare does not work as it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Security problems: please do not use this form — see SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: Kodare version
+      description: Shown at the far right of the statusbar and in About Kodare.
+      placeholder: "e.g. v26.4.0312"
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Distribution and desktop
+      placeholder: "e.g. Fedora 44, KDE Plasma on Wayland, x86_64"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How Kodare was installed
+      options:
+        - RPM
+        - .deb
+        - AppImage
+        - Built from source
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open a project …
+        2. …
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected, and what happened instead
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics (optional)
+      description: >-
+        About Kodare › Copy diagnostics… shows Kodare's version, your system and the newest entries of Kodare's local
+        error log, with tokens and home folder paths removed. Check the text, then paste it here.
+      render: text

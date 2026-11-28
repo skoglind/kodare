@@ -1,0 +1,20 @@
+[
+  {
+    "id": "d8da2696",
+    "cwd": "/home/u/proj",
+    "kind": "background",
+    "startedAt": 1795693998907,
+    "sessionId": "d8da2696-db00-4d0e-b4ec-fa4c8bb9e4ee",
+    "name": "D-067 licence review",
+    "state": "done"
+  },
+  {
+    "pid": 496808,
+    "cwd": "/home/u/proj",
+    "kind": "interactive",
+    "startedAt": 1795738935811,
+    "sessionId": "61e78387-fb36-4009-abef-7afae611752f",
+    "name": "proj-99",
+    "status": "busy"
+  }
+]
