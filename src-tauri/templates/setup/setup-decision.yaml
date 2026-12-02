@@ -1,0 +1,114 @@
+# Kodare template setup-decision v1. The base decision Kodare creates once when a project's AI workspace is initialized
+# (TASK-000081); Claude adds the project's own questions in a decision of its own.
+schema_version: 1
+title: "Project setup: language, Definition of Done and Ready, code, tests, Git, review"
+category: requirements
+priority: normal
+blocking: []
+context:
+  description: |
+    How the work in this project is done. The answers go into the AI workspace's documentation and KODARE.md, and
+    every agent working here follows them. Claude asks about what is particular to this project in a decision of
+    its own, after reading the project.
+  why_human_input: |
+    These are the project's rules for its own work: only you decide them.
+  impact: |
+    Until this is answered, agents use the project's existing conventions and ask when unsure.
+  x_kodare_setup: true
+questions:
+  - id: language_docs
+    header: Documents
+    prompt: In which language are the project's documents written?
+    type: single
+    options:
+      - id: english
+        label: English
+      - id: swedish
+        label: Swedish
+  - id: language_chat
+    header: Chat
+    prompt: In which language should agents talk to you?
+    type: single
+    options:
+      - id: same_as_docs
+        label: The same as the documents
+      - id: english
+        label: English
+      - id: swedish
+        label: Swedish
+  - id: done
+    header: Done
+    prompt: When is a task done (Definition of Done)?
+    type: multiple
+    min_select: 1
+    options:
+      - id: tests
+        label: New and changed behaviour has tests, and all tests pass
+      - id: checks
+        label: Build, type checks, linters and formatting pass
+      - id: docs
+        label: Documentation and the changelog are updated
+      - id: reviewed
+        label: You have reviewed it
+      - id: worklog
+        label: The worklog and the task say what was done and how it was tested
+  - id: ready
+    header: Ready
+    prompt: When may a task be started (Definition of Ready)?
+    type: multiple
+    min_select: 0
+    options:
+      - id: described
+        label: It has a description and a done-when list
+      - id: decided
+        label: The decisions it depends on are answered
+      - id: small
+        label: It fits in one working session, or is split first
+  - id: code_standard
+    header: Code
+    prompt: Which code standard applies?
+    type: single
+    options:
+      - id: existing
+        label: The project's existing style, its linters and formatters
+      - id: language
+        label: The language's common style guide
+  - id: tests
+    header: Tests
+    prompt: How is testing done?
+    type: single
+    options:
+      - id: with_change
+        label: Tests with every change (unit tests; integration tests at boundaries)
+      - id: test_first
+        label: Tests first, then the code
+      - id: existing_only
+        label: Run the existing tests; add tests only when asked
+  - id: git
+    header: Git
+    prompt: How are commits and branches handled?
+    type: single
+    options:
+      - id: main
+        label: Small commits on the main branch, pushed when the checks pass
+      - id: branches
+        label: A branch and a pull request per task
+      - id: ask
+        label: Ask before every commit
+  - id: review
+    header: Review
+    prompt: How is finished work reviewed?
+    type: single
+    options:
+      - id: by_user
+        label: Tasks go to review; you look before they are done
+      - id: checks_only
+        label: Done when the checks pass; you review afterwards
+      - id: pull_request
+        label: In the pull request
+  - id: notes
+    header: Other
+    prompt: Anything else every agent here should follow?
+    type: text
+    required: false
+    multiline: true

@@ -1,175 +1,33 @@
-// T-M3-07 — Documents panel: tabs, dirty dots, mode/edit restore, close question, untitled + save dialog
-// (AC-M3-16..18, -43).
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+// T-M3-07 — Documents panel: tabs, dirty dots, mode/edit restore, close question, the editor and the panel-level
+// behaviour (AC-M3-16..18). The views have files of their own (T-INV-68, DOC-26): DocumentView, HtmlView, TreeView,
+// ImageView (SVG), csvAndLogViews, SaveDialog, RestoreBackupDialog, DraftRecovery; `setup` is documentsPanel.testkit.
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import type {
-  Baseline,
-  DirEntry,
-  FileBlame,
-  FileContent,
-  FileDiff,
-  WriteOutcome,
-} from "../../ipc/types";
 import { IpcError } from "../../ipc/types";
 import { undo } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
+import { replaceAll } from "@codemirror/search";
 import { EditorView } from "@codemirror/view";
 import * as D from "../../state/documents";
-import { createDocumentsStore, type DocumentsStoreApi } from "../../state/documentsStore";
-import { editorOf, isReadOnly, textOf, typeText } from "../../test/editor";
-import type { EditorCache } from "./CodeView";
-import { DocumentsPanel } from "./DocumentsPanel";
-import { pageChanged, pageKnown } from "./HtmlView";
-import type { DocumentsServices } from "./DocumentsHost";
-import { createProjectTrust } from "../../state/projectTrust";
-import type { ProjectTrust } from "../../ipc/types";
-import { createStore } from "zustand/vanilla";
-import type { DraftsState } from "../../state/drafts";
+import { editorOf, isReadOnly } from "../../test/editor";
+import { editorPrefsStore } from "./editorPrefs";
+import { matchShortcut } from "../shortcuts";
+import { wantsTerminalFocus } from "../focusReturn";
+import { applyTheme, themeStore } from "../appearance";
 import { createDecisionsStore } from "../../state/decisions";
 import { detailOf, entryOf } from "../../test/decisionFixtures";
 import type { DecisionEntry, DecisionsSummary, DecisionsUpdate } from "../../ipc/types";
-
-const base = (n: number): Baseline => ({ mtimeNs: String(n), size: n, sha256: `h${n}` });
-const dir = (path: string): DirEntry => ({
-  name: path.split("/").pop()!,
-  path,
-  kind: "dir",
-  symlink: false,
-  outsideRoot: false,
-  broken: false,
-  excluded: false,
-});
-
-/** A file that cannot be edited here: its Markdown preview is the read-only one. */
-const ro = (text: string): FileContent => ({
-  kind: "text",
+import {
+  base,
+  ro,
+  setup,
+  docTabs,
+  tab,
+  activeTitle,
+  editor,
   text,
-  editable: false,
-  baseline: base(text.length),
-});
-
-function setup(
-  files: Record<string, FileContent | string> = {},
-  folder = "",
-  extra: Partial<DocumentsServices> = {},
-) {
-  const disk: Record<string, FileContent | string> = {
-    "a.txt": "alpha",
-    "b.txt": "beta",
-    ...files,
-  };
-  const ipc = {
-    fsReadFile: vi.fn(async (_id: string, path: string, asText = false): Promise<FileContent> => {
-      const f = disk[path];
-      if (f === undefined) throw new IpcError("NotFound", `${path} does not exist`);
-      if (path.endsWith(".svg") && !asText && typeof f === "string")
-        return { kind: "image", mime: "image/svg+xml", size: f.length };
-      return typeof f === "string"
-        ? { kind: "text", text: f, editable: true, baseline: base(f.length) }
-        : f;
-    }),
-    fsWriteFile: vi.fn(
-      async (
-        _id: string,
-        path: string,
-        content: string,
-        expected: Baseline | null,
-      ): Promise<WriteOutcome> => {
-        if (expected === null && disk[path] !== undefined)
-          return { kind: "conflict", current: base(1) };
-        disk[path] = content;
-        return { kind: "saved", baseline: base(content.length) };
-      },
-    ),
-  };
-  const services: DocumentsServices = {
-    ipc: {
-      fsListDir: vi.fn(async (_id: string, path: string) => {
-        if (path === "gone") throw new IpcError("NotFound", "gone does not exist");
-        return {
-          entries:
-            path === "" ? [dir("docs"), dir("src")] : path === "docs" ? [dir("docs/notes")] : [],
-          limited: false,
-        };
-      }),
-      fsReadImage: vi.fn(async () => new ArrayBuffer(4)),
-      openUrl: vi.fn(async () => undefined),
-      clipboardWrite: vi.fn(async () => undefined),
-      fsBackups: vi.fn(async (_id: string, path: string) =>
-        path === "a.txt"
-          ? [
-              { name: "2.bak", timeMs: Date.UTC(2026, 10, 26, 12, 0), size: 5 },
-              { name: "1.bak", timeMs: Date.UTC(2026, 10, 26, 11, 0), size: 3 },
-            ]
-          : [],
-      ),
-      pageToken: vi.fn(async () => "tok"),
-      pageOpenExternal: vi.fn(async () => undefined),
-      gitDiff: vi.fn(async (): Promise<FileDiff> => ({
-        kind: "diff",
-        text: "diff --git a/a.txt b/a.txt\n@@ -1 +1 @@\n-old\n+alpha\n",
-        untracked: false,
-        truncated: false,
-      })),
-      gitBlame: vi.fn(async (_id: string, path: string): Promise<FileBlame> =>
-        path === "a.txt"
-          ? {
-              kind: "blame",
-              commits: [
-                {
-                  hash: "abcdef12",
-                  author: "Ann",
-                  time: 1_700_000_000,
-                  summary: "Add alpha",
-                  uncommitted: false,
-                },
-              ],
-              lines: [0],
-            }
-          : { kind: "unavailable" },
-      ),
-      fsBackupRead: vi.fn(async (_id: string, _path: string, name: string) =>
-        name === "1.bak" ? "old" : "alpha",
-      ),
-    },
-    notify: vi.fn(),
-    formatJs: vi.fn(async (t: string) =>
-      t.includes("@@")
-        ? { ok: false as const, message: "Unexpected token", line: 1 }
-        : { ok: true as const, text: t.replace(/;/g, ";\n") },
-    ),
-    explorerFolder: () => folder,
-    editorsFor: () => editors,
-    ...extra,
-  };
-  const store = createDocumentsStore("p1", ipc, vi.fn());
-  current = store;
-  const editors: EditorCache = new Map();
-  const panel = () => <DocumentsPanel projectId="p1" store={store} services={services} />;
-  const view = render(panel());
-  /** Hides and shows the panel again (as toggling Documents does: it unmounts). */
-  const remount = () => {
-    view.unmount();
-    render(panel());
-  };
-  return { store, ipc, disk, services, remount };
-}
-
-/** The documents' tab row (not the panel's "Documents | Settings" tabs, D-095). */
-const docTabs = () =>
-  screen.queryByRole("tablist", { name: "Open documents" })
-    ? within(screen.getByRole("tablist", { name: "Open documents" })).queryAllByRole("tab")
-    : [];
-const tab = (title: string) => screen.getByRole("tab", { name: new RegExp(`^${title}`) });
-let current: DocumentsStoreApi;
-const activeTitle = () => {
-  const s = current.getState();
-  return s.docs.find((d) => d.id === s.activeId)!.title;
-};
-/** The active document's editor surface (CodeMirror). */
-const editor = () => editorOf(activeTitle());
-const text = () => textOf(activeTitle());
-const type = (value: string) => act(() => typeText(activeTitle(), value));
+  type,
+} from "./documentsPanel.testkit";
 
 describe("the right panel's Documents | Settings tabs (D-095)", () => {
   it("Settings is a tab of the panel, not of the documents' row; Documents returns to the document", async () => {
@@ -229,6 +87,29 @@ describe("inline blame (D-097)", () => {
     await act(async () => undefined);
     expect(blameShown()).toBeNull();
   });
+
+  it("a click on it opens the commit document (T-INV-35, WA-08)", async () => {
+    const { store } = setup();
+    act(() => store.getState().open("a.txt", { mode: "edit" }));
+    await waitFor(() => expect(blameShown()).toMatch(/^Ann,/));
+    fireEvent.click(document.querySelector(".cm-inline-blame")!);
+    expect(store.getState().activeId).toBe(D.viewTabId(D.commitView("abcdef12")));
+  });
+
+  it("`documents.inlineBlame` off reads no blame and shows none; on again shows it (T-INV-35, WA-08)", async () => {
+    const { store, services } = setup();
+    act(() => editorPrefsStore.setState({ inlineBlame: false }));
+    try {
+      act(() => store.getState().open("a.txt", { mode: "edit" }));
+      await waitFor(() => expect(text()).toBe("alpha"));
+      await act(async () => undefined);
+      expect(blameShown()).toBeNull();
+      expect(services.ipc.gitBlame).not.toHaveBeenCalled();
+    } finally {
+      act(() => editorPrefsStore.setState({ inlineBlame: true }));
+    }
+    await waitFor(() => expect(blameShown()).toMatch(/^Ann,/));
+  });
 });
 
 describe("DocumentsPanel", () => {
@@ -287,217 +168,6 @@ describe("DocumentsPanel", () => {
     fireEvent.contextMenu(tab("b.txt"));
     fireEvent.click(screen.getByRole("menuitem", { name: "Close others" }));
     expect(docTabs().map((t) => t.getAttribute("data-doc-id"))).toEqual(["b.txt"]);
-  });
-
-  it("Restore backup… lists the versions and loads the chosen one as unsaved changes (REQ-DOC-25, AC-M4-24)", async () => {
-    const { store, services, disk } = setup();
-    act(() => store.getState().open("a.txt"));
-    await waitFor(() => expect(text()).toBe("alpha"));
-    fireEvent.contextMenu(tab("a.txt"));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Restore backup…" }));
-    const dialog = await screen.findByRole("dialog", { name: "Restore a backup of a.txt" });
-    const choices = await within(dialog).findAllByRole("radio");
-    expect(choices).toHaveLength(2);
-    expect(choices[0]).toBeChecked(); // the newest
-    expect(within(dialog).getByText(/— 3 B$/)).toBeInTheDocument();
-    fireEvent.click(choices[1]!);
-    await act(async () => fireEvent.click(within(dialog).getByRole("button", { name: "Restore" })));
-    await waitFor(() => expect(text()).toBe("old"));
-    expect(screen.queryByRole("dialog")).toBeNull();
-    // Back on the tab once the dialog is gone, so Ctrl+S works (focus given while it was open fell to the body).
-    await waitFor(() => expect(tab("a.txt")).toHaveFocus());
-    expect(D.isDirty(store.getState().docs[0]!)).toBe(true);
-    expect(disk["a.txt"]).toBe("alpha"); // not written until Save
-    expect(services.notify).toHaveBeenLastCalledWith(
-      "Loaded the backup into a.txt as unsaved changes; Save writes it.",
-    );
-
-    // Over unsaved changes: the dialog says they are replaced.
-    fireEvent.contextMenu(tab("a.txt"));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Restore backup…" }));
-    const again = await screen.findByRole("dialog", { name: "Restore a backup of a.txt" });
-    expect(await within(again).findByRole("alert")).toHaveTextContent("a.txt has unsaved changes");
-    expect(
-      within(again).getByRole("button", { name: "Replace unsaved changes" }),
-    ).toBeInTheDocument();
-    // The tab closes meanwhile (its changes discarded): the dialog goes with it.
-    let closing: Promise<boolean> = Promise.resolve(true);
-    act(() => {
-      closing = store.getState().requestClose(["a.txt"]);
-    });
-    await act(async () => {
-      await store.getState().answerClose("discard");
-      await closing;
-    });
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: /Restore/ })).toBeNull());
-
-    // A file without backups says so.
-    act(() => store.getState().open("b.txt"));
-    await waitFor(() => expect(text()).toBe("beta"));
-    fireEvent.contextMenu(tab("b.txt"));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Restore backup…" }));
-    expect(await screen.findByText(/No backups of b.txt/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Restore" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(screen.queryByRole("dialog")).toBeNull();
-  });
-
-  it("an HTML page never runs on open: Run page each time the file is opened (J1, AC-M3-47')", async () => {
-    const { store } = setup({ "site/old.html": "<script>for(;;){}</script>", "site/b.html": "" });
-    // A preview (a single click), as well as a normal open: no frame until Run page.
-    act(() => store.getState().open("site/old.html", { preview: true }));
-    const run = await screen.findByRole("button", { name: "Run page" });
-    expect(screen.queryByTitle("Rendered old.html")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
-    fireEvent.click(run);
-    expect(await screen.findByTitle("Rendered old.html")).toBeInTheDocument();
-    // The click holds for the tab: Edit and back, another tab and back.
-    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
-    fireEvent.click(screen.getByRole("button", { name: "Rendered" }));
-    expect(await screen.findByTitle("Rendered old.html")).toBeInTheDocument();
-    act(() => store.getState().open("site/b.html"));
-    expect(await screen.findByRole("button", { name: "Run page" })).toBeInTheDocument();
-    expect(screen.queryByTitle("Rendered b.html")).toBeNull();
-    act(() => store.getState().activate(D.fileDocId("site/old.html")));
-    expect(await screen.findByTitle("Rendered old.html")).toBeInTheDocument();
-    // Closed and opened again: it asks again.
-    act(() => store.getState().closeAnswered(D.fileDocId("site/old.html")));
-    act(() => store.getState().open("site/old.html"));
-    expect(await screen.findByRole("button", { name: "Run page" })).toBeInTheDocument();
-    expect(screen.queryByTitle("Rendered old.html")).toBeNull();
-  });
-
-  it("a page opens no link without a confirmation per link; it cannot swap the URL while asked (RV-08)", async () => {
-    const { store, services } = setup({ "site/p.html": "<a href='https://a.example/'>a</a>" });
-    act(() => store.getState().open("site/p.html"));
-    fireEvent.click(await screen.findByRole("button", { name: "Run page" }));
-    const frame = (await screen.findByTitle("Rendered p.html")) as HTMLIFrameElement;
-    frame.focus(); // the user clicked into the page once
-    const post = (url: string) =>
-      act(() => {
-        window.dispatchEvent(
-          new MessageEvent("message", {
-            data: { kodarePage: "open", url },
-            source: frame.contentWindow,
-          }),
-        );
-      });
-    post("https://a.example/");
-    post("https://swapped.example/"); // dropped: one question at a time
-    const ask = screen.getByRole("group", { name: "Open link" });
-    expect(ask).toHaveTextContent("https://a.example/");
-    fireEvent.click(within(ask).getByRole("button", { name: "Cancel" }));
-    expect(services.ipc.openUrl).not.toHaveBeenCalled();
-    // The focus stays in the frame, yet each further request asks again: none opens by itself.
-    post("https://b.example/");
-    post("https://c.example/");
-    expect(services.ipc.openUrl).not.toHaveBeenCalled();
-    fireEvent.click(
-      within(screen.getByRole("group", { name: "Open link" })).getByRole("button", {
-        name: "Open",
-      }),
-    );
-    expect(services.ipc.openUrl).toHaveBeenCalledTimes(1);
-    expect(services.ipc.openUrl).toHaveBeenCalledWith("https://b.example/");
-  });
-
-  it("pageChanged compares the files the page ran with, from their first known version (RV-07)", () => {
-    expect(pageChanged("a=1:1\nb=2:2", "a=1:1\nb=2:2\nc=3:3")).toBe(false); // c opened since
-    expect(pageChanged("a=1:1\nb=2:2", "a=1:1")).toBe(false); // b closed since
-    expect(pageChanged("a=1:1\nb=2:2", "a=1:1\nb=")).toBe(false); // b reloading
-    expect(pageChanged("a=1:1\nb=2:2", "b=2:5\na=1:1")).toBe(true);
-    expect(pageChanged("x=y=1:1", "x=y=1:2")).toBe(true); // "=" in an id
-    // Still loading at Run page: its first version counts, and a later one is a change.
-    const known = pageKnown("a=1:1\nb=", "a=1:1\nb=2:2");
-    expect(known).toBe("a=1:1\nb=2:2");
-    expect(pageChanged(known, "a=1:1\nb=3:3")).toBe(true);
-  });
-
-  it("after Run page, a new version of the file on disk does not run without a new click (RV-07)", async () => {
-    const { store, disk } = setup({ "site/p.html": "<h1>one</h1>", "site/q.html": "<h1>q</h1>" });
-    act(() => store.getState().open("site/p.html"));
-    fireEvent.click(await screen.findByRole("button", { name: "Run page" }));
-    expect(await screen.findByTitle("Rendered p.html")).toBeInTheDocument();
-    // Another page opened and back: still running (its own version is not this page's).
-    act(() => store.getState().open("site/q.html"));
-    expect(await screen.findByRole("button", { name: "Run page" })).toBeInTheDocument();
-    act(() => store.getState().activate(D.fileDocId("site/p.html")));
-    expect(await screen.findByTitle("Rendered p.html")).toBeInTheDocument();
-    // The file changes on disk: the frame goes, the gate says why.
-    disk["site/p.html"] = "<script>evil()</script>";
-    act(() => store.getState().checkDisk(["site/p.html"]));
-    await waitFor(() => expect(screen.queryByTitle("Rendered p.html")).toBeNull());
-    expect(screen.getByText(/The file changed on disk since you ran p\.html/)).toHaveAttribute(
-      "role",
-      "status",
-    );
-    // Hidden and shown again: still waiting.
-    act(() => store.getState().activate(D.fileDocId("site/q.html")));
-    act(() => store.getState().activate(D.fileDocId("site/p.html")));
-    expect(await screen.findByRole("button", { name: "Run page" })).toBeInTheDocument();
-    expect(screen.queryByTitle("Rendered p.html")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Run page" }));
-    expect(await screen.findByTitle("Rendered p.html")).toBeInTheDocument();
-  });
-
-  it("HTML opens rendered in a sandboxed frame of the project's page protocol; links open outside; Edit stays (AC-M4-18)", async () => {
-    const { store, services } = setup({ "site/my page.html": "<h1>Hi</h1>" });
-    act(() => store.getState().open("site/my page.html"));
-    fireEvent.click(await screen.findByRole("button", { name: "Run page" }));
-    const frame = await screen.findByTitle("Rendered my page.html");
-    expect(frame.tagName).toBe("IFRAME");
-    expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
-    expect(frame.getAttribute("src")).toMatch(
-      /^kodare-page:\/\/localhost\/tok\/site\/my%20page\.html\?v=/,
-    );
-    expect(
-      screen
-        .getAllByRole("button")
-        .filter((b) => b.closest(".documents__modes"))
-        .map((b) => b.textContent),
-    ).toEqual(["Rendered", "Edit", "Diff"]);
-    // A message from the frame opens an http(s) link; from anywhere else, or another scheme, nothing.
-    const win = (frame as HTMLIFrameElement).contentWindow;
-    // Before the user clicked into the page, it cannot open anything.
-    act(() => {
-      window.dispatchEvent(
-        new MessageEvent("message", {
-          data: { kodarePage: "open", url: "https://early.example/" },
-          source: win,
-        }),
-      );
-    });
-    expect(services.ipc.openUrl).not.toHaveBeenCalled();
-    (frame as HTMLIFrameElement).focus();
-    act(() => {
-      window.dispatchEvent(
-        new MessageEvent("message", {
-          data: { kodarePage: "open", url: "https://example.com/" },
-          source: win,
-        }),
-      );
-      window.dispatchEvent(
-        new MessageEvent("message", { data: { kodarePage: "open", url: "https://evil.example/" } }),
-      );
-      window.dispatchEvent(
-        new MessageEvent("message", {
-          data: { kodarePage: "open", url: "file:///etc/passwd" },
-          source: win,
-        }),
-      );
-    });
-    // Asked first, in Kodare's bar outside the frame (RV-08); nothing opened yet.
-    const ask = screen.getByRole("group", { name: "Open link" });
-    expect(ask).toHaveTextContent("Open https://example.com/ in your browser?");
-    expect(services.ipc.openUrl).not.toHaveBeenCalled();
-    fireEvent.click(within(ask).getByRole("button", { name: "Open" }));
-    expect(services.ipc.openUrl).toHaveBeenCalledTimes(1);
-    expect(services.ipc.openUrl).toHaveBeenCalledWith("https://example.com/");
-    expect(screen.queryByRole("group", { name: "Open link" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Open in browser" }));
-    expect(services.ipc.pageOpenExternal).toHaveBeenCalledWith("p1", "site/my page.html");
-    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
-    await waitFor(() => expect(text()).toBe("<h1>Hi</h1>"));
   });
 
   it("JavaScript in View is formatted; As written shows the file; a go-to-line uses the lines as written (AC-M4-20)", async () => {
@@ -598,52 +268,6 @@ describe("DocumentsPanel", () => {
     await waitFor(() => expect(disk["a.txt"]).toBe("alpha"));
   });
 
-  it("'+' opens Untitled-1; Ctrl+S opens the save dialog in the Explorer's folder; Save binds the tab (AC-M3-43)", async () => {
-    const { store, disk } = setup({ "docs/taken.md": "x" }, "docs");
-    fireEvent.click(screen.getByRole("button", { name: "New file" }));
-    expect(tab("Untitled-1")).toHaveAttribute("aria-selected", "true");
-    type("# Notes");
-    expect(tab("Untitled-1")).toHaveAccessibleName("Untitled-1, unsaved changes");
-    act(() => store.getState().newUntitled());
-    expect(tab("Untitled-2")).toBeInTheDocument();
-    fireEvent.click(tab("Untitled-1"));
-
-    fireEvent.keyDown(editor(), { key: "s", ctrlKey: true });
-    const dialog = await screen.findByRole("dialog", { name: "Save Untitled-1" });
-    const name = within(dialog).getByRole("textbox", { name: "File name" });
-    expect(name).toHaveFocus();
-    await waitFor(() =>
-      expect(within(dialog).getByRole("treeitem", { name: "docs" })).toHaveAttribute(
-        "aria-selected",
-        "true",
-      ),
-    );
-    // An existing name: error, nothing overwritten.
-    fireEvent.change(name, { target: { value: "taken.md" } });
-    await act(async () => fireEvent.click(within(dialog).getByRole("button", { name: "Save" })));
-    expect(within(dialog).getByRole("alert")).toHaveTextContent(
-      "A file named taken.md already exists",
-    );
-    expect(disk["docs/taken.md"]).toBe("x");
-    fireEvent.change(name, { target: { value: "notes.md" } });
-    await act(async () => fireEvent.click(within(dialog).getByRole("button", { name: "Save" })));
-    expect(screen.queryByRole("dialog")).toBeNull();
-    expect(disk["docs/notes.md"]).toBe("# Notes");
-    expect(tab("notes.md")).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByRole("button", { name: "Edit" })).toHaveAttribute("aria-pressed", "true");
-  });
-
-  it("Cancel in the save dialog keeps the untitled document", async () => {
-    setup();
-    fireEvent.click(screen.getByRole("button", { name: "New file" }));
-    type("draft");
-    fireEvent.keyDown(editor(), { key: "s", ctrlKey: true });
-    const dialog = await screen.findByRole("dialog");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    expect(screen.queryByRole("dialog")).toBeNull();
-    expect(text()).toBe("draft");
-  });
-
   it("text replaced from outside is not handed back, even when the editor would join it differently (F-M3-T-10)", async () => {
     // Mixed line endings: the editor writes the file's main separator, so handing the text back would differ.
     const { store } = setup({ "m.txt": "a\r\nb\nc" });
@@ -671,17 +295,6 @@ describe("DocumentsPanel", () => {
     type("alpha!");
     fireEvent.keyDown(editor(), { key: "ы", code: "KeyS", ctrlKey: true });
     await waitFor(() => expect(disk["a.txt"]).toBe("alpha!"));
-  });
-
-  it("explains binary and too large files instead of showing them (REQ-DOC-13)", async () => {
-    const { store } = setup({
-      "bin.dat": { kind: "binary", size: 2048 },
-      "huge.log": { kind: "tooLarge", size: 60 * 1024 * 1024 },
-    });
-    act(() => store.getState().open("bin.dat"));
-    expect(await screen.findByText(/looks like a binary file \(2 KB\)/)).toBeInTheDocument();
-    act(() => store.getState().open("huge.log"));
-    expect(await screen.findByText(/too large to show \(60.0 MB\)/)).toBeInTheDocument();
   });
 });
 
@@ -726,40 +339,6 @@ describe("DocumentsPanel, review fixes (T-M3-07)", () => {
     expect(ipc.fsWriteFile).not.toHaveBeenCalled();
     await act(async () => fireEvent.keyDown(editor(), { key: "s", ctrlKey: true }));
     expect(ipc.fsWriteFile).toHaveBeenCalledTimes(1);
-  });
-
-  it("the save dialog's folders work with the keyboard; a vanished folder falls back to the root", async () => {
-    const { store } = setup({}, "gone");
-    fireEvent.click(screen.getByRole("button", { name: "New file" }));
-    fireEvent.keyDown(editor(), { key: "s", ctrlKey: true });
-    const dialog = await screen.findByRole("dialog");
-    const tree = within(dialog).getByRole("tree", { name: "Folder" });
-    await waitFor(() =>
-      expect(within(dialog).getByRole("treeitem", { name: "Project folder" })).toHaveAttribute(
-        "aria-selected",
-        "true",
-      ),
-    );
-    fireEvent.keyDown(tree, { key: "ArrowDown" });
-    expect(within(dialog).getByRole("treeitem", { name: "docs" })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
-    fireEvent.keyDown(tree, { key: "ArrowRight" });
-    await waitFor(() =>
-      expect(within(dialog).getByRole("treeitem", { name: "notes" })).toBeInTheDocument(),
-    );
-    fireEvent.keyDown(tree, { key: "ArrowDown" });
-    expect(within(dialog).getByRole("treeitem", { name: "notes" })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
-    fireEvent.keyDown(tree, { key: "ArrowLeft" });
-    expect(within(dialog).getByRole("treeitem", { name: "docs" })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
-    expect(store.getState().saveAs).not.toBeNull();
   });
 });
 
@@ -810,6 +389,29 @@ describe("CodeMirror views (T-M3-08)", () => {
     await waitFor(() => expect(editorOf("mixed.txt")).toBeInTheDocument());
     expect(EditorView.findFromDOM(editorOf("mixed.txt"))!.state.doc.lines).toBe(4);
     expect(storeText("mixed.txt")).toBeNull(); // not dirty on open
+  });
+
+  it("an edit of a mixed or CR-only file keeps the other lines' breaks; undo makes it clean, also after a tab switch (T-INV-15, BUG-01)", async () => {
+    const { store } = setup({ "mixed.txt": "a\r\nb\nc\r\n", "cr.log": "10%\r20%\rdone\n" });
+    const storeText = (id: string) => store.getState().docs.find((d) => d.id === id)!.text;
+    const viewOf = (id: string) => EditorView.findFromDOM(editorOf(id))!;
+    act(() => store.getState().open("mixed.txt"));
+    await waitFor(() => expect(editorOf("mixed.txt")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    act(() => viewOf("mixed.txt").dispatch({ changes: { from: 3, insert: "X" } }));
+    expect(storeText("mixed.txt")).toBe("a\r\nbX\nc\r\n");
+    act(() => store.getState().open("cr.log"));
+    await waitFor(() => expect(editorOf("cr.log")).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    act(() => viewOf("cr.log").dispatch({ changes: { from: 0, insert: "0%\n" } }));
+    expect(storeText("cr.log")).toBe("0%\r10%\r20%\rdone\n"); // the new line takes the dominant CR
+    act(() => void undo(viewOf("cr.log")));
+    expect(storeText("cr.log")).toBeNull();
+    // Back on the mixed file: the kept editor state (and its undo history) is reused.
+    fireEvent.click(tab("mixed.txt"));
+    await waitFor(() => expect(editorOf("mixed.txt")).toBeInTheDocument());
+    act(() => void undo(viewOf("mixed.txt")));
+    expect(storeText("mixed.txt")).toBeNull();
   });
 
   it("keeps undo history and the caret across tab switches; View is focusable (F-T-M3-08-03, -05)", async () => {
@@ -1003,30 +605,12 @@ describe("editor states follow the tab (F-T-M4-01-01)", () => {
     await waitFor(() => expect(text()).toBe(""));
     type("one two");
     const id = store.getState().activeId!;
-    await act(() => store.getState().saveUntitledAs(id, "n.txt"));
+    await act(() => store.getState().saveAsPath(id, "n.txt"));
     await waitFor(() => expect(activeTitle()).toBe("n.txt"));
     act(() => store.getState().pathMoved("n.txt", "m.txt"));
     await waitFor(() => expect(activeTitle()).toBe("m.txt"));
     act(() => void undo(EditorView.findFromDOM(editor())!));
     expect(text()).toBe("");
-  });
-});
-
-describe("save dialog errors (T-M4-07)", () => {
-  it("a failed save says why in the dialog, which stays open", async () => {
-    const { store, ipc } = setup();
-    act(() => store.getState().newUntitled());
-    await waitFor(() => expect(text()).toBe(""));
-    type("draft");
-    ipc.fsWriteFile.mockRejectedValueOnce(new IpcError("NotWritable", "docs is read-only"));
-    await act(() => store.getState().save(store.getState().activeId!));
-    const dialog = await screen.findByRole("dialog");
-    fireEvent.change(within(dialog).getByLabelText("File name"), { target: { value: "n.txt" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
-    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
-      "Could not save n.txt: docs is read-only",
-    );
-    expect(store.getState().saveAs).not.toBeNull();
   });
 });
 
@@ -1043,364 +627,6 @@ describe("editor states outlive the panel (F-M3-A-04)", () => {
     const view = EditorView.findFromDOM(editor())!;
     act(() => void undo(view));
     expect(text()).toBe("alpha");
-  });
-});
-
-describe("CSV and log views (T-M3-10)", () => {
-  const gutters = () => document.querySelector(".cm-gutters");
-
-  it("CSV opens as a table with a header, without line numbers; it offers Table / Edit only (AC-M3-24, -44, D-068)", async () => {
-    const { store } = setup({
-      "data.csv": 'name,note\r\nAda,"says ""hi"", twice"\r\nBo,"two\nlines"\r\n',
-    });
-    act(() => store.getState().open("data.csv"));
-    const table = await screen.findByRole("region", { name: "Table of data.csv" });
-    expect(
-      within(table)
-        .getAllByRole("columnheader")
-        .map((c) => c.textContent),
-    ).toEqual(["name", "note"]);
-    const rows = within(table).getAllByRole("row").slice(1);
-    expect(
-      rows.map((r) =>
-        within(r)
-          .getAllByRole("cell")
-          .map((c) => c.textContent),
-      ),
-    ).toEqual([
-      ["Ada", 'says "hi", twice'],
-      ["Bo", "two ⏎ lines"], // one line per cell; the full value is the tooltip
-    ]);
-    expect(screen.getByRole("button", { name: "Table" })).toHaveAttribute("aria-pressed", "true");
-    expect(gutters()).toBeNull();
-    expect(screen.queryByRole("status")).toBeNull(); // no cap notice
-    expect(screen.queryByRole("button", { name: "View" })).toBeNull(); // the table is its view (D-068)
-    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
-    await waitFor(() => expect(text()).toContain("Ada"));
-  });
-
-  it("a CSV over 5 000 rows shows the first 5 000 and a notice (AC-M3-24)", async () => {
-    const csv = "n\n" + Array.from({ length: 6000 }, (_, i) => `${i}`).join("\n");
-    const { store } = setup({ "big.csv": csv });
-    act(() => store.getState().open("big.csv"));
-    const table = await screen.findByRole("region", { name: "Table of big.csv" });
-    expect(table.querySelectorAll("tbody tr")).toHaveLength(5000); // below the header (F-T-M3-10-07)
-    expect(screen.getByRole("status")).toHaveTextContent("Showing the first 5,000 rows");
-  });
-
-  it("a very wide CSV shows the first 200 columns and says so (F-T-M3-10-03)", async () => {
-    const wide = Array.from({ length: 5000 }, (_, i) => `c${i}`).join(",");
-    const { store } = setup({ "wide.csv": `${wide}\n1,2\n` });
-    act(() => store.getState().open("wide.csv"));
-    const table = await screen.findByRole("region", { name: "Table of wide.csv" });
-    expect(table.querySelectorAll("th")).toHaveLength(200);
-    expect(table.querySelectorAll("tbody tr td")).toHaveLength(200);
-    expect(screen.getByRole("status")).toHaveTextContent("Showing the first 200 columns.");
-  });
-
-  it("a line opened in a CSV shows it in Edit, not the table (F-T-M3-10-05, D-031, D-068)", async () => {
-    const { store } = setup({ "data.csv": "a,b\n1,2\n3,4\n" });
-    act(() => store.getState().open("data.csv", { goto: { line: 3, range: [0, 1] } }));
-    await waitFor(() => expect(text()).toBe("a,b\n1,2\n3,4\n"));
-    expect(screen.getByRole("button", { name: "Edit" })).toHaveAttribute("aria-pressed", "true");
-    const view = EditorView.findFromDOM(editor())!;
-    await waitFor(() => expect(view.state.selection.main.from).toBe(8));
-  });
-
-  it("the table restores and reports its scroll position as the first visible line (F-T-M3-13-02, F-M3-Q-01)", async () => {
-    // CRLF: the line numbers are the same as in the text views.
-    const csv = "n\r\n" + Array.from({ length: 300 }, (_, i) => `row${i}`).join("\r\n");
-    const { store } = setup({ "big.csv": csv });
-    act(() => store.getState().open("big.csv"));
-    act(() => store.getState().setScroll("big.csv", 101)); // the line of row100 (line 0 is the header)
-    // Shown again (as after a restart): the row of that line is at the top.
-    act(() => store.getState().setMode("big.csv", "edit"));
-    act(() => store.getState().setMode("big.csv", "table"));
-    const table = await screen.findByRole("region", { name: "Table of big.csv" });
-    expect(table.scrollTop).toBe(100 * 22);
-    table.scrollTop = 50 * 22;
-    fireEvent.scroll(table);
-    await waitFor(() => expect(store.getState().docs[0]!.scrollTop).toBe(51), { timeout: 1000 });
-  });
-
-  it("an empty CSV says so", async () => {
-    const { store } = setup({ "empty.csv": "" });
-    act(() => store.getState().open("empty.csv"));
-    expect(await screen.findByText("empty.csv is empty.")).toBeInTheDocument();
-  });
-
-  it("a log shows no ANSI sequences in View; Edit edits and saves the file as it is (AC-M3-25)", async () => {
-    const raw = "\x1b[32mok\x1b[0m start\n\x1b[31merror\x1b[0m stop\n";
-    const { store, disk } = setup({ "app.log": raw });
-    act(() => store.getState().open("app.log"));
-    await waitFor(() => expect(text()).toBe("ok start\nerror stop\n"));
-    expect(isReadOnly("app.log")).toBe(true);
-    expect(gutters()).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
-    await waitFor(() => expect(text()).toBe(raw));
-    type(raw + "more\n");
-    await act(() => store.getState().save(store.getState().activeId!));
-    expect(disk["app.log"]).toBe(raw + "more\n");
-    fireEvent.click(screen.getByRole("button", { name: "View" }));
-    await waitFor(() => expect(text()).toBe("ok start\nerror stop\nmore\n"));
-  });
-
-  it("the log View never writes its text back: Ctrl+S, a reload (F-T-M3-10-01, -02)", async () => {
-    const raw = "\x1b[31mone\x1b[0m\n";
-    const { store, ipc, disk } = setup({ "app.log": raw });
-    act(() => store.getState().open("app.log"));
-    await waitFor(() => expect(text()).toBe("one\n"));
-    fireEvent.keyDown(editor(), { key: "s", code: "KeyS", ctrlKey: true });
-    await act(async () => {});
-    expect(ipc.fsWriteFile).not.toHaveBeenCalled();
-    expect(disk["app.log"]).toBe(raw);
-    const id = store.getState().activeId!;
-    expect(D.isDirty(store.getState().docs.find((d) => d.id === id)!)).toBe(false);
-    // The text replaced from outside (a reload): the View follows and the document stays clean.
-    const next = raw + "\x1b[32mtwo\x1b[0m\n";
-    act(() =>
-      store.setState((st) => ({
-        docs: st.docs.map((d) =>
-          d.id === id && d.load.status === "loaded" && d.load.content.kind === "text"
-            ? { ...d, load: { ...d.load, content: { ...d.load.content, text: next } } }
-            : d,
-        ),
-      })),
-    );
-    await waitFor(() => expect(text()).toBe("one\ntwo\n"));
-    expect(D.isDirty(store.getState().docs.find((d) => d.id === id)!)).toBe(false);
-  });
-
-  it("a hit's columns land on the same text in a log's View; progress lines stay lines (F-T-M3-10-05, F-M3-Q-01)", async () => {
-    const { store } = setup({ "run.log": "10%\r100%\n\x1b[31merror\x1b[0m: disk full\n" });
-    // Line 3: the lone CR is a line break, as in CodeMirror and the search.
-    act(() =>
-      store.getState().open("run.log", { goto: { line: 3, range: [16, 20] }, mode: "view" }),
-    );
-    await waitFor(() => expect(text()).toContain("error: disk full"));
-    const view = EditorView.findFromDOM(editor())!;
-    expect(view.state.doc.lines).toBe(4);
-    await waitFor(() => {
-      const sel = view.state.selection.main;
-      expect(view.state.sliceDoc(sel.from, sel.to)).toBe("disk");
-    });
-  });
-});
-
-describe("SVG as an image or text (D-044, D-060)", () => {
-  it("opens as an image; Edit reads it as text; there is no View; Image waits for unsaved changes", async () => {
-    const { store, ipc } = setup({ "logo.svg": "<svg/>\n" });
-    URL.createObjectURL = vi.fn(() => "blob:kodare/svg");
-    URL.revokeObjectURL = vi.fn();
-    act(() => store.getState().open("logo.svg"));
-    await waitFor(() => expect(document.querySelector(".documents__image img")).not.toBeNull());
-    expect(screen.getByRole("button", { name: "Image" })).toHaveAttribute("aria-pressed", "true");
-    expect(screen.queryByRole("button", { name: "View" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
-    await waitFor(() => expect(text()).toBe("<svg/>\n"));
-    expect(ipc.fsReadFile).toHaveBeenLastCalledWith("p1", "logo.svg", true);
-    type("<svg></svg>\n");
-    expect(screen.getByRole("button", { name: "Image" })).toBeDisabled();
-    await act(() => store.getState().save("logo.svg"));
-    fireEvent.click(screen.getByRole("button", { name: "Image" }));
-    await waitFor(() => expect(document.querySelector(".documents__image img")).not.toBeNull());
-    expect(ipc.fsReadFile).toHaveBeenLastCalledWith("p1", "logo.svg", false);
-  });
-
-  it("a mode switch while the file is read ends in the right content (F-T-M3-11-02)", async () => {
-    const { store, ipc } = setup({ "logo.svg": "<svg/>\n" });
-    URL.createObjectURL = vi.fn(() => "blob:kodare/svg");
-    URL.revokeObjectURL = vi.fn();
-    act(() => {
-      store.getState().open("logo.svg", { goto: { line: 1 } }); // reads as text
-      store.getState().setMode("logo.svg", "image"); // before the text arrives
-    });
-    await waitFor(() => expect(document.querySelector(".documents__image img")).not.toBeNull());
-    expect(ipc.fsReadFile).toHaveBeenLastCalledWith("p1", "logo.svg", false);
-    const doc = store.getState().docs[0]!;
-    expect(doc.load.status === "loaded" && doc.load.content.kind).toBe("image");
-  });
-
-  it("a line in an SVG opens its text (D-031)", async () => {
-    const { store, ipc } = setup({ "logo.svg": "<svg>\n  <rect/>\n</svg>\n" });
-    act(() => store.getState().open("logo.svg", { goto: { line: 2, range: [2, 7] } }));
-    await waitFor(() => expect(text()).toBe("<svg>\n  <rect/>\n</svg>\n"));
-    expect(ipc.fsReadFile).toHaveBeenCalledWith("p1", "logo.svg", true);
-    const view = EditorView.findFromDOM(editor())!;
-    await waitFor(() => {
-      const sel = view.state.selection.main;
-      expect(view.state.sliceDoc(sel.from, sel.to)).toBe("<rect");
-    });
-  });
-});
-
-describe("file sync (T-M4-04)", () => {
-  it("a clean tab reloads in place, shows it for a moment, and the reload is no undo step (AC-M4-03)", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      const { store, disk } = setup();
-      act(() => store.getState().open("a.txt", { mode: "edit" }));
-      await waitFor(() => expect(text()).toBe("alpha"));
-      disk["a.txt"] = "alpha and more";
-      act(() => store.getState().checkDisk(["a.txt"]));
-      await waitFor(() => expect(text()).toBe("alpha and more"));
-      expect(screen.getByRole("status")).toHaveTextContent("Reloaded from disk");
-      act(() => void undo(EditorView.findFromDOM(editor())!));
-      expect(text()).toBe("alpha and more");
-      await act(async () => void vi.advanceTimersByTime(2100));
-      expect(screen.queryByText("Reloaded from disk")).toBeNull();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("unsaved edits and a change on disk: conflict; view, overwrite (confirmed) and discard (confirmed) (AC-M4-04)", async () => {
-    const { store, disk, ipc } = setup();
-    act(() => store.getState().open("a.txt", { mode: "edit" }));
-    await waitFor(() => expect(text()).toBe("alpha"));
-    type("mine!");
-    disk["a.txt"] = "theirs, longer";
-    act(() => store.getState().checkDisk(["a.txt"]));
-    const banner = await screen.findByRole("alert");
-    expect(banner).toHaveTextContent("changed on disk while you have unsaved changes");
-    expect(text()).toBe("mine!");
-    // Save is blocked.
-    expect(await act(() => store.getState().save("a.txt"))).toBe("conflict");
-    expect(disk["a.txt"]).toBe("theirs, longer");
-    // View the disk version, read-only, and back.
-    fireEvent.click(within(banner).getByRole("button", { name: "View disk version" }));
-    await waitFor(() => expect(text()).toBe("theirs, longer"));
-    fireEvent.click(within(banner).getByRole("button", { name: "Back to my version" }));
-    await waitFor(() => expect(text()).toBe("mine!"));
-    // Overwrite, confirmed: a forced write.
-    fireEvent.click(within(banner).getByRole("button", { name: "Overwrite disk with mine…" }));
-    fireEvent.click(screen.getByRole("button", { name: "Overwrite" }));
-    await waitFor(() => expect(disk["a.txt"]).toBe("mine!"));
-    expect(ipc.fsWriteFile).toHaveBeenLastCalledWith(
-      "p1",
-      "a.txt",
-      "mine!",
-      expect.anything(),
-      true,
-    );
-    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
-    // Again, now discarding mine.
-    type("mine again");
-    disk["a.txt"] = "theirs once more";
-    act(() => store.getState().checkDisk(["a.txt"]));
-    const again = await screen.findByRole("alert");
-    fireEvent.click(within(again).getByRole("button", { name: "Discard mine and reload…" }));
-    fireEvent.click(screen.getByRole("button", { name: "Discard mine" }));
-    await waitFor(() => expect(text()).toBe("theirs once more"));
-    expect(D.isDirty(store.getState().docs[0]!)).toBe(false);
-  });
-
-  it("deleted on disk: Save recreates it, Close closes (AC-M4-06)", async () => {
-    const { store, disk } = setup();
-    act(() => store.getState().open("a.txt", { mode: "edit" }));
-    await waitFor(() => expect(text()).toBe("alpha"));
-    delete disk["a.txt"];
-    act(() => store.getState().checkDisk(["a.txt"]));
-    const banner = await screen.findByRole("alert");
-    expect(banner).toHaveTextContent("a.txt was deleted on disk.");
-    fireEvent.click(within(banner).getByRole("button", { name: "Save (recreate)" }));
-    await waitFor(() => expect(disk["a.txt"]).toBe("alpha"));
-    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
-  });
-
-  it("the app's own save triggers nothing (AC-M4-07)", async () => {
-    const { store } = setup();
-    act(() => store.getState().open("a.txt", { mode: "edit" }));
-    await waitFor(() => expect(text()).toBe("alpha"));
-    type("alpha!");
-    await act(() => store.getState().save("a.txt"));
-    act(() => store.getState().checkDisk(["a.txt"]));
-    await new Promise((r) => setTimeout(r, 50));
-    expect(screen.queryByRole("status")).toBeNull();
-    expect(screen.queryByRole("alert")).toBeNull();
-  });
-});
-
-describe("file sync, review fixes (F-T-M4-04)", () => {
-  const view = () => EditorView.findFromDOM(editor())!;
-
-  it("after a reload, undo takes back the user's own edit and the caret stays (F-T-M4-04-02)", async () => {
-    const { store, disk } = setup({ "c.txt": "line one\nline two\nline three" });
-    act(() => store.getState().open("c.txt", { mode: "edit" }));
-    await waitFor(() => expect(text()).toBe("line one\nline two\nline three"));
-    act(() => view().dispatch({ changes: { from: 0, insert: "X" }, selection: { anchor: 3 } }));
-    await act(() => store.getState().save("c.txt"));
-    disk["c.txt"] = "Xline one\nline two\nline THREE!";
-    act(() => store.getState().checkDisk(["c.txt"]));
-    await waitFor(() => expect(text()).toBe("Xline one\nline two\nline THREE!"));
-    expect(view().state.selection.main.head).toBe(3);
-    act(() => void undo(view()));
-    expect(text()).toBe("line one\nline two\nline THREE!");
-  });
-
-  it("a reload that changes the line separator writes the new one (F-T-M4-04-10)", async () => {
-    const { store, disk } = setup({ "c.txt": "a\nb" });
-    act(() => store.getState().open("c.txt", { mode: "edit" }));
-    await waitFor(() => expect(text()).toBe("a\nb"));
-    disk["c.txt"] = "a\r\nb\r\nc";
-    act(() => store.getState().checkDisk(["c.txt"]));
-    await waitFor(() => expect(text()).toBe("a\nb\nc"));
-    act(() => view().dispatch({ changes: { from: view().state.doc.length, insert: "!" } }));
-    expect(store.getState().docs.find((d) => d.id === "c.txt")!.text).toBe("a\r\nb\r\nc!");
-  });
-
-  it("deleted on disk: Close closes; a tab that cannot be written offers only Close (F-T-M4-04-12, -16)", async () => {
-    const { store, disk } = setup({ "bin.dat": { kind: "binary", size: 3 } });
-    act(() => store.getState().open("a.txt"));
-    await waitFor(() => expect(text()).toBe("alpha"));
-    delete disk["a.txt"];
-    act(() => store.getState().checkDisk(["a.txt"]));
-    const banner = await screen.findByRole("alert");
-    fireEvent.click(within(banner).getByRole("button", { name: "Close" }));
-    await waitFor(() => expect(store.getState().docs.some((d) => d.id === "a.txt")).toBe(false));
-    act(() => store.getState().open("bin.dat"));
-    await screen.findByText(/looks like a binary file/);
-    delete disk["bin.dat"];
-    act(() => store.getState().checkDisk(["bin.dat"]));
-    const second = await screen.findByRole("alert");
-    expect(within(second).queryByRole("button", { name: "Save (recreate)" })).toBeNull();
-    expect(within(second).getByRole("button", { name: "Close" })).toBeInTheDocument();
-  });
-
-  it("View disk version works in the Markdown preview (F-T-M4-04-06)", async () => {
-    const { store, disk } = setup({ "n.md": "# Mine" });
-    act(() => store.getState().open("n.md"));
-    const editable = await screen.findByRole("textbox", { name: "Preview of n.md (editable)" });
-    await waitFor(() => expect(editable.querySelector("h1")?.textContent).toBe("Mine"));
-    act(() => store.getState().edit("n.md", "# Mine, edited"));
-    await waitFor(() => expect(editable.querySelector("h1")?.textContent).toBe("Mine, edited"));
-    disk["n.md"] = "# Theirs";
-    act(() => store.getState().checkDisk(["n.md"]));
-    const banner = await screen.findByRole("alert");
-    fireEvent.click(within(banner).getByRole("button", { name: "View disk version" }));
-    // The disk version is shown read-only.
-    const preview = await screen.findByRole("document", { name: "Preview of n.md" });
-    await waitFor(() =>
-      expect(preview.shadowRoot?.querySelector("h1")?.textContent).toBe("Theirs"),
-    );
-  });
-
-  it("the confirmation focuses Cancel and gives the focus back to the button that asked (F-T-M4-04-13)", async () => {
-    const { store, disk } = setup();
-    act(() => store.getState().open("a.txt", { mode: "edit" }));
-    await waitFor(() => expect(text()).toBe("alpha"));
-    type("mine");
-    disk["a.txt"] = "theirs";
-    act(() => store.getState().checkDisk(["a.txt"]));
-    const banner = await screen.findByRole("alert");
-    const ask = within(banner).getByRole("button", { name: "Overwrite disk with mine…" });
-    fireEvent.click(ask);
-    const dialog = screen.getByRole("alertdialog");
-    expect(banner).not.toContainElement(dialog);
-    expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    expect(ask).toHaveFocus();
-    expect(disk["a.txt"]).toBe("theirs");
   });
 });
 
@@ -1446,362 +672,6 @@ describe("DocumentsPanel preview tabs (T-M4-10, AC-M4-16)", () => {
       ["a.txt", false, "typed"],
       ["b.txt", true, null],
     ]);
-  });
-});
-
-describe("structured files as a tree (T-M4-11, AC-M4-17, -19)", () => {
-  const json =
-    '{\n  "name": "kodare",\n  "scripts": {\n    "test": "vitest run",\n    "lint": "oxlint"\n  },\n  "files": [1, 2, 3]\n}\n';
-  const rows = () => screen.getAllByRole("treeitem").map((r) => r.getAttribute("data-node"));
-  const row = (path: string) =>
-    screen.getAllByRole("treeitem").find((r) => r.getAttribute("data-node") === path)!;
-
-  it("opens JSON as a tree: typed values, sizes, expand and collapse (also all)", async () => {
-    const { store } = setup({ "package.json": json });
-    act(() => store.getState().open("package.json"));
-    await waitFor(() =>
-      expect(screen.getByRole("tree", { name: "Tree of package.json" })).toBeInTheDocument(),
-    );
-    expect(screen.getByRole("button", { name: "Tree" })).toHaveAttribute("aria-pressed", "true");
-    // Tree / Edit only, no View (D-064); opened fully expanded.
-    expect(screen.queryByRole("button", { name: "View" })).toBeNull();
-    expect(rows()).toHaveLength(8);
-    expect(row("name")).toHaveTextContent('name: "kodare"string');
-    expect(row("scripts")).toHaveTextContent("scripts: {2}");
-    expect(row("files")).toHaveTextContent("files: [3]");
-    expect(row("scripts")).toHaveAttribute("aria-expanded", "true");
-    fireEvent.click(screen.getByRole("button", { name: "Collapse all" }));
-    expect(rows()).toEqual(["name", "scripts", "files"]);
-    fireEvent.click(row("scripts"));
-    expect(rows()).toEqual(["name", "scripts", "scripts.test", "scripts.lint", "files"]);
-    fireEvent.click(screen.getByRole("button", { name: "Expand all" }));
-    expect(rows()).toHaveLength(8);
-    fireEvent.click(screen.getByRole("button", { name: "Collapse all" }));
-    expect(rows()).toEqual(["name", "scripts", "files"]);
-    // The keyboard: Right expands, Down moves, Left goes to the parent.
-    const tree = screen.getByRole("tree");
-    fireEvent.keyDown(tree, { key: "Home" });
-    fireEvent.keyDown(tree, { key: "ArrowDown" });
-    fireEvent.keyDown(tree, { key: "ArrowRight" });
-    expect(row("scripts")).toHaveAttribute("aria-expanded", "true");
-    fireEvent.keyDown(tree, { key: "ArrowRight" });
-    expect(row("scripts.test")).toHaveAttribute("aria-selected", "true");
-    fireEvent.keyDown(tree, { key: "ArrowLeft" });
-    expect(row("scripts")).toHaveAttribute("aria-selected", "true");
-  });
-
-  it("filters to matches and their parents; copies a value and a path", async () => {
-    const { store, services } = setup({ "package.json": json });
-    act(() => store.getState().open("package.json"));
-    await waitFor(() => expect(screen.getByRole("tree")).toBeInTheDocument());
-    fireEvent.change(screen.getByRole("searchbox", { name: "Filter package.json" }), {
-      target: { value: "oxlint" },
-    });
-    await waitFor(() => expect(rows()).toEqual(["scripts", "scripts.lint"]));
-    expect(screen.getByRole("status")).toHaveTextContent("1 match");
-    fireEvent.contextMenu(row("scripts.lint"));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Copy path" }));
-    expect(services.ipc.clipboardWrite).toHaveBeenLastCalledWith("clipboard", "scripts.lint");
-    fireEvent.contextMenu(row("scripts"));
-    fireEvent.click(screen.getByRole("menuitem", { name: /Copy value/ }));
-    expect(services.ipc.clipboardWrite).toHaveBeenLastCalledWith(
-      "clipboard",
-      '{\n  "test": "vitest run",\n  "lint": "oxlint"\n}',
-    );
-  });
-
-  it("follows edits; an invalid file shows the text with a notice naming the line", async () => {
-    const { store } = setup({ "a.json": '{"a": 1}' });
-    act(() => store.getState().open("a.json"));
-    await waitFor(() => expect(rows()).toEqual(["a"]));
-    act(() => store.getState().edit("a.json", '{"a": 1, "b": 2}'));
-    expect(rows()).toEqual(["a", "b"]);
-    act(() => store.getState().edit("a.json", '{\n  "a": 1,\n  "b" 2\n}'));
-    expect(screen.queryByRole("tree")).toBeNull();
-    expect(screen.getByText(/Could not read a\.json as JSON \(line 3\)/)).toBeInTheDocument();
-    expect(text()).toContain('"b" 2');
-    fireEvent.click(screen.getByRole("button", { name: "Edit at line 3" }));
-    expect(store.getState().docs[0]!.mode).toBe("edit");
-  });
-
-  it("keeps the expanded nodes across a tab switch and a remount", async () => {
-    const { store, remount } = setup({ "package.json": json });
-    act(() => store.getState().open("package.json"));
-    await waitFor(() => expect(screen.getByRole("tree")).toBeInTheDocument());
-    fireEvent.click(row("scripts"));
-    expect(rows()).not.toContain("scripts.test");
-    act(() => store.getState().open("a.txt"));
-    act(() => store.getState().activate("package.json"));
-    await waitFor(() => expect(rows()).toContain("files[0]"));
-    expect(rows()).not.toContain("scripts.test");
-    remount();
-    await waitFor(() => expect(rows()).toContain("files[0]"));
-    expect(rows()).not.toContain("scripts.test");
-    expect(store.getState().docs[0]!.tree).toMatchObject({ all: true, flip: ["scripts"] });
-  });
-
-  it("YAML and TOML open as trees too", async () => {
-    const { store } = setup({ "c.yaml": "a:\n  b: [1, 2]\n", "c.toml": "[t]\nk = true\n" });
-    act(() => store.getState().open("c.yaml"));
-    await waitFor(() => expect(rows()).toEqual(["a", "a.b", "a.b[0]", "a.b[1]"]));
-    act(() => store.getState().open("c.toml"));
-    await waitFor(() => expect(rows()).toEqual(["t", "t.k"]));
-  });
-
-  it("CSS: at-rules hold rules, colours get swatches, a click on a declaration opens Edit at its line", async () => {
-    const css = "a { color: red !important; }\n@media print {\n  .x {\n    --gap: 4px;\n  }\n}\n";
-    const { store } = setup({ "s.css": css });
-    act(() => store.getState().open("s.css"));
-    await waitFor(() => expect(screen.getByRole("tree")).toBeInTheDocument());
-    expect(rows()).toEqual([
-      "a",
-      "a > color",
-      "@media print",
-      "@media print > .x",
-      "@media print > .x > --gap",
-    ]);
-    expect(row("a > color").querySelector(".tree__swatch")).not.toBeNull();
-    expect(row("a > color")).toHaveTextContent("!important");
-    expect(row("@media print > .x > --gap")).toHaveClass("tree__row--custom");
-    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "gap" } });
-    await waitFor(() =>
-      expect(rows()).toEqual(["@media print", "@media print > .x", "@media print > .x > --gap"]),
-    );
-    fireEvent.click(row("@media print > .x > --gap"));
-    expect(store.getState().docs[0]!.mode).toBe("edit");
-    const view = EditorView.findFromDOM(editor())!;
-    await waitFor(() =>
-      expect(view.state.doc.lineAt(view.state.selection.main.head).number).toBe(4),
-    );
-  });
-});
-
-describe("tree review fixes (F-T-M4-11)", () => {
-  const rows = () => screen.getAllByRole("treeitem");
-
-  it("-01: a large array is not rendered whole before the view is measured", async () => {
-    const big = JSON.stringify(Array.from({ length: 100_000 }, (_, i) => i));
-    const { store } = setup({ "big.json": big });
-    act(() => store.getState().open("big.json"));
-    await waitFor(() => expect(screen.getByRole("tree")).toBeInTheDocument());
-    expect(rows().length).toBeLessThanOrEqual(200);
-    expect(rows()[0]).toHaveAttribute("aria-setsize", "100000");
-  });
-
-  it("-02: a click on a parent the filter holds open changes nothing", async () => {
-    const { store } = setup({ "d.json": '{"deps": {"react": 1}, "x": 2}' });
-    act(() => store.getState().open("d.json"));
-    await waitFor(() => expect(screen.getByRole("tree")).toBeInTheDocument());
-    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "react" } });
-    await waitFor(() => expect(rows()).toHaveLength(2));
-    fireEvent.click(rows()[0]!);
-    expect(rows()).toHaveLength(2);
-    expect(store.getState().docs[0]!.tree).toBeNull();
-  });
-});
-
-describe("Diff mode (F14-12)", () => {
-  it("every text file offers Diff; it shows Git's change, coloured by line kind", async () => {
-    const { store } = setup();
-    act(() => store.getState().open("a.txt"));
-    await waitFor(() => expect(text()).toBe("alpha"));
-    const diff = screen.getByRole("button", { name: "Diff" });
-    fireEvent.click(diff);
-    const pre = await screen.findByLabelText("Changes in a.txt");
-    expect(pre.querySelector(".diff__line--add")?.textContent).toBe("+alpha\n");
-    expect(pre.querySelector(".diff__line--del")?.textContent).toBe("-old\n");
-    expect(pre.querySelector(".diff__line--hunk")).not.toBeNull();
-  });
-});
-
-describe("project trust (D-135, T-TRUST-01)", () => {
-  /** A trust store over a fake backend that starts with `trusted`. */
-  function trustStore(trusted: boolean) {
-    const backend = { trusted };
-    const status = vi.fn(async (): Promise<ProjectTrust> => ({ ...backend, root: "/home/u/p1" }));
-    const set = vi.fn(async (_id: string, t: boolean): Promise<ProjectTrust> => {
-      backend.trusted = t;
-      return { trusted: t, root: "/home/u/p1" };
-    });
-    const trust = createProjectTrust({ status, set });
-    trust.getState().load("p1");
-    return { trust, status, set };
-  }
-  const post = (frame: HTMLIFrameElement, url: string) =>
-    act(() => {
-      window.dispatchEvent(
-        new MessageEvent("message", {
-          data: { kodarePage: "open", url },
-          source: frame.contentWindow,
-        }),
-      );
-    });
-
-  it("a trusted project's page runs on open and its links open without a question", async () => {
-    const { trust } = trustStore(true);
-    const { store, services } = setup({ "site/p.html": "<h1>p</h1>" }, "", { trust });
-    await waitFor(() => expect(trust.getState().byProject.p1?.kind).toBe("known"));
-    act(() => store.getState().open("site/p.html", { preview: true }));
-    const frame = (await screen.findByTitle("Rendered p.html")) as HTMLIFrameElement;
-    expect(screen.queryByRole("button", { name: "Run page" })).toBeNull();
-    // The same sandbox as untrusted: scripts only, no same-origin.
-    expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
-    // No question in the documents: the project is trusted.
-    expect(screen.queryByRole("group", { name: "Trust this project" })).toBeNull();
-    // Before the user clicked into the page it still cannot open anything.
-    post(frame, "https://early.example/");
-    expect(services.ipc.openUrl).not.toHaveBeenCalled();
-    frame.focus();
-    post(frame, "https://a.example/");
-    post(frame, "file:///etc/passwd");
-    expect(screen.queryByRole("group", { name: "Open link" })).toBeNull();
-    expect(services.ipc.openUrl).toHaveBeenCalledTimes(1);
-    expect(services.ipc.openUrl).toHaveBeenCalledWith("https://a.example/");
-  });
-
-  it("an untrusted project is asked once in a notice; Trust runs the shown page at once", async () => {
-    const { trust, set } = trustStore(false);
-    const { store } = setup({ "site/p.html": "<h1>p</h1>" }, "", { trust });
-    const notice = await screen.findByRole("group", { name: "Trust this project" });
-    act(() => store.getState().open("site/p.html"));
-    expect(await screen.findByRole("button", { name: "Run page" })).toBeInTheDocument();
-    expect(screen.queryByTitle("Rendered p.html")).toBeNull();
-    fireEvent.click(within(notice).getByRole("button", { name: "Trust" }));
-    expect(await screen.findByTitle("Rendered p.html")).toBeInTheDocument();
-    expect(set).toHaveBeenCalledWith("p1", true);
-    expect(screen.queryByRole("group", { name: "Trust this project" })).toBeNull();
-  });
-
-  it("Not now hides the notice for the session; the project stays untrusted", async () => {
-    const { trust, set } = trustStore(false);
-    const { store, remount } = setup({ "site/p.html": "<h1>p</h1>" }, "", { trust });
-    const notice = await screen.findByRole("group", { name: "Trust this project" });
-    fireEvent.click(within(notice).getByRole("button", { name: "Not now" }));
-    expect(screen.queryByRole("group", { name: "Trust this project" })).toBeNull();
-    expect(set).not.toHaveBeenCalled();
-    // The project closed and opened again in this session (a new session id, the same root): not asked again.
-    trust.getState().forget("p1");
-    trust.getState().load("p1");
-    remount();
-    await waitFor(() => expect(trust.getState().byProject.p1?.kind).toBe("known"));
-    expect(screen.queryByRole("group", { name: "Trust this project" })).toBeNull();
-    act(() => store.getState().open("site/p.html"));
-    expect(await screen.findByRole("button", { name: "Run page" })).toBeInTheDocument();
-  });
-
-  it("revoking puts a running page back behind its gate and links ask again", async () => {
-    const { trust } = trustStore(true);
-    const { store, services } = setup({ "site/p.html": "<h1>p</h1>" }, "", { trust });
-    await waitFor(() => expect(trust.getState().byProject.p1?.kind).toBe("known"));
-    act(() => store.getState().open("site/p.html"));
-    expect(await screen.findByTitle("Rendered p.html")).toBeInTheDocument();
-    await act(() => trust.getState().set("p1", false));
-    expect(await screen.findByRole("button", { name: "Run page" })).toBeInTheDocument();
-    expect(screen.queryByTitle("Rendered p.html")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Run page" }));
-    const frame = (await screen.findByTitle("Rendered p.html")) as HTMLIFrameElement;
-    frame.focus();
-    post(frame, "https://a.example/");
-    expect(screen.getByRole("group", { name: "Open link" })).toHaveTextContent(
-      "https://a.example/",
-    );
-    expect(services.ipc.openUrl).not.toHaveBeenCalled();
-  });
-
-  it("a page run by its click before the project was trusted waits again after a revoke", async () => {
-    const { trust } = trustStore(false);
-    const { store } = setup({ "site/p.html": "<h1>p</h1>" }, "", { trust });
-    act(() => store.getState().open("site/p.html"));
-    fireEvent.click(await screen.findByRole("button", { name: "Run page" }));
-    expect(await screen.findByTitle("Rendered p.html")).toBeInTheDocument();
-    await act(() => trust.getState().set("p1", true));
-    expect(screen.getByTitle("Rendered p.html")).toBeInTheDocument();
-    await act(() => trust.getState().set("p1", false));
-    expect(await screen.findByRole("button", { name: "Run page" })).toBeInTheDocument();
-  });
-});
-
-describe("a failed backup and drafts (J15, J12, D-144)", () => {
-  it("a save whose backup failed asks; Save without backup saves once, Cancel keeps the changes", async () => {
-    const { store, ipc, disk } = setup();
-    act(() => store.getState().open("a.txt"));
-    await waitFor(() => expect(text()).toBe("alpha"));
-    act(() => store.getState().edit("a.txt", "alpha!"));
-    ipc.fsWriteFile.mockRejectedValueOnce(
-      new IpcError("BackupFailed", "Kodare could not make a backup of a.txt: no space left"),
-    );
-    await act(() => store.getState().save("a.txt"));
-    const ask = screen.getByRole("alertdialog", { name: "Save a.txt without a backup?" });
-    expect(ask).toHaveTextContent("no space left");
-    expect(ask).toHaveTextContent("Kodare keeps no copy of what it held before");
-    // The safe answer has the focus; Escape cancels.
-    expect(within(ask).getByRole("button", { name: "Cancel" })).toHaveFocus();
-    fireEvent.keyDown(ask, { key: "Escape" });
-    expect(screen.queryByRole("alertdialog")).toBeNull();
-    expect(disk["a.txt"]).toBe("alpha");
-    expect(D.isDirty(store.getState().docs[0]!)).toBe(true);
-    // Again, and confirmed: saved once without a backup.
-    ipc.fsWriteFile.mockRejectedValueOnce(new IpcError("BackupFailed", "no space left"));
-    await act(() => store.getState().save("a.txt"));
-    const again = screen.getByRole("alertdialog", { name: "Save a.txt without a backup?" });
-    await act(async () =>
-      fireEvent.click(within(again).getByRole("button", { name: "Save without backup" })),
-    );
-    expect(disk["a.txt"]).toBe("alpha!");
-    expect(ipc.fsWriteFile).toHaveBeenLastCalledWith(
-      "p1",
-      "a.txt",
-      "alpha!",
-      base(5),
-      false,
-      "project",
-      true,
-    );
-    expect(screen.queryByRole("alertdialog")).toBeNull();
-  });
-
-  it("the recovery card lists the drafts with Restore and Discard", async () => {
-    const restore = vi.fn(async () => undefined);
-    const discard = vi.fn(async () => undefined);
-    const drafts = createStore<DraftsState>(() => ({
-      recovery: [
-        {
-          key: "file:project:docs/a.md",
-          kind: "file",
-          path: "docs/a.md",
-          root: "project",
-          title: "a.md",
-          text: "x",
-          baseline: null,
-          savedMs: Date.UTC(2026, 10, 28, 9, 0),
-        },
-        {
-          key: "untitled:Untitled-2",
-          kind: "untitled",
-          path: null,
-          root: null,
-          title: "Untitled-2",
-          text: "y",
-          baseline: null,
-          savedMs: 1,
-        },
-      ],
-      restore,
-      discard,
-    }));
-    setup({}, "", { drafts: () => drafts });
-    const card = screen.getByRole("group", { name: "Recover unsaved changes" });
-    expect(card).toHaveTextContent("Unsaved changes from an earlier session");
-    expect(card).toHaveTextContent("docs/a.md");
-    expect(card).toHaveTextContent("new document, not saved yet");
-    fireEvent.click(within(card).getByRole("button", { name: "Restore a.md" }));
-    expect(restore).toHaveBeenCalledWith("file:project:docs/a.md");
-    fireEvent.click(within(card).getByRole("button", { name: "Discard the draft of Untitled-2" }));
-    expect(discard).toHaveBeenCalledWith("untitled:Untitled-2");
-    fireEvent.click(within(card).getByRole("button", { name: "Discard all" }));
-    expect(discard).toHaveBeenCalledTimes(3);
-    act(() => drafts.setState({ recovery: [] }));
-    expect(screen.queryByRole("group", { name: "Recover unsaved changes" })).toBeNull();
   });
 });
 
@@ -1862,6 +732,29 @@ describe("decision tabs (T-M7-01)", () => {
     expect(body).toHaveTextContent("Initialize structure in Settings › Project › AI workspace");
   });
 
+  it("a read-only file stays read-only until Edit anyway, asked once per tab (T-INV-04, DOC-15)", async () => {
+    const { store } = setup({
+      "locked.txt": {
+        kind: "text",
+        text: "keep",
+        editable: true,
+        baseline: base(4),
+        readOnly: true,
+      },
+    });
+    act(() => store.getState().open("locked.txt", { mode: "edit" }));
+    const note = await screen.findByRole("note");
+    expect(note).toHaveTextContent("locked.txt is read-only on disk");
+    expect(isReadOnly("locked.txt")).toBe(true);
+    fireEvent.click(within(note).getByRole("button", { name: "Edit anyway" }));
+    expect(screen.queryByRole("note")).toBeNull();
+    expect(isReadOnly("locked.txt")).toBe(false);
+    // Asked once per tab: a reload of the same tab does not ask again.
+    act(() => store.getState().open("locked.txt", { mode: "view" }));
+    act(() => store.getState().open("locked.txt", { mode: "edit" }));
+    expect(screen.queryByRole("note")).toBeNull();
+  });
+
   it("a decision protocol file opens read-only with a note and a way to its decision view (T-M6-08, F-M6-03)", async () => {
     const { decisions } = decisionsDouble(summary(1, [entry("pending", "Which database?")]));
     await decisions.getState().start();
@@ -1907,7 +800,7 @@ describe("decision tabs (T-M7-01)", () => {
       within(note).getByRole("button", { name: "Open DEC-000012 in the decision view" }),
     );
     await waitFor(() =>
-      expect(current.getState().activeId).toContain(D.decisionViewOf("DEC-000012")),
+      expect(store.getState().activeId).toContain(D.decisionViewOf("DEC-000012")),
     );
     expect(await screen.findByRole("region", { name: "Decision DEC-000012" })).toBeInTheDocument();
 
@@ -1915,5 +808,354 @@ describe("decision tabs (T-M7-01)", () => {
     act(() => store.getState().open("workspace/decisions/README.md", { mode: "edit" }));
     await waitFor(() => expect(activeTitle()).toBe("README.md"));
     expect(screen.queryByRole("note")).toBeNull();
+  });
+});
+
+describe("find, replace and go to line in documents (T-INV-18, DOC-01, D-197)", () => {
+  const key = (target: Element, k: string, extra: Partial<KeyboardEventInit> = {}) =>
+    fireEvent.keyDown(target, {
+      key: k,
+      code: /^[a-z]$/.test(k) ? `Key${k.toUpperCase()}` : k,
+      ...extra,
+    });
+  const panel = () => screen.queryByRole("search", { name: "Find in document" });
+  const findField = () => screen.getByRole("textbox", { name: "Find" });
+  const replaceField = () => screen.queryByRole("textbox", { name: "Replace with" });
+  const status = () => within(panel()!).getByRole("status").textContent;
+  const selected = () => {
+    const view = EditorView.findFromDOM(editor())!;
+    const sel = view.state.selection.main;
+    return {
+      line: view.state.doc.lineAt(sel.from).number,
+      text: view.state.sliceDoc(sel.from, sel.to),
+    };
+  };
+  const query = (value: string) => fireEvent.input(findField(), { target: { value } });
+
+  it("Ctrl+F finds in View (read-only, no replace); F3 / Shift+F3 / Enter step; Escape returns to the text", async () => {
+    const { store } = setup({ "a.txt": "one cat\ntwo\nthree cat\n" });
+    act(() => store.getState().open("a.txt"));
+    await waitFor(() => expect(text()).toBe("one cat\ntwo\nthree cat\n"));
+    expect(isReadOnly("a.txt")).toBe(true);
+    key(editor(), "f", { ctrlKey: true });
+    expect(panel()).not.toBeNull();
+    expect(findField()).toHaveFocus();
+    expect(replaceField()).toBeNull(); // read-only: find only
+    query("cat");
+    expect(status()).toBe("2 matches");
+    key(findField(), "Enter");
+    expect(selected()).toEqual({ line: 1, text: "cat" });
+    expect(status()).toBe("1 of 2");
+    key(findField(), "F3");
+    expect(selected()).toEqual({ line: 3, text: "cat" });
+    expect(status()).toBe("2 of 2");
+    key(findField(), "F3", { shiftKey: true });
+    expect(selected()).toEqual({ line: 1, text: "cat" });
+    // F3 from the text itself too; then case, regexp and no-match states.
+    act(() => editor().focus());
+    key(editor(), "F3");
+    expect(selected().line).toBe(3);
+    query("CAT");
+    expect(status()).toBe("2 of 2");
+    fireEvent.click(within(panel()!).getByRole("checkbox", { name: "Match case" }));
+    expect(status()).toBe("No matches");
+    fireEvent.click(within(panel()!).getByRole("checkbox", { name: "Regexp" }));
+    query("(");
+    expect(status()).toBe("Invalid regular expression");
+    key(findField(), "Escape");
+    expect(panel()).toBeNull();
+    expect(editor()).toHaveFocus();
+    expect(text()).toBe("one cat\ntwo\nthree cat\n");
+  });
+
+  it("Ctrl+H replaces in Edit; Replace all keeps a CRLF file's line breaks (lineBreaks.ts)", async () => {
+    const { store } = setup({ "crlf.txt": "a x\r\nb x\r\nc\r\n" });
+    const storeText = () => store.getState().docs.find((d) => d.title === "crlf.txt")!.text;
+    act(() => store.getState().open("crlf.txt"));
+    await waitFor(() => expect(text()).toBe("a x\nb x\nc\n"));
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    key(editor(), "h", { ctrlKey: true });
+    expect(replaceField()).toHaveFocus();
+    query("x");
+    // "\n" as typed in the field is a line break (CodeMirror's replace syntax).
+    fireEvent.input(replaceField()!, { target: { value: "y\\nz" } });
+    // Enter in the replace field: the first press selects the next match, the second replaces it.
+    key(replaceField()!, "Enter");
+    key(replaceField()!, "Enter");
+    expect(storeText()).toBe("a y\r\nz\r\nb x\r\nc\r\n");
+    fireEvent.click(within(panel()!).getByRole("button", { name: "Replace all" }));
+    expect(storeText()).toBe("a y\r\nz\r\nb y\r\nz\r\nc\r\n");
+    expect(status()).toBe("No matches");
+    act(() => void undo(EditorView.findFromDOM(editor())!));
+    expect(storeText()).toBe("a y\r\nz\r\nb x\r\nc\r\n");
+  });
+
+  it("a file read-only on disk finds but does not replace until Edit anyway (T-INV-04 lock)", async () => {
+    const { store } = setup({
+      "locked.txt": {
+        kind: "text",
+        text: "keep keep",
+        editable: true,
+        baseline: base(9),
+        readOnly: true,
+      },
+    });
+    act(() => store.getState().open("locked.txt", { mode: "edit" }));
+    const note = await screen.findByRole("note");
+    key(editor(), "h", { ctrlKey: true });
+    expect(panel()).not.toBeNull();
+    expect(findField()).toHaveFocus();
+    expect(replaceField()).toBeNull();
+    query("keep");
+    expect(status()).toBe("2 matches");
+    act(() => void replaceAll(EditorView.findFromDOM(editor())!));
+    expect(text()).toBe("keep keep");
+    // Edit anyway with the panel open: replacing appears; back in View it is hidden again.
+    fireEvent.click(within(note).getByRole("button", { name: "Edit anyway" }));
+    expect(replaceField()).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "View" }));
+    expect(replaceField()).toBeNull();
+  });
+
+  it("Ctrl+G goes to a line in the Markdown edit view; Ctrl+F replaces there", async () => {
+    const { store } = setup({ "README.md": "# A\n\nb\n\nc\n" });
+    act(() => store.getState().open("README.md", { mode: "edit" }));
+    await waitFor(() => expect(text()).toBe("# A\n\nb\n\nc\n"));
+    expect(isReadOnly("README.md")).toBe(false);
+    key(editor(), "g", { ctrlKey: true });
+    // CodeMirror's dialog focuses its field with select(), which jsdom does not count as focus.
+    const line = screen.getByRole("textbox", { name: /Go to line/ });
+    expect(line).toHaveValue("1");
+    fireEvent.input(line, { target: { value: "5" } });
+    key(line, "Enter", { keyCode: 13 }); // the dialog reads keyCode
+    await waitFor(() => expect(selected().line).toBe(5));
+    expect(screen.queryByRole("textbox", { name: /Go to line/ })).toBeNull();
+    key(editor(), "f", { ctrlKey: true });
+    expect(panel()).not.toBeNull();
+    expect(replaceField()).not.toBeNull();
+  });
+
+  it("the editor keys are no global shortcuts and act only in an editor; a click on the panel keeps the focus", async () => {
+    const press = (k: string, code?: string) => ({
+      key: k,
+      code,
+      ctrlKey: k.length === 1,
+      shiftKey: false,
+      altKey: false,
+      metaKey: false,
+    });
+    for (const k of ["f", "h", "g"])
+      expect(matchShortcut(press(k, `Key${k.toUpperCase()}`))).toBeNull();
+    expect(matchShortcut(press("F3"))).toBeNull();
+    const { store } = setup();
+    act(() => store.getState().open("a.txt"));
+    await waitFor(() => expect(text()).toBe("alpha"));
+    // Outside a document editor the keys are not taken (not prevented).
+    expect(key(document.body, "f", { ctrlKey: true })).toBe(true);
+    expect(panel()).toBeNull();
+    key(editor(), "f", { ctrlKey: true });
+    const next = within(panel()!).getByRole("button", { name: "Next" });
+    act(() => next.focus());
+    expect(wantsTerminalFocus(next, next)).toBe(false);
+  });
+});
+
+describe("tab icons follow the theme (T-THEME-d, TH-04)", () => {
+  it("a drawn tab icon is redrawn in the new theme's colours", async () => {
+    const root = document.documentElement;
+    const style = document.createElement("style");
+    style.textContent =
+      ":root { --icon-decision: rgb(1, 2, 3); }" +
+      ':root[data-theme="light"] { --icon-decision: rgb(4, 5, 6); }';
+    document.head.append(style);
+    try {
+      const { store } = setup();
+      act(() => store.getState().openView(D.decisionViewOf("DEC-000012")));
+      const tabEl = await waitFor(() => {
+        const t = document.querySelector('[data-doc-id="/view/decision:DEC-000012"]');
+        expect(t).not.toBeNull();
+        return t!;
+      });
+      const icon = () =>
+        decodeURIComponent(tabEl.querySelector<HTMLImageElement>(".documents__icon")!.src);
+      expect(icon()).toContain("rgb(1, 2, 3)");
+      act(() => applyTheme("light", root, themeStore));
+      expect(icon()).toContain("rgb(4, 5, 6)");
+    } finally {
+      style.remove();
+      act(() => applyTheme("dark", root, themeStore));
+    }
+  });
+});
+
+describe("safety of work (T-INV-65)", () => {
+  it("Ctrl+Alt+S opens Save as… at the file's folder and name; the tab follows the new file (DOC-16)", async () => {
+    const { store, disk } = setup({ "docs/a.txt": "alpha" });
+    act(() => store.getState().open("docs/a.txt", { mode: "edit" }));
+    await waitFor(() => expect(text()).toBe("alpha"));
+    type("alpha!");
+    fireEvent.keyDown(editor(), { key: "s", ctrlKey: true, altKey: true });
+    const dialog = await screen.findByRole("dialog", { name: "Save a.txt as" });
+    const name = within(dialog).getByRole("textbox", { name: "File name" });
+    expect(name).toHaveFocus();
+    expect(name).toHaveValue("a.txt");
+    // The stem is selected: typing renames and keeps the extension.
+    expect([
+      (name as HTMLInputElement).selectionStart,
+      (name as HTMLInputElement).selectionEnd,
+    ]).toEqual([0, 1]);
+    await waitFor(() =>
+      expect(within(dialog).getByRole("treeitem", { name: "docs" })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      ),
+    );
+    // Its own name exists: nothing is overwritten.
+    await act(async () => fireEvent.click(within(dialog).getByRole("button", { name: "Save" })));
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(
+      "A file named a.txt already exists",
+    );
+    fireEvent.change(name, { target: { value: "b.txt" } });
+    await act(async () => fireEvent.click(within(dialog).getByRole("button", { name: "Save" })));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(disk["docs/b.txt"]).toBe("alpha!");
+    expect(disk["docs/a.txt"]).toBe("alpha");
+    expect(tab("b.txt")).toHaveAttribute("aria-selected", "true");
+    expect(docTabs().map((t) => t.getAttribute("data-doc-id"))).toEqual(["docs/b.txt"]);
+  });
+
+  it("a failed save says why in the tab and offers Save as…; the tab menu has it too (DOC-16)", async () => {
+    const { store, ipc } = setup();
+    act(() => store.getState().open("a.txt", { mode: "edit" }));
+    await waitFor(() => expect(text()).toBe("alpha"));
+    type("mine");
+    ipc.fsWriteFile.mockRejectedValueOnce(
+      new IpcError("NotWritable", "saving needs write access to the folder."),
+    );
+    fireEvent.keyDown(editor(), { key: "s", ctrlKey: true });
+    const banner = await screen.findByRole("alert");
+    expect(banner).toHaveTextContent(
+      "Could not save a.txt: saving needs write access to the folder. Your text is only in this tab.",
+    );
+    fireEvent.click(within(banner).getByRole("button", { name: "Save as…" }));
+    const dialog = await screen.findByRole("dialog", { name: "Save a.txt as" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.contextMenu(tab("a.txt"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Save as…" }));
+    expect(await screen.findByRole("dialog", { name: "Save a.txt as" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    // Dismissed: gone until the next failure.
+    fireEvent.click(within(screen.getByRole("alert")).getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("a conflict can be compared: the disk's lines against mine, and a line opens my text there (DOC-17)", async () => {
+    const { store, disk } = setup({ "c.txt": "one\ntwo\nthree\n" });
+    act(() => store.getState().open("c.txt", { mode: "edit" }));
+    await waitFor(() => expect(text()).toBe("one\ntwo\nthree\n"));
+    act(() => store.getState().edit("c.txt", "one\nTWO\nthree\n"));
+    disk["c.txt"] = "one\n2\nthree\n";
+    act(() => store.getState().checkDisk(["c.txt"]));
+    const banner = await screen.findByRole("alert");
+    const compare = within(banner).getByRole("button", { name: "Compare" });
+    expect(compare).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(compare);
+    expect(compare).toHaveAttribute("aria-pressed", "true");
+    const list = screen.getByRole("listbox", {
+      name: "Differences between c.txt on disk and your version",
+    });
+    const lines = within(list)
+      .getAllByRole("option")
+      .map((o) => o.textContent!.replace(/^[\s\d]+/, "").trimEnd());
+    expect(lines).toEqual(["@@ -1,3 +1,3 @@", "one", "-2", "+TWO", "three"]);
+    expect(
+      screen.getByText(/The file on disk now \(−\) against your unsaved version/),
+    ).toBeInTheDocument();
+    // Saving stays blocked until the user chooses.
+    expect(await act(() => store.getState().save("c.txt"))).toBe("conflict");
+    // A line opens my text at it, and the comparison ends.
+    fireEvent.doubleClick(within(list).getAllByRole("option")[3]!);
+    await waitFor(() => expect(text()).toBe("one\nTWO\nthree\n"));
+    expect(store.getState().docs[0]!.compare).toBeFalsy();
+    // Compare again, then Close comparison.
+    fireEvent.click(within(screen.getByRole("alert")).getByRole("button", { name: "Compare" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close comparison" }));
+    await waitFor(() => expect(text()).toBe("one\nTWO\nthree\n"));
+  });
+
+  it("Reload from disk re-checks the tab: a change shows, no change is said (DOC-28)", async () => {
+    const { store, disk, services } = setup();
+    act(() => store.getState().open("a.txt"));
+    await waitFor(() => expect(text()).toBe("alpha"));
+    fireEvent.contextMenu(tab("a.txt"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Reload from disk" }));
+    await waitFor(() =>
+      expect(services.notify).toHaveBeenCalledWith("a.txt is the same as on disk.", "info"),
+    );
+    disk["a.txt"] = "alpha, changed";
+    fireEvent.contextMenu(tab("a.txt"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Reload from disk" }));
+    await waitFor(() => expect(text()).toBe("alpha, changed"));
+    expect(screen.getByRole("status")).toHaveTextContent("Reloaded from disk");
+    expect(services.notify).toHaveBeenCalledTimes(1);
+    // Compare with disk is offered while the tab holds unsaved changes.
+    fireEvent.contextMenu(tab("a.txt"));
+    expect(screen.getByRole("menuitem", { name: "Compare with disk" })).toBeDisabled();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    act(() => store.getState().edit("a.txt", "alpha, changed!"));
+    fireEvent.contextMenu(tab("a.txt"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Compare with disk" }));
+    expect(
+      within(screen.getByRole("listbox", { name: /^Differences between a.txt/ }))
+        .getAllByRole("option")
+        .map((o) => o.textContent!.replace(/^[\s\d]+/, "").trimEnd()),
+    ).toEqual([
+      "@@ -1,1 +1,1 @@",
+      "-alpha, changed",
+      "\\ No newline at end of file",
+      "+alpha, changed!",
+      "\\ No newline at end of file",
+    ]);
+  });
+});
+
+describe("editing basics (T-INV-61)", () => {
+  const editorBar = () => screen.getByRole("group", { name: "Editor" });
+  const wrapButton = () => within(editorBar()).getByRole("button", { name: "Wrap" });
+  const wrapping = () => editor().classList.contains("cm-lineWrapping");
+
+  it("Wrap: on for text, off for code, per tab, kept while the panel is hidden", async () => {
+    const { store, remount } = setup({ "m.ts": "const a = 1;\n" });
+    act(() => store.getState().open("a.txt"));
+    await waitFor(() => expect(text()).toBe("alpha"));
+    expect(wrapButton()).toHaveAttribute("aria-pressed", "true");
+    expect(wrapping()).toBe(true);
+    act(() => store.getState().open("m.ts"));
+    await waitFor(() => expect(text()).toBe("const a = 1;\n"));
+    expect(wrapButton()).toHaveAttribute("aria-pressed", "false");
+    expect(wrapping()).toBe(false);
+    fireEvent.click(wrapButton());
+    expect(wrapButton()).toHaveAttribute("aria-pressed", "true");
+    expect(wrapping()).toBe(true);
+    remount();
+    await waitFor(() => expect(text()).toBe("const a = 1;\n"));
+    expect(wrapButton()).toHaveAttribute("aria-pressed", "true");
+    expect(wrapping()).toBe(true);
+  });
+
+  it("shows the indentation Tab uses in Edit only, and no editor switches outside the editor", async () => {
+    const { store } = setup({
+      "s.py": "def a():\n  if x:\n    y()\n",
+      "t.csv": "a,b\n1,2\n",
+    });
+    act(() => store.getState().open("s.py"));
+    await waitFor(() => expect(text()).toBe("def a():\n  if x:\n    y()\n"));
+    expect(within(editorBar()).queryByText(/^Spaces/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(within(editorBar()).getByText("Spaces: 2")).toBeInTheDocument();
+    act(() => store.getState().open("t.csv"));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Table" })).toBeInTheDocument());
+    expect(screen.queryByRole("group", { name: "Editor" })).toBeNull();
   });
 });

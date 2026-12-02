@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { delimiterOf, parseCsv } from "./csv";
+import { relativeCost } from "../../test/timing";
+import { delimiterOf, parseCsv, sniffDelimiter } from "./csv";
 
 describe("parseCsv (RFC 4180, AC-M3-24)", () => {
   it.each([
@@ -55,15 +56,19 @@ describe("parseCsv (RFC 4180, AC-M3-24)", () => {
     expect(parseCsv("a\nb\nc", ",", 2).truncated).toBe(true);
   });
 
-  it("is fast on a large file because it stops at the cap", () => {
+  // F-M3-T-11. The 200 ms budget itself is csv.perf.test.ts (`npm run test:perf`); the gate compares with parsing
+  // just the rows that are kept, which holds on a busy machine (T-INV-70, STAB-05).
+  it("is fast on a large file because it stops at the cap", { timeout: 60_000 }, () => {
     const text = "a,b,c,d\n".repeat(500_000); // 4 MB
-    let best = Infinity;
-    for (let k = 0; k < 3; k++) {
-      const start = performance.now();
-      expect(parseCsv(text).rows).toHaveLength(5001); // the header and 5 000 rows
-      best = Math.min(best, performance.now() - start);
-    }
-    expect(best).toBeLessThan(200); // the best of a few runs (F-M3-T-11)
+    expect(parseCsv(text).rows).toHaveLength(5001); // the header and 5 000 rows
+    const kept = "a,b,c,d\n".repeat(5001);
+    // Reading on to the end would cost about 100 times as much.
+    expect(
+      relativeCost(
+        () => parseCsv(text),
+        () => parseCsv(kept),
+      ),
+    ).toBeLessThan(5);
   });
 
   it("keeps at most the column cap per record (F-T-M3-10-03)", () => {
@@ -82,5 +87,37 @@ describe("parseCsv (RFC 4180, AC-M3-24)", () => {
     expect(delimiterOf("data.tsv")).toBe("\t");
     expect(delimiterOf("data.CSV")).toBe(",");
     expect(parseCsv('a\t"b\tc"\n', "\t").rows).toEqual([["a", "b\tc"]]);
+  });
+});
+
+describe("sniffDelimiter (T-INV-67, DOC-22)", () => {
+  it.each([
+    ["a comma file", "a,b,c\n1,2,3\n", "data.csv", ","],
+    [
+      "a semicolon file (Excel in most European locales)",
+      "namn;pris\nÄpple;12\nPäron;9\n",
+      "data.csv",
+      ";",
+    ],
+    ["decimal commas in a semicolon file", "a;b;c\n1,5;2;3\n4,25;6;7\n", "data.csv", ";"],
+    ["semicolons in a comma file's text", "id,note\n1,a;b\n2,c;d\n3,e\n", "data.csv", ","],
+    ["a tab file named .csv", "a\tb\n1\t2\n", "data.csv", "\t"],
+    ["a pipe file", "a|b|c\n1|2|3\n", "data.csv", "|"],
+    ["delimiters inside quotes do not count", '"a;b;c",d\n"1;2;3",4\n', "data.csv", ","],
+    ["a quoted field with line breaks", 'a;b\n"x,\ny,z";2\n3;4\n', "data.csv", ";"],
+    ["one column keeps the name's choice", "name\nAda\nBo\n", "data.tsv", "\t"],
+    ["an empty file keeps the name's choice", "", "data.csv", ","],
+    ["a tie keeps the name's choice", "a\tb;c\n1\t2;3\n", "data.tsv", "\t"],
+    ["a tie between others keeps the comma", "a;b,c\n1;2,3\n", "data.csv", ","],
+  ])("%s", (_name, text, name, delimiter) => {
+    expect(sniffDelimiter(text, name)).toBe(delimiter);
+  });
+
+  it("looks at the start of a large file only, and not at a record cut short", () => {
+    const text = "a;b;c\n" + "1;2;3\n".repeat(200_000);
+    expect(sniffDelimiter(text, "big.csv")).toBe(";");
+    // The sample ends inside a quoted field full of semicolons: the cut record is left out.
+    const tricky = "a,b\n1,2\n" + `"${"x;\n".repeat(40_000)}",1\n`;
+    expect(sniffDelimiter(tricky, "t.csv")).toBe(",");
   });
 });

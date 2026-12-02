@@ -7,6 +7,7 @@ import { createDocumentsStore } from "../state/documentsStore";
 import type { ProjectStoreApi } from "../state/projectStore";
 import { restoreDocuments } from "./documentsRestore";
 import { createProjectSession } from "./projectSession";
+import { viewsOf } from "../ui/documents/viewState";
 
 function setup(tabs: { path: string; mode: string; scrollTop: number; root?: string }[]) {
   const store = {
@@ -75,5 +76,26 @@ describe("restoring AI-workspace tabs (T-M5-02)", () => {
     await flush();
     expect(docs.getState().docs.map((d) => d.id)).toEqual(["a.md"]);
     expect(notify).not.toHaveBeenCalled();
+  });
+});
+
+describe("restoring remote views (T-INV-64, DOC-12)", () => {
+  it("a pull-request tab, like a Jira issue, is reopened held until the user loads it (D-098, F-M11-S-03)", async () => {
+    const { store, docs, session, notify } = setup([
+      { path: "", view: "github:octo/kodare#12", mode: "view", scrollTop: 0 },
+      { path: "", view: "jira:ABC-7", mode: "view", scrollTop: 0 },
+    ] as never);
+    const fsStat = vi.fn(async () => file);
+    restoreDocuments({ ipc: { fsStat }, store, notify, done: vi.fn() }, session);
+    await flush();
+    await flush();
+    expect(docs.getState().docs.map((d) => d.id)).toEqual([
+      D.viewTabId("github:octo/kodare#12"),
+      D.viewTabId("jira:ABC-7"),
+    ]);
+    expect(fsStat).not.toHaveBeenCalled();
+    const held = viewsOf("p1").heldPages;
+    expect(held.has("view:github:octo/kodare#12")).toBe(true);
+    expect(held.has("view:jira:ABC-7")).toBe(true);
   });
 });

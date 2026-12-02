@@ -92,6 +92,7 @@ impl Fixture {
             .env("HOME", self.path().join("home"))
             .env("XDG_CONFIG_HOME", self.path().join("home/.config"))
             .env_remove("KODARE_AIWS")
+            .env_remove("KODARE_PROJECT")
             .env_remove("DBUS_SESSION_BUS_ADDRESS");
         cmd
     }
@@ -339,8 +340,14 @@ fn show_prints_the_active_version_first_and_marks_recommendations() {
         "{text}"
     );
     assert!(text.contains("auto: off"), "{text}");
-    // No provenance (D-175): nothing claims "Answered in Kodare".
-    assert!(!text.contains("Answered in Kodare"), "{text}");
+    // No project for a corpus folder: provenance is not checked, nothing claims "answered in Kodare" (T-INV-49).
+    assert!(!text.contains("; answered in Kodare\n"), "{text}");
+    assert!(!text.contains(", answered in Kodare\n"), "{text}");
+    assert!(text.contains("provenance: not checked"), "{text}");
+    assert!(
+        text.contains("; external — no Kodare record on this machine"),
+        "{text}"
+    );
 
     let out = expect(
         f.run(&f.path(), &["--dir", d, "show", "DEC-000012", "--json"]),
@@ -350,6 +357,12 @@ fn show_prints_the_active_version_first_and_marks_recommendations() {
     assert_eq!(v["decision"]["activeVersion"], 2);
     assert_eq!(v["decision"]["status"], "answered");
     assert_eq!(v["auto"]["eligible"], false);
+    // WB-22: the reason as a code beside the sentence.
+    assert_eq!(v["auto"]["notEligibleReason"], "off");
+    assert!(v["auto"]["notEligible"]
+        .as_str()
+        .unwrap()
+        .contains("auto mode is off"));
 
     // A closed one and its closure.
     let out = expect(f.run(&f.path(), &["--dir", d, "show", "DEC-000014"]), 0);
@@ -359,6 +372,58 @@ fn show_prints_the_active_version_first_and_marks_recommendations() {
     assert!(stderr(&out).contains("no decision DEC-000099"));
     let out = expect(f.run(&f.path(), &["--dir", d, "show", "DEC-12"]), 2);
     assert!(stderr(&out).contains("not a decision ID"));
+}
+
+#[test]
+fn list_and_show_print_no_raw_control_characters() {
+    // SEC-17: a folder name and a decision with C1 controls / DEL (8-bit CSI U+009B, OSC U+009D) reach the terminal
+    // only as escapes; the decision itself is invalid (control_character).
+    let f = Fixture::new();
+    let dir = f.path().join("dec\u{9b}31m\u{9d}0;x\u{7}\u{7f}");
+    std::fs::create_dir(&dir).unwrap();
+    for entry in std::fs::read_dir(corpus().join("valid")).unwrap() {
+        let entry = entry.unwrap();
+        copy(entry.path(), dir.join(entry.file_name())).unwrap();
+    }
+    let bad = std::fs::read_to_string(dir.join("DEC-000012.decision.yaml"))
+        .unwrap()
+        .replacen("\ntitle: ", "\ntitle: \"\\x9b2J\" # ", 1);
+    let draft = f.write("bad.yaml", &bad.replace("DEC-000012", "DEC-000040"));
+    copy(draft, dir.join("DEC-000040.decision.yaml")).unwrap();
+    let d = dir.to_str().unwrap();
+    let raw = |out: &Output| -> Vec<char> {
+        String::from_utf8(out.stdout.clone())
+            .unwrap()
+            .chars()
+            .chain(String::from_utf8(out.stderr.clone()).unwrap().chars())
+            .filter(|c| c.is_control() && *c != '\n' && *c != '\t')
+            .collect()
+    };
+    let runs = [
+        f.run(&f.path(), &["--dir", d, "list"]),
+        f.run(&f.path(), &["--dir", d, "list", "--json"]),
+        f.run(&f.path(), &["--dir", d, "show", "DEC-000040"]),
+        f.run(&f.path(), &["--dir", d, "show", "DEC-000012", "--json"]),
+        f.run(&f.path(), &["--dir", d, "show", "DEC-000099"]),
+    ];
+    for out in &runs {
+        assert_eq!(raw(out), Vec::<char>::new(), "{}", stdout(out));
+    }
+    assert!(stdout(&runs[0]).contains(r"dec\u{9b}31m\u{9d}0;x\u{7}\u{7f}"));
+    // The decision is invalid; the refusal names the folder escaped.
+    for out in [&runs[0], &runs[2]] {
+        let text = stdout(out);
+        assert!(text.contains("DEC-000040  invalid"), "{text}");
+    }
+    let out = f.run(&f.path(), &["--dir", d, "validate"]);
+    assert!(
+        stdout(&out).contains("control_character"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stderr(&runs[4]).contains(r"0;x\u{7}\u{7f}"));
+    // The JSON is the same value, escaped.
+    assert_eq!(json(&runs[3])["decisionsFolder"], d);
 }
 
 // ---- validate --------------------------------------------------------------------------------------------------
@@ -1020,6 +1085,419 @@ fn no_command_writes_an_answer_or_anything_outside_decisions() {
     );
 }
 
+// ---- Provenance (T-INV-49, SEC-12) and merge conflicts (WB-23) --------------------------------------------------
+
+/// An answer to the DRAFT decision `id` in `decisions`, as Kodare would write it; its bytes.
+fn answer_file(decisions: &Path, id: &str, option: &str) -> Vec<u8> {
+    let decision = std::fs::read(decisions.join(format!("{id}.decision.yaml"))).unwrap();
+    let text = format!(
+        "schema_version: 1\ndecision_id: {id}\ndecision_sha256: {}\nanswered_at: 2026-11-30T10:00:00Z\n\
+         answer_version: 1\nanswered_by: user\nanswers:\n  - question_id: colour\n    option_ids: [{option}]\n",
+        kodare_core::activity::sha256_hex(&decision)
+    );
+    std::fs::write(decisions.join(format!("{id}.answer.yaml")), &text).unwrap();
+    text.into_bytes()
+}
+
+/// Kodare's `decision.answered` record of `answer` in `<root>/.kodare/answers.jsonl`, authenticated with `key`.
+fn record(
+    root: &Path,
+    key: &kodare_core::activity::Key,
+    decisions: &Path,
+    id: &str,
+    answer: &[u8],
+) {
+    use kodare_core::activity::{self as a, AnsweredData, Event, EventSource};
+    let decision = std::fs::read(decisions.join(format!("{id}.decision.yaml"))).unwrap();
+    let data = AnsweredData::new(id, 1, &format!("{id}.answer.yaml"), answer, &decision);
+    let event = Event::new(
+        EventSource::Kodare,
+        a::DECISION_ANSWERED,
+        serde_json::to_value(data).unwrap(),
+    );
+    a::append_line(
+        root,
+        &key.line(&event).unwrap(),
+        a::ANSWERS_FILE,
+        None,
+        a::ANSWERS_MAX_BYTES,
+    )
+    .unwrap();
+}
+
+#[test]
+fn list_and_show_mark_an_answer_without_a_kodare_record_as_external() {
+    let f = Fixture::new();
+    let (root, _) = f.project();
+    let dir = root.join("workspace/decisions");
+    expect(f.run_stdin(&root, &["new", "-"], DRAFT), 0);
+    // A shipped answer: `answered_by: user`, but no record on this machine.
+    answer_file(&dir, "DEC-000001", "red");
+    let before = f.snapshot();
+
+    // No key yet (Kodare never ran here): not checked, external, and the key is not created.
+    let out = expect(f.run(&root, &["list"]), 0);
+    let text = stdout(&out);
+    assert!(
+        text.contains("provenance: not checked (Kodare has no activity key on this machine)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("answer v1, external — no Kodare record on this machine"),
+        "{text}"
+    );
+    assert!(!f.config().join("activity.key").exists());
+    let v = json(&expect(f.run(&root, &["list", "--json"]), 0));
+    assert_eq!(v["history"][0]["provenance"], "external");
+    assert_eq!(v["history"][0]["answers"][0]["provenance"], "external");
+    assert!(v["provenanceNote"]
+        .as_str()
+        .unwrap()
+        .contains("no activity key"));
+    assert_eq!(f.snapshot(), before);
+
+    // With the key but without a record: still external, and show says what to do about it.
+    let key = kodare_core::activity::Key::load_or_create(&f.config()).unwrap();
+    let before = f.snapshot();
+    let out = expect(f.run(&root, &["show", "DEC-000001"]), 0);
+    let text = stdout(&out);
+    assert!(!text.contains("provenance: not checked"), "{text}");
+    assert!(
+        text.contains("answered_by: user, at 2026-11-30T10:00:00Z; external — no Kodare record on this machine"),
+        "{text}"
+    );
+    assert!(
+        text.contains("the active answer is external: written by hand or by an agent"),
+        "{text}"
+    );
+    assert!(text.contains("ask the user to confirm it"), "{text}");
+    let v = json(&expect(f.run(&root, &["show", "DEC-000001", "--json"]), 0));
+    assert_eq!(v["decision"]["provenance"], "external");
+    assert_eq!(v["provenanceNote"], serde_json::Value::Null);
+
+    // A record shipped with the repository (another install's key) is not believed.
+    let other = kodare_core::activity::Key::random();
+    let answer = std::fs::read(dir.join("DEC-000001.answer.yaml")).unwrap();
+    record(&root, &other, &dir, "DEC-000001", &answer);
+    let v = json(&expect(f.run(&root, &["show", "DEC-000001", "--json"]), 0));
+    assert_eq!(v["decision"]["provenance"], "external");
+
+    // This machine's record of exactly these bytes: answered in Kodare.
+    record(&root, &key, &dir, "DEC-000001", &answer);
+    let before_runs = f.snapshot();
+    let out = expect(f.run(&root, &["list"]), 0);
+    assert!(
+        stdout(&out).contains("answer v1, answered in Kodare"),
+        "{}",
+        stdout(&out)
+    );
+    let out = expect(f.run(&root, &["show", "DEC-000001"]), 0);
+    assert!(
+        stdout(&out).contains("; answered in Kodare"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(!stdout(&out).contains("the active answer is external"));
+    let v = json(&expect(f.run(&root, &["list", "--json"]), 0));
+    assert_eq!(v["history"][0]["provenance"], "kodare");
+    assert_eq!(v["history"][0]["answers"][0]["provenance"], "kodare");
+    // Read-only throughout.
+    assert_eq!(f.snapshot(), before_runs);
+    assert_ne!(before, before_runs);
+
+    // The file changed after Kodare wrote it: the record no longer matches.
+    answer_file(&dir, "DEC-000001", "blue");
+    let v = json(&expect(f.run(&root, &["show", "DEC-000001", "--json"]), 0));
+    assert_eq!(v["decision"]["provenance"], "external");
+
+    // Through --dir from outside the project: no project, so nothing to check against.
+    let out = expect(
+        f.run(&f.path(), &["--dir", "p/workspace/decisions", "list"]),
+        0,
+    );
+    assert!(
+        stdout(&out).contains("provenance: not checked (no Kodare project"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn a_key_others_can_read_is_not_used_nor_changed() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let (root, _) = f.project();
+    let dir = root.join("workspace/decisions");
+    expect(f.run_stdin(&root, &["new", "-"], DRAFT), 0);
+    let answer = answer_file(&dir, "DEC-000001", "red");
+    let key = kodare_core::activity::Key::load_or_create(&f.config()).unwrap();
+    record(&root, &key, &dir, "DEC-000001", &answer);
+    let path = f.config().join("activity.key");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let out = expect(f.run(&root, &["list"]), 0);
+    assert!(
+        stdout(&out).contains("activity key cannot be used: activity.key is readable by others"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stdout(&out).contains("answer v1, external"));
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o644);
+}
+
+#[test]
+fn validate_names_git_conflict_markers() {
+    let f = Fixture::new();
+    let (root, _) = f.project();
+    let dir = root.join("workspace/decisions");
+    expect(f.run_stdin(&root, &["new", "-"], DRAFT), 0);
+    let ours = String::from_utf8(answer_file(&dir, "DEC-000001", "red")).unwrap();
+    let theirs = ours.replace("[red]", "[blue]");
+    // What `git merge` leaves after both machines answered.
+    let (head, tail) = ours.split_once("  - question_id").unwrap();
+    let merged = format!(
+        "{head}<<<<<<< HEAD\n  - question_id{tail}=======\n  - question_id{}>>>>>>> origin/main\n",
+        theirs.split_once("  - question_id").unwrap().1
+    );
+    std::fs::write(dir.join("DEC-000001.answer.yaml"), &merged).unwrap();
+    // Older than the "being written" window.
+    let old = SystemTime::now() - Duration::from_secs(10);
+    std::fs::File::options()
+        .write(true)
+        .open(dir.join("DEC-000001.answer.yaml"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let out = expect(f.run(&root, &["validate"]), 1);
+    let text = stdout(&out) + &stderr(&out);
+    assert!(text.contains("merge_conflict"), "{text}");
+    assert!(text.contains("Git conflict markers"), "{text}");
+    let out = expect(f.run(&root, &["list"]), 1);
+    assert!(stdout(&out).contains("invalid"), "{}", stdout(&out));
+    let out = expect(
+        f.run(
+            &root,
+            &[
+                "validate",
+                dir.join("DEC-000001.answer.yaml").to_str().unwrap(),
+            ],
+        ),
+        1,
+    );
+    let text = stdout(&out) + &stderr(&out);
+    assert!(text.contains("merge_conflict"), "{text}");
+}
+
+// ---- used and the archive (T-INV-50) ----------------------------------------------------------------------------
+
+#[test]
+fn used_marks_the_active_answer_and_archived_decisions_stay_readable_and_counted() {
+    let f = Fixture::new();
+    let (root, _) = f.project();
+    let dir = root.join("workspace/decisions");
+    f.write("draft.yaml", DRAFT);
+    for _ in 0..3 {
+        expect(f.run(&root, &["new", "../draft.yaml"]), 0);
+    }
+    let answer = answer_file(&dir, "DEC-000001", "red");
+    answer_file(&dir, "DEC-000003", "blue");
+
+    // Only a decision with an active answer, once.
+    let out = expect(f.run(&root, &["used", "DEC-000002"]), 1);
+    assert!(
+        stderr(&out).contains("not answered yet"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!dir.join("DEC-000002.used.yaml").exists());
+    let out = expect(
+        f.run(&root, &["used", "DEC-000001", "--note", "Theme is red now"]),
+        0,
+    );
+    assert!(
+        stdout(&out).starts_with("DEC-000001 used (answer v1) "),
+        "{}",
+        stdout(&out)
+    );
+    let mark = std::fs::read_to_string(dir.join("DEC-000001.used.yaml")).unwrap();
+    assert!(
+        mark.contains(&format!(
+            "answer_sha256: {}\n",
+            kodare_core::activity::sha256_hex(&answer)
+        )),
+        "{mark}"
+    );
+    assert!(mark.ends_with("note: Theme is red now\n"), "{mark}");
+    let out = expect(f.run(&root, &["used", "DEC-000001"]), 1);
+    assert!(
+        stderr(&out).contains("marked used already"),
+        "{}",
+        stderr(&out)
+    );
+    expect(f.run(&root, &["used", "DEC-000003"]), 0);
+    let out = expect(f.run(&root, &["show", "DEC-000001"]), 0);
+    assert!(
+        stdout(&out).contains("used (DEC-000001.used.yaml): current (answer v1)"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stdout(&out).contains("Theme is red now"));
+
+    // Kodare's archive pass (never the CLI) moves both.
+    let w = kodare_core::decisions::gate::gate_external_folder(&dir).unwrap();
+    let report = kodare_core::decisions::archive::archive(&w, SystemTime::now(), 30).unwrap();
+    drop(w);
+    assert_eq!(report.moved, ["DEC-000001", "DEC-000003"]);
+
+    let out = expect(f.run(&root, &["list"]), 0);
+    let text = stdout(&out);
+    assert!(!text.contains("DEC-000001 "), "{text}");
+    assert!(text.contains("archived: 2 more in archive/"), "{text}");
+    let out = expect(f.run(&root, &["list", "--archived"]), 0);
+    assert!(stdout(&out).contains("archived"), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("DEC-000003  answered"),
+        "{}",
+        stdout(&out)
+    );
+    let out = expect(f.run(&root, &["list", "--archived", "--json"]), 0);
+    let v = json(&out);
+    let archived: Vec<&str> = v["archived"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    assert_eq!(archived, ["DEC-000001", "DEC-000003"]);
+    let out = expect(f.run(&root, &["show", "DEC-000001"]), 0);
+    assert!(
+        stdout(&out).contains("archived: in decisions/archive/"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stdout(&out).contains("version 1 (DEC-000001.answer.yaml): active"));
+
+    // Read-only: no closure, no proposal, no second mark; the IDs stay taken.
+    for args in [&["withdraw", "DEC-000001"][..], &["used", "DEC-000003"]] {
+        let out = expect(f.run(&root, args), 1);
+        assert!(stderr(&out).contains("is archived"), "{}", stderr(&out));
+    }
+    let out = expect(f.run(&root, &["new", "../draft.yaml"]), 0);
+    assert_eq!(created(&out).0, "DEC-000004");
+}
+
+// ---- wait (T-DEC-07, DEC-000014 `wait_cmd`) ---------------------------------------------------------------------
+
+#[test]
+fn wait_returns_once_the_decision_is_answered_and_prints_it_as_show() {
+    let f = Fixture::new();
+    let (root, _) = f.project();
+    let dir = root.join("workspace/decisions");
+    f.write("draft.yaml", DRAFT);
+    expect(f.run(&root, &["new", "../draft.yaml"]), 0);
+    expect(f.run(&root, &["new", "../draft.yaml"]), 0);
+    answer_file(&dir, "DEC-000002", "blue");
+    let before = f.snapshot();
+
+    // Answered already: at once, as show prints it (text and JSON); nothing written.
+    let shown = expect(f.run(&root, &["show", "DEC-000002"]), 0);
+    let out = expect(f.run(&root, &["wait", "DEC-000002"]), 0);
+    assert_eq!(stdout(&out), stdout(&shown));
+    let out = expect(f.run(&root, &["wait", "DEC-000002", "--json"]), 0);
+    assert_eq!(json(&out)["decision"]["status"], "answered");
+
+    // Pending at the timeout: exit 3 with the reason; --timeout 0 looks once.
+    let started = std::time::Instant::now();
+    let out = expect(f.run(&root, &["wait", "DEC-000001", "--timeout", "1"]), 3);
+    assert!(started.elapsed() >= Duration::from_millis(900));
+    assert!(
+        stderr(&out).contains("DEC-000001 is still not answered after 1 s"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(stdout(&out).is_empty());
+    let out = expect(f.run(&root, &["wait", "DEC-000001", "--timeout=0"]), 3);
+    assert!(!stderr(&out).contains("waiting for"), "{}", stderr(&out));
+    assert_eq!(f.snapshot(), before);
+
+    // Answered while it waits: it returns with the answer.
+    let child = f
+        .command(&root, &["wait", "DEC-000001", "--timeout", "60"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    answer_file(&dir, "DEC-000001", "red");
+    let started = std::time::Instant::now();
+    let out = expect(child.wait_with_output().unwrap(), 0);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(
+        stderr(&out).contains("waiting for the user to answer DEC-000001 in Kodare (at most 60 s)"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains("version 1 (DEC-000001.answer.yaml): active"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn wait_refuses_what_can_never_be_answered() {
+    let f = Fixture::new();
+    let (root, _) = f.project();
+    f.write("draft.yaml", DRAFT);
+    for _ in 0..3 {
+        expect(f.run(&root, &["new", "../draft.yaml"]), 0);
+    }
+    expect(
+        f.run(&root, &["withdraw", "DEC-000001", "--reason", "moot"]),
+        0,
+    );
+    expect(
+        f.run(&root, &["supersede", "DEC-000002", "--by", "DEC-000003"]),
+        0,
+    );
+    let out = expect(f.run(&root, &["wait", "DEC-000001"]), 1);
+    assert!(
+        stderr(&out).contains("withdrawn without an answer"),
+        "{}",
+        stderr(&out)
+    );
+    let out = expect(f.run(&root, &["wait", "DEC-000002"]), 1);
+    assert!(
+        stderr(&out).contains("superseded by DEC-000003 without an answer"),
+        "{}",
+        stderr(&out)
+    );
+    let out = expect(f.run(&root, &["wait", "DEC-000009"]), 1);
+    assert!(
+        stderr(&out).contains("no decision DEC-000009"),
+        "{}",
+        stderr(&out)
+    );
+    expect(f.run(&root, &["wait", "DEC-1"]), 2);
+    expect(f.run(&root, &["wait", "DEC-000003", "--timeout", "1d"]), 2);
+
+    // Withdrawn while it waits.
+    let child = f
+        .command(&root, &["wait", "DEC-000003", "--timeout", "60"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    expect(f.run(&root, &["withdraw", "DEC-000003"]), 0);
+    let out = expect(child.wait_with_output().unwrap(), 1);
+    assert!(
+        stderr(&out).contains("withdrawn without an answer"),
+        "{}",
+        stderr(&out)
+    );
+}
+
 // ---- --help and the README -------------------------------------------------------------------------------------
 
 #[test]
@@ -1036,7 +1514,7 @@ fn help_names_every_command_line_of_the_readme() {
     let f = Fixture::new();
     let help = stdout(&expect(f.run(&f.path(), &["--help"]), 0));
     let lines: Vec<&str> = block.lines().filter(|l| !l.trim().is_empty()).collect();
-    assert_eq!(lines.len(), 7, "{block}");
+    assert_eq!(lines.len(), 9, "{block}");
     for line in lines {
         assert!(
             help.contains(&format!("  {line}\n")),
@@ -1051,6 +1529,18 @@ fn help_names_every_command_line_of_the_readme() {
     ] {
         assert!(help.contains(needle) || readme.contains(needle), "{needle}");
     }
+    // T-INV-49: both say how answers are marked, that Claude asks before acting on an external one, and what
+    // validate calls a merged file.
+    for needle in [
+        "answered in Kodare",
+        "external — no Kodare record on this machine",
+        "merge_conflict",
+    ] {
+        assert!(help.contains(needle), "--help lacks {needle}");
+        assert!(readme.contains(needle), "the README lacks {needle}");
+    }
+    assert!(help.contains("ask the user to confirm an external answer before acting on it"));
+    assert!(readme.contains("ask the user to confirm it before you act on it"));
     assert!(help.contains("exit status: 0 ok, 1 problems found or refused, 2 usage error"));
     assert!(help.contains("never starts Kodare"));
 }

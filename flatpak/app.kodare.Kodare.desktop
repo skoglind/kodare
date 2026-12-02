@@ -9,9 +9,13 @@ Terminal=false
 Categories=Development;IDE;
 Keywords=Claude;terminal;editor;IDE;AI;
 StartupNotify=true
-StartupWMClass=se.kodare.app
-Actions=decisions;
+StartupWMClass=kodare
+Actions=decisions;tasks;
 
 [Desktop Action decisions]
 Name=Decision Inbox
 Exec=kodare --decisions
+
+[Desktop Action tasks]
+Name=Tasks
+Exec=kodare --tasks

@@ -16,13 +16,16 @@ class Backend extends FakeBackend {
     window: WINDOW,
     recent: [],
     inbox: INBOX_WINDOW_DEFAULT,
+    tasksWindow: INBOX_WINDOW_DEFAULT,
+    documentsWindow: INBOX_WINDOW_DEFAULT,
+    guideSeen: true,
   };
   onOpen: ((dir: string) => void) | null = null;
   listenFails = false;
   async projectSave(): Promise<void> {}
   async appStateLoad(): Promise<AppStateLoaded> {
     this.calls.push("appStateLoad");
-    return { state: this.appState, notices: [] };
+    return { state: this.appState, notices: [], homes: [] };
   }
   async appStateSave(): Promise<void> {}
   async windowCloseReady(): Promise<void> {}
@@ -93,7 +96,7 @@ describe("restoreThenListen", () => {
     await nextMacrotask();
     expect(active()).toBe("/a");
     expect(store.getState().notices.map((n) => n.text)).toEqual([
-      "Could not open /gone: /gone does not exist",
+      "Could not open /gone: it does not exist",
     ]);
   });
 

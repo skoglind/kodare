@@ -9,6 +9,7 @@ const status = (path: string, state: AiwsStatus["state"] = "ok"): AiwsStatus => 
   source: "global",
   path,
   wirePath: null,
+  homePath: null,
   insideRoot: false,
   state,
   needsConfirmation: false,

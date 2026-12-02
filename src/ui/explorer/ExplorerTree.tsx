@@ -1,7 +1,9 @@
 // The Explorer tree (REQ-EXP-01..18; AC-M3-10..15, -33..37): lazily loaded directory listings, keyboard navigation
 // (WAI-ARIA tree with aria-activedescendant), F5 refresh, excluded entries per the `explorer.showExcluded` setting, link marks, file-type icons, inline rename
 // (F2), the context menu with file operations, an in-app cut / copy clipboard (D-034) and moves by dragging with the
-// pointer (D-033). Rows are virtualised (fixed height), so a 10 000-entry directory stays responsive.
+// pointer (D-033). Rows are virtualised (fixed height), so a 10 000-entry directory stays responsive. Several rows can
+// be selected (T-INV-60: Ctrl / Shift with a click or the arrows, Ctrl+A) and cut, copied, dragged or trashed together;
+// type-ahead and PageUp / PageDown move the focus.
 // The model is in src/state/explorer.ts; this component owns the listings it loaded and the selection.
 import {
   memo,
@@ -15,7 +17,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
-import { toIpcError } from "../../ipc/errors";
+import { reasonAbout, toIpcError } from "../../ipc/errors";
 import { exactPath, shownPath } from "../../state/wirePath";
 import type { DirEntry, DropMessage } from "../../ipc/types";
 import {
@@ -39,21 +41,48 @@ import { movedPath } from "../../state/documents";
 import {
   absolutePath,
   folderOf,
+  itemsName,
+  listed,
   menuActions,
-  MENU_LABELS,
-  moveProblem,
+  menuLabel,
+  MENU_HINTS,
+  movesProblem,
   pasteProblem,
   type FileClipboard,
+  type FileItem,
   type MenuAction,
   type MenuTarget,
 } from "../../state/explorerActions";
+import {
+  extendTo,
+  isMulti,
+  moveFocus,
+  NO_SELECTION,
+  pruneSelection,
+  selectAll,
+  selectMany,
+  selectOnly,
+  toggleSelected,
+  topLevel,
+  TYPE_AHEAD_MS,
+  typeAheadMatch,
+  type TreeSelection,
+} from "../../state/explorerSelection";
 import type { ExplorerState } from "../../state/projects";
+import {
+  badgeText,
+  NO_BADGES,
+  rowBadges,
+  type BadgeMap,
+  type FolderBadge,
+} from "../../state/folderBadges";
 import { ContextMenu } from "../ContextMenu";
 import { focusAfterDialog } from "../Dialog";
 import { DialogButton, DialogCard } from "../common/DialogCard";
 import type { ExplorerServices } from "./ExplorerHost";
 import { dropFolderAt } from "./dropTarget";
-import { iconFor } from "./icons";
+import { iconFor, useIconTheme } from "./icons";
+import { Badges } from "./Badges";
 
 export interface ExplorerTreeProps {
   projectId: string;
@@ -76,8 +105,11 @@ export interface ExplorerTreeProps {
    * label, how its root folder and the place a link leads out of are named, and the menu entries it leaves out.
    */
   scope?: TreeScope;
-  /** A folder row that carries a badge (the AI workspace inside the project, D-138). */
-  badge?: { path: string; label: string } | null;
+  /** Folder rows that carry badges, by wire path: the AI workspace inside the project (D-138), worktrees
+   * (T-UX-02), well-known folders later (T-LATER-03). */
+  badges?: BadgeMap;
+  /** Ctrl+F in the tree: go to the "Search in files" field (UX-14). */
+  onFind?(): void;
 }
 
 export interface TreeScope {
@@ -121,6 +153,9 @@ const INDENT = 12;
 const OVERSCAN = 20;
 /** A drag starts after the pointer moved this far (px); a folder hovered this long during a drag expands (AC-M3-35). */
 const DRAG_THRESHOLD = 4;
+const NOTHING: ReadonlySet<string> = new Set();
+/** Keys that move the focus: with Shift they select a range, with Ctrl they keep the selection (T-INV-60). */
+const MOVES = ["ArrowDown", "ArrowUp", "Home", "End", "PageDown", "PageUp"];
 const HOVER_EXPAND_MS = 600;
 
 /** A new file or folder being named in `dir` (AC-M3-15). */
@@ -143,7 +178,8 @@ export function ExplorerTree({
   revealRequest = null,
   activePath = null,
   scope: scopeProp,
-  badge = null,
+  badges = NO_BADGES,
+  onFind,
 }: ExplorerTreeProps) {
   const { ipc } = services;
   const scope = scopeProp ?? PROJECT_SCOPE(projectId);
@@ -158,13 +194,16 @@ export function ExplorerTree({
     total: number;
   } | null>(null);
   const [cache, setCache] = useState<ReadonlyMap<string, DirState>>(() => new Map());
-  const [selected, setSelected] = useState<string | null>(null);
+  // The selection (T-INV-60): `selected` is the row the keyboard is on; `selection.paths` are the selected rows.
+  const [selection, setSelection] = useState<TreeSelection>(NO_SELECTION);
+  const selected = selection.focus;
+  const setSelected = useCallback((path: string | null) => setSelection(selectOnly(path)), []);
   const [rename, setRename] = useState<Rename | null>(null);
   const [view, setView] = useState({ top: 0, height: 0 });
   const [menu, setMenu] = useState<{ x: number; y: number; target: MenuTarget } | null>(null);
   const [clipboard, setClipboard] = useState<FileClipboard | null>(null);
   const [creating, setCreating] = useState<Creating | null>(null);
-  const [trashing, setTrashing] = useState<DirEntry | null>(null);
+  const [trashing, setTrashing] = useState<readonly DirEntry[] | null>(null);
   const treeRef = useRef<HTMLDivElement>(null);
   const showExcluded = explorer.showExcluded;
   const expanded = useMemo(() => new Set(explorer.expanded), [explorer.expanded]);
@@ -252,10 +291,12 @@ export function ExplorerTree({
     }
   }, [rows, cache, load]);
 
-  /** The root and every expanded, visible directory (AC-M3-12). */
+  /** The root and every expanded, visible directory (AC-M3-12); and the open documents, against the disk (T-INV-65,
+   * DOC-28: what the watcher would have noticed). */
   const refresh = () => {
     load("", true);
     for (const row of rows) if (row.expanded) load(row.entry.path, true);
+    services.recheckDocuments?.(projectId);
   };
 
   const toggle = (path: string) => {
@@ -273,18 +314,50 @@ export function ExplorerTree({
       services.openFile(projectId, row.entry.path, { preview: true });
   };
 
+  // Entries an operation just made (renamed, moved, pasted, created) are selected before their folder is listed
+  // again; they are kept until they are shown, for a while at most (as reveal requests are, F-T-M3-11-04).
+  const awaited = useRef<{ paths: ReadonlySet<string>; until: number } | null>(null);
+  const selectNew = (paths: readonly string[]) => {
+    awaited.current = { paths: new Set(paths), until: Date.now() + 5000 };
+    setSelection(selectMany(paths));
+  };
   // A selection or rename whose row disappeared (hidden by the toggle, deleted, renamed elsewhere) is dropped, so the
   // keyboard never waits for an input that is not there (F-T-M3-05-01).
   useEffect(() => {
     if (cache.get("")?.status !== "loaded") return;
     const paths = new Set(rows.map((r) => r.entry.path));
-    if (selected !== null && !paths.has(selected)) setSelected(null);
+    const wait = awaited.current;
+    if (wait && (Date.now() > wait.until || [...wait.paths].every((p) => paths.has(p))))
+      awaited.current = null;
+    const keep = awaited.current ? new Set([...paths, ...awaited.current.paths]) : paths;
+    const pruned = pruneSelection(selection, keep);
+    if (pruned !== selection) setSelection(pruned);
     if (rename !== null && !paths.has(rename.path)) setRename(null);
-  }, [cache, rows, selected, rename]);
+  }, [cache, rows, selection, rename]);
+
+  /** The shown rows' paths, in order (ranges, Ctrl+A, the order of an operation on several). */
+  const order = useMemo(() => rows.map((r) => r.entry.path), [rows]);
+  /** The selected entries an operation acts on: in the shown order, none inside another selected folder. */
+  const selectedEntries = (): DirEntry[] => {
+    const byPath = new Map(rows.map((r) => [r.entry.path, r.entry]));
+    return topLevel(selection.paths, order).flatMap((p) => byPath.get(p) ?? []);
+  };
+  /** What the keys act on: the selected entries, or the focused row when it is not selected. */
+  const keyTarget = (): Extract<MenuTarget, { kind: "entry" | "entries" }> | null => {
+    const entries = selectedEntries();
+    if (entries.length > 1) return { kind: "entries", entries };
+    const entry = rows.find((r) => r.entry.path === (entries[0]?.path ?? selected))?.entry;
+    return entry ? { kind: "entry", entry } : null;
+  };
+
+  // Type-ahead (UX-14): characters typed within a moment of each other form one text.
+  const typed = useRef({ text: "", at: 0 });
+  /** Rows per page for PageUp / PageDown: the rows the tree shows, less one for context. */
+  const page = () => Math.max(1, Math.floor((treeRef.current?.clientHeight ?? 0) / ROW_HEIGHT) - 1);
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (rename || creating) return;
-    const selectedEntry = rows.find((r) => r.entry.path === selected)?.entry;
+    const target = keyTarget();
     if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
       e.preventDefault();
       const el =
@@ -292,29 +365,85 @@ export function ExplorerTree({
           ? null
           : treeRef.current?.querySelector(`[data-path="${CSS.escape(selected)}"]`);
       const r = (el ?? treeRef.current)?.getBoundingClientRect();
-      openMenu(selectedEntry ? selectedEntry.path : null, r?.left ?? 0, r?.bottom ?? 0);
+      setMenu({ x: r?.left ?? 0, y: r?.bottom ?? 0, target: target ?? { kind: "root" } });
       return;
     }
-    if (e.ctrlKey && !e.shiftKey && !e.altKey && selectedEntry) {
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
       const k = e.key.toLowerCase();
-      const target: MenuTarget = { kind: "entry", entry: selectedEntry };
-      if (k === "c" || k === "x") {
+      if ((k === "c" || k === "x") && target) {
         e.preventDefault();
         run(k === "c" ? "copy" : "cut", target);
         return;
       }
-      if (k === "v" && clipboard) {
+      if (k === "v" && clipboard && target) {
         e.preventDefault();
-        run("paste", target);
+        // Several selected: paste beside the focused row, as for one.
+        const focused = rows.find((r) => r.entry.path === selected)?.entry;
+        run("paste", focused ? { kind: "entry", entry: focused } : target);
+        return;
+      }
+      if (k === "a") {
+        e.preventDefault();
+        setSelection((s) => selectAll(s, order));
+        return;
+      }
+      if (k === "f" && onFind) {
+        e.preventDefault();
+        onFind();
+        return;
+      }
+      if (e.key === " " && selected !== null) {
+        e.preventDefault();
+        setSelection((s) => toggleSelected(s, selected));
+        return;
+      }
+      // Ctrl+arrows move the focus and keep the selection (Ctrl+Space then adds rows that are apart).
+      if (MOVES.includes(e.key)) {
+        const action = keyAction(rows, selected, e.key, page());
+        if (action?.kind === "select") {
+          e.preventDefault();
+          setSelection((s) => moveFocus(s, action.path));
+        }
         return;
       }
     }
-    if (e.key === "Delete" && selectedEntry && !e.ctrlKey && !e.altKey) {
+    if (e.key === "Delete" && target && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
-      setTrashing(selectedEntry);
+      setTrashing(target.kind === "entries" ? target.entries : [target.entry]);
+      return;
+    }
+    // Shift with a movement key selects the range from the anchor (T-INV-60).
+    if (e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && MOVES.includes(e.key)) {
+      const action = keyAction(rows, selected, e.key, page());
+      if (action?.kind === "select") {
+        e.preventDefault();
+        setSelection((s) => extendTo(s, order, action.path));
+      }
+      return;
+    }
+    // Type-ahead: a printable character (Shift for capitals) moves to the next row whose name starts with the text.
+    if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      const now = Date.now();
+      const text = now - typed.current.at < TYPE_AHEAD_MS ? typed.current.text + e.key : e.key;
+      // A space only continues a text; alone it starts no name.
+      if (text.trim() === "") return;
+      typed.current = { text, at: now };
+      e.preventDefault();
+      const to = typeAheadMatch(
+        rows.map((r) => ({ path: r.entry.path, name: r.entry.name })),
+        selected,
+        text,
+      );
+      if (to !== null) setSelected(to);
       return;
     }
     if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+    // Escape leaves a multi-selection for the focused row.
+    if (e.key === "Escape" && isMulti(selection)) {
+      e.preventDefault();
+      setSelected(selected);
+      return;
+    }
     // F5 lists the tree again (the watcher keeps it current; there is no toolbar button, F14-10).
     if (e.key === "F5") {
       e.preventDefault();
@@ -328,7 +457,7 @@ export function ExplorerTree({
       }
       return;
     }
-    const action = keyAction(rows, selected, e.key);
+    const action = keyAction(rows, selected, e.key, page());
     if (!action) return;
     e.preventDefault();
     switch (action.kind) {
@@ -365,7 +494,7 @@ export function ExplorerTree({
     try {
       const to = await ipc.fsRename(projectId, entry.path, name);
       setRename(null);
-      setSelected(to);
+      selectNew([to]);
       setExplorer((s) => ({ ...s, expanded: movePaths(s.expanded, entry.path, to) }));
       setCache((c) => {
         // Listings at or below the old name are stale; the parent is reloaded.
@@ -375,7 +504,7 @@ export function ExplorerTree({
       });
       load(parentOf(entry.path), true);
       services.pathMoved(projectId, entry.path, to);
-      setClipboard((c) => (c ? { ...c, path: movedPath(c.path, entry.path, to) } : c));
+      followMove(entry.path, to);
     } catch (e) {
       if (renameRef.current?.path === entry.path) {
         setRename({ path: entry.path, error: toIpcError(e).message });
@@ -393,8 +522,12 @@ export function ExplorerTree({
   const relist = (dir: string) => {
     if (dir === "" || cacheNow.current.has(dir)) load(dir, true);
   };
-  const fail = (what: string, e: unknown) =>
-    services.notify(`Could not ${what}: ${toIpcError(e).message}`);
+  /** `path`: the one entry `what` names; the reason then does not name it again (F-T-M4-07-02). */
+  const fail = (what: string, e: unknown, path?: string) => {
+    const message = toIpcError(e).message;
+    const reason = path === undefined ? message : reasonAbout(message, exactPath(path));
+    services.notify(`Could not ${what}: ${reason}`);
+  };
   const show = (dir: string) => {
     if (dir !== "") {
       setExplorer((s) => ({ ...s, expanded: reveal(toggleOn(s.expanded, dir), `${dir}/x`) }));
@@ -403,32 +536,53 @@ export function ExplorerTree({
   const toggleOn = (list: readonly string[], dir: string) =>
     list.includes(dir) ? [...list] : [...list, dir];
 
-  /** Moves an entry into folder `dir` (drag, or Paste after Cut); open tabs and expansion follow. */
-  const moveInto = async (source: { path: string; isDir: boolean }, dir: string) => {
-    const problem = moveProblem(source, dir);
+  /** The clipboard's entries after `from` became `to` (a rename or move). */
+  const followMove = (from: string, to: string) =>
+    setClipboard((c) =>
+      c ? { ...c, items: c.items.map((i) => ({ ...i, path: movedPath(i.path, from, to) })) } : c,
+    );
+
+  /**
+   * Moves entries into folder `dir` (drag, or Paste after Cut), one after another; open tabs and expansion follow.
+   * Refused as a whole when one of them cannot go there (T-INV-60). True when every entry moved.
+   */
+  const moveInto = async (sources: readonly FileItem[], dir: string) => {
+    const problem = movesProblem(sources, dir);
     if (problem) {
       services.notify(problem);
       return false;
     }
-    try {
-      const to = await ipc.fsMove(projectId, source.path, dir);
-      setExplorer((s) => ({ ...s, expanded: movePaths(s.expanded, source.path, to) }));
-      setCache((c) => {
-        const next = new Map<string, DirState>();
-        for (const [d, state] of c) if (!isWithin(d, source.path)) next.set(d, state);
-        return next;
-      });
-      relist(parentOf(source.path));
+    const moved: string[] = [];
+    const failed: string[] = [];
+    let lastError: unknown = null;
+    let lastPath = "";
+    for (const source of sources) {
+      try {
+        const to = await ipc.fsMove(projectId, source.path, dir);
+        setExplorer((s) => ({ ...s, expanded: movePaths(s.expanded, source.path, to) }));
+        setCache((c) => {
+          const next = new Map<string, DirState>();
+          for (const [d, state] of c) if (!isWithin(d, source.path)) next.set(d, state);
+          return next;
+        });
+        relist(parentOf(source.path));
+        services.pathMoved(projectId, source.path, to);
+        followMove(source.path, to);
+        moved.push(to);
+      } catch (e) {
+        failed.push(shownPath(source.path));
+        lastError = e;
+        lastPath = source.path;
+      }
+    }
+    if (moved.length > 0) {
       relist(dir);
       show(dir);
-      setSelected(to);
-      services.pathMoved(projectId, source.path, to);
-      setClipboard((c) => (c ? { ...c, path: movedPath(c.path, source.path, to) } : c));
-      return true;
-    } catch (e) {
-      fail(`move ${shownPath(source.path)}`, e);
-      return false;
+      selectNew(moved);
     }
+    if (failed.length === 1) fail(`move ${failed[0]}`, lastError, lastPath);
+    else if (failed.length > 1) fail(`move ${failed.length} items (${listed(failed)})`, lastError);
+    return failed.length === 0;
   };
 
   const paste = async (dir: string) => {
@@ -439,17 +593,29 @@ export function ExplorerTree({
       return;
     }
     if (clipboard.mode === "cut") {
-      if (await moveInto(clipboard, dir)) setClipboard(null);
+      if (await moveInto(clipboard.items, dir)) setClipboard(null);
       return;
     }
-    try {
-      const to = await ipc.fsCopy(projectId, clipboard.path, dir);
+    const copied: string[] = [];
+    const failed: string[] = [];
+    let lastError: unknown = null;
+    let lastPath = "";
+    for (const item of clipboard.items) {
+      try {
+        copied.push(await ipc.fsCopy(projectId, item.path, dir));
+      } catch (e) {
+        failed.push(shownPath(item.path));
+        lastError = e;
+        lastPath = item.path;
+      }
+    }
+    if (copied.length > 0) {
       relist(dir);
       show(dir);
-      setSelected(to);
-    } catch (e) {
-      fail(`paste ${shownPath(clipboard.path)}`, e);
+      selectNew(copied);
     }
+    if (failed.length === 1) fail(`paste ${failed[0]}`, lastError, lastPath);
+    else if (failed.length > 1) fail(`paste ${failed.length} items (${listed(failed)})`, lastError);
   };
 
   // One create request at a time: Enter, then the blur of the closing field, must not create twice (the second
@@ -472,7 +638,7 @@ export function ExplorerTree({
       createDone.current = true;
       setCreating(null);
       relist(creating.dir);
-      setSelected(made);
+      selectNew([made]);
       if (creating.kind === "file") services.openFile(projectId, made);
     } catch (e) {
       setCreating({ ...creating, error: toIpcError(e).message });
@@ -501,21 +667,41 @@ export function ExplorerTree({
     }
   }, [creating]);
 
-  const trash = async (entry: DirEntry) => {
+  /** Moves the entries to the trash, one after another; one notice names those that could not be moved. */
+  const trash = async (entries: readonly DirEntry[]) => {
     setTrashing(null);
-    try {
-      await ipc.fsTrash(projectId, entry.path);
-      relist(parentOf(entry.path));
-      setClipboard((c) => (c && isWithin(c.path, entry.path) ? null : c));
-      setExplorer((s) => ({ ...s, expanded: s.expanded.filter((p) => !isWithin(p, entry.path)) }));
-    } catch (e) {
-      fail(`move ${displayName(entry.name)} to the trash`, e);
+    const failed: string[] = [];
+    let lastError: unknown = null;
+    let lastPath = "";
+    for (const entry of entries) {
+      try {
+        await ipc.fsTrash(projectId, entry.path);
+        relist(parentOf(entry.path));
+        setClipboard((c) => {
+          if (!c) return c;
+          const items = c.items.filter((i) => !isWithin(i.path, entry.path));
+          return items.length === 0 ? null : items.length === c.items.length ? c : { ...c, items };
+        });
+        setExplorer((s) => ({
+          ...s,
+          expanded: s.expanded.filter((p) => !isWithin(p, entry.path)),
+        }));
+      } catch (e) {
+        failed.push(displayName(entry.name));
+        lastError = e;
+        lastPath = entry.path;
+      }
     }
+    if (failed.length === 1) fail(`move ${failed[0]} to the trash`, lastError, lastPath);
+    else if (failed.length > 1)
+      fail(`move ${failed.length} items to the trash (${listed(failed)})`, lastError);
     treeRef.current?.focus();
   };
 
   const run = (action: MenuAction, target: MenuTarget) => {
     const entry = target.kind === "entry" ? target.entry : null;
+    const entries =
+      target.kind === "entries" ? target.entries : target.kind === "entry" ? [target.entry] : [];
     const rel = entry?.path ?? "";
     const dir = folderOf(target);
     switch (action) {
@@ -532,26 +718,36 @@ export function ExplorerTree({
           ipc.fsDuplicate(projectId, entry.path).then(
             (to) => {
               relist(parentOf(entry.path));
-              setSelected(to);
+              selectNew([to]);
             },
-            (e: unknown) => fail(`duplicate ${displayName(entry.name)}`, e),
+            (e: unknown) => fail(`duplicate ${displayName(entry.name)}`, e, entry.path),
           );
         }
         return;
       case "trash":
-        if (entry) setTrashing(entry);
+        if (entries.length > 0) setTrashing(entries);
         return;
       case "cut":
       case "copy":
-        if (entry) setClipboard({ mode: action, path: entry.path, isDir: entry.kind === "dir" });
+        if (entries.length > 0)
+          setClipboard({
+            mode: action,
+            items: entries.map((e) => ({ path: e.path, isDir: e.kind === "dir" })),
+          });
         return;
       case "paste":
         void paste(dir);
         return;
       case "copyPath":
       case "copyRelativePath": {
-        const text = action === "copyPath" ? absolutePath(root, exactPath(rel)) : exactPath(rel);
-        ipc.clipboardWrite("clipboard", text).catch((e: unknown) => fail("copy the path", e));
+        // Several entries: one path per line.
+        const rels = target.kind === "entries" ? entries.map((e) => e.path) : [rel];
+        const text = rels
+          .map((r) => (action === "copyPath" ? absolutePath(root, exactPath(r)) : exactPath(r)))
+          .join("\n");
+        ipc
+          .clipboardWrite("clipboard", text)
+          .catch((e: unknown) => fail(rels.length > 1 ? "copy the paths" : "copy the path", e));
         return;
       }
       case "reveal":
@@ -560,6 +756,10 @@ export function ExplorerTree({
           .catch((e: unknown) =>
             fail(`show ${shownPath(rel) || scope.rootName} in the file manager`, e),
           );
+        return;
+      case "showHistory":
+        // The entry's own path (a file or a folder), the project folder for the root (T-INV-36).
+        services.openHistory?.(projectId, rel);
         return;
       case "openInTerminal":
         ipc
@@ -574,17 +774,28 @@ export function ExplorerTree({
   const canPaste = (target: MenuTarget) =>
     clipboard !== null && pasteProblem(clipboard, folderOf(target)) === null;
 
-  /** Opens the menu for the row at `path` (or the root for null) at a position. */
+  /**
+   * Opens the menu for the row at `path` (or the root for null) at a position. A row of a multi-selection opens the
+   * menu for all selected entries; any other row is selected alone first (T-INV-60).
+   */
   const openMenu = (path: string | null, x: number, y: number) => {
     const row = path === null ? undefined : rows.find((r) => r.entry.path === path);
-    if (row) setSelected(row.entry.path);
+    if (row && isMulti(selection) && selection.paths.includes(row.entry.path)) {
+      const entries = selectedEntries();
+      setSelection((s) => moveFocus(s, row.entry.path));
+      if (entries.length > 1) {
+        setMenu({ x, y, target: { kind: "entries", entries } });
+        return;
+      }
+    } else if (row) setSelected(row.entry.path);
     setMenu({ x, y, target: row ? { kind: "entry", entry: row.entry } : { kind: "root" } });
   };
 
   // ---- Moving by dragging with the pointer (AC-M3-35, D-033) ----
 
   const drag = useRef<{
-    source: { path: string; isDir: boolean };
+    /** The pressed row, or every selected entry when it is part of a multi-selection (T-INV-60). */
+    sources: readonly FileItem[];
     x: number;
     y: number;
     moving: boolean;
@@ -592,12 +803,12 @@ export function ExplorerTree({
   } | null>(null);
   const suppressClick = useRef(false);
   const pointerFocus = useRef(false);
-  const [dragging, setDragging] = useState<string | null>(null);
+  const [dragging, setDragging] = useState<ReadonlySet<string>>(NOTHING);
 
   const endDrag = () => {
     if (drag.current?.hover) clearTimeout(drag.current.hover.timer);
     drag.current = null;
-    setDragging(null);
+    setDragging(NOTHING);
     setDropTarget(null);
   };
 
@@ -609,8 +820,10 @@ export function ExplorerTree({
     if (!path) return;
     const row = rows.find((r) => r.entry.path === path);
     if (!row) return;
+    const entries =
+      isMulti(selection) && selection.paths.includes(path) ? selectedEntries() : [row.entry];
     drag.current = {
-      source: { path, isDir: row.entry.kind === "dir" && !row.entry.symlink },
+      sources: entries.map((en) => ({ path: en.path, isDir: en.kind === "dir" && !en.symlink })),
       x: e.clientX,
       y: e.clientY,
       moving: false,
@@ -630,7 +843,7 @@ export function ExplorerTree({
       if (!d.moving) {
         if (Math.hypot(e.clientX - d.x, e.clientY - d.y) < DRAG_THRESHOLD) return;
         d.moving = true;
-        setDragging(d.source.path);
+        setDragging(new Set(d.sources.map((src) => src.path)));
       }
       const target = dropFolderAt(
         document.elementFromPoint?.(e.clientX, e.clientY) ?? null,
@@ -668,7 +881,7 @@ export function ExplorerTree({
       // tree), the flag must not swallow the next real click (F-T-M3-06-04).
       suppressClick.current = true;
       setTimeout(() => (suppressClick.current = false), 0);
-      if (target !== null) void moveIntoRef.current(d.source, target);
+      if (target !== null) void moveIntoRef.current(d.sources, target);
     };
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key === "Escape" && drag.current?.moving) {
@@ -703,10 +916,17 @@ export function ExplorerTree({
   openRef.current = open;
   const commitRef = useRef(commitRename);
   commitRef.current = commitRename;
-  const onRowClick = useCallback((row: Row) => {
-    setSelected(row.entry.path);
-    openRef.current(row);
-  }, []);
+  // Ctrl+click toggles a row in the selection, Shift+click selects the range from the anchor; neither opens (T-INV-60).
+  const clickRef = useRef<(row: Row, mods: ClickMods) => void>(() => undefined);
+  clickRef.current = (row: Row, mods: ClickMods) => {
+    if (mods.ctrl) setSelection((s) => toggleSelected(s, row.entry.path));
+    else if (mods.shift) setSelection((s) => extendTo(s, order, row.entry.path));
+    else {
+      setSelected(row.entry.path);
+      openRef.current(row);
+    }
+  };
+  const onRowClick = useCallback((row: Row, mods: ClickMods) => clickRef.current(row, mods), []);
   // A double click on a file keeps its tab (the clicks before it opened the preview, REQ-DOC-18).
   const keepRef = useRef<(row: Row) => void>(() => undefined);
   keepRef.current = (row: Row) => {
@@ -780,6 +1000,7 @@ export function ExplorerTree({
             const more = copied.length > 3 ? ` and ${copied.length - 3} more` : "";
             services.notify(
               `Copied ${names}${more} into ${target === "" ? scope.rootName : shownPath(target)}`,
+              "info",
             );
           }
           const failed = result.failed;
@@ -862,7 +1083,7 @@ export function ExplorerTree({
       pendingReveal.current = null;
       setSelected(pending.path);
     }
-  }, [rows]);
+  }, [rows, setSelected]);
 
   // Keep the selected row in view (it may not be rendered yet, so scroll by its index); again when the tree is shown.
   useEffect(() => {
@@ -916,6 +1137,7 @@ export function ExplorerTree({
         className={`explorer__tree${dropTarget === "" ? " explorer__tree--drop-target" : ""}`}
         role="tree"
         aria-label={scope.label}
+        aria-multiselectable="true"
         data-explorer-tree={scope.idPrefix}
         tabIndex={0}
         aria-activedescendant={activeId}
@@ -925,7 +1147,11 @@ export function ExplorerTree({
           // focus from a click selects the clicked row instead.
           if (pointerFocus.current) return;
           if (e.target === e.currentTarget && selected === null && rows[0]) {
-            setSelected(rows[0].entry.path);
+            // Selected rows without a focus (the focused one went away) keep their selection.
+            const first = rows.find((r) => selection.paths.includes(r.entry.path)) ?? rows[0];
+            setSelection((s) =>
+              s.paths.length > 0 ? moveFocus(s, first.entry.path) : selectOnly(first.entry.path),
+            );
           }
         }}
         onMouseDown={() => {
@@ -968,9 +1194,13 @@ export function ExplorerTree({
               key={item.key}
               id={rowIds.get(item.row.entry.path)!}
               item={item}
-              selected={item.row.entry.path === selected}
-              cut={clipboard?.mode === "cut" && clipboard.path === item.row.entry.path}
-              dragged={dragging === item.row.entry.path}
+              selected={selection.paths.includes(item.row.entry.path)}
+              focused={item.row.entry.path === selected}
+              cut={
+                clipboard?.mode === "cut" &&
+                clipboard.items.some((i) => i.path === item.row.entry.path)
+              }
+              dragged={dragging.has(item.row.entry.path)}
               dropTarget={
                 dropTarget !== null && dropTarget !== "" && item.row.entry.path === dropTarget
               }
@@ -980,7 +1210,12 @@ export function ExplorerTree({
               onRenameCommit={onRenameCommit}
               onRenameCancel={onRenameCancel}
               outsideOf={scope.outsideOf}
-              badge={badge?.path === item.row.entry.path ? badge.label : null}
+              badges={rowBadges(
+                badges,
+                item.row.entry.path,
+                item.row.entry.name,
+                item.row.entry.kind === "dir",
+              )}
             />
           ) : (
             <div
@@ -1010,8 +1245,10 @@ export function ExplorerTree({
           }}
           items={menuActions(menu.target)
             .filter((action) => !scope.hide.includes(action))
+            .filter((action) => action !== "showHistory" || services.openHistory !== undefined)
             .map((action) => ({
-              label: MENU_LABELS[action],
+              label: menuLabel(action, menu.target),
+              hint: MENU_HINTS[action],
               disabled: action === "paste" && !canPaste(menu.target),
               onSelect: () => run(action, menu.target),
             }))}
@@ -1022,7 +1259,7 @@ export function ExplorerTree({
           modal
           tone="warning"
           titleId={`trash-question-${scope.idPrefix}`}
-          title={`Move ${displayName(trashing.name)} to the trash?`}
+          title={`Move ${itemsName(trashing.map((t) => displayName(t.name)))} to the trash?`}
           onEscape={() => {
             setTrashing(null);
             focusAfterDialog(() => treeRef.current);
@@ -1030,7 +1267,7 @@ export function ExplorerTree({
           actions={
             <>
               <DialogButton kind="danger" onClick={() => void trash(trashing)}>
-                Move to trash
+                {trashing.length > 1 ? `Move ${trashing.length} items to trash` : "Move to trash"}
               </DialogButton>
               {/* The safe answer has the focus: Enter moves nothing. */}
               <DialogButton
@@ -1044,7 +1281,17 @@ export function ExplorerTree({
               </DialogButton>
             </>
           }
-        />
+        >
+          {/* Several: what goes, so a stray Ctrl+A or Shift+click is seen before it is too late. */}
+          {trashing.length > 1 && (
+            <p>
+              {listed(
+                trashing.map((t) => displayName(t.name)),
+                5,
+              )}
+            </p>
+          )}
+        </DialogCard>
       )}
       <div className="explorer__status" role="status" hidden={hidden}>
         {importing
@@ -1062,9 +1309,13 @@ export function ExplorerTree({
 }
 
 /** What a row is, beyond its name: "link outside the project, cannot be opened", "excluded", … */
-function describe(e: DirEntry, outsideOf: string, badge: string | null): string | undefined {
+function describe(
+  e: DirEntry,
+  outsideOf: string,
+  badges: readonly FolderBadge[] | null,
+): string | undefined {
   const notes = [
-    badge,
+    badges && badges.length > 0 && badgeText(badges),
     e.symlink &&
       (e.outsideRoot
         ? `link outside ${outsideOf}, cannot be opened`
@@ -1076,30 +1327,39 @@ function describe(e: DirEntry, outsideOf: string, badge: string | null): string 
   return notes.length > 0 ? notes.join(", ") : undefined;
 }
 
+/** The modifiers of a click on a row. */
+interface ClickMods {
+  ctrl: boolean;
+  shift: boolean;
+}
+
 interface TreeRowProps {
   id: string;
   item: Extract<Item, { kind: "row" }>;
   selected: boolean;
+  /** The row the keyboard is on (outlined while the tree has the focus). */
+  focused: boolean;
   /** Cut and waiting for Paste. */
   cut: boolean;
   /** Being dragged. */
   dragged: boolean;
   dropTarget: boolean;
   rename: Rename | null;
-  onClick(row: Row): void;
+  onClick(row: Row, mods: ClickMods): void;
   onDoubleClick(row: Row): void;
   onRenameCommit(entry: DirEntry, name: string): void;
   onRenameCancel(byKey: boolean): void;
   /** What a link leads out of ("the project"). */
   outsideOf: string;
-  /** A badge on this row ("AI workspace", D-138). */
-  badge: string | null;
+  /** Badges on this row ("AI workspace", D-138; a worktree's branch, T-UX-02). */
+  badges: readonly FolderBadge[] | null;
 }
 
 const TreeRow = memo(function TreeRow({
   id,
   item,
   selected,
+  focused,
   cut,
   dragged,
   dropTarget,
@@ -1109,15 +1369,17 @@ const TreeRow = memo(function TreeRow({
   onRenameCommit,
   onRenameCancel,
   outsideOf,
-  badge,
+  badges,
 }: TreeRowProps) {
+  useIconTheme();
   const { row, posinset, setsize } = item;
   const { entry, depth, expandable, expanded, usable } = row;
-  const note = describe(entry, outsideOf, badge);
+  const note = describe(entry, outsideOf, badges);
   const shown = displayName(entry.name);
   const classes = [
     "explorer__row",
     selected && "explorer__row--selected",
+    focused && "explorer__row--focus",
     dropTarget && "explorer__row--drop-target",
     (cut || dragged) && "explorer__row--cut",
     entry.excluded && "explorer__row--excluded",
@@ -1141,7 +1403,11 @@ const TreeRow = memo(function TreeRow({
       aria-disabled={usable ? undefined : true}
       title={note ? `${shown} (${note})` : undefined}
       style={{ paddingLeft: 6 + depth * INDENT }}
-      onClick={rename ? undefined : () => onClick(row)}
+      onClick={
+        rename
+          ? undefined
+          : (e) => onClick(row, { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey })
+      }
       onDoubleClick={rename ? undefined : () => onDoubleClick(row)}
     >
       <span className="explorer__twisty" aria-hidden="true">
@@ -1169,11 +1435,7 @@ const TreeRow = memo(function TreeRow({
           ↪
         </span>
       )}
-      {badge && (
-        <span className="explorer__badge" aria-hidden="true">
-          {badge}
-        </span>
-      )}
+      {badges && <Badges badges={badges} />}
     </div>
   );
 });

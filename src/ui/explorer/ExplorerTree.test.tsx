@@ -15,7 +15,8 @@ import type { SearchHandlers } from "../../ipc/commands";
 import type { SearchHit } from "../../ipc/types";
 import { ExplorerPanel } from "./ExplorerPanel";
 import { ExplorerTree } from "./ExplorerTree";
-import { iconFor } from "./icons";
+import { ICONS, iconFor } from "./icons";
+import { applyTheme, themeStore } from "../appearance";
 
 const entry = (path: string, kind: DirEntry["kind"], patch: Partial<DirEntry> = {}): DirEntry => ({
   name: path.split("/").pop()!,
@@ -338,6 +339,24 @@ describe("ExplorerTree", () => {
     expect(row("src").querySelector("img")!.getAttribute("src")).toBe(iconFor("src", "dir"));
   });
 
+  it("a theme switch shows the light variant of a near-white icon, live (T-THEME-e, TH-04)", async () => {
+    setup({}, { "": [entry("deno.json", "file"), entry("a.ts", "file")] });
+    await waitFor(() => expect(names()).toContain("deno.json"));
+    const src = (path: string) => row(path).querySelector("img")!.getAttribute("src");
+    const dark = src("deno.json");
+    try {
+      act(() => applyTheme("light", document.documentElement, themeStore));
+      expect(src("deno.json")).toBe(ICONS.get("deno_light"));
+      expect(src("deno.json")).not.toBe(dark);
+      expect(src("a.ts")).toBe(ICONS.get("typescript"));
+      act(() => applyTheme("dark", document.documentElement, themeStore));
+      expect(src("deno.json")).toBe(dark);
+    } finally {
+      delete document.documentElement.dataset.theme;
+      themeStore.setState({ theme: "dark" });
+    }
+  });
+
   it("renames inline with F2: stem selected, Enter renames, the tree and documents follow (AC-M3-34)", async () => {
     const { tree, ipc, services, state } = setup({ expanded: ["src"] });
     await waitFor(() => expect(names()).toContain("src/main.rs"));
@@ -632,10 +651,11 @@ describe("ExplorerTree folder changes (F-T-M3-07-06)", () => {
 describe("ExplorerTree operations (T-M3-06)", () => {
   const menu = () => screen.getByRole("menu");
   const item = (name: string) => within(menu()).getByRole("menuitem", { name });
+  /** The items' labels (their key hints are separate, UX-14). */
   const items = () =>
     within(menu())
       .getAllByRole("menuitem")
-      .map((i) => i.textContent);
+      .map((i) => i.firstElementChild?.textContent);
 
   it("the context menu lists the entries for a file and for empty space (AC-M3-15)", async () => {
     setup();
@@ -655,6 +675,12 @@ describe("ExplorerTree operations (T-M3-06)", () => {
       "Reveal in file manager",
       "Open in terminal",
     ]);
+    // The keys the tree answers to are shown and announced as the item's keys (UX-14).
+    expect(item("Rename")).toHaveAttribute("aria-keyshortcuts", "F2");
+    expect(item("Move to trash")).toHaveAttribute("aria-keyshortcuts", "Delete");
+    expect(item("Cut")).toHaveTextContent("Ctrl+X");
+    expect(item("Copy")).toHaveAttribute("aria-keyshortcuts", "Control+C");
+    expect(item("Duplicate")).not.toHaveAttribute("aria-keyshortcuts");
     fireEvent.keyDown(menu(), { key: "Escape" });
     fireEvent.contextMenu(screen.getByRole("tree"));
     expect(items()).toEqual([
@@ -666,6 +692,23 @@ describe("ExplorerTree operations (T-M3-06)", () => {
       "Reveal in file manager",
       "Open in terminal",
     ]);
+  });
+
+  it("Show Git history opens the history of a file, a folder or the project folder (T-INV-36)", async () => {
+    const { services } = setup({ expanded: ["src"] });
+    const openHistory = vi.fn();
+    services.openHistory = openHistory;
+    await waitFor(() => expect(names()).toContain("src/main.rs"));
+    fireEvent.contextMenu(row("src/main.rs"));
+    expect(items()).toContain("Show Git history");
+    fireEvent.click(item("Show Git history"));
+    expect(openHistory).toHaveBeenLastCalledWith("p1", "src/main.rs");
+    fireEvent.contextMenu(row("src"));
+    fireEvent.click(item("Show Git history"));
+    expect(openHistory).toHaveBeenLastCalledWith("p1", "src");
+    fireEvent.contextMenu(screen.getByRole("tree"));
+    fireEvent.click(item("Show Git history"));
+    expect(openHistory).toHaveBeenLastCalledWith("p1", "");
   });
 
   it("New file in a folder: name field, Enter creates and opens it; an existing name keeps the field", async () => {
@@ -900,6 +943,225 @@ describe("ExplorerTree operations, review fixes (T-M3-06)", () => {
   });
 });
 
+describe("ExplorerTree multi-select and keys (T-INV-60, UX-14)", () => {
+  const menu = () => screen.getByRole("menu");
+  const item = (name: string) => within(menu()).getByRole("menuitem", { name });
+  const labels = () =>
+    within(menu())
+      .getAllByRole("menuitem")
+      .map((i) => i.firstElementChild?.textContent);
+  const chosen = () =>
+    screen
+      .getAllByRole("treeitem")
+      .filter((r) => r.getAttribute("aria-selected") === "true")
+      .map((r) => r.getAttribute("data-path"));
+  const key = (k: string, init: KeyboardEventInit = {}) =>
+    fireEvent.keyDown(screen.getByRole("tree"), { key: k, ...init });
+
+  it("Ctrl+click toggles rows, Shift+click selects a range; neither opens; a plain click selects one", async () => {
+    const { services, tree } = setup();
+    await waitFor(() => expect(names()).toHaveLength(5));
+    expect(tree).toHaveAttribute("aria-multiselectable", "true");
+    fireEvent.click(row("src"));
+    fireEvent.click(row("a.test.ts"), { ctrlKey: true });
+    expect(chosen()).toEqual(["src", "a.test.ts"]);
+    expect(services.openFile).not.toHaveBeenCalled();
+    // The row the keyboard is on is outlined; every selected row has the selection's look.
+    expect(row("a.test.ts")).toHaveClass("explorer__row--focus", "explorer__row--selected");
+    expect(row("src")).toHaveClass("explorer__row--selected");
+    expect(row("src")).not.toHaveClass("explorer__row--focus");
+    expect(tree).toHaveAttribute("aria-activedescendant", row("a.test.ts").id);
+    fireEvent.click(row("src"), { ctrlKey: true });
+    expect(chosen()).toEqual(["a.test.ts"]);
+    // Shift+click: from the anchor (the last Ctrl+clicked row) to the clicked one.
+    fireEvent.click(row("a.test.ts"));
+    fireEvent.click(row("out"), { shiftKey: true });
+    expect(chosen()).toEqual(["out", "link", "a.test.ts"]);
+    fireEvent.click(row("README.md"), { shiftKey: true });
+    expect(chosen()).toEqual(["a.test.ts", "README.md"]);
+    expect(services.openFile).toHaveBeenCalledTimes(1); // only the plain click on a.test.ts
+    fireEvent.click(row("README.md"));
+    expect(chosen()).toEqual(["README.md"]);
+  });
+
+  it("Shift+arrows extend, Ctrl+A selects all, Escape goes back to one; Ctrl+arrows and Ctrl+Space pick rows apart", async () => {
+    setup();
+    await waitFor(() => expect(names()).toHaveLength(5));
+    key("ArrowDown");
+    key("ArrowDown", { shiftKey: true });
+    key("ArrowDown", { shiftKey: true });
+    expect(chosen()).toEqual(["src", "out", "link"]);
+    key("ArrowUp", { shiftKey: true });
+    expect(chosen()).toEqual(["src", "out"]);
+    key("End", { shiftKey: true });
+    expect(chosen()).toEqual(["src", "out", "link", "a.test.ts", "README.md"]);
+    key("Escape");
+    expect(chosen()).toEqual(["README.md"]);
+    key("a", { ctrlKey: true });
+    expect(chosen()).toEqual(["src", "out", "link", "a.test.ts", "README.md"]);
+    key("Home");
+    expect(chosen()).toEqual(["src"]);
+    key("ArrowDown", { ctrlKey: true });
+    key("ArrowDown", { ctrlKey: true });
+    expect(chosen()).toEqual(["src"]);
+    expect(row("link")).toHaveClass("explorer__row--focus");
+    key(" ", { ctrlKey: true });
+    expect(chosen()).toEqual(["src", "link"]);
+    key(" ", { ctrlKey: true });
+    expect(chosen()).toEqual(["src"]);
+  });
+
+  it("Delete asks with the count and the names, then trashes every selected entry", async () => {
+    const { ipc } = setup({ expanded: ["src"] });
+    await waitFor(() => expect(names()).toContain("src/main.rs"));
+    fireEvent.click(row("a.test.ts"));
+    // An entry inside a selected folder goes with the folder, not on its own.
+    fireEvent.click(row("src/main.rs"), { ctrlKey: true });
+    fireEvent.click(row("src"), { ctrlKey: true });
+    fireEvent.click(row("README.md"), { ctrlKey: true });
+    key("Delete");
+    const dialog = screen.getByRole("alertdialog", { name: "Move 3 items to the trash?" });
+    expect(dialog).toHaveTextContent("src, a.test.ts, README.md");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(ipc.fsTrash).not.toHaveBeenCalled();
+    key("Delete");
+    await act(async () =>
+      fireEvent.click(
+        within(screen.getByRole("alertdialog")).getByRole("button", {
+          name: "Move 3 items to trash",
+        }),
+      ),
+    );
+    expect(ipc.fsTrash.mock.calls.map((c) => c[1])).toEqual(["src", "a.test.ts", "README.md"]);
+    await waitFor(() => expect(names()).toEqual(["out", "link"]));
+  });
+
+  it("one notice names the entries that could not be trashed", async () => {
+    const { ipc, services } = setup();
+    await waitFor(() => expect(names()).toHaveLength(5));
+    ipc.fsTrash.mockRejectedValue(new IpcError("Io", "no trash here"));
+    fireEvent.click(row("a.test.ts"));
+    fireEvent.click(row("README.md"), { shiftKey: true });
+    key("Delete");
+    await act(async () =>
+      fireEvent.click(
+        within(screen.getByRole("alertdialog")).getByRole("button", {
+          name: "Move 2 items to trash",
+        }),
+      ),
+    );
+    expect(services.notify).toHaveBeenCalledWith(
+      "Could not move 2 items to the trash (a.test.ts, README.md): no trash here",
+    );
+  });
+
+  it("the menu of a multi-selection acts on all of it; a row outside it is selected alone", async () => {
+    const { ipc } = setup({ expanded: ["src"] });
+    await waitFor(() => expect(names()).toContain("src/main.rs"));
+    fireEvent.click(row("src/main.rs"));
+    fireEvent.click(row("README.md"), { ctrlKey: true });
+    fireEvent.contextMenu(row("src/main.rs"));
+    expect(labels()).toEqual([
+      "Move 2 items to trash",
+      "Cut",
+      "Copy",
+      "Copy paths",
+      "Copy relative paths",
+    ]);
+    fireEvent.click(item("Copy relative paths"));
+    expect(ipc.clipboardWrite).toHaveBeenLastCalledWith("clipboard", "src/main.rs\nREADME.md");
+    fireEvent.contextMenu(row("README.md"));
+    fireEvent.click(item("Copy paths"));
+    expect(ipc.clipboardWrite).toHaveBeenLastCalledWith(
+      "clipboard",
+      "/home/u/proj/src/main.rs\n/home/u/proj/README.md",
+    );
+    expect(chosen()).toEqual(["src/main.rs", "README.md"]);
+    fireEvent.contextMenu(row("a.test.ts"));
+    expect(chosen()).toEqual(["a.test.ts"]);
+    expect(labels()).toContain("Rename");
+  });
+
+  it("Cut several, Paste into a folder moves them all and selects them; Copy several, Paste copies them", async () => {
+    const { ipc, services } = setup({ expanded: ["src"] });
+    await waitFor(() => expect(names()).toContain("src/main.rs"));
+    fireEvent.click(row("a.test.ts"));
+    fireEvent.click(row("README.md"), { shiftKey: true });
+    key("x", { ctrlKey: true });
+    expect(row("a.test.ts")).toHaveClass("explorer__row--cut");
+    expect(row("README.md")).toHaveClass("explorer__row--cut");
+    fireEvent.contextMenu(row("src/lib"));
+    await act(async () => fireEvent.click(item("Paste")));
+    expect(ipc.fsMove.mock.calls.map((c) => [c[1], c[2]])).toEqual([
+      ["a.test.ts", "src/lib"],
+      ["README.md", "src/lib"],
+    ]);
+    expect(services.pathMoved).toHaveBeenCalledWith("p1", "README.md", "src/lib/README.md");
+    await waitFor(() => expect(names()).toContain("src/lib/README.md"));
+    expect(chosen()).toEqual(["src/lib/a.test.ts", "src/lib/README.md"]);
+
+    key("c", { ctrlKey: true });
+    fireEvent.click(row("out"));
+    await act(async () => key("v", { ctrlKey: true }));
+    expect(ipc.fsCopy.mock.calls.map((c) => [c[1], c[2]])).toEqual([
+      ["src/lib/a.test.ts", ""],
+      ["src/lib/README.md", ""],
+    ]);
+    await waitFor(() => expect(names()).toContain("README.md"));
+  });
+
+  it("dragging a selected row moves the whole selection; one refusal refuses all", async () => {
+    const { ipc, services } = setup();
+    await waitFor(() => expect(names()).toHaveLength(5));
+    const dragTo = async (from: string, overEl: Element) => {
+      document.elementFromPoint = vi.fn(() => overEl);
+      fireEvent.pointerDown(row(from), { button: 0, clientX: 5, clientY: 5 });
+      fireEvent.pointerMove(window, { clientX: 30, clientY: 40, buttons: 1 });
+      await act(async () => fireEvent.pointerUp(window, { clientX: 30, clientY: 40 }));
+    };
+    fireEvent.click(row("src"));
+    fireEvent.click(row("a.test.ts"), { ctrlKey: true });
+    await dragTo("a.test.ts", row("src"));
+    expect(ipc.fsMove).not.toHaveBeenCalled();
+    expect(services.notify).toHaveBeenCalledWith("A folder cannot be moved into itself.");
+    await act(() => new Promise((r) => setTimeout(r, 0))); // the click a drag ends with is over
+    fireEvent.click(row("src"), { ctrlKey: true }); // out of the selection
+    fireEvent.click(row("README.md"), { ctrlKey: true });
+    await dragTo("README.md", row("src"));
+    expect(ipc.fsMove.mock.calls.map((c) => c[1])).toEqual(["a.test.ts", "README.md"]);
+    await waitFor(() => expect(names()).not.toContain("README.md"));
+  });
+
+  it("type-ahead goes to the next name starting with the typed text; PageDown / PageUp move by a page", async () => {
+    const { tree } = setup();
+    await waitFor(() => expect(names()).toHaveLength(5));
+    key("r");
+    expect(chosen()).toEqual(["README.md"]);
+    key("l");
+    // "rl" matches nothing: the selection stays.
+    expect(chosen()).toEqual(["README.md"]);
+    await new Promise((r) => setTimeout(r, 750));
+    key("L");
+    expect(chosen()).toEqual(["link"]);
+    // A page is the rows the tree shows, less one: 3 rows of 22 px here.
+    Object.defineProperty(tree, "clientHeight", { configurable: true, value: 66 });
+    key("Home");
+    key("PageDown");
+    expect(chosen()).toEqual(["link"]);
+    key("PageDown", { shiftKey: true });
+    expect(chosen()).toEqual(["link", "a.test.ts", "README.md"]);
+    key("PageUp");
+    expect(chosen()).toEqual(["link"]);
+  });
+
+  it("Ctrl+F in the tree goes to the Search in files field", async () => {
+    setup({}, TREE, true, true);
+    await waitFor(() => expect(names()).toHaveLength(5));
+    key("f", { ctrlKey: true });
+    expect(screen.getByRole("searchbox", { name: "Search in files" })).toHaveFocus();
+  });
+});
+
 describe("search in files (T-M3-11, AC-M3-38, -39)", () => {
   const hit = (path: string, line: number, snippet = "let needle = 1"): SearchHit => ({
     path,
@@ -966,6 +1228,48 @@ describe("search in files (T-M3-11, AC-M3-38, -39)", () => {
     );
     expect(screen.getByRole("status")).toHaveTextContent("The search stopped at its limit");
     expect(within(results()!).getAllByRole("treeitem")).toHaveLength(1);
+  });
+
+  it("files open with unsaved changes are searched in their text: their hits replace the disk's, marked (T-INV-65, DOC-29)", async () => {
+    const { ipc, services } = setup({}, TREE, true, true);
+    services.unsavedTexts = vi.fn(() => [
+      { path: "src/main.rs", text: "fn main() {}\n// moved needle here" },
+      { path: "README.md", text: "no match now" },
+    ]);
+    fireEvent.change(field(), { target: { value: "needle" } });
+    await waitFor(() => expect(ipc.searches).toHaveLength(1));
+    expect(services.unsavedTexts).toHaveBeenCalledWith("p1");
+    // The disk's hits of those files are stale: replaced, also when they arrive later.
+    act(() =>
+      ipc.searches[0]!.handlers.onHits([
+        hit("src/main.rs", 3),
+        hit("README.md", 1),
+        hit("src/lib/x.rs", 7),
+      ]),
+    );
+    act(() =>
+      ipc.searches[0]!.handlers.onDone({ limited: false, cancelled: false, filesSearched: 4 }),
+    );
+    const rows = within(results()!).getAllByRole("treeitem");
+    expect(rows.map((r) => r.textContent)).toEqual([
+      "src",
+      "lib",
+      "x.rs:7let needle = 1",
+      "main.rs:2unsaved// moved needle here",
+    ]);
+    expect(rows[3]).toHaveAccessibleName("main.rs, line 2, unsaved changes: // moved needle here");
+    expect(rows[2]!.querySelector(".search-results__unsaved")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "2 hits. 2 open documents were searched with their unsaved changes.",
+    );
+  });
+
+  it("F5 lists the tree again and re-checks the open documents (T-INV-65, DOC-28)", async () => {
+    const { services, refresh } = setup();
+    services.recheckDocuments = vi.fn();
+    await waitFor(() => expect(row("src")).toBeInTheDocument());
+    refresh();
+    expect(services.recheckDocuments).toHaveBeenCalledWith("p1");
   });
 
   it("a hit opens; Esc restores the tree with its expansion plus the revealed file, selected", async () => {

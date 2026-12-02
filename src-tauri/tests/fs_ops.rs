@@ -10,8 +10,8 @@ use kodare_lib::fs::ops::{
     copy, create_dir, create_file, duplicate, duplicate_name, move_entry, rename,
 };
 use kodare_lib::fs::read::{read_file, FileContent};
-use kodare_lib::fs::trash::{topdir_trash, trash, trash_info, trash_to, Target};
 use kodare_lib::fs::write::{write_file, ExpectedBaseline, WriteOutcome};
+use kodare_lib::platform::trash::{topdir_trash, trash, trash_info, trash_to, Target};
 
 struct Tree {
     _tmp: tempfile::TempDir,
@@ -374,6 +374,72 @@ fn trash_info_encodes_the_path() {
     );
 }
 
+// T-INV-04, DOC-15: a read-only file is reported as such (the tab asks before the first change), and a save the user
+// confirmed replaces it keeping its mode bits.
+#[test]
+fn a_read_only_file_is_reported_and_keeps_its_mode_when_saved() {
+    let t = tree();
+    let read_only = |rel: &str| match read_file(&t.root, p(rel)).unwrap() {
+        FileContent::Text { read_only, .. } => read_only,
+        other => panic!("{rel}: {other:?}"),
+    };
+    assert!(!read_only("a.md"));
+    std::fs::set_permissions(t.root.join("a.md"), std::fs::Permissions::from_mode(0o444)).unwrap();
+    // Root may write anything: then the file is not read-only for it.
+    let root = unsafe { libc::geteuid() } == 0;
+    assert_eq!(read_only("a.md"), !root);
+    let expected = expected_of(&t.root, "a.md");
+    assert!(matches!(
+        write_file(&t.root, p("a.md"), "new\n", Some(&expected), false).unwrap(),
+        WriteOutcome::Saved { .. }
+    ));
+    assert_eq!(std::fs::read(t.root.join("a.md")).unwrap(), b"new\n");
+    let mode = std::fs::metadata(t.root.join("a.md"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o444);
+}
+
+// T-INV-68, DOC-26: a save needs write access to the folder (the temp file and the rename live there). Into a
+// read-only folder it fails with NotWritable saying so — for an existing file and for a new one — and leaves the file
+// as it was, with no temp file behind.
+#[test]
+fn a_save_into_a_read_only_folder_says_why_and_changes_nothing() {
+    let t = tree();
+    // Root may write anything: there is nothing to refuse.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let expected = expected_of(&t.root, "sub/b.txt");
+    let folder = t.root.join("sub");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let existing = write_file(&t.root, p("sub/b.txt"), "new\n", Some(&expected), false);
+    let forced = write_file(&t.root, p("sub/b.txt"), "new\n", None, true);
+    let created = write_file(&t.root, p("sub/new.txt"), "new\n", None, false);
+    let left: Vec<_> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (what, result) in [("existing", existing), ("forced", forced), ("new", created)] {
+        match result {
+            Err(AppError::NotWritable(message)) => {
+                assert!(
+                    message.contains("saving needs write access to the folder"),
+                    "{what}: {message}"
+                );
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+    assert_eq!(std::fs::read(folder.join("b.txt")).unwrap(), b"b\n");
+    let mut left = left;
+    left.sort();
+    assert_eq!(left, ["b.txt", "deep"]);
+}
+
 // AC-M3-08
 #[test]
 fn write_with_a_matching_baseline() {
@@ -733,6 +799,122 @@ fn the_kodare_folder_is_protected() {
     );
 }
 
+// TASK-000084: in the Kodare layout the AI workspace's folders live in `.kodare/`; what lies two or more levels below
+// it can be renamed, moved, copied and trashed, and moved or copied into; `.kodare/` itself, what lies directly in it
+// (Kodare's records, the layout's top folders) and `prompts/` cannot — also reached through links.
+#[test]
+fn entries_below_the_kodare_folders_can_be_changed() {
+    let t = tree();
+    let k = t.root.join(".kodare");
+    for dir in ["tasks", "workspace/notes", "prompts"] {
+        std::fs::create_dir_all(k.join(dir)).unwrap();
+    }
+    for file in [
+        "project.json",
+        "tasks/TASK-000001.md",
+        "tasks/TASK-000002.md",
+        "workspace/notes/a.md",
+        "prompts/init.md",
+    ] {
+        std::fs::write(k.join(file), "x\n").unwrap();
+    }
+    symlink(".", t.root.join("self")).unwrap();
+    // Other names for `.kodare/` and `prompts/` inside the root.
+    symlink("..", k.join("workspace/up")).unwrap();
+    symlink(".kodare/prompts", t.root.join("plink")).unwrap();
+    let data = t.base.join("data");
+    std::fs::create_dir(&data).unwrap();
+
+    // Allowed: files and folders two or more levels down, also through a link to the root.
+    assert_eq!(
+        rename(&t.root, p(".kodare/tasks/TASK-000001.md"), "TASK-000009.md").unwrap(),
+        ".kodare/tasks/TASK-000009.md"
+    );
+    assert_eq!(
+        move_entry(&t.root, p(".kodare/workspace/notes/a.md"), p("sub")).unwrap(),
+        "sub/a.md"
+    );
+    assert_eq!(
+        move_entry(&t.root, p("sub/a.md"), p(".kodare/workspace/notes")).unwrap(),
+        ".kodare/workspace/notes/a.md"
+    );
+    assert_eq!(
+        copy(&t.root, p("a.md"), p(".kodare/workspace")).unwrap(),
+        ".kodare/workspace/a.md"
+    );
+    assert_eq!(
+        duplicate(&t.root, p(".kodare/workspace/notes/a.md")).unwrap(),
+        ".kodare/workspace/notes/a copy.md"
+    );
+    assert_eq!(
+        copy(&t.root, p(".kodare/project.json"), p("sub")).unwrap(),
+        "sub/project.json"
+    );
+    assert_eq!(
+        rename(&t.root, p(".kodare/workspace/notes"), "notes2").unwrap(),
+        ".kodare/workspace/notes2"
+    );
+    assert_eq!(
+        rename(&t.root, p("self/.kodare/tasks/TASK-000002.md"), "T2.md").unwrap(),
+        "self/.kodare/tasks/T2.md"
+    );
+    trash(&t.root, p(".kodare/tasks/T2.md"), &data).unwrap();
+    trash(&t.root, p(".kodare/workspace/notes2"), &data).unwrap();
+    assert!(!k.join("tasks/T2.md").exists() && !k.join("workspace/notes2").exists());
+
+    // Refused: `.kodare/`, what lies directly in it and `prompts/`, under each name.
+    for rel in [
+        ".kodare",
+        ".kodare/project.json",
+        ".kodare/tasks",
+        ".kodare/workspace",
+        ".kodare/prompts",
+        ".kodare/prompts/init.md",
+        "self/.kodare/project.json",
+        "self/.kodare/prompts/init.md",
+        ".kodare/workspace/up/project.json",
+        ".kodare/workspace/up/prompts",
+        "plink/init.md",
+    ] {
+        assert_eq!(kind(rename(&t.root, p(rel), "x")), "Invalid", "{rel}");
+        assert_eq!(
+            kind(move_entry(&t.root, p(rel), p("sub"))),
+            "Invalid",
+            "{rel}"
+        );
+        assert_eq!(kind(trash(&t.root, p(rel), &data)), "Invalid", "{rel}");
+    }
+    assert!(k.join("project.json").is_file() && k.join("prompts/init.md").is_file());
+    assert!(k.join("tasks").is_dir() && k.join("workspace").is_dir());
+
+    // Nothing goes directly into `.kodare/` or into `prompts/`, under any name; a duplicate there is such a copy.
+    for to in [
+        ".kodare",
+        ".kodare/prompts",
+        "self/.kodare",
+        ".kodare/workspace/up",
+        "plink",
+    ] {
+        assert_eq!(
+            kind(move_entry(&t.root, p("a.md"), p(to))),
+            "Invalid",
+            "{to}"
+        );
+        assert_eq!(kind(copy(&t.root, p("a.md"), p(to))), "Invalid", "{to}");
+    }
+    assert_eq!(
+        kind(duplicate(&t.root, p(".kodare/project.json"))),
+        "Invalid"
+    );
+    assert_eq!(
+        kind(duplicate(&t.root, p(".kodare/prompts/init.md"))),
+        "Invalid"
+    );
+    assert!(t.root.join("a.md").is_file() && !k.join("a.md").exists());
+    // The link to `prompts/` is itself an ordinary entry of the project.
+    assert_eq!(rename(&t.root, p("plink"), "plink2").unwrap(), "plink2");
+}
+
 // REQ-DOC-25, AC-M4-24: the previous contents are backed up before a save replaces them; a backup that cannot be made
 // stops the save; a new file needs none; a conflict writes nothing and backs up nothing.
 #[test]
@@ -813,4 +995,96 @@ fn a_save_backs_up_what_it_replaces_and_stops_without_a_backup() {
     // ... and a stale baseline is still a conflict without a backup.
     let stale = write_file_backed_up(&t.root, p("a.md"), "x\n", Some(&expected), false, None);
     assert!(matches!(stale, Ok(WriteOutcome::Conflict { .. })));
+}
+
+#[test]
+fn a_trash_on_another_file_system_says_why_and_deletes_nothing() {
+    // BL-07 / PR-A-03: the rename into the trash fails with EXDEV (a real one: the project on /dev/shm, a tmpfs, the
+    // trash under the build folder) — reported as a failed move, never as "outside the project", nothing deleted.
+    let Ok(project) = tempfile::Builder::new().tempdir_in("/dev/shm") else {
+        eprintln!("skipped: /dev/shm is not writable here");
+        return;
+    };
+    let other = tempfile::Builder::new()
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let dev = |p: &Path| std::fs::metadata(p).unwrap().dev();
+    if dev(project.path()) == dev(other.path()) {
+        eprintln!("skipped: /dev/shm and the build folder are one file system here");
+        return;
+    }
+    std::fs::write(project.path().join("a.md"), "keep").unwrap();
+    let err = trash_to(project.path(), p("a.md"), Target::Topdir(other.path())).unwrap_err();
+    let text = err.to_string();
+    // The entry named once, first; the notice around it says "Could not move a.md to the trash" (F-T-M4-07-02).
+    assert!(
+        text.starts_with("a.md: Invalid cross-device link"),
+        "{text}"
+    );
+    assert!(text.ends_with("; nothing was deleted"), "{text}");
+    assert!(!text.contains("outside"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("a.md")).unwrap(),
+        "keep"
+    );
+    // No info file is left behind for the failed move.
+    let info = other
+        .path()
+        .join(format!(".Trash-{}", unsafe { libc::getuid() }))
+        .join("info");
+    if info.exists() {
+        assert_eq!(std::fs::read_dir(info).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn network_file_systems_are_recognised_by_their_type() {
+    // BL-12 (gap M4-09): the notice on opening a project there; a local file system has none.
+    use kodare_lib::platform::filesystem::{network_fs, network_fs_kind};
+    assert_eq!(network_fs_kind(0x6969), Some("NFS"));
+    assert_eq!(network_fs_kind(0xFF53_4D42), Some("SMB"));
+    assert_eq!(
+        network_fs_kind(0x6573_5546),
+        Some("FUSE (for example sshfs)")
+    );
+    assert_eq!(network_fs_kind(0x9123_683E), None); // btrfs
+    assert_eq!(network_fs_kind(0x0102_1994), None); // tmpfs
+    let t = tempfile::tempdir().unwrap();
+    assert_eq!(network_fs(t.path()), None);
+    assert_eq!(network_fs(std::path::Path::new("/no/such/folder")), None);
+}
+
+#[test]
+fn backups_follow_a_renamed_file_and_the_files_of_a_moved_folder() {
+    // BL-12 (F-M4-R-06, D-072 "left for later").
+    use kodare_lib::fs::backup::{project_scope, Store};
+    let t = tree();
+    let store = Store::at(t.base.join("backups"));
+    let scope = project_scope(&t.root);
+    let src = t.base.join("old.txt");
+    std::fs::write(&src, "before\n").unwrap();
+    store.backup(&scope, p("a.md"), &src).unwrap();
+    store.backup(&scope, p("docs/x/n.md"), &src).unwrap();
+    // A file renamed.
+    assert_eq!(store.follow_rename(&scope, p("a.md"), p("b.md")), 1);
+    assert!(store.list(&scope, p("a.md")).unwrap().is_empty());
+    let moved = store.list(&scope, p("b.md")).unwrap();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(
+        store.read(&scope, p("b.md"), &moved[0].name).unwrap(),
+        b"before\n"
+    );
+    // A folder moved: the files below it follow; others stay.
+    assert_eq!(store.follow_rename(&scope, p("docs"), p("archive/docs")), 1);
+    assert_eq!(
+        store.list(&scope, p("archive/docs/x/n.md")).unwrap().len(),
+        1
+    );
+    assert!(store.list(&scope, p("docs/x/n.md")).unwrap().is_empty());
+    assert_eq!(store.list(&scope, p("b.md")).unwrap().len(), 1);
+    // A name that already has backups keeps both sets apart; nothing to move is 0.
+    store.backup(&scope, p("c.md"), &src).unwrap();
+    assert_eq!(store.follow_rename(&scope, p("b.md"), p("c.md")), 0);
+    assert_eq!(store.list(&scope, p("b.md")).unwrap().len(), 1);
+    assert_eq!(store.follow_rename(&scope, p("none.md"), p("z.md")), 0);
 }

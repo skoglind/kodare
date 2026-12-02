@@ -135,3 +135,73 @@ describe("file sync (AC-M4-03 … -07)", () => {
     expect(D.diskChanged(m, "f.txt", { ...png })).toBe(m);
   });
 });
+
+describe("safety of work (T-INV-65)", () => {
+  it("compares the read version with the tab's text, or a conflict's disk version (DOC-17)", () => {
+    let m = D.edit(opened(), "f.txt", "mine");
+    expect(D.compareTexts(doc(m))).toEqual({ disk: "one", mine: "mine" });
+    m = D.diskChanged(m, "f.txt", text("theirs", "c"));
+    expect(D.compareTexts(doc(m))).toEqual({ disk: "theirs", mine: "mine" });
+    // A disk version that is no text cannot be compared.
+    const binary = D.diskChanged(D.edit(opened(), "f.txt", "x"), "f.txt", {
+      kind: "binary",
+      size: 9,
+    });
+    expect(D.compareTexts(doc(binary))).toBeNull();
+    expect(D.setCompare(binary, "f.txt", true)).toBe(binary);
+    // An untitled document has no file to compare with.
+    const untitled = D.newUntitled(D.EMPTY_DOCUMENTS);
+    expect(D.compareTexts(untitled.docs[0]!)).toBeNull();
+  });
+
+  it("the comparison replaces View disk version and ends with a save, a reload or Discard mine", () => {
+    let m = D.diskChanged(D.edit(opened(), "f.txt", "mine"), "f.txt", text("theirs", "c"));
+    m = D.viewDisk(m, "f.txt", true);
+    m = D.setCompare(m, "f.txt", true);
+    expect(doc(m).compare).toBe(true);
+    expect(doc(m).sync).toMatchObject({ kind: "conflict", viewing: false });
+    // View disk version ends it.
+    expect(doc(D.viewDisk(m, "f.txt", true)).compare).toBeFalsy();
+    // A new disk version keeps it.
+    expect(doc(D.diskChanged(m, "f.txt", text("again", "d"))).compare).toBe(true);
+    expect(doc(D.discardMine(m, "f.txt")).compare).toBeFalsy();
+    expect(doc(D.saved(m, "f.txt", "mine", base("e", 4))).compare).toBeFalsy();
+    expect(doc(D.setCompare(m, "f.txt", false)).compare).toBeFalsy();
+  });
+
+  it("a failed save is kept on the tab until a save succeeds or it is dismissed (DOC-16)", () => {
+    let m = D.edit(opened(), "f.txt", "mine");
+    m = D.saveFailed(m, "f.txt", "no write access");
+    expect(doc(m).saveError).toBe("no write access");
+    expect(D.saveFailed(m, "f.txt", "no write access")).toBe(m);
+    expect(doc(D.saveFailed(m, "f.txt", null)).saveError).toBeUndefined();
+    expect(doc(D.saved(m, "f.txt", "mine", base("e", 4))).saveError).toBeUndefined();
+  });
+
+  it("Save as… binds a file tab to the new file: in sync, its mode kept where the new name has it (DOC-16)", () => {
+    let m = D.edit(opened(), "f.txt", "mine");
+    m = D.diskDeleted(m, "f.txt");
+    m = D.saveFailed(m, "f.txt", "the folder is gone");
+    m = D.setMode(m, "f.txt", "edit");
+    const uid = doc(m).uid;
+    const bound = D.bind(m, "f.txt", "kept/f.md", "mine", base("k", 4));
+    const d = doc(bound);
+    expect(d).toMatchObject({
+      id: "kept/f.md",
+      path: "kept/f.md",
+      title: "f.md",
+      kind: "file",
+      uid,
+      mode: "edit",
+      text: null,
+      sync: D.SYNCED,
+      preview: false,
+    });
+    expect(d.saveError).toBeUndefined();
+    expect(bound.activeId).toBe("kept/f.md");
+    // A mode the new name does not have becomes Edit.
+    const tree = D.setMode(D.openFile(D.EMPTY_DOCUMENTS, "a.json", { token: 2 }), "a.json", "tree");
+    const loadedTree = D.loaded(tree, 2, text("{}", "j"));
+    expect(doc(D.bind(loadedTree, "a.json", "a.txt", "{}", base("j", 2))).mode).toBe("edit");
+  });
+});

@@ -4,7 +4,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createStore } from "zustand/vanilla";
-import type { InboxSnapshot } from "../ipc/types";
+import type { DecisionAnswerOutcome, InboxSnapshot } from "../ipc/types";
 import type { DecisionAutoStore } from "../state/decisionAuto";
 import { decisionFile, detailOf, storeWith } from "../test/decisionFixtures";
 import { createDecisionDrafts } from "../ui/documents/decision/drafts";
@@ -38,24 +38,32 @@ const projects = [
   { id: "p2", name: "kodare-site", root: "/home/u/kodare-site" },
 ];
 
-function setup(width = 1200) {
+const ANSWERED: DecisionAnswerOutcome = {
+  kind: "answered",
+  decisionId: "DEC-000012",
+  answerFile: "DEC-000012.answer.yaml",
+  answerVersion: 1,
+  answerSha256: "a".repeat(64),
+};
+
+function setup(width = 1200, byProject: Record<string, unknown> = {}) {
   Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
   const { store: decisions } = storeWith([normal, blocking, answered]);
   decisions.getState().track("p2");
   let push: (s: InboxSnapshot) => void = () => undefined;
   const services = {
     listen: vi.fn(async (cb: (s: InboxSnapshot) => void) => void (push = cb)),
-    showing: vi.fn(async () => undefined),
     setOptions: vi.fn(async () => undefined),
     close: vi.fn(async () => undefined),
     drafts: vi.fn(async () => undefined),
     openFile: vi.fn(async () => undefined),
+    openSettings: vi.fn(async (_projectId: string) => undefined),
   };
   const inbox = createInboxState(services);
   const pause = vi.fn();
   const reload = vi.fn();
   const auto = createStore(() => ({
-    byProject: {},
+    byProject,
     states: {},
     at: 0,
     pause,
@@ -63,8 +71,9 @@ function setup(width = 1200) {
     set: vi.fn(),
     dispose: vi.fn(),
   })) as unknown as DecisionAutoStore;
+  const answer = vi.fn(async () => ANSWERED);
   const answering = {
-    drafts: createDecisionDrafts({ answer: vi.fn() }),
+    drafts: createDecisionDrafts({ answer }),
     auto,
   };
   const send = (s: Partial<InboxSnapshot> = {}) =>
@@ -82,7 +91,7 @@ function setup(width = 1200) {
   const view = render(
     <InboxApp inbox={inbox} decisions={decisions} answering={answering} auto={auto} />,
   );
-  return { inbox, services, send, pause, reload, view, answering };
+  return { inbox, services, send, pause, reload, view, answering, answer };
 }
 
 const list = () => screen.getByRole("list", { name: "Decisions" });
@@ -141,6 +150,8 @@ describe("InboxApp", () => {
       ),
     );
     expect(pause).not.toHaveBeenCalled();
+    // The list and the decision can be selected and copied (T-INV-13, WB-37).
+    expect(detail.closest(".selectable")).toHaveClass("inbox__body");
   });
 
   it("a click on a row shows it, marks it and stops its countdown (stepping in)", async () => {
@@ -161,7 +172,7 @@ describe("InboxApp", () => {
   });
 
   it("follows the active tab, and the switcher pins another project", async () => {
-    const { inbox, send, services } = setup();
+    const { inbox, send } = setup();
     await act(() => inbox.getState().start());
     send();
     const follow = screen.getByRole<HTMLInputElement>("checkbox", {
@@ -170,7 +181,6 @@ describe("InboxApp", () => {
     expect(follow.checked).toBe(true);
     send({ active: "p2" });
     expect(screen.getByRole<HTMLSelectElement>("combobox", { name: "Project" }).value).toBe("p2");
-    await waitFor(() => expect(services.showing).toHaveBeenLastCalledWith("p2"));
     fireEvent.change(screen.getByRole("combobox", { name: "Project" }), {
       target: { value: "p1" },
     });
@@ -261,7 +271,12 @@ describe("InboxApp", () => {
       name: "Close without saving your answer?",
     });
     expect(dialog.textContent).toContain("Answer to DEC-000012");
-    // The safe answer has the focus.
+    // The common order (UX-21): the primary (red) first, the safe answer last and focused.
+    expect(
+      within(dialog)
+        .getAllByRole("button")
+        .map((b) => b.textContent),
+    ).toEqual(["Discard and close", "Keep editing"]);
     expect(document.activeElement?.textContent).toBe("Keep editing");
     fireEvent.click(within(dialog).getByRole("button", { name: "Keep editing" }));
     expect(screen.queryByRole("alertdialog")).toBeNull();
@@ -285,24 +300,86 @@ describe("InboxApp", () => {
     );
   });
 
-  it("sets Always on top and Open at start", async () => {
+  it("sets Always on top and Open at start from the Window menu (WB-29)", async () => {
     const { inbox, send, services } = setup();
     await act(() => inbox.getState().start());
     send({ reopenAtStart: true });
-    const onTop = screen.getByRole<HTMLInputElement>("checkbox", { name: "Always on top" });
-    const atStart = screen.getByRole<HTMLInputElement>("checkbox", { name: "Open at start" });
-    expect(atStart.checked).toBe(true);
+    // Not in the header any more; "Follow the active tab" stays there.
+    expect(screen.queryByRole("checkbox", { name: "Always on top" })).toBeNull();
+    // The first decision has opened (and taken the focus) by itself.
+    const detail = screen.getByRole("region", { name: "Selected decision" });
+    await within(detail).findByRole("region", { name: "Decision DEC-000012" });
+    await waitFor(() => expect(detail.contains(document.activeElement)).toBe(true));
+    const button = screen.getByRole("button", { name: "Window ▾" });
+    expect(button).toHaveAttribute("aria-haspopup", "menu");
+    button.focus();
+    fireEvent.click(button);
+    let menu = screen.getByRole("menu", { name: "Window options" });
+    const onTop = within(menu).getByRole("menuitemcheckbox", { name: "Always on top" });
+    expect(onTop).toHaveAttribute("aria-checked", "false");
+    expect(within(menu).getByRole("menuitemcheckbox", { name: "Open at start" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
     fireEvent.click(onTop);
     await waitFor(() => expect(services.setOptions).toHaveBeenLastCalledWith(true, true));
-    expect(onTop.checked).toBe(true);
-    fireEvent.click(atStart);
+    expect(screen.queryByRole("menu")).toBeNull();
+    await waitFor(() => expect(button).toHaveFocus());
+    fireEvent.click(button);
+    menu = screen.getByRole("menu", { name: "Window options" });
+    expect(within(menu).getByRole("menuitemcheckbox", { name: "Always on top" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    fireEvent.click(within(menu).getByRole("menuitemcheckbox", { name: "Open at start" }));
     await waitFor(() => expect(services.setOptions).toHaveBeenLastCalledWith(true, false));
+  });
+
+  it("after a saved answer it moves on to the next waiting decision and says so (WB-25)", async () => {
+    const { inbox, send, answer } = setup();
+    await act(() => inbox.getState().start());
+    send();
+    const detail = screen.getByRole("region", { name: "Selected decision" });
+    const decision = await within(detail).findByRole("region", { name: "Decision DEC-000012" });
+    // Answer the blocking one (the fixture's required questions), review and save.
+    fireEvent.click(within(decision).getByRole("radio", { name: "CSV" }));
+    fireEvent.click(within(decision).getByRole("checkbox", { name: /Local disk/ }));
+    const naming = within(decision).getByRole("region", {
+      name: "How should exported files be named?",
+    });
+    fireEvent.change(within(naming).getByRole("textbox"), { target: { value: "r" } });
+    fireEvent.click(within(decision).getByRole("button", { name: "Review answer…" }));
+    const dialog = await screen.findByRole("alertdialog", { name: "Save your answer" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save answer" }));
+    await waitFor(() => expect(inbox.getState().selected).toEqual({ p1: "DEC-000014" }));
+    expect(answer).toHaveBeenCalledTimes(1);
+    const notice = document.querySelector(".inbox__notice--info");
+    expect(notice?.getAttribute("role")).toBe("status");
+    expect(notice?.textContent).toBe(
+      "Answer to DEC-000012 saved. Showing the next waiting decision, DEC-000014 (1 left).",
+    );
+    await within(detail).findByRole("region", { name: "Decision DEC-000014" });
+  });
+
+  it("shows auto mode's level in the header; a click opens the setting in the main window (WB-24)", async () => {
+    const { inbox, send, services } = setup(1200, {
+      p1: { kind: "ready", settings: { level: "normal", countdownSeconds: 10 } },
+    });
+    await act(() => inbox.getState().start());
+    send();
+    const chip = screen.getByRole("button", {
+      name: "Auto: Normal · 10 s. Open the auto mode setting",
+    });
+    expect(chip).toHaveClass("decisions-auto--on");
+    fireEvent.click(chip);
+    await waitFor(() => expect(services.openSettings).toHaveBeenCalledWith("p1"));
   });
 
   it("reads pauses back when the window gets the focus", async () => {
     const { inbox, send, reload } = setup();
     await act(() => inbox.getState().start());
     send();
+    reload.mockClear();
     act(() => void window.dispatchEvent(new Event("focus")));
     expect(reload).toHaveBeenCalledWith("p1");
   });
@@ -321,7 +398,6 @@ describe("InboxApp", () => {
           closeAsked: 0,
         }),
       ),
-      showing: vi.fn(async () => undefined),
       setOptions: vi.fn(async () => undefined),
       close: vi.fn(async () => undefined),
       drafts: vi.fn(async () => undefined),

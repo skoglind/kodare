@@ -5,6 +5,9 @@
 // proposal and the closure) as it is loaded — only while a search is typed, at most four at a time, each kept until
 // its decision changes. A row opens the decision's tab, where its versions and provenance are shown.
 //
+// Archived decisions (T-INV-50) are not in the summary: "Archived (N)" lists them from `decisions/archive/` beside the
+// others, marked "Archived".
+//
 // Keyboard: the rows are one tab stop; the arrow keys, Home and End move between them, Enter opens.
 //
 // The Decision Inbox window (T-M7-06) uses it as its list: "Waiting first" order, the selected decision marked, and
@@ -20,11 +23,13 @@ import {
 } from "react";
 import { useStore } from "zustand";
 import type { DecisionsStore } from "../../../state/decisions";
-import { markerOf } from "../../../state/decisions";
+import { archivedOf, markerOf } from "../../../state/decisions";
 import type { DecisionEntry } from "../../../ipc/types";
 import { DialogButton } from "../../common/DialogCard";
 import { registerRowFocus } from "../../../widgets/decisions/focusReturn";
+import { SegmentedChoice, type ChoiceClasses } from "../../../widgets/SegmentedChoice";
 import { unavailableText } from "./DecisionView";
+import { selectableRow } from "../../selection";
 import {
   CATEGORY_TEXT,
   dateText,
@@ -63,6 +68,13 @@ const FILTERS: { id: HistoryFilter; label: string }[] = [
   { id: "all", label: "All" },
 ];
 
+const HISTORY_FILTER_CLASSES: ChoiceClasses = {
+  group: "decision-history__filters",
+  choice: "decision-history__filter",
+  chosen: "decision-history__filter--on",
+  count: "decision-history__count",
+};
+
 const READS = 4;
 
 export function DecisionHistory({
@@ -75,12 +87,20 @@ export function DecisionHistory({
   rowFocus = false,
 }: DecisionHistoryProps) {
   const project = useStore(decisions, (s) => s.byProject[projectId]);
+  const archive = useStore(decisions, (s) => s.archived[projectId]);
   const [filter, setFilter] = useState<HistoryFilter>("all");
   const [sort, setSort] = useState<HistorySort>(initialSort);
   const [query, setQuery] = useState("");
+  const [withArchived, setWithArchived] = useState(false);
+  const archivedCount = project?.kind === "ready" ? project.summary.counts.archived : 0;
   const entries = useMemo(
-    () => (project?.kind === "ready" ? project.summary.entries : []),
-    [project],
+    () =>
+      project?.kind === "ready"
+        ? withArchived
+          ? [...project.summary.entries, ...archivedOf(archive)]
+          : project.summary.entries
+        : [],
+    [project, archive, withArchived],
   );
   const texts = useFullTexts(decisions, projectId, entries, query.trim() !== "");
   const q = query.trim();
@@ -238,20 +258,14 @@ export function DecisionHistory({
       </header>
       {project?.kind === "ready" && !project.summary.unavailable && entries.length > 0 && (
         <div className="decision-history__bar">
-          <div className="decision-history__filters" role="radiogroup" aria-label="Show">
-            {FILTERS.map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                role="radio"
-                aria-checked={filter === f.id}
-                className={`decision-history__filter${filter === f.id ? " decision-history__filter--on" : ""}`}
-                onClick={() => setFilter(f.id)}
-              >
-                {f.label} <span className="decision-history__count">{counts[f.id]}</span>
-              </button>
-            ))}
-          </div>
+          {/* One tab stop with the arrow keys, as the widgets' choices (WB-46, T-INV-46). */}
+          <SegmentedChoice
+            label="Show"
+            options={FILTERS.map((f) => ({ value: f.id, label: f.label, count: counts[f.id] }))}
+            shown={filter}
+            choose={setFilter}
+            classes={HISTORY_FILTER_CLASSES}
+          />
           <input
             id={searchId}
             type="search"
@@ -271,6 +285,19 @@ export function DecisionHistory({
               }
             }}
           />
+          {archivedCount > 0 && (
+            <label className="decision-history__archived">
+              <input
+                type="checkbox"
+                checked={withArchived}
+                onChange={(e) => {
+                  setWithArchived(e.target.checked);
+                  if (e.target.checked) decisions.getState().loadArchived(projectId);
+                }}
+              />
+              Archived <span className="decision-history__count">{archivedCount}</span>
+            </label>
+          )}
           <label className="decision-history__sort">
             Sort
             <select value={sort} onChange={(e) => setSort(e.target.value as HistorySort)}>
@@ -280,6 +307,16 @@ export function DecisionHistory({
             </select>
           </label>
         </div>
+      )}
+      {withArchived && archive?.kind === "loading" && (
+        <p className="decision__hint" role="status">
+          Reading the archive…
+        </p>
+      )}
+      {withArchived && archive?.kind === "error" && (
+        <p className="decision__hint" role="alert">
+          Could not read the archive: {archive.message}
+        </p>
       )}
       {q !== "" && pendingTexts > 0 && shown.length > 0 && (
         <p className="decision__hint" role="status">
@@ -319,13 +356,15 @@ function Row({
         : "External answer",
     );
   if (e.status === "pending" && e.proposal === "open") meta.push("Claude proposes an answer");
+  if (e.used) meta.push("Used by Claude Code");
+  if (e.archived) meta.push("Archived");
   if (e.editedAfterSeen) meta.push("Changed after first seen");
   return (
     <button
       type="button"
       className={`decision-row decision-row--${marker ?? "none"}${e.status === "pending" && e.priority === "blocking" ? " decision-row--blocking" : ""}${selected ? " decision-row--selected" : ""}`}
       aria-current={selected ? "true" : undefined}
-      onClick={() => open?.(e.id)}
+      {...selectableRow(() => open?.(e.id))}
       disabled={!open}
       {...button}
     >

@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 
 use super::{resolve_plain, Value};
 use crate::decisions::answer::{Answer, QuestionAnswer};
-use crate::decisions::model::{Closure, ClosureStatus};
+use crate::decisions::model::{Closure, ClosureStatus, UsedMark};
 
 /// The bytes of an answer file.
 pub fn emit_answer(a: &Answer) -> String {
@@ -72,6 +72,24 @@ pub fn emit_closure(c: &Closure) -> String {
     out
 }
 
+/// The bytes of a used mark (§6a, T-INV-50), as `kodare-decision used` writes it: the §6a key order, the same quoting
+/// as an answer.
+pub fn emit_used(u: &UsedMark) -> String {
+    let mut out = String::new();
+    let mut field = |key: &str, value: &str| {
+        let _ = writeln!(out, "{key}: {value}");
+    };
+    field("schema_version", &u.schema_version.to_string());
+    field("decision_id", &scalar(&u.decision_id));
+    field("decision_sha256", &scalar(&u.decision_sha256));
+    field("answer_sha256", &scalar(&u.answer_sha256));
+    field("used_at", &scalar(&u.used_at));
+    if let Some(note) = &u.note {
+        field("note", &scalar(note));
+    }
+    out
+}
+
 fn question_answer(out: &mut String, qa: &QuestionAnswer) {
     let _ = writeln!(out, "  - question_id: {}", scalar(&qa.question_id));
     if let Some(ids) = &qa.option_ids {
@@ -90,7 +108,7 @@ fn question_answer(out: &mut String, qa: &QuestionAnswer) {
 }
 
 /// A string as a block-context value.
-fn scalar(s: &str) -> String {
+pub(crate) fn scalar(s: &str) -> String {
     if plain_ok(s, false) {
         s.to_string()
     } else {
@@ -99,7 +117,7 @@ fn scalar(s: &str) -> String {
 }
 
 /// A string as an item of a flow sequence (`[a, b]`).
-fn flow_scalar(s: &str) -> String {
+pub(crate) fn flow_scalar(s: &str) -> String {
     if plain_ok(s, true) {
         s.to_string()
     } else {

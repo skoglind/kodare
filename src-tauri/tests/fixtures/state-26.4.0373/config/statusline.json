@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "previous": {
+    "type": "command",
+    "command": "~/.claude/statusline.sh"
+  },
+  "previousText": "{\n    \"type\": \"command\",\n    \"command\": \"~/.claude/statusline.sh\"\n  }",
+  "installed": {
+    "type": "command",
+    "command": "'/usr/bin/kodare-statusline'"
+  }
+}

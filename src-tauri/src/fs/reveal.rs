@@ -1,6 +1,6 @@
-//! "Reveal in file manager" (AC-M3-37, REQ-EXP-16, D-039): asks the desktop's file manager to show an entry, through
-//! `org.freedesktop.FileManager1.ShowItems` on the session bus (Dolphin and Nautilus implement it). Kodare spawns no
-//! process itself; if the call fails, the entry's folder is opened with the default handler (GIO).
+//! "Reveal in file manager" (AC-M3-37, REQ-EXP-16, D-039): asks the desktop's file manager to show an entry
+//! ([`crate::platform::desktop::show_items`]). Kodare spawns no process itself; if the call fails, the entry's folder
+//! is opened with the default handler.
 
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -38,24 +38,6 @@ pub fn locate(root: &Path, path: &str) -> AppResult<(PathBuf, PathBuf)> {
     Ok((entry.path, entry.parent))
 }
 
-/// The body of `ShowItems(uris: as, startup_id: s)`: the one entry, no startup id.
-pub fn show_items_body(uri: &str) -> (Vec<&str>, &str) {
-    (vec![uri], "")
-}
-
-fn show_items(uri: &str) -> Result<(), String> {
-    let bus = zbus::blocking::Connection::session().map_err(|e| e.to_string())?;
-    bus.call_method(
-        Some("org.freedesktop.FileManager1"),
-        "/org/freedesktop/FileManager1",
-        Some("org.freedesktop.FileManager1"),
-        "ShowItems",
-        &show_items_body(uri),
-    )
-    .map(|_| ())
-    .map_err(|e| e.to_string())
-}
-
 /// Shows the entry at `path` (relative to `root`, absent = the project; guarded) in the system file manager.
 #[tauri::command]
 pub async fn reveal_in_file_manager(
@@ -76,14 +58,23 @@ pub async fn reveal_in_file_manager(
     })
     .await
     .map_err(|e| AppError::Io(e.to_string()))??;
-    let shown = tauri::async_runtime::spawn_blocking(move || show_items(&file_uri(&target)))
-        .await
-        .map_err(|e| AppError::Io(e.to_string()))?;
+    show(target, folder).await
+}
+
+/// Asks the file manager to show `target` (absolute, already guarded); if that fails, opens `folder` (also used for a
+/// worktree outside the project, T-UX-02).
+pub async fn show(target: PathBuf, folder: PathBuf) -> AppResult<()> {
+    let shown = tauri::async_runtime::spawn_blocking(move || {
+        crate::platform::desktop::show_items(&file_uri(&target))
+    })
+    .await
+    .map_err(|e| AppError::Io(e.to_string()))?;
     let Err(first) = shown else {
         return Ok(());
     };
     let opened =
-        crate::desktop::launch_uri(file_uri(&folder), std::time::Duration::from_secs(5)).await;
+        crate::platform::desktop::launch_uri(file_uri(&folder), std::time::Duration::from_secs(5))
+            .await;
     opened.map_err(|second| {
         AppError::Unavailable(format!(
             "no file manager could be asked to show it ({first}; {second})"

@@ -9,6 +9,8 @@ import { detailOf, storeWith, version } from "../../../test/decisionFixtures";
 import { registerRowFocus } from "../../../widgets/decisions/focusReturn";
 import { DecisionView } from "./DecisionView";
 import { createDecisionDrafts } from "./drafts";
+import { clearSelection, mouseClick, selectText } from "../../../test/selection";
+import { atRest, hasGlobalRing, outlineRules, STYLE_SHEETS } from "../../../test/focusRing";
 
 /** A file of the repository as text (node:fs, which the app's types do not know; vitest drops `?raw` CSS). */
 const readText = async (path: string): Promise<string> => {
@@ -56,6 +58,19 @@ function fillByMouse() {
 afterEach(() => vi.restoreAllMocks());
 
 describe("AnswerForm", () => {
+  it("an option's text can be selected: a drag-selection in it does not choose it (T-INV-13, WB-37)", async () => {
+    setup();
+    await ready();
+    const csv = within(question(FORMAT)).getByRole("radio", { name: "CSV" });
+    expect(csv).toHaveAttribute("data-selectable-row");
+    selectText(csv);
+    mouseClick(csv);
+    expect(csv).toHaveAttribute("aria-checked", "false");
+    clearSelection();
+    mouseClick(csv);
+    expect(csv).toHaveAttribute("aria-checked", "true");
+  });
+
   it("shows an input for every question type; nothing is pre-selected, the recommendation only marked", async () => {
     setup();
     await ready();
@@ -77,7 +92,8 @@ describe("AnswerForm", () => {
     expect(within(question(NAMING)).getByText("0 / 200")).toBeInTheDocument();
     // Collapsed comments, one per question.
     expect(screen.getAllByRole("button", { name: "+ Add a comment" })).toHaveLength(4);
-    expect(review()).toBeDisabled();
+    expect(review()).toHaveAttribute("aria-disabled", "true");
+    expect(review()).toBeEnabled();
     expect(screen.getByText("3 required questions to answer.")).toBeInTheDocument();
     expect(within(format).getByText("Required: choose an answer.")).toBeInTheDocument();
   });
@@ -158,7 +174,8 @@ describe("AnswerForm", () => {
     expect(within(question(NAMING)).getByRole("alert")).toHaveTextContent(
       "Too long: 201 of at most 200 characters.",
     );
-    expect(review()).toBeDisabled();
+    expect(review()).toHaveAttribute("aria-disabled", "true");
+    expect(review()).toBeEnabled();
     expect(screen.getByText("1 answer to fix.")).toBeInTheDocument();
   });
 
@@ -297,7 +314,7 @@ describe("AnswerForm", () => {
       "This decision cannot be answered",
       false,
     ],
-    [{ kind: "notEligible", message: "no" }, "The answer was not saved", false],
+    [{ kind: "notEligible", reason: "off", message: "no" }, "The answer was not saved", false],
     [{ kind: "io", message: "disk full" }, "The answer could not be saved", false],
   ])(
     "a %o outcome says why in a warning card and keeps the input",
@@ -366,6 +383,36 @@ describe("AnswerForm", () => {
     expect(screen.getByText(/Nothing was saved: the answer breaks/)).toBeInTheDocument();
     expect(screen.getByText("something else")).toBeInTheDocument();
     expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("an archived decision is read-only: no correction, the archive and Claude's used mark said (T-INV-50)", async () => {
+    const detail = detailOf({
+      status: "answered",
+      activeVersion: 1,
+      answers: [version(1, "active")],
+      unansweredRequired: 0,
+      archived: true,
+      used: {
+        file: "DEC-000012.used.yaml",
+        sha256: "sha-used",
+        current: true,
+        answerVersion: 1,
+        problems: [],
+        reasons: [],
+        used: {
+          schema_version: 1,
+          decision_id: "DEC-000012",
+          decision_sha256: "sha-dec",
+          answer_sha256: "sha-1",
+          used_at: "2026-11-30T10:00:00Z",
+        },
+      },
+    });
+    setup(detail);
+    await ready();
+    expect(screen.getByText("Archived — read-only")).toBeInTheDocument();
+    expect(screen.getByText(/Claude Code marked this answer used on/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Correct answer…" })).toBeNull();
   });
 
   it("corrects an answer: pre-filled, an optional reason, a warning confirmation, version N+1 (D-163)", async () => {
@@ -494,22 +541,27 @@ describe("AnswerForm", () => {
     await ready();
     fireEvent.click(within(question(FORMAT)).getByRole("radio", { name: /Other/ }));
     fireEvent.click(within(question(TARGETS)).getByRole("button", { name: "+ Add a comment" }));
-    const css = await readText("src/styles/shell.css");
-    const ringed = [...css.matchAll(/([^{}]+)\{[^}]*outline:\s*2px solid var\(--accent\)/g)]
-      .flatMap((m) => m[1]!.split(","))
-      .map((s) => s.trim())
-      .filter((s) => s.endsWith(":focus-visible"))
-      .map((s) => s.replace(/:focus-visible$/, ""));
+    // The one ring of base.css (T-INV-46, D-270), and no rule of the style sheets that sets another outline on one of
+    // the form's controls.
+    expect(hasGlobalRing(await readText("src/styles/base.css"))).toBe(true);
+    const own = (await Promise.all(STYLE_SHEETS.map(readText))).flatMap(outlineRules);
     const form = document.querySelector(".decision-form")!;
     const focusable = form.querySelectorAll<HTMLElement>(
       "button:not([disabled]), input, textarea, [tabindex]",
     );
     expect(focusable.length).toBeGreaterThan(8);
-    for (const el of focusable)
-      expect(
-        ringed.some((sel) => el.matches(sel)),
-        `${el.outerHTML.slice(0, 80)} has no focus ring`,
-      ).toBe(true);
+    for (const el of focusable) {
+      const other = own.find((r) => {
+        try {
+          return el.matches(atRest(r.selector));
+        } catch {
+          return false;
+        }
+      });
+      expect(other, `${el.outerHTML.slice(0, 80)}: ${other?.selector} sets another outline`).toBe(
+        undefined,
+      );
+    }
   });
 
   it("the view's Esc handler is not reached while a confirmation is open", async () => {
@@ -525,5 +577,194 @@ describe("AnswerForm", () => {
     });
     expect(back).not.toHaveBeenCalled();
     unregister();
+  });
+});
+
+describe("AnswerForm — T-INV-48", () => {
+  it("Use this takes Claude's recommendation only on the click (WB-43, REQ-DEC-05); Review still follows", async () => {
+    const { answer } = setup();
+    await ready();
+    const format = question(FORMAT);
+    const json = within(format).getByRole("radio", { name: /JSON/ });
+    // Nothing is chosen before the click.
+    expect(json).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(
+      within(format).getByRole("button", { name: "Use Claude's recommendation for Format" }),
+    );
+    expect(json).toHaveAttribute("aria-checked", "true");
+    await waitFor(() => expect(json).toHaveFocus());
+    expect(
+      within(format).queryByRole("button", { name: /Use Claude's recommendation/ }),
+    ).toBeNull();
+    expect(within(format).getByText("✓ Your choice is the recommendation.")).toBeInTheDocument();
+    // A question without a recommendation has no button.
+    expect(within(question(NAMING)).queryByRole("button", { name: /recommendation/ })).toBeNull();
+    // Choosing another option offers it again.
+    fireEvent.click(within(format).getByRole("radio", { name: "CSV" }));
+    expect(
+      within(format).getByRole("button", { name: /Use Claude's recommendation/ }),
+    ).toBeTruthy();
+    expect(answer).not.toHaveBeenCalled();
+  });
+
+  it("Use Claude's recommendations fills only the unanswered questions, then goes to what is left", async () => {
+    const { answer, drafts } = setup();
+    await ready();
+    // Nothing is in the form before the click.
+    expect(drafts.getState().drafts).toEqual({});
+    fireEvent.click(within(question(TARGETS)).getByRole("checkbox", { name: /Clipboard/ }));
+    const all = screen.getByRole("button", {
+      name: "Use Claude's recommendation for the unanswered question",
+    });
+    fireEvent.click(all);
+    expect(within(question(FORMAT)).getByRole("radio", { name: /JSON/ })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    // Targets had a choice: it stays as the user made it.
+    expect(within(question(TARGETS)).getByRole("checkbox", { name: /Clipboard/ })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(within(question(TARGETS)).getByRole("checkbox", { name: /Local disk/ })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    // On to the question still missing.
+    await waitFor(() => expect(naming()).toHaveFocus());
+    expect(screen.queryByRole("button", { name: /unanswered/ })).toBeNull();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(answer).not.toHaveBeenCalled();
+  });
+
+  it("Use Claude's recommendations for several, and Review then confirms before anything is saved", async () => {
+    const { answer } = setup();
+    await ready();
+    fireEvent.change(naming(), { target: { value: "r-{date}" } });
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Use Claude's recommendations for the 2 unanswered questions",
+      }),
+    );
+    await waitFor(() => expect(review()).toHaveFocus());
+    expect(review()).not.toHaveAttribute("aria-disabled");
+    fireEvent.click(review());
+    const dialog = await screen.findByRole("alertdialog", { name: "Save your answer" });
+    expect(within(dialog).getByText("JSON")).toBeInTheDocument();
+    expect(within(dialog).getByText("Local disk")).toBeInTheDocument();
+    expect(answer).not.toHaveBeenCalled();
+  });
+
+  it("Review stays operable with questions missing: a click finds them, the status names them (WB-42)", async () => {
+    const { answer } = setup();
+    await ready();
+    fireEvent.click(within(question(FORMAT)).getByRole("radio", { name: "CSV" }));
+    const missing = document.querySelector<HTMLElement>(".decision-form__missing")!;
+    expect(
+      within(missing)
+        .getAllByRole("button")
+        .map((b) => b.textContent),
+    ).toEqual(["Targets", "File name"]);
+    fireEvent.click(review());
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(within(question(TARGETS)).getAllByRole("checkbox")[0]).toHaveFocus();
+    expect(within(question(TARGETS)).getByRole("alert")).toHaveTextContent("Required");
+    fireEvent.click(within(missing).getByRole("button", { name: "File name" }));
+    expect(naming()).toHaveFocus();
+    expect(answer).not.toHaveBeenCalled();
+  });
+
+  it("the key hint unfolds from ? (narrow forms, WB-45)", async () => {
+    setup();
+    await ready();
+    const toggle = screen.getByRole("button", { name: "Keyboard keys" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(document.querySelector(".decision-form__keys--shown")).not.toBeNull();
+    const css = await readText("src/styles/shell.css");
+    expect(css).toMatch(/@container \(max-width: 560px\)[\s\S]*?\.decision-form__keys-toggle/);
+  });
+
+  it("a narrow card shows the preview right under the current option (WB-45)", async () => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      () =>
+        ({
+          width: 400,
+          height: 300,
+          x: 0,
+          y: 0,
+          top: 0,
+          left: 0,
+          right: 400,
+          bottom: 300,
+          toJSON: () => ({}),
+        }) as DOMRect,
+    );
+    setup();
+    await ready();
+    const group = within(question(FORMAT)).getByRole("radiogroup");
+    const preview = group.querySelector(".decision-q__preview--inline");
+    expect(preview).not.toBeNull();
+    // Right after the JSON row (the current one).
+    expect(preview!.previousElementSibling).toBe(
+      within(group).getByRole("radio", { name: /JSON/ }),
+    );
+    fireEvent.focus(within(group).getByRole("radio", { name: "CSV" }));
+    expect(group.querySelector(".decision-q__preview--inline")!.previousElementSibling).toBe(
+      within(group).getByRole("radio", { name: "CSV" }),
+    );
+  });
+
+  it("after a save the focus goes to Next waiting decision, which opens the next one (WB-25)", async () => {
+    const other = detailOf({
+      id: "DEC-000014",
+      title: "Name of the export menu entry",
+      priority: "normal",
+      blockedTasks: [],
+    });
+    const { store } = storeWith([detailOf(), other]);
+    const drafts = createDecisionDrafts({ answer: vi.fn(async () => ANSWERED) });
+    const openDecision = vi.fn();
+    render(
+      <DecisionView
+        projectId="p1"
+        decisionId="DEC-000012"
+        decisions={store}
+        answering={{ drafts }}
+        links={{ openDecision }}
+      />,
+    );
+    await ready();
+    // While it waits, no "next".
+    expect(screen.queryByRole("button", { name: /Next waiting decision/ })).toBeNull();
+    fillByMouse();
+    fireEvent.click(review());
+    const dialog = await screen.findByRole("alertdialog", { name: "Save your answer" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save answer" }));
+    const next = await screen.findByRole("button", { name: "Next waiting decision (1 left)" });
+    await waitFor(() => expect(next).toHaveFocus());
+    fireEvent.click(next);
+    expect(openDecision).toHaveBeenCalledWith("DEC-000014");
+  });
+
+  it("after the last one is saved it says nothing else waits", async () => {
+    const drafts = createDecisionDrafts({ answer: vi.fn(async () => ANSWERED) });
+    const { store } = storeWith([detailOf()]);
+    render(
+      <DecisionView
+        projectId="p1"
+        decisionId="DEC-000012"
+        decisions={store}
+        answering={{ drafts }}
+        links={{ openDecision: vi.fn() }}
+      />,
+    );
+    await ready();
+    fillByMouse();
+    fireEvent.click(review());
+    const dialog = await screen.findByRole("alertdialog", { name: "Save your answer" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save answer" }));
+    expect(await screen.findByText("Nothing else is waiting for you.")).toBeInTheDocument();
   });
 });

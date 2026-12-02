@@ -135,6 +135,29 @@ describe("documents in project.json (AC-M3-27)", () => {
     expect(m.docs[0]!.title).toBe("ABC-7");
   });
 
+  it("a pull-request tab is saved and restored (D-098; T-INV-64, DOC-12); a bad repository is dropped", () => {
+    let m = D.openFile(D.EMPTY_DOCUMENTS, "a.txt");
+    m = D.openView(m, D.githubPrView("octo/kodare", 12));
+    const saved = savedDocuments(m);
+    expect(saved).toEqual({
+      tabs: [
+        { path: "a.txt", mode: "view", scrollTop: 0 },
+        { path: "", view: "github:octo/kodare#12", mode: "view", scrollTop: 0 },
+      ],
+      active: 1,
+    });
+    const r = restorableTabs({
+      tabs: [
+        ...saved.tabs,
+        { path: "", view: "github:../x#1", mode: "view", scrollTop: 0 },
+        { path: "", view: "github:octo/kodare#x", mode: "view", scrollTop: 0 },
+      ],
+      active: 1,
+    });
+    expect(r.tabs.map((t) => t.view)).toEqual([null, "github:octo/kodare#12"]);
+    expect(r.active).toBe(D.viewTabId("github:octo/kodare#12"));
+  });
+
   it("a decision tab is saved with the file tabs and restored in its place, active (T-M7-01, AC-M7-08)", () => {
     let m = D.openFile(D.EMPTY_DOCUMENTS, "a.txt");
     m = D.openView(m, D.decisionViewOf("DEC-000012"));
@@ -170,6 +193,34 @@ describe("documents in project.json (AC-M3-27)", () => {
     expect(D.domId(tab)).toBe("/view/decision:DEC-000012");
   });
 
+  it("a task tab is saved and restored like a decision's; a malformed id is dropped (T-TASK-e)", () => {
+    let m = D.openFile(D.EMPTY_DOCUMENTS, "a.txt");
+    m = D.openView(m, D.taskViewOf("TASK-000003"));
+    const saved = savedDocuments(m);
+    expect(saved.tabs.map((t) => t.view ?? t.path)).toEqual(["a.txt", "task:TASK-000003"]);
+    expect(saved.active).toBe(1);
+    const r = restorableTabs(
+      JSON.parse(
+        JSON.stringify({
+          ...saved,
+          tabs: [
+            ...saved.tabs,
+            { path: "", view: "task:TASK-3/../x", mode: "view", scrollTop: 0 },
+            { path: "", view: "task:TASK-000000", mode: "view", scrollTop: 0 },
+          ],
+        }),
+      ),
+    );
+    expect(r.tabs.map((t) => t.view ?? t.path)).toEqual(["a.txt", "task:TASK-000003"]);
+    expect(r.active).toBe(D.viewTabId("task:TASK-000003"));
+    const back = D.openView(D.EMPTY_DOCUMENTS, r.tabs[1]!.view!);
+    expect(D.taskOf(D.viewOf(back.docs[0]!)!)).toBe("TASK-000003");
+    expect(back.docs[0]!.title).toBe("TASK-000003");
+    expect(D.isViewId("task:TASK-000003")).toBe(true);
+    expect(D.isViewId("task:nope")).toBe(false);
+    expect(D.taskOf("decision:DEC-000001")).toBeNull();
+  });
+
   it("recents: plausible, unique, at most 50", () => {
     const many = Array.from({ length: 70 }, (_, i) => `f${i}`);
     expect(restorableRecents(["a", "/x", "a", "b", 3])).toEqual(["a", "b"]);
@@ -196,6 +247,12 @@ describe("documents of the AI workspace in project.json (T-M5-02)", () => {
       ["notes.md", "aiWorkspace", "edit"],
     ]);
     expect(r.active).toBe(D.fileDocId("notes.md", "aiWorkspace"));
+  });
+
+  it("restores the user's prompt copy as a tab of Kodare's prompts folder (TASK-000076)", () => {
+    const m = D.openFile(D.EMPTY_DOCUMENTS, "workspace-init.md", { root: "prompts", mode: "edit" });
+    const r = restorableTabs(savedDocuments(m));
+    expect(r.tabs.map((t) => [t.path, t.root])).toEqual([["workspace-init.md", "prompts"]]);
   });
 
   it("drops a tab with a root it does not know; a tab without a root is the project's", () => {

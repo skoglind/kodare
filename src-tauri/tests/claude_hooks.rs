@@ -9,9 +9,11 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use kodare_lib::claude_hooks::{
-    derive, file, hook_run, is_interrupt, live_file, read_state, record_of, settings_value,
-    state_for, valid_pty_id, ClaudeState, HookState, StateRecord, EVENTS, SETTINGS, STATE, USAGE,
+    claude_pid, derive, file, hook_run, hook_run_from, is_interrupt, live_file, read_state,
+    record_of, settings_value, state_for, valid_pty_id, ClaudeState, HookState, StateRecord,
+    EVENTS, SETTINGS, STATE, USAGE,
 };
+use kodare_lib::platform::process::{process_group, started_at_ms};
 use kodare_lib::pty::hooks::{hook_command, HookFiles};
 use kodare_lib::pty::manager::{PtyManager, Role};
 use kodare_lib::pty::session::SpawnSpec;
@@ -83,6 +85,15 @@ fn events_map_to_states_and_the_ones_that_say_nothing_change_nothing() {
         ("Elicitation", None, Some(Asking)),
         ("Notification", Some("permission_prompt"), Some(Asking)),
         ("Notification", Some("elicitation_dialog"), Some(Asking)),
+        // T-INV-31 (Claude Code 2.1.332): a URL elicitation asks too; the user's answer to a form lets its tool go on.
+        ("Notification", Some("elicitation_url_dialog"), Some(Asking)),
+        ("ElicitationResult", None, Some(Busy)),
+        ("Notification", Some("elicitation_response"), None),
+        // A compaction's SessionStart comes between PreCompact and PostCompact, also in the middle of a turn: not idle.
+        ("SessionStart", Some("compact"), None),
+        ("SessionStart", Some("resume"), Some(Idle)),
+        ("PreCompact", None, None),
+        ("PostCompact", None, None),
         // A hint only, 60 s late and suppressed by typing.
         ("Notification", Some("idle_prompt"), None),
         ("Stop", None, Some(Idle)),
@@ -121,6 +132,7 @@ fn a_record_keeps_the_event_its_detail_and_the_session_and_nothing_else() {
             session_id: Some("3f06-abc".into()),
             background_tasks: None,
             at: 42,
+            claude_pid: None,
         }
     );
     let json = serde_json::to_string(&kodare_lib::claude_hooks::record_json(&r)).unwrap();
@@ -207,6 +219,7 @@ fn kodare_derives_unknown_after_an_esc_or_ctrl_c_while_busy_or_asking_until_the_
         session_id: None,
         background_tasks: None,
         at,
+        claude_pid: None,
     };
     assert_eq!(derive(None, 0), ClaudeState::Unknown);
     assert_eq!(
@@ -262,7 +275,14 @@ fn the_runtime_settings_register_only_hooks_with_a_short_timeout() {
     assert_eq!(o.keys().collect::<Vec<_>>(), vec!["hooks"]);
     let hooks = o["hooks"].as_object().unwrap();
     assert_eq!(hooks.keys().map(String::as_str).collect::<Vec<_>>(), EVENTS);
-    for name in ["MessageDisplay", "SubagentStop", "SubagentStart"] {
+    assert!(hooks.contains_key("ElicitationResult"));
+    for name in [
+        "MessageDisplay",
+        "SubagentStop",
+        "SubagentStart",
+        "PreCompact",
+        "PostCompact",
+    ] {
         assert!(!hooks.contains_key(name), "{name}");
     }
     for (_, groups) in hooks {
@@ -333,14 +353,14 @@ fn the_hook_writes_the_state_file_only_while_kodares_terminal_is_live() {
         "Stop",
         r#","background_tasks":[{"id":"a"},{"id":"b"},{"id":"c"}]"#,
     );
-    assert_eq!(hook_run(Cursor::new(stop), Some(&run), Some(ID), 4), 0);
+    assert_eq!(hook_run(Cursor::new(stop), Some(&run), Some(ID), 6), 0);
     assert_eq!(read_state(&state).unwrap().background_tasks, Some(3));
     assert_eq!(
         hook_run(
             Cursor::new(payload("PreToolUse", "")),
             Some(&run),
             Some(ID),
-            5
+            7
         ),
         0
     );
@@ -350,11 +370,11 @@ fn the_hook_writes_the_state_file_only_while_kodares_terminal_is_live() {
             Cursor::new(payload("SubagentStop", "")),
             Some(&run),
             Some(ID),
-            6
+            8
         ),
         0
     );
-    assert_eq!(read_state(&state).unwrap().at, 5);
+    assert_eq!(read_state(&state).unwrap().at, 7);
     // Another id, a bad id, no id: nothing.
     assert_eq!(
         hook_run(
@@ -369,7 +389,7 @@ fn the_hook_writes_the_state_file_only_while_kodares_terminal_is_live() {
         hook_run(Cursor::new(payload("Stop", "")), Some(&run), None, 7),
         0
     );
-    assert_eq!(read_state(&state).unwrap().at, 5);
+    assert_eq!(read_state(&state).unwrap().at, 7);
     drop(files);
     // Removed with the terminal; a late SessionEnd writes nothing.
     assert!(!state.exists());
@@ -386,6 +406,74 @@ fn the_hook_writes_the_state_file_only_while_kodares_terminal_is_live() {
 }
 
 #[test]
+fn a_late_hook_process_never_overwrites_a_newer_state() {
+    // BUG-03: SessionStart's process (started at 10, not waited for) finishes after the prompt's (started at 20).
+    let (_t, run) = runtime();
+    let state = file(Some(&run), ID, STATE).unwrap();
+    let files = HookFiles::prepare(Some(&run), ID, "'/x' hook").unwrap();
+    hook_run(
+        Cursor::new(payload("UserPromptSubmit", "")),
+        Some(&run),
+        Some(ID),
+        20,
+    );
+    hook_run(
+        Cursor::new(payload("SessionStart", r#","source":"startup""#)),
+        Some(&run),
+        Some(ID),
+        10,
+    );
+    let now = read_state(&state).unwrap();
+    assert_eq!((now.state, now.at), (HookState::Busy, 20));
+    // The same millisecond: the busier state stays.
+    hook_run(Cursor::new(payload("Stop", "")), Some(&run), Some(ID), 20);
+    assert_eq!(read_state(&state).unwrap().state, HookState::Busy);
+    // A newer event replaces it as before.
+    hook_run(Cursor::new(payload("Stop", "")), Some(&run), Some(ID), 21);
+    assert_eq!(read_state(&state).unwrap().state, HookState::Idle);
+    // The lock file goes with the terminal.
+    let lock = kodare_lib::claude_hooks::lock_file(&state).unwrap();
+    assert!(lock.exists());
+    drop(files);
+    assert!(!lock.exists() && !state.exists());
+}
+
+#[test]
+fn replaces_orders_by_time_then_by_weight() {
+    use kodare_lib::claude_hooks::replaces;
+    let rec = |state, at| StateRecord {
+        state,
+        event: "x".into(),
+        detail: None,
+        session_id: None,
+        background_tasks: None,
+        at,
+        claude_pid: None,
+    };
+    assert!(replaces(None, &rec(HookState::Idle, 1)));
+    assert!(!replaces(
+        Some(&rec(HookState::Idle, 5)),
+        &rec(HookState::Busy, 4)
+    ));
+    assert!(replaces(
+        Some(&rec(HookState::Busy, 5)),
+        &rec(HookState::Idle, 6)
+    ));
+    assert!(!replaces(
+        Some(&rec(HookState::Asking, 5)),
+        &rec(HookState::Busy, 5)
+    ));
+    assert!(replaces(
+        Some(&rec(HookState::Busy, 5)),
+        &rec(HookState::Asking, 5)
+    ));
+    assert!(replaces(
+        Some(&rec(HookState::Ended, 5)),
+        &rec(HookState::Idle, 5)
+    ));
+}
+
+#[test]
 fn files_are_private_under_a_permissive_umask_and_a_settings_file_that_is_a_link_is_not_live() {
     // SAFETY: umask has no preconditions; restored at the end (the files of the other tests are private anyway).
     let old = unsafe { libc::umask(0o002) };
@@ -398,12 +486,14 @@ fn files_are_private_under_a_permissive_umask_and_a_settings_file_that_is_a_link
     assert_eq!(mode(&dir), 0o700);
     assert_eq!(mode(files.settings_path()), 0o600);
     assert_eq!(mode(&file(Some(&run), ID, STATE).unwrap()), 0o600);
-    // No temporary files left.
+    // No temporary files left: the settings, the state and its lock (BUG-03), all private.
     let names: Vec<String> = fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names.len(), 3, "{names:?}");
+    let lock = kodare_lib::claude_hooks::lock_file(&file(Some(&run), ID, STATE).unwrap()).unwrap();
+    assert_eq!(mode(&lock), 0o600);
     drop(files);
 
     // A link in place of the settings file does not make a terminal live.
@@ -479,6 +569,93 @@ fn the_terminals_status_follows_the_hooks_and_an_esc_while_busy_makes_it_unknown
     std::thread::sleep(Duration::from_millis(5));
     files.input(b"\x03");
     assert_eq!(files.status().state, ClaudeState::Unknown);
+}
+
+#[test]
+fn a_claude_started_by_hand_after_kodares_reads_unknown_not_the_old_sessions_state() {
+    // DEC-000013 `hand_claude` (T-INV-31): the hooks record the pid of the Claude Code they came from; while another
+    // one is the terminal's foreground program, its state is unknown (`unhooked`), and the old session's is not shown.
+    let (_t, run) = runtime();
+    let files = HookFiles::prepare(Some(&run), ID, "'/x' hook").unwrap();
+    let me = std::process::id();
+    let my_group = process_group(me).expect("this process's group");
+    assert_eq!(claude_pid(Some(&me.to_string())), Some(me));
+    for bad in [None, Some(""), Some("1"), Some("0"), Some("-5"), Some("x")] {
+        assert_eq!(claude_pid(bad), None, "{bad:?}");
+    }
+    hook_run_from(
+        Cursor::new(payload("Stop", "")),
+        Some(&run),
+        Some(ID),
+        Some(me),
+        5,
+    );
+    let state = file(Some(&run), ID, STATE).unwrap();
+    assert_eq!(read_state(&state).unwrap().claude_pid, Some(me));
+    // That Claude Code is the foreground program (its group): the hooks' state.
+    let s = files.status_for(Some(my_group));
+    assert_eq!((s.state, s.unhooked), (ClaudeState::Idle, false));
+    assert_eq!(s.session_id.as_deref(), Some("3f06-abc"));
+    // Another one (a group the recorded Claude Code is not in): unknown, the old session's fields cleared.
+    let s = files.status_for(Some(my_group + 1_000_000));
+    assert_eq!((s.state, s.unhooked), (ClaudeState::Unknown, true));
+    assert_eq!((s.event, s.session_id, s.at), (None, None, None));
+    // No Claude Code in the foreground: as before.
+    assert_eq!(files.status_for(None).state, ClaudeState::Idle);
+    // A recorded pid that is gone: whatever runs now is not it.
+    hook_run_from(
+        Cursor::new(payload("Stop", "")),
+        Some(&run),
+        Some(ID),
+        Some(u32::MAX - 7),
+        6,
+    );
+    assert!(files.status_for(Some(my_group)).unhooked);
+    // A record without a pid (a hook binary from before T-INV-31): taken as it is.
+    hook_run(Cursor::new(payload("Stop", "")), Some(&run), Some(ID), 7);
+    let s = files.status_for(Some(my_group + 1_000_000));
+    assert_eq!((s.state, s.unhooked), (ClaudeState::Idle, false));
+    assert_eq!(process_group(u32::MAX - 7), None);
+}
+
+#[test]
+fn the_status_says_when_the_foreground_claude_code_started_also_before_its_first_event() {
+    // T-INV-31b: with no hook event yet, the start of the Claude Code in the foreground (its group leader) is known,
+    // so the frontend can tell "not yet" from "its hooks may not work".
+    let (_t, run) = runtime();
+    let files = HookFiles::prepare(Some(&run), ID, "'/x' hook").unwrap();
+    // A process leading its own group, standing in for the Claude Code the shell started as a job.
+    let mut child = {
+        use std::os::unix::process::CommandExt;
+        Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    };
+    let leader = child.id();
+    let my_group = i32::try_from(leader).unwrap();
+    assert_eq!(process_group(leader), Some(my_group));
+    let s = files.status_for(Some(my_group));
+    assert_eq!((s.state, s.event.as_deref()), (ClaudeState::Unknown, None));
+    assert!(s.started_at.is_some());
+    assert_eq!(s.started_at, started_at_ms(leader));
+    // No Claude Code in the foreground (the shell, or no group known): no start.
+    assert_eq!(files.status_for(None).started_at, None);
+    assert_eq!(files.status().started_at, None);
+    // An event later: the start stays the process's.
+    hook_run_from(
+        Cursor::new(payload("SessionStart", r#","source":"startup""#)),
+        Some(&run),
+        Some(ID),
+        Some(leader),
+        5,
+    );
+    let s = files.status_for(Some(my_group));
+    assert_eq!(s.event.as_deref(), Some("SessionStart"));
+    assert_eq!(s.started_at, started_at_ms(leader));
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[test]
@@ -584,6 +761,7 @@ fn the_hook_binary_is_silent_fast_and_stores_neither_the_prompt_nor_the_environm
         .env("XDG_RUNTIME_DIR", &run)
         .env("KODARE_PTY_ID", ID)
         .env("CLAUDE_CODE_MESSAGING_TOKEN", "tok-very-secret")
+        .env("CLAUDE_PID", "4242")
         .env("HOME", "/nonexistent")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -614,4 +792,6 @@ fn the_hook_binary_is_silent_fast_and_stores_neither_the_prompt_nor_the_environm
         (r.state, r.event.as_str()),
         (HookState::Busy, "UserPromptSubmit")
     );
+    // The Claude Code that ran the hook (T-INV-31).
+    assert_eq!(r.claude_pid, Some(4242));
 }

@@ -1,8 +1,8 @@
 //! System clipboard and the Linux primary selection for the terminals (REQ-TERM-05, REQ-TERM-06; D-021).
 //!
-//! GTK's clipboard API is used directly (GTK is already part of the Tauri stack), because the clipboard plugin does
-//! not offer the primary selection. GTK must be called on its main thread: each command posts its work there and
-//! waits for the result with a timeout, so a stuck clipboard owner cannot hang the command.
+//! GTK's clipboard API is used directly ([`crate::platform::clipboard`]), because the clipboard plugin does not offer
+//! the primary selection. GTK must be called on its main thread: each command posts its work there and waits for the
+//! result with a timeout, so a stuck clipboard owner cannot hang the command.
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -11,6 +11,7 @@ use serde::Deserialize;
 use tauri::{AppHandle, Runtime};
 
 use crate::error::{AppError, AppResult};
+use crate::platform;
 
 /// How long a clipboard read may take (the owning application has to answer).
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -24,13 +25,6 @@ pub enum Selection {
     Clipboard,
     /// Select to copy, middle-click to paste.
     Primary,
-}
-
-fn gtk_clipboard(which: Selection) -> gtk::Clipboard {
-    gtk::Clipboard::get(&match which {
-        Selection::Clipboard => gtk::gdk::SELECTION_CLIPBOARD,
-        Selection::Primary => gtk::gdk::SELECTION_PRIMARY,
-    })
 }
 
 fn on_main<R: Runtime, T: Send + 'static>(
@@ -55,8 +49,8 @@ pub fn clipboard_read<R: Runtime>(
 ) -> AppResult<Option<String>> {
     let (tx, rx) = mpsc::channel();
     app.run_on_main_thread(move || {
-        gtk_clipboard(which).request_text(move |_, text| {
-            let _ = tx.send(text.map(str::to_string));
+        platform::clipboard::request_text(which, move |text| {
+            let _ = tx.send(text);
         });
     })
     .map_err(|e| AppError::Unavailable(format!("the clipboard is unavailable: {e}")))?;
@@ -86,9 +80,7 @@ pub fn clipboard_write<R: Runtime>(
             MAX_TEXT_BYTES / (1024 * 1024)
         )));
     }
-    // `set_text` only claims ownership (no round trip). Not calling `store()` here: it runs a nested main loop on
-    // every copy; clipboard managers keep the text after Kodare exits anyway (F-T-M2-05-02).
     on_main(&app, READ_TIMEOUT, move || {
-        gtk_clipboard(which).set_text(&text)
+        platform::clipboard::set_text(which, &text)
     })
 }

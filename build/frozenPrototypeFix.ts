@@ -1,4 +1,5 @@
-// Vite plugin: makes xterm.js and Mermaid's dependencies work with Tauri's `freezePrototype` (D-020).
+// Vite plugin: makes xterm.js, Mermaid's dependencies and the editor's stream grammars work with Tauri's
+// `freezePrototype` (D-020).
 //
 // xterm 6 and its WebGL addon bundle a VS Code namespace that assigns `ns.toString = fn` on a plain object. With
 // Object.prototype frozen, that assignment hits the inherited read-only `toString` and throws in strict mode (the
@@ -46,6 +47,15 @@ export const FROZEN_PROTOTYPE_TARGETS: Record<
   "chevrotain/lib/src/parse/cst/cst_visitor.js": { rewrite: "inherited", count: 2 },
   // layout-base (cose-bilkent / fcose layouts: mindmap, architecture), both installed copies.
   "layout-base/layout-base.js": { rewrite: "inherited", count: 1 },
+  // The C-family stream modes (T-INV-62): `words()` builds keyword sets by assignment, and Kotlin's and Scala's sets
+  // hold "constructor", so the module throws on load. Defined as own enumerable properties instead (`contains()` asks
+  // `propertyIsEnumerable`).
+  "@codemirror/legacy-modes/mode/clike.js": {
+    rewrite: "replace",
+    count: 1,
+    from: "obj[words[i]] = true;",
+    to: "Object.defineProperty(obj, words[i], { value: true, writable: true, enumerable: true, configurable: true });",
+  },
   // cytoscape copies selector methods onto Selector.prototype with Object.assign, including "toString".
   "cytoscape/dist/cytoscape.esm.mjs": {
     rewrite: "replace",

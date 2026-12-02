@@ -7,6 +7,9 @@ import type { EffectiveSettings, SharedConfig } from "../ipc/types";
 export interface GithubPrefs {
   notifications: boolean;
   showOwner: boolean;
+  /** `workspace.github.repos` (TASK-000031): the repositories ticked for the widget; null or absent: the project
+   * root's own. */
+  repos?: string[] | null;
 }
 
 export const DEFAULT_GITHUB_PREFS: GithubPrefs = { notifications: true, showOwner: true };

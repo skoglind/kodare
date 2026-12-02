@@ -24,7 +24,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
-use crate::persist::{load_app_state, save_versioned, Source, Versioned};
+use crate::persist::{load_app_state, save_versioned_private, Source, Versioned};
 
 pub const TRUST_FILE: &str = "project-trust.json";
 pub const TRUST_VERSION: u32 = 1;
@@ -107,7 +107,7 @@ pub fn set(config_dir: &Path, project: &uuid::Uuid, root: &Path, trusted: bool) 
     if !trusted && !file.exists() {
         return Ok(());
     }
-    std::fs::create_dir_all(config_dir).map_err(|e| AppError::io_at(config_dir, e))?;
+    crate::paths::create_private_dir(config_dir).map_err(|e| AppError::io_at(config_dir, e))?;
     let loaded = load_app_state::<TrustFile>(&file, Source::Config);
     if !loaded.writable {
         return Err(AppError::NotWritable(loaded.notice.unwrap_or_else(|| {
@@ -124,7 +124,7 @@ pub fn set(config_dir: &Path, project: &uuid::Uuid, root: &Path, trusted: bool) 
     } else {
         store.projects.retain(|p| p != &want);
     }
-    save_versioned(&file, &store)
+    save_versioned_private(&file, &store)
 }
 
 /// The decision for the project at canonical `root` whose UUID is `project`.
@@ -221,6 +221,17 @@ mod tests {
                 "projects": [{ "projectId": uuid(7).to_string(), "root": "/p/x" }]
             })
         );
+    }
+
+    #[test]
+    fn a_new_config_folder_is_0700_and_the_file_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("kodare");
+        set(&cfg, &uuid(7), Path::new("/p/x"), true).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&cfg), 0o700, "SEC-09");
+        assert_eq!(mode(&trust_path(&cfg)), 0o600, "SEC-09");
     }
 
     #[test]

@@ -29,6 +29,10 @@ pub struct WorkspacePanelState {
     pub tab: String,
     /// Ids of collapsed widgets. Untrusted: unknown ids are ignored.
     pub collapsed: Vec<String>,
+    /// The Activity widget's source choice ("git", "kodare", "session"; absent: all; T-INV-54, WB-17). Untrusted:
+    /// anything else is all (frontend).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity_shown: Option<String>,
 }
 
 impl Default for WorkspacePanelState {
@@ -36,6 +40,7 @@ impl Default for WorkspacePanelState {
         Self {
             tab: "files".into(),
             collapsed: Vec::new(),
+            activity_shown: None,
         }
     }
 }
@@ -161,6 +166,9 @@ impl Default for ProjectFile {
 
 impl Versioned for ProjectFile {
     const VERSION: u32 = PROJECT_FILE_VERSION;
+    /// A newer `project.json` still gives the project's identity, layout and tabs as far as they read; the file is not
+    /// written (T-INV-21, D-199).
+    const READ_NEWER: bool = true;
     fn version(&self) -> u32 {
         self.version
     }

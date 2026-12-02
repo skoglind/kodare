@@ -66,6 +66,7 @@ import {
   projectPath,
   statusText,
   visible,
+  waitingAfter,
 } from "./render";
 
 export { statusText };
@@ -91,10 +92,10 @@ export interface DecisionViewProps {
    * without it the view says where to find it. */
   initialize?(): void;
   links?: DecisionLinks;
-  /** The answer / correct-answer slot under the title; it replaces "Correct answer" (and, without `answering`, the
-   * placeholder that says answering is not available here). */
+  /** The answer / correct-answer slot under the title; it replaces "Correct answer". */
   renderAnswer?(detail: DecisionDetail): ReactNode;
-  /** Answering in this view (T-M7-04): the drafts and auto mode's countdowns; without it the view is read-only. */
+  /** Answering in this view (T-M7-04): the drafts and auto mode's countdowns; without it the view is read-only
+   * (no answer button; the app always passes it). */
   answering?: DecisionAnswering;
 }
 
@@ -120,7 +121,11 @@ export function DecisionView({
   // Selected by reference, combined here (a selector must not return a new object each time).
   const project = useStore(decisions, (s) => s.byProject[projectId]);
   const detail = useStore(decisions, (s) => s.details[detailKey(projectId, decisionId)]);
-  const view = useMemo(() => viewFrom(project, detail, decisionId), [project, detail, decisionId]);
+  const archived = useStore(decisions, (s) => s.archived[projectId]);
+  const view = useMemo(
+    () => viewFrom(project, detail, decisionId, archived),
+    [project, detail, decisionId, archived],
+  );
   const entries = project?.kind === "ready" ? project.summary.entries : [];
   // An external link asks first, with the URL in full (as the HTML page's links do, RV-08).
   const [asked, setAsked] = useState<string | null>(null);
@@ -144,19 +149,24 @@ export function DecisionView({
   const ownFocus = useRef(false);
   const loaded = view.kind === "ready" && view.detail !== null;
   const open = view.kind === "ready" && view.entry.status === "pending";
+  const closed =
+    view.kind === "ready" &&
+    (view.entry.status === "withdrawn" || view.entry.status === "superseded");
   useEffect(() => {
     const el = root.current;
     if (!loaded || !el || focusedFor.current === decisionId) return;
     focusedFor.current = decisionId;
     if (typingElsewhere(el)) return;
-    const target =
-      (open ? el.querySelector<HTMLElement>(FIRST_UNANSWERED) : null) ??
-      el.querySelector<HTMLElement>(FOCUSABLE) ??
-      el;
+    // A closed decision (F-M7-06): the view itself, not its first read-only option.
+    const target = closed
+      ? el
+      : ((open ? el.querySelector<HTMLElement>(FIRST_UNANSWERED) : null) ??
+        el.querySelector<HTMLElement>(FOCUSABLE) ??
+        el);
     ownFocus.current = true;
     target.focus({ preventScroll: true });
     ownFocus.current = false;
-  }, [loaded, open, decisionId]);
+  }, [loaded, open, closed, decisionId]);
   // Any interaction with the decision stops auto mode's countdown for good (D-165, §7.3).
   const stepIn = () => {
     if (!ownFocus.current) answering?.auto?.getState().pause(projectId, decisionId);
@@ -390,12 +400,17 @@ function Ready({
               renderAnswer(detail)
             ) : answering ? (
               <CorrectButton projectId={projectId} detail={detail} drafts={answering.drafts} />
-            ) : (
-              <AnswerPlaceholder answered={entry.status === "answered"} />
-            ))}
+            ) : null)}
           {links.openHistory && (
             <DialogButton onClick={links.openHistory}>All decisions</DialogButton>
           )}
+          <NextWaiting
+            projectId={projectId}
+            entry={entry}
+            entries={entries}
+            drafts={answering?.drafts}
+            open={links.openDecision}
+          />
         </div>
       </header>
 
@@ -439,7 +454,9 @@ function CorrectButton({
     drafts,
     (s) => s.drafts[detailKey(projectId, detail.id)]?.mode === "correct",
   );
-  if (detail.status !== "answered" || correcting || !detail.decision) return null;
+  // An archived decision is read-only (T-INV-50): reconsidering it is a new decision.
+  if (detail.status !== "answered" || detail.archived || correcting || !detail.decision)
+    return null;
   return (
     <DialogButton
       onClick={(e) => {
@@ -456,22 +473,51 @@ function CorrectButton({
   );
 }
 
-/** A question's first tab stop in the form. */
-const QUESTION_TAB_STOP = "[tabindex='0'], input, textarea";
-
-function AnswerPlaceholder({ answered }: { answered: boolean }) {
-  const hintId = useId();
-  return (
-    <>
-      <DialogButton kind="accent" disabled aria-describedby={hintId}>
-        {answered ? "Correct answer…" : "Answer…"}
-      </DialogButton>
-      <span id={hintId} className="decision__hint">
-        Answering in Kodare is not available in this build yet.
+/**
+ * "Next waiting decision (N left)" (T-INV-48, WB-25): on a decision that no longer waits — answered or closed, or just
+ * saved here (before the watcher shows it) — while others of the project wait; it opens the first of them (blocking
+ * first). Right after a save it says when nothing else waits. AnswerForm focuses it after a save.
+ */
+function NextWaiting({
+  projectId,
+  entry,
+  entries,
+  drafts,
+  open,
+}: {
+  projectId: string;
+  entry: DecisionEntry;
+  entries: DecisionEntry[];
+  drafts?: DraftsStore;
+  open?: (id: string) => void;
+}) {
+  const justSaved = useStore(
+    drafts ?? NO_DRAFTS,
+    (s) => s.drafts[detailKey(projectId, entry.id)]?.phase === "saved",
+  );
+  if (!open || (entry.status === "pending" && !justSaved)) return null;
+  const waiting = waitingAfter(entries, entry.id);
+  const next = waiting[0];
+  if (!next)
+    return justSaved ? (
+      <span className="decision__next-none" role="status">
+        Nothing else is waiting for you.
       </span>
-    </>
+    ) : null;
+  return (
+    <DialogButton
+      kind={justSaved ? "accent" : "neutral"}
+      className="decision__next-button"
+      title={`Open ${next.id}${next.title ? ` — ${visible(next.title)}` : ""}`}
+      onClick={() => open(next.id)}
+    >
+      Next waiting decision ({waiting.length} left)
+    </DialogButton>
   );
 }
+
+/** A question's first tab stop in the form. */
+const QUESTION_TAB_STOP = "[tabindex='0'], input, textarea";
 
 const WARNING_TEXT: Record<DecisionWarningCode, string> = {
   unknown_supersedes: "names a decision it supersedes that does not exist",
@@ -521,11 +567,26 @@ function Content({
       ? null
       : detail.status === "pending"
         ? "answer"
-        : detail.status === "answered" && draftMode !== null
+        : detail.status === "answered" && !detail.archived && draftMode !== null
           ? draftMode
           : null;
+  const used = detail.used?.used ?? null;
   return (
     <>
+      {detail.archived && (
+        <Banner tone="closed" title="Archived — read-only">
+          <p>
+            Kodare moved this decision into decisions/archive/ with its files unchanged. It cannot
+            be corrected; to reconsider it, Claude Code creates a new decision that supersedes it.
+          </p>
+        </Banner>
+      )}
+      {used && detail.used?.current && (
+        <p className="decision__banner" role="status">
+          Claude Code marked this answer used on {dateText(used.used_at)}
+          {detail.archived ? "." : "; Kodare archives it."}
+        </p>
+      )}
       {detail.status === "withdrawn" && (
         <Banner
           tone="closed"
@@ -635,6 +696,7 @@ function Content({
                   answer={answerFor(active, q.id)}
                   answered={answered}
                   links={textLinks}
+                  closed={entry.status === "withdrawn" || entry.status === "superseded"}
                 />
               ))
             )}

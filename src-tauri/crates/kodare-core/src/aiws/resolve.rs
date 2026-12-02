@@ -23,6 +23,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::project::registry::KODARE_DIR;
 use crate::settings::{EffectiveAiWorkspace, DEFAULT_AI_WORKSPACE};
 
 /// The longest value taken, in bytes (`PATH_MAX`).
@@ -72,6 +73,9 @@ pub struct AiwsStatus {
     pub path: String,
     /// Wire path relative to the root (D-026) when the folder is inside the root; None otherwise.
     pub wire_path: Option<String>,
+    /// [`Self::path`] as `~/…` when it is beneath the home folder (DEC-000015 `aiws_path`, TASK-000071): how
+    /// KODARE.md and CLAUDE.md name an AI workspace outside the project. None otherwise.
+    pub home_path: Option<String>,
     /// Inside the root both by name and after following links.
     pub inside_root: bool,
     pub state: State,
@@ -319,11 +323,25 @@ fn with_target(path: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// The AI workspace value of the Kodare layout (TASK-000078, D-321): the project's own `.kodare/`.
+pub const KODARE_LAYOUT_VALUE: &str = KODARE_DIR;
+
+/// Whether the AI workspace at `abs` (lexical) leading to `canonical` is the project's own `.kodare/` folder — the
+/// Kodare layout — for the project at `root` (`canonical_root` after following links): `<root>/.kodare` both by name
+/// and after following links, and not a link itself (the registry refuses a linked `.kodare` too).
+pub fn is_kodare_layout(abs: &Path, canonical: &Path, root: &Path, canonical_root: &Path) -> bool {
+    let dir = root.join(KODARE_DIR);
+    abs == dir
+        && canonical == canonical_root.join(KODARE_DIR)
+        && std::fs::symlink_metadata(&dir).map_or(true, |m| !m.file_type().is_symlink())
+}
+
 /// Whether the AI workspace at `abs` (lexical) leading to `canonical` is a folder Kodare refuses or warns about
 /// (F-M5-07, F-M5-08, D-143), for the project at `root` (`canonical_root` after following links) and the home folder
 /// `home`. Both the path as named and where it leads are checked, against the folders as named and where they lead
 /// (`/bin` → `/usr/bin`, a home reached through a link). Refused: the project's own `.git/` and `.kodare/` (and
-/// anything beneath them), `/`, the home folder itself, `~/.ssh` and `~/.gnupg` (and beneath), the system trees
+/// anything beneath them; the project's `.kodare/` itself is the Kodare layout, [`is_kodare_layout`]), `/`, the home
+/// folder itself, `~/.ssh` and `~/.gnupg` (and beneath), the system trees
 /// ([`SYSTEM_TREES`]) and the system folders themselves ([`SYSTEM_FOLDERS`]). A warning: any other hidden folder in
 /// the home folder (`~/.config`, `~/.claude`, `~/.local/…`) and a folder that contains the project or the home folder.
 pub fn caution(
@@ -341,9 +359,12 @@ pub fn caution(
         )))
     };
 
+    // The project's own `.kodare/` itself is the Kodare layout's AI workspace (TASK-000078, D-321); what is beneath
+    // it, and a `.kodare` reached through a link, stay refused.
+    let layout = is_kodare_layout(abs, canonical, root, canonical_root);
     for (own, what) in [(".git", "Git's own data"), (".kodare", "Kodare's own data")] {
         let dirs = [root.join(own), canonical_root.join(own)];
-        if any(&|p| dirs.iter().any(|d| p.starts_with(d))) {
+        if !(own == KODARE_DIR && layout) && any(&|p| dirs.iter().any(|d| p.starts_with(d))) {
             return refused(&format!("it is in the project's {own} folder ({what})"));
         }
     }
@@ -428,7 +449,9 @@ pub fn status_for(
     let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
     let lexically_inside = abs.starts_with(root);
     let canonically_inside = canonical.starts_with(&canonical_root);
-    let needs = needs_confirmation(source, &configured, lexically_inside, canonically_inside);
+    // The project's own `.kodare/` (the Kodare layout) is Kodare's folder: never one to confirm.
+    let needs = !is_kodare_layout(&abs, &canonical, root, &canonical_root)
+        && needs_confirmation(source, &configured, lexically_inside, canonically_inside);
     let inside_root = lexically_inside && canonically_inside;
     let found = caution(&abs, &canonical, root, &canonical_root, home);
     let state = if matches!(found, Some(Caution::Refused(_))) {
@@ -442,11 +465,16 @@ pub fn status_for(
         .then(|| abs.strip_prefix(root).ok())
         .flatten()
         .map(crate::fs::relpath::encode);
+    let home_path = home
+        .and_then(|h| abs.strip_prefix(h).ok())
+        .filter(|rest| !rest.as_os_str().is_empty())
+        .map(|rest| format!("~/{}", rest.to_string_lossy()));
     AiwsStatus {
         configured,
         source,
         path: abs.to_string_lossy().into_owned(),
         wire_path,
+        home_path,
         inside_root,
         state,
         needs_confirmation: needs,
@@ -730,8 +758,8 @@ mod tests {
         for p in [
             "/nonexistent-k/u/code/proj/.git",
             "/nonexistent-k/u/code/proj/.git/hooks",
-            "/nonexistent-k/u/code/proj/.kodare",
             "/nonexistent-k/u/code/proj/.kodare/x",
+            "/nonexistent-k/u/code/proj/.kodare/decisions",
             "/",
             "/nonexistent-k/u",
             "/nonexistent-k/u/.ssh",
@@ -761,6 +789,8 @@ mod tests {
             assert!(warned(p), "{p}");
         }
         for p in [
+            // The Kodare layout (TASK-000078): the project's own `.kodare/` itself.
+            "/nonexistent-k/u/code/proj/.kodare",
             "/nonexistent-k/u/ai/proj",
             "/nonexistent-k/u/code/proj/workspace",
             "/nonexistent-k/u/code/proj/docs/.ai",
@@ -776,5 +806,58 @@ mod tests {
         // Without a home folder, only the rest is checked.
         let p = Path::new("/nonexistent-k/u/.ssh");
         assert_eq!(caution(p, p, root, root, None), None);
+    }
+
+    #[test]
+    fn the_kodare_layout_is_the_projects_own_real_kodare_folder() {
+        // TASK-000078 (D-321): `.kodare` resolves without a confirmation; a linked `.kodare` stays refused.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap().join("proj");
+        std::fs::create_dir_all(root.join(".kodare")).unwrap();
+        let ai = ai("workspace", false, Some(".kodare"));
+        let status = status(&root, &ai, None, |_| false);
+        assert_eq!(status.state, State::Ok);
+        assert!(!status.needs_confirmation);
+        assert_eq!(status.caution, None);
+        assert!(status.inside_root);
+        assert_eq!(status.wire_path.as_deref(), Some(".kodare"));
+
+        let other = tmp.path().join("elsewhere");
+        std::fs::create_dir(&other).unwrap();
+        let linked = std::fs::canonicalize(tmp.path()).unwrap().join("linked");
+        std::fs::create_dir(&linked).unwrap();
+        std::os::unix::fs::symlink(&other, linked.join(".kodare")).unwrap();
+        let status = super::status(&linked, &ai, None, |_| true);
+        assert_eq!(status.state, State::Refused);
+
+        // Beneath it, and through `..`, it is still Kodare's own data.
+        for value in [".kodare/decisions", "x/../.kodare/x"] {
+            let ai = super::tests::ai("workspace", false, Some(value));
+            assert_eq!(
+                super::status(&root, &ai, None, |_| true).state,
+                State::Refused,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn names_a_folder_beneath_home_with_a_tilde() {
+        // DEC-000015 `aiws_path` (TASK-000071).
+        let root = Path::new("/nonexistent-k/u/code/proj");
+        let home = Some(Path::new("/nonexistent-k/u"));
+        let at = |value: &str| {
+            super::status(root, &ai("workspace", false, Some(value)), home, |_| true).home_path
+        };
+        assert_eq!(at("../../notes/ai").as_deref(), Some("~/notes/ai"));
+        assert_eq!(at("~/x").as_deref(), Some("~/x"));
+        assert_eq!(at("/srv/ai"), None);
+        assert_eq!(
+            super::status(root, &ai("workspace", false, Some("/srv/ai")), None, |_| {
+                true
+            })
+            .home_path,
+            None
+        );
     }
 }

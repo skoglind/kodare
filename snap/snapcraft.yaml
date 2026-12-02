@@ -59,6 +59,9 @@ apps:
   # executable's own folder), so this is for running it by hand.
   decision:
     command: usr/bin/kodare-decision
+  # `kodare.task`, as `kodare.decision` (T-TASK-b).
+  task:
+    command: usr/bin/kodare-task
 
 parts:
   kodare:
@@ -92,20 +95,23 @@ parts:
       # The public repository's export pins the version (build/version-pin, read by build/version.sh).
       craftctl set version="$(build/version.sh)"
     override-build: |
-      rustup toolchain install stable --profile minimal
-      rustup default stable
+      # The Rust version pinned in rust-toolchain.toml (CI and the release build use the same one).
+      rust=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+      rustup toolchain install "$rust" --profile minimal
+      rustup default "$rust"
       npm ci
       v=$(build/version.sh)
-      KODARE_VERSION="$v" cargo build --release --locked --manifest-path src-tauri/Cargo.toml -p kodare-decision
+      KODARE_VERSION="$v" cargo build --release --locked --manifest-path src-tauri/Cargo.toml -p kodare-decision -p kodare-task
       KODARE_VERSION="$v" npm run tauri build -- --no-bundle --config "{\"version\":\"$v\"}"
       install -Dm755 -t "$CRAFT_PART_INSTALL/usr/bin" src-tauri/target/release/kodare \
-        src-tauri/target/release/kodare-statusline src-tauri/target/release/kodare-decision
+        src-tauri/target/release/kodare-statusline src-tauri/target/release/kodare-decision \
+        src-tauri/target/release/kodare-task
       install -Dm644 flatpak/app.kodare.Kodare.metainfo.xml \
         "$CRAFT_PART_INSTALL/usr/share/metainfo/app.kodare.Kodare.metainfo.xml"
       install -Dm644 LICENSE "$CRAFT_PART_INSTALL/usr/share/doc/kodare/LICENSE"
       install -Dm644 dist/third-party-licenses.txt "$CRAFT_PART_INSTALL/usr/share/doc/kodare/third-party-licenses.txt"
       # The menu entry: the Flatpak's, with the snap's command and icon.
-      sed -e '/--decisions/!s|^Exec=.*|Exec=kodare %F|' -e 's|^Icon=.*|Icon=${SNAP}/meta/gui/icon.svg|' \
+      sed -e '/^Exec=kodare --/!s|^Exec=.*|Exec=kodare %F|' -e 's|^Icon=.*|Icon=${SNAP}/meta/gui/icon.svg|' \
         flatpak/app.kodare.Kodare.desktop > kodare.desktop
       install -Dm644 kodare.desktop "$CRAFT_PART_INSTALL/usr/share/applications/kodare.desktop"
     override-prime: |

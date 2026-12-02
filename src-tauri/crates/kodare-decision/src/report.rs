@@ -11,14 +11,45 @@ pub const OK: u8 = 0;
 pub const PROBLEMS: u8 = 1;
 /// 2: a usage error (unknown command or option, a missing argument, no decisions folder found).
 pub const USAGE: u8 = 2;
+/// 3: `wait` only — the decision was still not answered when `--timeout` ran out (T-DEC-07).
+pub const TIMED_OUT: u8 = 3;
 
 pub fn exit(code: u8) -> ExitCode {
     ExitCode::from(code)
 }
 
+/// `text` for a terminal (SEC-17): every control character but newline and tab — C0, DEL, C1 (8-bit CSI U+009B,
+/// OSC U+009D, …) — as an escape (`\u{9b}`), so a decision file or a folder name cannot send the terminal a sequence.
+pub fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() && c != '\n' && c != '\t' {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Pretty JSON for a terminal (SEC-17): serde_json leaves DEL and C1 controls raw inside strings; they are written as
+/// `\u00XX` escapes (the same JSON value; every such character is inside a string).
+pub fn json_text(value: &serde_json::Value) -> String {
+    let json = serde_json::to_string_pretty(value).unwrap_or_default();
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if c.is_control() && c != '\n' {
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Prints `kodare-decision: <why>` on stderr and answers [`PROBLEMS`].
 pub fn refuse(why: &str) -> u8 {
-    eprintln!("kodare-decision: {why}");
+    eprintln!("kodare-decision: {}", printable(why));
     PROBLEMS
 }
 
@@ -53,6 +84,10 @@ pub fn reason(r: FileReason) -> (&'static str, &'static str) {
             "its decision file is being written; check again",
         ),
         FileReason::DuplicateId => ("duplicate_id", "another decision file claims the same ID"),
+        FileReason::Archived => (
+            "archived",
+            "its decision is in archive/; this file has no effect on it",
+        ),
     }
 }
 

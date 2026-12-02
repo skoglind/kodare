@@ -14,6 +14,10 @@
 //!   temporary files ([`super::create::is_temp_name`]) is in [`Inbox::files`].
 //! - The first-seen cache ([`super::seen`], ADR-0009) only sets [`DecisionState::edited_after_seen`]; deriving with
 //!   or without it gives the same state otherwise (AC-M6-11).
+//! - The archive (§6a, T-INV-50, [`super::archive`]): `archive/` is not listed; [`derive`] reads only the archived
+//!   IDs (folder names, no file) so that references to them are known, IDs stay counted ([`Inbox::archived`]), and a
+//!   file in the folder for an archived ID is shown `invalid` (`archived`) instead of reviving the decision.
+//!   [`super::archive::derive_all`] derives the folder and the archive together, for History.
 //! - Provenance ("Answered in Kodare" / "External", D-159) is not derived here: its records are the app's
 //!   (`kodare_lib::activity::answer_records`); the app joins them by [`AnswerState::sha256`].
 //!
@@ -31,12 +35,12 @@ use serde::Serialize;
 
 use super::model::{
     is_decision_id, Answer, AnsweredBy, Category, Closure, ClosureStatus, Decision, FileKind,
-    FileName, Priority, Proposal,
+    FileName, Priority, Proposal, UsedMark,
 };
 use super::seen::SeenCache;
 use super::validate::{
     answer_chain, check_auto_answer, sha256_hex, validate_answer, validate_closure,
-    validate_decision, validate_proposal, ChainEntry, Code, Problem, VersionState,
+    validate_decision, validate_proposal, validate_used, ChainEntry, Code, Problem, VersionState,
 };
 use super::yaml::{self, Value};
 use crate::fs::beneath;
@@ -182,14 +186,19 @@ fn read_file(
     Ok(FileBytes { bytes, mtime })
 }
 
-/// [`read_folder`] then [`derive_entries`]: the state of the `decisions/` folder `dir` in the AI workspace `root`.
+/// [`read_folder`] then [`derive_entries_in`] with the archived IDs ([`super::archive::index`]; an archive that
+/// cannot be listed counts as empty): the state of the `decisions/` folder `dir` in the AI workspace `root`.
 pub fn derive(
     root: &Path,
     dir: &Path,
     now: SystemTime,
     seen: Option<&SeenCache>,
 ) -> io::Result<Inbox> {
-    Ok(derive_entries(read_folder(root, dir)?, now, seen))
+    let entries = read_folder(root, dir)?;
+    let archived = super::archive::index(root, dir)
+        .map(|i| i.ids())
+        .unwrap_or_default();
+    Ok(derive_entries_in(entries, now, seen, &archived))
 }
 
 // ---- Output -----------------------------------------------------------------------------------------------------
@@ -206,6 +215,8 @@ pub struct Inbox {
     pub files: Vec<FileState>,
     /// Set when a file is `incomplete`: derive again after this many milliseconds.
     pub recheck_after_ms: Option<u64>,
+    /// The IDs in `archive/` (§6a, T-INV-50), sorted: counted for the next free ID, known as references.
+    pub archived: Vec<String>,
 }
 
 impl Inbox {
@@ -273,6 +284,10 @@ pub struct DecisionState {
     pub answers: Vec<AnswerState>,
     pub proposal: Option<ProposalState>,
     pub closure: Option<ClosureState>,
+    /// Claude's used mark (§6a, T-INV-50).
+    pub used: Option<UsedState>,
+    /// The decision is in `archive/` (only [`super::archive::derive_all`] sets it): read-only.
+    pub archived: bool,
     /// Every valid decision listing this one in `supersedes`, and a valid closure's `superseded_by`; sorted.
     pub superseded_by: Vec<String>,
     pub supersedes: Vec<String>,
@@ -317,6 +332,8 @@ pub enum ReasonCode {
     /// An answer's `decision_sha256` is not the decision file's hash: the decision was edited after answering
     /// (AC-M6-06).
     DecisionEdited,
+    /// Files in the folder for a decision that is in `archive/` (§6a): they have no effect on it.
+    Archived,
 }
 
 /// Not an error: shown with the decision (§4.6, §6).
@@ -390,6 +407,22 @@ pub struct ProposalState {
     pub proposal: Option<Proposal>,
 }
 
+/// A decision's used mark (§6a, T-INV-50): valid, and whether it names the active answer version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsedState {
+    pub file: String,
+    pub sha256: Option<String>,
+    /// Valid and naming the active answer version: Claude has acted on the answer that counts, so the decision may
+    /// be archived. A mark naming an earlier version (corrected since) is not current.
+    pub current: bool,
+    /// The answer version `answer_sha256` names, when it names one of this decision's valid versions.
+    pub answer_version: Option<u32>,
+    pub problems: Vec<Problem>,
+    pub reasons: Vec<FileReason>,
+    pub used: Option<UsedMark>,
+}
+
 /// A decision's closure file: applied, or invalid without effect (§6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -428,6 +461,7 @@ pub enum FileKindName {
     Answer,
     Closed,
     Proposed,
+    Used,
 }
 
 /// A file's status (§8).
@@ -470,6 +504,8 @@ pub enum FileReason {
     DecisionIncomplete,
     /// A decision file whose ID is claimed twice.
     DuplicateId,
+    /// Its decision is in `archive/` (§6a): the file has no effect.
+    Archived,
 }
 
 // ---- The derivation ---------------------------------------------------------------------------------------------
@@ -522,6 +558,7 @@ struct Group {
     answers: BTreeMap<u32, Slot>,
     closed: Option<Slot>,
     proposed: Option<Slot>,
+    used: Option<Slot>,
 }
 
 /// What the decision file gave.
@@ -539,16 +576,29 @@ enum Checked<T> {
     Incomplete,
 }
 
-/// The state of the folder from what [`read_folder`] read, at `now` (for `incomplete`), with the first-seen cache.
+/// The state of the folder from what [`read_folder`] read, at `now` (for `incomplete`), with the first-seen cache,
+/// without an archive.
 pub fn derive_entries(entries: Vec<RawEntry>, now: SystemTime, seen: Option<&SeenCache>) -> Inbox {
+    derive_entries_in(entries, now, seen, &BTreeSet::new())
+}
+
+/// [`derive_entries`] for a folder whose `archive/` holds the decisions `archived` (§6a): their IDs exist for
+/// references, and the folder's own files for them are `invalid` (`archived`).
+pub fn derive_entries_in(
+    entries: Vec<RawEntry>,
+    now: SystemTime,
+    seen: Option<&SeenCache>,
+    archived: &BTreeSet<String>,
+) -> Inbox {
     let mut files: BTreeMap<String, FileState> = BTreeMap::new();
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+    let mut left: BTreeMap<String, Vec<Slot>> = BTreeMap::new();
 
     for entry in entries {
         let name = entry.name.to_string_lossy().into_owned();
         let parsed = entry.name.to_str().map(FileName::parse);
         // The protocol's own files, and the exclusive create's in-flight temporary files (T-M6-03).
-        if entry.is_dir && name == SCHEMA_DIR
+        if entry.is_dir && (name == SCHEMA_DIR || name == super::archive::ARCHIVE_DIR)
             || !entry.is_dir && (name == README || super::create::is_temp_name(&name))
         {
             continue;
@@ -557,6 +607,10 @@ pub fn derive_entries(entries: Vec<RawEntry>, now: SystemTime, seen: Option<&See
             Some(FileName::Protocol { id, kind }) => {
                 let read = entry.read.unwrap_or(Err(ReadError::NotRegular));
                 let slot = Slot::new(&name, read, now);
+                if archived.contains(&id) {
+                    left.entry(id).or_default().push(slot);
+                    continue;
+                }
                 let g = groups.entry(id).or_default();
                 match kind {
                     FileKind::Decision => g.decision = Some(slot),
@@ -565,6 +619,7 @@ pub fn derive_entries(entries: Vec<RawEntry>, now: SystemTime, seen: Option<&See
                     }
                     FileKind::Closed => g.closed = Some(slot),
                     FileKind::Proposed => g.proposed = Some(slot),
+                    FileKind::Used => g.used = Some(slot),
                 }
             }
             Some(FileName::Malformed) => {
@@ -608,7 +663,9 @@ pub fn derive_entries(entries: Vec<RawEntry>, now: SystemTime, seen: Option<&See
         };
         decs.insert(id.clone(), dec);
     }
-    let exists = |id: &str| decs.get(id).is_some_and(|d| !matches!(d, Dec::Missing));
+    let exists = |id: &str| {
+        decs.get(id).is_some_and(|d| !matches!(d, Dec::Missing)) || archived.contains(id)
+    };
     // Duplicates: a claimed ID that has its own decision file; every file involved.
     let mut duplicates: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (id, claimers) in &claimed {
@@ -755,6 +812,24 @@ pub fn derive_entries(entries: Vec<RawEntry>, now: SystemTime, seen: Option<&See
         }
     }
 
+    // Files for an archived decision: no effect, shown (§6a).
+    for (id, slots) in &left {
+        let mut s = empty_state(id, Status::Invalid);
+        let mut involved = Vec::new();
+        for slot in slots {
+            let mut f = dependent_file(slot, FileStatus::Invalid);
+            push_read_reason(&mut f, slot);
+            f.reasons.push(FileReason::Archived);
+            files.insert(slot.name.clone(), f);
+            involved.push(slot.name.clone());
+        }
+        s.reasons.push(Reason {
+            code: ReasonCode::Archived,
+            files: involved,
+        });
+        history.push(s);
+    }
+
     pending.sort_by(|a, b| {
         let blocking = |s: &DecisionState| s.priority != Some(Priority::Blocking);
         (blocking(a), instant_of(&a.created_at), &a.id).cmp(&(
@@ -783,6 +858,7 @@ pub fn derive_entries(entries: Vec<RawEntry>, now: SystemTime, seen: Option<&See
         history,
         files: files.into_values().collect(),
         recheck_after_ms,
+        archived: archived.iter().cloned().collect(),
     }
 }
 
@@ -1099,6 +1175,51 @@ impl Cx<'_> {
         }
         s.closure = closure;
 
+        // The used mark (§6a): current when it names the active answer version.
+        if let Some(slot) = &self.g.used {
+            let state = match check(slot, |name, bytes| validate_used(name, bytes, d, sha)) {
+                Checked::Incomplete => {
+                    files.insert(
+                        slot.name.clone(),
+                        dependent_file(slot, FileStatus::Incomplete),
+                    );
+                    None
+                }
+                Checked::Ok(u) => {
+                    let named = s.answers.iter().find(|a| {
+                        a.state != VersionStatus::Invalid
+                            && a.sha256.as_deref() == Some(u.answer_sha256.as_str())
+                    });
+                    files.insert(slot.name.clone(), dependent_file(slot, FileStatus::Applied));
+                    Some(UsedState {
+                        file: slot.name.clone(),
+                        sha256: slot.sha(),
+                        current: named.is_some_and(|a| a.state == VersionStatus::Active),
+                        answer_version: named.map(|a| a.version),
+                        problems: Vec::new(),
+                        reasons: Vec::new(),
+                        used: Some(u),
+                    })
+                }
+                Checked::Invalid(problems, reasons) => {
+                    let mut f = dependent_file(slot, FileStatus::Invalid);
+                    f.problems = problems.clone();
+                    f.reasons = reasons.clone();
+                    files.insert(slot.name.clone(), f);
+                    Some(UsedState {
+                        file: slot.name.clone(),
+                        sha256: slot.sha(),
+                        current: false,
+                        answer_version: None,
+                        problems,
+                        reasons,
+                        used: None,
+                    })
+                }
+            };
+            s.used = state;
+        }
+
         // The decision's own summary.
         s.title = Some(d.title.clone());
         s.category = Some(d.category);
@@ -1222,7 +1343,11 @@ fn claimed_id(bytes: &[u8]) -> Option<String> {
 }
 
 fn dependents(g: &Group) -> impl Iterator<Item = &Slot> {
-    g.answers.values().chain(&g.closed).chain(&g.proposed)
+    g.answers
+        .values()
+        .chain(&g.closed)
+        .chain(&g.proposed)
+        .chain(&g.used)
 }
 
 fn dependent_file(slot: &Slot, status: FileStatus) -> FileState {
@@ -1233,6 +1358,7 @@ fn dependent_file(slot: &Slot, status: FileStatus) -> FileState {
                 FileKind::Answer(n) => (FileKindName::Answer, Some(n)),
                 FileKind::Closed => (FileKindName::Closed, None),
                 FileKind::Proposed => (FileKindName::Proposed, None),
+                FileKind::Used => (FileKindName::Used, None),
             };
             (Some(id), Some(k), v)
         }
@@ -1306,6 +1432,8 @@ fn empty_state(id: &str, status: Status) -> DecisionState {
         answers: Vec::new(),
         proposal: None,
         closure: None,
+        used: None,
+        archived: false,
         superseded_by: Vec::new(),
         supersedes: Vec::new(),
         related: Vec::new(),

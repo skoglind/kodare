@@ -14,6 +14,8 @@
 //! - A failure (no permission, disk full) is an error naming the first path that failed, and what this run created
 //!   is removed again (files, then the folders left empty), so nothing partial is left.
 //! - The owner marker is written afterwards by the caller (D-117, D-128; best effort as after Create, D-129).
+//! - In the Kodare layout (the AI workspace is the project's `.kodare/`, TASK-000079) the layout's folders and their
+//!   `INDEX.md` files are created instead ([`templates::set_for`]).
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -127,6 +129,8 @@ struct Run {
     created: Vec<(PathBuf, bool)>,
     /// Folder paths (relative) reported as kept: nothing beneath them is touched.
     blocked: Vec<PathBuf>,
+    /// The Kodare layout (the AI workspace is the project's `.kodare/`, TASK-000079): its folders and INDEX.md files.
+    layout: bool,
 }
 
 impl Run {
@@ -250,10 +254,11 @@ impl Run {
     }
 
     fn all(&mut self) -> AppResult<()> {
-        for d in templates::DIRECTORIES {
+        let (dirs, files) = templates::set_for(self.layout);
+        for d in dirs {
             self.dir(Path::new(d))?;
         }
-        for t in templates::TEMPLATES {
+        for t in files {
             self.file(t)?;
         }
         Ok(())
@@ -284,6 +289,7 @@ pub fn init_structure(status: &AiwsStatus, root: &Path) -> AppResult<InitReport>
         },
         created: Vec::new(),
         blocked: Vec::new(),
+        layout: status.inside_root && kodare_core::project::registry::is_kodare_dir(&status.abs),
     };
     match run.all() {
         Ok(()) => Ok(run.report),

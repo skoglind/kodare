@@ -1,0 +1,32 @@
+.TH KODARE 1 "" "Kodare" "User Commands"
+.SH NAME
+kodare \- a Linux IDE built around Claude Code
+.SH SYNOPSIS
+.nf
+kodare [\-\-decisions | \-\-tasks | \-\-documents] [\-\-safe\-rendering] [\-\-] [<folder>...]
+.fi
+.SH DESCRIPTION
+The text of \fBkodare \-\-help\fR:
+.PP
+.nf
+usage: kodare [\-\-decisions | \-\-tasks | \-\-documents] [\-\-safe\-rendering] [\-\-] [<folder>...]
+
+Opens each folder as a project in Kodare (a running Kodare takes them over and comes to the front).
+
+options:
+  \-\-decisions       open (or focus) the Decision Inbox window, on the first folder's project
+  \-\-tasks           open (or focus) the Tasks window, on the first folder's project
+  \-\-documents       open (or focus) the Documents window; it shows the active project's documents
+  \-\-safe\-rendering  start without WebKit's GPU buffer sharing, for a blank or garbled window on some
+                    graphics drivers (WEBKIT_DISABLE_DMABUF_RENDERER=1; only when Kodare is not running).
+                    Settings > General > System keeps it on for every start
+  \-\-                the arguments after it are folders, even when they start with \-
+  \-V, \-\-version     print Kodare's version and exit
+  \-h, \-\-help        this text
+
+The decision and task command\-line tools are kodare\-decision and kodare\-task (each has \-\-help).
+.fi
+.SH SEE ALSO
+kodare\-decision(1), kodare\-task(1), kodare\-statusline(1)
+.PP
+The manual: https://kodare.app/manual

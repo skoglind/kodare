@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_SHORTCUTS,
+  isFunctionKey,
   keysOf,
   matchShortcut,
   modifiersOf,
@@ -10,7 +11,9 @@ import {
   projectSlotLabel,
   setShortcutOverrides,
   shortcutLabel,
+  shortcutProblem,
   shortcutStore,
+  TERMINAL_KEEPS,
   type KeyLike,
 } from "./shortcuts";
 
@@ -58,6 +61,21 @@ describe("configurable shortcuts (D-108)", () => {
     expect(keysOf(key("Control", { ctrlKey: true }))).toBeNull();
     expect(modifiersOf(key("1", { ctrlKey: true, altKey: true }))).toBe("Ctrl+Alt");
     expect(modifiersOf(key("1"))).toBeNull();
+  });
+
+  it("a shortcut needs Ctrl, Alt or Meta unless it is F1–F24; Space combinations fire (SET-04)", () => {
+    for (const bad of ["B", "Shift+B", "Space", "Shift+Space", "Enter", "F0", "F25"])
+      expect(shortcutProblem(bad), bad).toMatch(/needs Ctrl, Alt or Meta/);
+    for (const good of ["", "Ctrl+B", "Alt+Space", "Meta+K", "F11", "Shift+F5", "F24"])
+      expect(shortcutProblem(good), good).toBeNull();
+    expect(shortcutProblem("Hyper+E")).not.toBeNull();
+    expect(isFunctionKey("F1")).toBe(true);
+    expect(isFunctionKey("F01")).toBe(false);
+    // keysOf writes the space bar as "Space"; the matcher takes the event's " " as that key.
+    const bindings = { ...DEFAULT_SHORTCUTS, quickOpen: keysOf(key(" ", { ctrlKey: true }))! };
+    expect(bindings.quickOpen).toBe("Ctrl+Space");
+    expect(matchShortcut(key(" ", { ctrlKey: true }), bindings)).toBe("quickOpen");
+    expect(matchShortcut(key(" "), bindings)).toBeNull();
   });
 
   it("the store takes the settings' overrides; unknown actions are ignored", () => {
@@ -118,9 +136,26 @@ describe("matchShortcut", () => {
     expect(matchShortcut(c("-"))).toBe("fontSmaller");
     expect(matchShortcut(c("0"))).toBe("fontReset");
     expect(matchShortcut(c("_", true))).toBeNull(); // Ctrl+_ is undo in many shells/editors
-    expect(matchShortcut(key("=", { ctrlKey: true, altKey: true }))).toBeNull();
+    // Ctrl+Alt is the window's zoom (T-INV-73), not the terminal font.
+    expect(matchShortcut(key("=", { ctrlKey: true, altKey: true }))).toBe("zoomIn");
     expect(matchShortcut(key("-"))).toBeNull();
     expect(matchShortcut(key("0"))).toBeNull();
+  });
+
+  it("maps the zoom keys beside the terminal font keys (T-INV-73, UX-15, D-198)", () => {
+    const c = (k: string, shiftKey = false) => key(k, { ctrlKey: true, altKey: true, shiftKey });
+    expect(matchShortcut(c("="))).toBe("zoomIn");
+    expect(matchShortcut(c("+", true))).toBe("zoomIn");
+    // A Nordic layout types "+" without Shift.
+    expect(matchShortcut(c("+"))).toBe("zoomIn");
+    expect(matchShortcut(c("-"))).toBe("zoomOut");
+    expect(matchShortcut(c("0"))).toBe("zoomReset");
+    // AltGr combinations type another character: never taken.
+    expect(matchShortcut(c("}"))).toBeNull();
+    // A changed binding drops the "+" form.
+    const bindings = { ...DEFAULT_SHORTCUTS, zoomIn: "Ctrl+Alt+Z" };
+    expect(matchShortcut(c("+", true), bindings)).toBeNull();
+    expect(matchShortcut(c("z"), bindings)).toBe("zoomIn");
   });
 
   it("Ctrl+N opens a new document, also on a non-Latin layout (KeyN); Ctrl+Shift+N stays Open folder (D-037)", () => {
@@ -139,5 +174,21 @@ describe("matchShortcut", () => {
   it("ignores unbound keys", () => {
     expect(matchShortcut(cs("X"))).toBeNull();
     expect(matchShortcut(key("b"))).toBeNull();
+  });
+});
+
+describe("keyboard defaults (T-INV-56)", () => {
+  it("F6 / Shift+F6 cycle the panels; the one-panel focus keys are off by default (UX-01, D-198)", () => {
+    expect(matchShortcut(key("F6"))).toBe("nextPanel");
+    expect(matchShortcut(key("F6", { shiftKey: true }))).toBe("previousPanel");
+    expect(matchShortcut(key("F6", { ctrlKey: true }))).toBeNull();
+    for (const id of ["focusExplorer", "focusPersonal", "focusDocuments"] as const)
+      expect(DEFAULT_SHORTCUTS[id], id).toBe("");
+    expect(shortcutProblem(DEFAULT_SHORTCUTS.previousPanel)).toBeNull();
+  });
+
+  it("Ctrl+N is left to a focused terminal, Ctrl+P is not (DEC-000015 ctrl_pn)", () => {
+    expect([...TERMINAL_KEEPS]).toEqual(["newDocument"]);
+    expect(TERMINAL_KEEPS.has("quickOpen")).toBe(false);
   });
 });

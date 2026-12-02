@@ -118,6 +118,28 @@ fn import_copies_without_following_links_or_overwriting() {
     assert!(t.outside.join("a.txt").exists() && t.outside.join("folder/sub/b.txt").exists());
 }
 
+// TASK-000084: a drop is a copy: into the AI workspace's folders in `.kodare/`, not into `.kodare/` itself or its
+// `prompts/`, also through a link.
+#[test]
+fn a_drop_goes_into_the_kodare_folders_not_into_kodare_itself() {
+    let t = tree();
+    std::fs::create_dir_all(t.root.join(".kodare/workspace")).unwrap();
+    std::fs::create_dir_all(t.root.join(".kodare/prompts")).unwrap();
+    symlink(".", t.root.join("self")).unwrap();
+    let none = &mut |_: u64, _: u64| {};
+    let a = [t.outside.join("a.txt")];
+    for to in [".kodare", ".kodare/prompts", "self/.kodare"] {
+        assert_eq!(
+            kind(import(&t.root, Path::new(to), &a, none)),
+            "Invalid",
+            "{to}"
+        );
+    }
+    assert!(!t.root.join(".kodare/a.txt").exists());
+    let result = import(&t.root, Path::new(".kodare/workspace"), &a, none).unwrap();
+    assert_eq!(result.copied, [".kodare/workspace/a.txt"]);
+}
+
 #[test]
 fn import_refusals() {
     let t = tree();

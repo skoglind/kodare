@@ -2,20 +2,55 @@
 # release of the tag with one SHA256SUMS. Only the public repository runs it (every job is guarded with
 # `github.repository == 'skoglind/kodare'`). Asset names: see build/release.sh; the stable, version-less names
 # (kodare-x86_64.rpm, kodare-amd64.deb, kodare-x86_64.AppImage, and the aarch64 / arm64 ones) are what
-# https://github.com/skoglind/kodare/releases/latest/download/<name> links use.
+# https://github.com/skoglind/kodare/releases/latest/download/<name> links use. Beside each stable AppImage its .zsync
+# (kodare-x86_64.AppImage.zsync, kodare-aarch64.AppImage.zsync; T-PUB-10, D-192): the AppImages carry the update
+# information gh-releases-zsync|skoglind|kodare|latest|kodare-<arch>.AppImage.zsync, so AppImageUpdate finds the newest
+# release's .zsync and downloads only what changed. SHA256SUMS lists the .zsync files too (they are build outputs).
+#
+# The build base (T-INV-22, PLAT-02, DEC-000016): the packages are built in a pinned ubuntu:22.04 container on Ubuntu
+# 24.04 runners (GitHub removes the 22.04 images on 2027-04-17), so the floor stays Ubuntu 22.04 / Debian 12 until
+# April 2027: the binaries need at most glibc 2.34, the AppImage (its bundled WebKitGTK and GTK from 22.04) 2.35, which
+# the build job asserts (build/glibc-floor.sh). Then the base moves to Ubuntu 24.04 (Debian 13), as decided.
+#
+# A test tag `test-*` on a commit on main runs the build job only: the packages of both architectures become the
+# workflow run's artifacts (packages-x86_64, packages-aarch64), with no release, no signing and no dnf or apt
+# metadata. It proves a change to the build (the container, T-INV-22) before a v* tag publishes anything. The install
+# tests (install-test, T-INV-23) and the SBOMs (sbom, T-INV-26; artifact `sbom`) run for both kinds of tag.
 #
 # The dnf repository (T-PUB-04, D-157): the publish job signs the RPMs before they are uploaded (the key never
 # reaches the build jobs, which run npm and cargo code); the dnf-repo job then writes the signed repository metadata
 # for the newest releases (build/rpm-repo.sh) and pushes it to the website repository, whose push deploys
-# https://kodare.app/rpm/<arch>/repodata/. The packages stay on GitHub Releases (xml:base in the metadata).
-# Needs, in this repository's settings: the secrets RPM_GPG_PRIVATE_KEY (ASCII-armoured secret key),
-# RPM_GPG_PASSPHRASE and SITE_DEPLOY_KEY (an SSH deploy key with write access to the website repository), and the
-# variable SITE_REPOSITORY (owner/name of the website repository).
+# https://kodare.app/rpm/<arch>/repodata/. The packages stay on GitHub Releases (xml:base in the metadata). The same
+# push writes https://kodare.app/latest.json, the newest release's version for Kodare's opt-in update check (T-INV-27).
+# Needs, in this repository's environment `release`: the secrets RPM_GPG_PRIVATE_KEY (ASCII-armoured secret key; the
+# signing subkey only, DEC-000013), RPM_GPG_PASSPHRASE and SITE_DEPLOY_KEY (an SSH deploy key with write access to the website repository), and the
+# secret SITE_REPOSITORY (owner/name of the website repository: a secret, not a variable, so the logs mask it).
+#
+# The apt repository (T-INV-24, PLAT-04, DEC-000013): the apt-repo job signs apt metadata for the newest releases with
+# the same key and the same secrets (build/apt-repo.sh) and pushes it to https://kodare.app/apt/; the .deb files stay on
+# GitHub Releases behind the site's /apt/pool/ redirect (see the job).
+#
+# The AUR package kodare-bin (T-INV-83, PLAT-10, DEC-000016): the aur job writes its PKGBUILD from the release's
+# SHA256SUMS (build/aur-pkgbuild.sh) and pushes it to the AUR when the secret AUR_SSH_KEY is set (see the job).
+#
+# Hardening (T-INV-26, SEC-05, SEC-06, SEC-08, PLAT-05, DEC-000013):
+# - The jobs that read release secrets (publish, dnf-repo, apt-repo, aur, snap) run in the GitHub environment `release`,
+#   which holds the secrets and admits `v*` tags only; no other job names a secret. The imported key must be the
+#   release key (RELEASE_SIGNER_FINGERPRINT below); since DEC-000013 CI holds its signing subkey only, the primary key
+#   stays offline (build/signing-key.sh).
+# - The publish job signs SHA256SUMS (SHA256SUMS.asc, checked with gpgv as a user does) and adds a GitHub build
+#   provenance attestation for every file SHA256SUMS lists (`gh attestation verify <file> --repo skoglind/kodare`).
+# - The sbom job writes CycloneDX SBOMs of the Rust crates and the bundled npm packages; publish attaches them.
+# - Every download of the build job is pinned: the container by digest, the actions by commit, Node.js and Rust by
+#   exact version, the npm and cargo dependencies by their lock files (`npm ci --ignore-scripts`: no install script
+#   downloads anything; no dependency cache), and the AppImage tools by URL and SHA-256 (build/appimage-tools.sh,
+#   run by build/release.sh). The Ubuntu packages of the container come from Ubuntu's signed archive at its current
+#   versions, as intended (T-INV-22).
 name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "test-*"]
 
 permissions:
   contents: read
@@ -24,6 +59,12 @@ env:
   # Added to the release title ("Kodare <version> (beta)") while the project is beta (D-155); empty it to drop the
   # label. Not a GitHub pre-release: releases/latest/download/<name> skips pre-releases (PR-B-12).
   RELEASE_LABEL: beta
+  # The release key's primary fingerprint, as the README and SECURITY.md publish it (T-INV-26): build/signing-key.sh
+  # refuses any other key and checks SHA256SUMS.asc against it. Not named *_KEY_*: secret scanners take that for an API
+  # key.
+  RELEASE_SIGNER_FINGERPRINT: 8010D0CF2709A1675EA919C236BBFF0157D84EA6
+  # Node.js of the release build and the sbom job, exact (T-INV-26, SEC-08); CI tests with the newest 22.x.
+  NODE_VERSION: 22.23.5
 
 jobs:
   build:
@@ -32,57 +73,206 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - runner: ubuntu-22.04
+          - runner: ubuntu-24.04
             arch: x86_64
-          - runner: ubuntu-22.04-arm
+          - runner: ubuntu-24.04-arm
             arch: aarch64
     runs-on: ${{ matrix.runner }}
+    # Ubuntu 22.04, pinned by the digest of its multi-architecture index (the runner pulls the amd64 or arm64 image
+    # from it). To move the pin: `skopeo inspect --raw docker://docker.io/library/ubuntu:22.04 | sha256sum` (or
+    # `docker buildx imagetools inspect ubuntu:22.04`), here and in ci.yml. The container runs as root: no sudo.
+    container:
+      image: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    defaults:
+      run:
+        # Named, so a container step never falls back to sh (the tag check uses [[ ]]).
+        shell: bash
     steps:
+      # Before the checkout: without git in the container, actions/checkout downloads a tarball without the history.
+      # No libfuse2: linuxdeploy and appimagetool run extracted in the container (APPIMAGE_EXTRACT_AND_RUN below).
+      - name: System libraries (Tauri 2 on Ubuntu 22.04), git, rpm to list the RPM, python3 for the WebKitGTK check
+        run: |
+          apt-get update
+          apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libdbus-1-dev pkg-config \
+            build-essential ca-certificates curl wget file git rpm xz-utils zstd python3
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The version's build number counts the commits (build/version.sh, D-153): the full history is needed.
           fetch-depth: 0
           # No token left in .git/config for the steps after (npm ci runs dependencies' install scripts).
           persist-credentials: false
+      - name: Git trusts the checkout (root in the container, the workspace belongs to the runner's user)
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: The tag matches the version and the tagged commit is on main
         # A v* tag on a branch commit must not publish packages (PR-B-11); the tag must also name the commit's
-        # version (build/version.sh, the pin in the export).
+        # version (build/version.sh, the pin in the export). A test-* tag publishes nothing (see the top).
         run: |
           v=$(build/version.sh)
-          test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, but the commit's version is $v" >&2; exit 1; }
+          if [[ "$GITHUB_REF_NAME" == v* ]]; then
+            test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, but the commit's version is $v" >&2; exit 1; }
+          else
+            echo "::notice::Test tag $GITHUB_REF_NAME: Kodare $v is built for the run's artifacts only, not released"
+          fi
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main ||
             { echo "::error::The tagged commit $GITHUB_SHA is not on main"; exit 1; }
-      - name: System libraries (Tauri 2 on Ubuntu 22.04, plus FUSE for linuxdeploy and rpm to list the RPM)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libdbus-1-dev pkg-config \
-            build-essential curl wget file libfuse2 rpm
+      # No dependency cache in the build whose packages are signed (T-INV-26, SEC-08): a cache is shared with other
+      # refs' runs.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
-          cache: npm
+          node-version: ${{ env.NODE_VERSION }}
+      - name: The Rust version pinned in rust-toolchain.toml
+        id: rust
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
         with:
-          toolchain: stable
-      - run: npm ci
+          toolchain: ${{ steps.rust.outputs.channel }}
+      # Every package as package-lock.json pins it (integrity hashes), without install scripts (T-INV-26, SEC-08):
+      # the only ones are esbuild's (a check of its binary, which the optional @esbuild/* package provides anyway) and
+      # the E2E browser drivers' (edgedriver, geckodriver), which download drivers the release does not need.
+      - run: npm ci --ignore-scripts
       - name: Build the packages
-        # The version comes from the tagged commit (build/version.sh, T-UI-03).
+        # The version comes from the tagged commit (build/version.sh, T-UI-03). build/release.sh fetches the AppImage
+        # tools at pinned versions with checked SHA-256 and checks afterwards that nothing else was downloaded
+        # (build/appimage-tools.sh, T-INV-26, SEC-08).
+        env:
+          # A container has no FUSE: the AppImages of the AppImage step (linuxdeploy, its appimage plugin and the
+          # appimagetool inside it) extract themselves and run instead of mounting (the Tauri bundler asks for this
+          # too). build/release.sh's own `--appimage-extract` of the result needs no FUSE either.
+          APPIMAGE_EXTRACT_AND_RUN: 1
+          # The reviewed AppImage tools live in a private repository's build-tools release (DEC-000046): its
+          # owner/name (a secret, so the logs mask it) and a fine-grained token with read access to its contents only.
+          BUILD_TOOLS_REPOSITORY: ${{ secrets.BUILD_TOOLS_REPOSITORY }}
+          BUILD_TOOLS_TOKEN: ${{ secrets.BUILD_TOOLS_TOKEN }}
         run: build/release.sh --out release-assets
+      - name: The glibc floor (Ubuntu 22.04 / Debian 12)
+        # The four binaries need at most glibc 2.34, every ELF file in the AppImage at most 2.35.
+        run: |
+          build/glibc-floor.sh 2.34 src-tauri/target/release/kodare src-tauri/target/release/kodare-statusline \
+            src-tauri/target/release/kodare-decision src-tauri/target/release/kodare-task
+          build/glibc-floor.sh 2.35 "release-assets/kodare-$(uname -m).AppImage"
+      - name: The AppImage's WebKitGTK (for the release notes)
+        # T-INV-28, SEC-03, D-199: prints the WebKitGTK the AppImage bundles (the release notes name it) and warns if
+        # it is older than Ubuntu 22.04's newest. The released AppImage is checked daily by audit.yml.
+        run: build/webkitgtk-check.sh "release-assets/kodare-$(uname -m).AppImage"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packages-${{ matrix.arch }}
           path: release-assets/
           if-no-files-found: error
 
-  publish:
+  install-test:
+    # The install tests (T-INV-23, PLAT-06): build/install-test.sh installs the packages of the build job in clean
+    # containers (Fedora, openSUSE Tumbleweed, AlmaLinux 9 and 10, Ubuntu 22.04 and 24.04, Debian 12, Arch Linux; each
+    # image pinned by digest in the script) and runs the binaries without a display. For a test-* tag too. The release
+    # waits for the x86_64 run (publish needs this job): a package that does not install is not published. The aarch64
+    # run (no Arch Linux image for arm64: skipped) does not hold the release back until it has passed once.
     if: github.repository == 'skoglind/kodare'
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.arch == 'aarch64' }}
+    permissions:
+      contents: read
+    steps:
+      # Only for the script: this job runs no npm or cargo code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: packages-${{ matrix.arch }}
+          path: release-assets
+      - name: Install and run the packages in containers
+        env:
+          CONTAINER_ENGINE: docker
+        run: build/install-test.sh release-assets
+
+  # The software bills of materials (T-INV-26, SEC-06): CycloneDX 1.5 JSON for the Rust crates of the app (with
+  # kodare-statusline) and of kodare-decision and kodare-task (cargo-cyclonedx, for the Linux target: x86_64 and aarch64 have the same
+  # crates, which the step checks), and for the npm packages bundled into the frontend (cyclonedx-npm from
+  # package-lock.json, without the development dependencies). Both tools at pinned versions, installed here and not
+  # into package.json, in a job of their own: they never run where the packages are built. For a test-* tag too (the
+  # run's artifact `sbom`); publish attaches the files to the release.
+  sbom:
+    if: github.repository == 'skoglind/kodare'
     runs-on: ubuntu-24.04
     permissions:
-      contents: write
+      contents: read
     steps:
-      # Only for build/rpm-repo.sh: this job runs no npm or cargo code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # build/version.sh counts the commits.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: The Rust version pinned in rust-toolchain.toml
+        id: rust
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+      - name: cargo-cyclonedx (pinned, with its own lock file)
+        run: cargo install cargo-cyclonedx --version 0.5.10 --locked
+      - name: The SBOMs (CycloneDX 1.5, JSON)
+        run: |
+          v=$(build/version.sh)
+          mkdir sbom
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            cargo cyclonedx --manifest-path src-tauri/Cargo.toml --format json --spec-version 1.5 --target "$target" \
+              --override-filename "sbom-$target" --quiet
+          done
+          for crate in src-tauri src-tauri/crates/kodare-decision src-tauri/crates/kodare-task; do
+            purls() { jq -r '.components[].purl' "$crate/sbom-$1.json" | sort; }
+            diff <(purls x86_64-unknown-linux-gnu) <(purls aarch64-unknown-linux-gnu) ||
+              { echo "::error::$crate: the crates differ between x86_64 and aarch64; write one SBOM per architecture"; exit 1; }
+          done
+          # The manifests carry a placeholder version; the release's is the tag's (build/version.sh).
+          jq --arg v "$v" '.metadata.component.version = $v' src-tauri/sbom-x86_64-unknown-linux-gnu.json \
+            >"sbom/kodare-$v-sbom-cargo.cdx.json"
+          jq --arg v "$v" '.metadata.component.version = $v' \
+            src-tauri/crates/kodare-decision/sbom-x86_64-unknown-linux-gnu.json >"sbom/kodare-$v-sbom-cargo-kodare-decision.cdx.json"
+          jq --arg v "$v" '.metadata.component.version = $v' \
+            src-tauri/crates/kodare-task/sbom-x86_64-unknown-linux-gnu.json >"sbom/kodare-$v-sbom-cargo-kodare-task.cdx.json"
+          npx -y @cyclonedx/cyclonedx-npm@7.0.1 --package-lock-only --omit dev --spec-version 1.5 --output-reproducible \
+            --output-file "sbom/kodare-$v-sbom-npm.cdx.json"
+          for f in sbom/*; do
+            jq -e '.bomFormat == "CycloneDX" and (.components | length) > 0' "$f" >/dev/null ||
+              { echo "::error::$f is not a CycloneDX SBOM with components"; exit 1; }
+            echo "$f: $(jq '.components | length' "$f") components"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: sbom/
+          if-no-files-found: error
+
+  publish:
+    # Not for a test-* tag (see the top).
+    if: github.repository == 'skoglind/kodare' && startsWith(github.ref_name, 'v')
+    needs: [build, install-test, sbom]
+    runs-on: ubuntu-24.04
+    # The release secrets live in this environment only, which admits v* tags (T-INV-26, SEC-05).
+    environment: release
+    permissions:
+      contents: write
+      # The build provenance attestations: a Sigstore certificate through the job's OIDC token, stored with the
+      # repository's attestations.
+      id-token: write
+      attestations: write
+    steps:
+      # Only for the scripts: this job runs no npm or cargo code.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The write token is used by gh through GH_TOKEN only, never left in .git/config.
@@ -92,22 +282,19 @@ jobs:
           pattern: packages-*
           path: release-assets
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom
+          path: release-assets
       - name: rpmsign
         run: |
           sudo apt-get update
           sudo apt-get install -y rpm
-      - name: Import the RPM signing key
+      - name: Import the release signing key
         env:
           RPM_GPG_PRIVATE_KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
           RPM_GPG_PASSPHRASE: ${{ secrets.RPM_GPG_PASSPHRASE }}
-        run: |
-          test -n "$RPM_GPG_PRIVATE_KEY" || { echo "::error::The secret RPM_GPG_PRIVATE_KEY is not set"; exit 1; }
-          umask 077
-          printf '%s\n' "$RPM_GPG_PRIVATE_KEY" | gpg --batch --quiet --import
-          printf '%s' "$RPM_GPG_PASSPHRASE" >"$RUNNER_TEMP/rpm-passphrase"
-          fpr=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr/ { print $10; exit }')
-          echo "RPM_SIGN_KEY=$fpr" >>"$GITHUB_ENV"
-          echo "RPM_SIGN_PASSPHRASE_FILE=$RUNNER_TEMP/rpm-passphrase" >>"$GITHUB_ENV"
+        run: build/signing-key.sh import
       - name: Sign the RPMs
         run: |
           v=${GITHUB_REF_NAME#v}
@@ -115,15 +302,27 @@ jobs:
             build/rpm-repo.sh sign "release-assets/kodare-$v-1.$arch.rpm"
             install -m 644 "release-assets/kodare-$v-1.$arch.rpm" "release-assets/kodare-$arch.rpm"
           done
-      - name: Forget the passphrase
-        if: always()
-        run: rm -f "$RUNNER_TEMP/rpm-passphrase"
       - name: One SHA256SUMS over both architectures
         working-directory: release-assets
         run: |
-          rm -f SHA256SUMS
-          find . -maxdepth 1 -type f -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS
+          rm -f SHA256SUMS SHA256SUMS.asc
+          for arch in x86_64 aarch64; do
+            test -s "kodare-$arch.AppImage.zsync" || { echo "::error::No kodare-$arch.AppImage.zsync"; exit 1; }
+          done
+          # The redirection creates SHA256SUMS before find runs: it must not list itself (the hash of an empty file).
+          # Everything else is listed: the packages, the AppImages' .zsync files (T-PUB-10) and the SBOMs.
+          find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > SHA256SUMS
           cat SHA256SUMS
+      - name: Sign SHA256SUMS (SHA256SUMS.asc) and check the signature with gpgv
+        run: build/signing-key.sh sign-sums release-assets/SHA256SUMS
+      - name: Forget the passphrase
+        if: always()
+        run: rm -f "$RUNNER_TEMP/rpm-passphrase"
+      # One attestation over every file SHA256SUMS lists (packages and SBOMs): `gh attestation verify <file> --repo
+      # skoglind/kodare` (README).
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: release-assets/SHA256SUMS
       - name: Upload to the release of the tag
         env:
           GH_TOKEN: ${{ github.token }}
@@ -135,9 +334,10 @@ jobs:
           gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber
 
   dnf-repo:
-    if: github.repository == 'skoglind/kodare'
+    if: github.repository == 'skoglind/kodare' && startsWith(github.ref_name, 'v')
     needs: publish
     runs-on: ubuntu-24.04
+    environment: release
     permissions:
       contents: read
     # One metadata push at a time: a later release's run waits instead of racing this one.
@@ -152,18 +352,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y rpm createrepo-c
-      - name: Import the RPM signing key
+      - name: Import the release signing key
         env:
           RPM_GPG_PRIVATE_KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
           RPM_GPG_PASSPHRASE: ${{ secrets.RPM_GPG_PASSPHRASE }}
-        run: |
-          test -n "$RPM_GPG_PRIVATE_KEY" || { echo "::error::The secret RPM_GPG_PRIVATE_KEY is not set"; exit 1; }
-          umask 077
-          printf '%s\n' "$RPM_GPG_PRIVATE_KEY" | gpg --batch --quiet --import
-          printf '%s' "$RPM_GPG_PASSPHRASE" >"$RUNNER_TEMP/rpm-passphrase"
-          fpr=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr/ { print $10; exit }')
-          echo "RPM_SIGN_KEY=$fpr" >>"$GITHUB_ENV"
-          echo "RPM_SIGN_PASSPHRASE_FILE=$RUNNER_TEMP/rpm-passphrase" >>"$GITHUB_ENV"
+        run: build/signing-key.sh import
       - name: The RPMs of the newest five releases (this one included)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -171,9 +364,10 @@ jobs:
         run: |
           mkdir rpms
           { echo "$GITHUB_REF_NAME"; gh release list --exclude-drafts --limit 30 --json tagName --jq '.[].tagName'; } |
-            grep '^v' | awk '!seen[$0]++' | head -n 5 | while read -r tag; do
-              gh release download "$tag" --dir rpms --pattern 'kodare-*-1.x86_64.rpm' --pattern 'kodare-*-1.aarch64.rpm'
-            done
+            grep '^v' | awk '!seen[$0]++' >release-tags.txt
+          head -n 5 release-tags.txt | while read -r tag; do
+            gh release download "$tag" --dir rpms --pattern 'kodare-*-1.x86_64.rpm' --pattern 'kodare-*-1.aarch64.rpm'
+          done
           ls -l rpms
       - name: Repository metadata (signed repomd.xml)
         run: build/rpm-repo.sh metadata --keep 5 rpms repo-out
@@ -182,14 +376,14 @@ jobs:
         run: rm -f "$RUNNER_TEMP/rpm-passphrase"
       - name: The website repository is configured
         env:
-          SITE_REPOSITORY: ${{ vars.SITE_REPOSITORY }}
+          SITE_REPOSITORY: ${{ secrets.SITE_REPOSITORY }}
           HAS_DEPLOY_KEY: ${{ secrets.SITE_DEPLOY_KEY != '' }}
         run: |
-          test -n "$SITE_REPOSITORY" || { echo "::error::The variable SITE_REPOSITORY is not set"; exit 1; }
+          test -n "$SITE_REPOSITORY" || { echo "::error::The secret SITE_REPOSITORY is not set"; exit 1; }
           test "$HAS_DEPLOY_KEY" = true || { echo "::error::The secret SITE_DEPLOY_KEY is not set"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${{ vars.SITE_REPOSITORY }}
+          repository: ${{ secrets.SITE_REPOSITORY }}
           ssh-key: ${{ secrets.SITE_DEPLOY_KEY }}
           path: site
       - name: Push the metadata to the website (its push deploys kodare.app)
@@ -198,11 +392,19 @@ jobs:
           mkdir -p public/rpm
           rm -rf public/rpm/x86_64 public/rpm/aarch64
           cp -r ../repo-out/. public/rpm/
-          git add public/rpm
+          # The newest release for Kodare's opt-in update check (T-INV-27): https://kodare.app/latest.json holds its
+          # version (package form); Kodare reads only `version` and builds the release page's address itself. The
+          # highest version of the listed tags, so a re-run of an older tag never moves it back.
+          latest=$(sed -n 's/^v\([0-9]\{1,6\}\.[0-9]\{1,6\}\.[0-9]\{1,6\}\)$/\1/p' ../release-tags.txt | sort -V | tail -n 1)
+          test -n "$latest" || { echo "::error::No release version for latest.json"; exit 1; }
+          printf '{\n  "version": "%s",\n  "url": "https://github.com/skoglind/kodare/releases/tag/v%s"\n}\n' \
+            "$latest" "$latest" >public/latest.json
+          cat public/latest.json
+          git add public/rpm public/latest.json
           if git diff --cached --quiet; then echo "The metadata is unchanged"; exit 0; fi
           git -c user.name="github-actions[bot]" \
             -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            commit --quiet -m "dnf repository: Kodare ${GITHUB_REF_NAME#v}"
+            commit --quiet -m "dnf repository and latest.json: Kodare ${GITHUB_REF_NAME#v}"
           branch=$(git rev-parse --abbrev-ref HEAD)
           for attempt in 1 2 3; do
             git push origin "HEAD:$branch" && exit 0
@@ -210,20 +412,182 @@ jobs:
           done
           exit 1
 
+  # The apt repository (T-INV-24, PLAT-04, DEC-000013: the dnf repository's key): writes the signed apt metadata for
+  # the newest releases (build/apt-repo.sh: dists/stable/{InRelease,Release,Release.gpg}, main/binary-{amd64,arm64})
+  # and pushes it to the website repository, whose push deploys https://kodare.app/apt/. The .deb files stay on GitHub
+  # Releases: Packages names each as pool/v<version>/<file> (apt takes paths relative to the repository only) and
+  # the site's _redirects answers /apt/pool/:tag/:file with a 302 to the release asset; apt follows it and checks the
+  # package's SHA256 from the signed Packages. Same secrets as dnf-repo.
+  apt-repo:
+    if: github.repository == 'skoglind/kodare' && startsWith(github.ref_name, 'v')
+    needs: publish
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+    # One metadata push at a time: a later release's run waits instead of racing this one.
+    concurrency:
+      group: apt-repo
+      cancel-in-progress: false
+    steps:
+      # Only for the script: this job runs no npm or cargo code. dpkg-deb, gpg and gpgv are on the runner.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Import the release signing key (the dnf repository's)
+        env:
+          RPM_GPG_PRIVATE_KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
+          RPM_GPG_PASSPHRASE: ${{ secrets.RPM_GPG_PASSPHRASE }}
+        run: build/signing-key.sh import
+      - name: The .deb files of the newest five releases (this one included)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir debs
+          { echo "$GITHUB_REF_NAME"; gh release list --exclude-drafts --limit 30 --json tagName --jq '.[].tagName'; } |
+            grep '^v' | awk '!seen[$0]++' | head -n 5 | while read -r tag; do
+              gh release download "$tag" --dir debs --pattern 'kodare_*_amd64.deb' --pattern 'kodare_*_arm64.deb'
+            done
+          ls -l debs
+      - name: Repository metadata (signed InRelease and Release.gpg)
+        run: build/apt-repo.sh --keep 5 debs apt-out
+      - name: Forget the passphrase
+        if: always()
+        run: rm -f "$RUNNER_TEMP/rpm-passphrase"
+      - name: The website repository is configured
+        env:
+          SITE_REPOSITORY: ${{ secrets.SITE_REPOSITORY }}
+          HAS_DEPLOY_KEY: ${{ secrets.SITE_DEPLOY_KEY != '' }}
+        run: |
+          test -n "$SITE_REPOSITORY" || { echo "::error::The secret SITE_REPOSITORY is not set"; exit 1; }
+          test "$HAS_DEPLOY_KEY" = true || { echo "::error::The secret SITE_DEPLOY_KEY is not set"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ secrets.SITE_REPOSITORY }}
+          ssh-key: ${{ secrets.SITE_DEPLOY_KEY }}
+          path: site
+      - name: Push the metadata and the pool redirect to the website (its push deploys kodare.app)
+        working-directory: site
+        run: |
+          mkdir -p public/apt
+          rm -rf public/apt/dists
+          cp -r ../apt-out/. public/apt/
+          # Cloudflare's _redirects (static assets): the packages are the GitHub release assets. Added once, kept.
+          rule='/apt/pool/:tag/:file https://github.com/skoglind/kodare/releases/download/:tag/:file 302'
+          touch public/_redirects
+          sed -i -e '$a\' public/_redirects
+          grep -qxF "$rule" public/_redirects || printf '%s\n' "$rule" >>public/_redirects
+          git add public/apt public/_redirects
+          if git diff --cached --quiet; then echo "The metadata is unchanged"; exit 0; fi
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit --quiet -m "apt repository: Kodare ${GITHUB_REF_NAME#v}"
+          branch=$(git rev-parse --abbrev-ref HEAD)
+          for attempt in 1 2 3; do
+            git push origin "HEAD:$branch" && exit 0
+            git pull --rebase origin "$branch"
+          done
+          exit 1
+
+  # The AUR package kodare-bin (T-INV-83, PLAT-10, DEC-000016): build/aur-pkgbuild.sh writes its PKGBUILD and .SRCINFO
+  # for this release from the release's SHA256SUMS (the package repackages the .deb files of the release, checked with
+  # those sums); the job first checks the two .deb files on the release against SHA256SUMS. The two files are the run's
+  # artifact `aur-kodare-bin` every time; they are pushed to ssh://aur@aur.archlinux.org/kodare-bin.git only when the
+  # secret AUR_SSH_KEY is set in the environment `release` (the private SSH key whose public half is in the owner's AUR
+  # account), and never over a newer version there (a re-run of an older tag). The AUR host key is pinned below (the
+  # Ed25519 key whose fingerprint aur.archlinux.org publishes, SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4).
+  # build/install-test.sh's target arch-aur builds and installs the same PKGBUILD from the CI .deb before publish.
+  aur:
+    if: github.repository == 'skoglind/kodare' && startsWith(github.ref_name, 'v')
+    needs: publish
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+    concurrency:
+      group: aur
+      cancel-in-progress: false
+    steps:
+      # Only for the script: this job runs no npm or cargo code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: SHA256SUMS and the .deb files of the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          mkdir debs
+          gh release download "$GITHUB_REF_NAME" --dir debs --pattern SHA256SUMS \
+            --pattern "kodare_${v}_amd64.deb" --pattern "kodare_${v}_arm64.deb"
+          (cd debs && sha256sum -c --ignore-missing --strict SHA256SUMS)
+          test "$(cd debs && sha256sum -c --ignore-missing SHA256SUMS 2>/dev/null | grep -c ': OK$')" = 2 ||
+            { echo "::error::SHA256SUMS does not list both .deb files of $GITHUB_REF_NAME"; exit 1; }
+      - name: PKGBUILD and .SRCINFO
+        run: |
+          build/aur-pkgbuild.sh "${GITHUB_REF_NAME#v}" debs/SHA256SUMS aur-out
+          bash -n aur-out/PKGBUILD
+          cat aur-out/PKGBUILD
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: aur-kodare-bin
+          path: aur-out/
+          # .SRCINFO is a hidden file, which upload-artifact leaves out by default.
+          include-hidden-files: true
+          if-no-files-found: error
+      - name: Push to the AUR (when AUR_SSH_KEY is set)
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+        run: |
+          if [ -z "$AUR_SSH_KEY" ]; then
+            echo "::notice::The secret AUR_SSH_KEY is not set: the PKGBUILD is the run's artifact aur-kodare-bin only"
+            exit 0
+          fi
+          umask 077
+          key="$RUNNER_TEMP/aur-key"
+          printf '%s\n' "$AUR_SSH_KEY" >"$key"
+          echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' \
+            >"$RUNNER_TEMP/aur-known-hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/aur-known-hosts"
+          # An AUR package that does not exist yet clones empty; the first push creates it.
+          git clone ssh://aur@aur.archlinux.org/kodare-bin.git aur-repo
+          v=${GITHUB_REF_NAME#v}
+          there=$(sed -n 's/^pkgver=//p' aur-repo/PKGBUILD 2>/dev/null || true)
+          if [ -n "$there" ] && [ "$there" != "$v" ] &&
+            [ "$(printf '%s\n%s\n' "$there" "$v" | sort -V | tail -n 1)" = "$there" ]; then
+            echo "::notice::The AUR has kodare-bin $there, newer than $v: not pushed"
+            exit 0
+          fi
+          cp aur-out/PKGBUILD aur-out/.SRCINFO aur-repo/
+          cd aur-repo
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then echo "The AUR package is unchanged"; exit 0; fi
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit --quiet -m "kodare-bin $v-1"
+          # The AUR takes pushes to master only.
+          git push origin HEAD:master
+      - name: Forget the AUR key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/aur-key"
+
   # The Snap Store (T-PUB-08, sketch): builds the classic snap (snap/snapcraft.yaml) for amd64 and arm64 and uploads
   # it to the store's beta channel. Off until the name `kodare` is registered, classic confinement is granted and the
   # snap has been built and tried by hand (T-PUB-08a..e): then set the repository variable SNAP_PUBLISH to `true` and
   # the secret SNAPCRAFT_STORE_CREDENTIALS (`snapcraft export-login --snaps=kodare
-  # --acls=package_access,package_push,package_update,package_release -`). The build job's tag and version checks
-  # come first (needs: build).
+  # --acls=package_access,package_push,package_update,package_release -`) in the environment `release` (T-INV-26). The
+  # build job's tag and version checks come first (needs: build).
   snap:
-    if: github.repository == 'skoglind/kodare' && vars.SNAP_PUBLISH == 'true'
+    if: github.repository == 'skoglind/kodare' && startsWith(github.ref_name, 'v') && vars.SNAP_PUBLISH == 'true'
     needs: build
     strategy:
       fail-fast: true
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
+    environment: release
     permissions:
       contents: read
     steps:

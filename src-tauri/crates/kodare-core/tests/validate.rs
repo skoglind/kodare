@@ -194,6 +194,50 @@ questions:
 }
 
 #[test]
+fn del_and_c1_controls_are_control_characters() {
+    // SEC-17: 8-bit CSI (U+009B), OSC (U+009D) and DEL pass no more than ESC does; NEL (U+0085) is C1 too.
+    let with = |title: &str| {
+        format!(
+            "\
+schema_version: 1
+id: DEC-000031
+created_at: 2026-11-28T10:00:00Z
+title: \"{title}\"
+category: other
+priority: normal
+blocking: []
+context:
+  description: d
+  why_human_input: w
+  impact: i
+questions:
+  - id: q
+    header: Q
+    prompt: P
+    type: single
+    options:
+      - id: a
+        label: A
+      - id: b
+        label: B
+"
+        )
+    };
+    let file = "DEC-000031.decision.yaml";
+    for bad in [r"a\x9b31mb", r"a\u009Db", r"a\x7Fb", r"a\x1bb", r"a\x85b"] {
+        let problems = validate_decision(file, with(bad).as_bytes()).unwrap_err();
+        assert_eq!(codes(&problems), ["control_character"], "{bad}");
+    }
+    // Tab, and characters just outside the range, are text.
+    for good in [r"a\tb", "a~b", r"a\xA0b", "aéb"] {
+        assert!(
+            validate_decision(file, with(good).as_bytes()).is_ok(),
+            "{good}"
+        );
+    }
+}
+
+#[test]
 fn a_newer_schema_version_stops_with_one_problem() {
     let yaml = b"schema_version: 2\nid: DEC-000001\nnew_field: x\n";
     let problems = validate_decision("DEC-000001.decision.yaml", yaml).unwrap_err();

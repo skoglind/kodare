@@ -1,5 +1,7 @@
-//! `list [--pending] [--json]`: the folder's derived state (T-M6-02), the auto level first. Exit 1 when any file is
-//! invalid (an orphan included) — also with `--pending`, which lists only the pending decisions.
+//! `list [--pending] [--archived] [--json]`: the folder's derived state (T-M6-02) — with `--archived` the folder and
+//! `archive/` together (T-INV-50) — the auto level first, and an answered decision's
+//! provenance on this machine (T-INV-49, [`crate::provenance`]). Exit 1 when any file is invalid (an orphan included)
+//! — also with `--pending`, which lists only the pending decisions.
 
 use kodare_core::decisions::model::Priority;
 use kodare_core::decisions::status::{
@@ -7,18 +9,32 @@ use kodare_core::decisions::status::{
 };
 
 use crate::folder::Ctx;
+use crate::provenance::{self, Records};
 use crate::report::{self, is_bad, OK, PROBLEMS};
 
-pub fn run(ctx: &Ctx, pending: bool, json: bool) -> u8 {
-    let inbox = match ctx.derive() {
+pub fn run(ctx: &Ctx, pending: bool, archived: bool, json: bool) -> u8 {
+    let inbox = if archived {
+        ctx.derive_all()
+    } else {
+        ctx.derive()
+    };
+    let inbox = match inbox {
         Ok(i) => i,
         Err(why) => return report::refuse(&why),
     };
     let auto = ctx.auto();
+    let records = ctx.records(&auto);
     let bad = inbox.files.iter().any(is_bad);
     if json {
         let mut value = serde_json::to_value(&inbox).unwrap_or_default();
         if let Some(map) = value.as_object_mut() {
+            for (key, list) in [("pending", &inbox.pending), ("history", &inbox.history)] {
+                if let Some(items) = map.get_mut(key).and_then(|v| v.as_array_mut()) {
+                    for (v, d) in items.iter_mut().zip(list) {
+                        records.annotate(v, d);
+                    }
+                }
+            }
             if pending {
                 map.remove("history");
             }
@@ -31,20 +47,26 @@ pub fn run(ctx: &Ctx, pending: bool, json: bool) -> u8 {
                 ctx.location.source.describe().into(),
             );
             map.insert("auto".into(), auto.json());
+            map.insert("provenanceNote".into(), records.note.clone().into());
             map.insert("invalidFiles".into(), bad.into());
         }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&value).unwrap_or_default()
-        );
+        // No raw control character reaches the terminal (SEC-17).
+        println!("{}", report::json_text(&value));
     } else {
-        println!(
-            "decisions: {} ({})",
+        let mut head = format!(
+            "decisions: {} ({})\n{}\n",
             ctx.decisions().display(),
-            ctx.location.source.describe()
+            ctx.location.source.describe(),
+            auto.line()
         );
-        println!("{}", auto.line());
-        print!("{}", text(&inbox, pending));
+        if let Some(l) = records.line() {
+            head.push_str(&l);
+            head.push('\n');
+        }
+        print!(
+            "{}",
+            report::printable(&(head + &text(&inbox, pending, &records)))
+        );
     }
     if bad {
         PROBLEMS
@@ -54,7 +76,7 @@ pub fn run(ctx: &Ctx, pending: bool, json: bool) -> u8 {
 }
 
 /// The text after the auto line.
-pub fn text(inbox: &Inbox, pending: bool) -> String {
+pub fn text(inbox: &Inbox, pending: bool, records: &Records) -> String {
     let mut out = String::new();
     let decisions: Vec<&DecisionState> = if pending {
         inbox.pending.iter().collect()
@@ -69,7 +91,7 @@ pub fn text(inbox: &Inbox, pending: bool) -> String {
         });
     }
     for d in decisions {
-        out.push_str(&line(d));
+        out.push_str(&line(d, records));
         out.push('\n');
     }
     let bad: Vec<_> = inbox.files.iter().filter(|f| is_bad(f)).collect();
@@ -78,6 +100,13 @@ pub fn text(inbox: &Inbox, pending: bool) -> String {
         .iter()
         .filter(|f| f.status == FileStatus::Incomplete)
         .collect();
+    let shown = inbox.decisions().filter(|d| d.archived).count();
+    if !pending && inbox.archived.len() > shown {
+        out.push_str(&format!(
+            "archived: {} more in archive/ (kodare-decision list --archived)\n",
+            inbox.archived.len() - shown
+        ));
+    }
     if !bad.is_empty() {
         out.push_str("invalid files (details: kodare-decision validate):\n");
         for f in bad {
@@ -113,8 +142,9 @@ fn status_word(s: Status) -> &'static str {
     }
 }
 
-/// `DEC-000012  pending     blocking  "Title"  blocks: T-12, T-13  2 required open`
-pub fn line(d: &DecisionState) -> String {
+/// `DEC-000012  pending     blocking  "Title"  blocks: T-12, T-13  2 required open`, or for an answered decision
+/// `DEC-000012  answered    normal    "Title"  answer v2, external — no Kodare record on this machine`.
+pub fn line(d: &DecisionState, records: &Records) -> String {
     let priority = match d.priority {
         Some(Priority::Blocking) => "blocking",
         Some(Priority::Normal) => "normal",
@@ -137,6 +167,12 @@ pub fn line(d: &DecisionState) -> String {
     if !d.blocked_tasks.is_empty() {
         add(format!("blocks: {}", d.blocked_tasks.join(", ")));
     }
+    if d.archived {
+        add("archived".into());
+    }
+    if d.used.as_ref().is_some_and(|u| u.current) {
+        add("used".into());
+    }
     match d.status {
         Status::Pending => {
             if let Some(n) = d.unanswered_required {
@@ -157,8 +193,11 @@ pub fn line(d: &DecisionState) -> String {
             }
         }
         Status::Answered => {
-            if let Some(v) = d.active_version {
-                add(format!("answer v{v}"));
+            let prov = records.active(d).map(provenance::text);
+            match (d.active_version, prov) {
+                (Some(v), Some(p)) => add(format!("answer v{v}, {p}")),
+                (Some(v), None) => add(format!("answer v{v}")),
+                (None, _) => {}
             }
         }
         Status::Superseded | Status::Withdrawn => {
@@ -195,5 +234,6 @@ pub fn reason_code(c: kodare_core::decisions::status::ReasonCode) -> &'static st
         R::InvalidAnswer => "invalid_answer",
         R::OrphanVersions => "orphan_versions",
         R::DecisionEdited => "decision_edited",
+        R::Archived => "archived",
     }
 }

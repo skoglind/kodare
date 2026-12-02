@@ -18,12 +18,13 @@ use kodare_lib::fs::ops;
 use kodare_lib::fs::read::{mark_protocol, read_file, FileContent};
 use kodare_lib::fs::write::write_file;
 
-const PROTOCOL: [&str; 5] = [
+const PROTOCOL: [&str; 6] = [
     "DEC-000001.decision.yaml",
     "DEC-000001.answer.yaml",
     "DEC-000001.answer.2.yaml",
     "DEC-000001.closed.yaml",
     "DEC-000001.proposed.yaml",
+    "DEC-000001.used.yaml",
 ];
 
 /// A project `proj` whose AI workspace is `proj/workspace` (inside, the built-in value) or `ai` next to it (outside,
@@ -44,6 +45,15 @@ struct Fixture {
 
 impl Fixture {
     fn new(kind: RootKind) -> Self {
+        Self::build(kind, false)
+    }
+
+    /// The Kodare layout (TASK-000078, D-321): the AI workspace is the project's own `.kodare/`.
+    fn kodare_layout() -> Self {
+        Self::build(RootKind::Project, true)
+    }
+
+    fn build(kind: RootKind, layout: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let project = base.join("proj");
@@ -55,7 +65,16 @@ impl Fixture {
         fs::create_dir_all(&home).unwrap();
         let id = uuid::Uuid::new_v4();
         let aiws = match kind {
+            RootKind::Project if layout => {
+                fs::write(
+                    project.join(".kodare/settings.json"),
+                    r#"{ "aiWorkspace": { "directory": ".kodare" } }"#,
+                )
+                .unwrap();
+                project.join(".kodare")
+            }
             RootKind::Project => project.join("workspace"),
+            RootKind::Prompts => unreachable!("the fixture has no prompts root"),
             RootKind::AiWorkspace => {
                 fs::write(
                     project.join(".kodare/settings.json"),
@@ -163,7 +182,7 @@ fn the_folder_is_found_under_its_own_root_only() {
         assert_eq!(f.protected().folder(), Some(folder.as_path()));
         let other = match kind {
             RootKind::Project => RootKind::AiWorkspace,
-            RootKind::AiWorkspace => RootKind::Project,
+            RootKind::AiWorkspace | RootKind::Prompts => RootKind::Project,
         };
         assert_eq!(Protected::of(&f.project, other, &f.status()).folder(), None);
     }
@@ -309,6 +328,99 @@ fn creating_copying_or_dropping_a_protocol_name_into_the_folder_is_refused() {
     }
 }
 
+/// TASK-000084: in the Kodare layout the protocol files lie in `.kodare/decisions/`, two levels below `.kodare/`, where
+/// the `.kodare/` guard now lets the user rename, move and trash files; the decisions protection still refuses them
+/// there, and the folder itself (directly in `.kodare/`) stays refused. Its other files are the user's.
+#[test]
+fn the_kodare_layouts_decisions_keep_their_protection() {
+    let f = Fixture::kodare_layout();
+    assert_eq!(f.rel, Path::new(".kodare/decisions"));
+    let p = f.protected();
+    let folder = f.project.join(".kodare/decisions");
+    assert_eq!(p.folder(), Some(folder.as_path()));
+    let notes = Path::new(".kodare/notes");
+    for name in PROTOCOL {
+        refused(ops::rename_protected(&f.root, &f.d(name), "x.yaml", &p));
+        refused(ops::move_protected(&f.root, &f.d(name), notes, &p));
+        // Trash checks the entry the same way before it touches anything.
+        refused(p.check_entry(&f.root, &f.d(name)));
+    }
+    // A protocol name renamed, moved or copied into the folder.
+    refused(ops::rename_protected(
+        &f.root,
+        &f.d("notes.md"),
+        "DEC-000005.decision.yaml",
+        &p,
+    ));
+    fs::write(f.abs(&notes.join("DEC-000006.answer.yaml")), "x\n").unwrap();
+    refused(ops::move_protected(
+        &f.root,
+        &notes.join("DEC-000006.answer.yaml"),
+        &f.rel,
+        &p,
+    ));
+    refused(ops::copy_protected(
+        &f.root,
+        &notes.join("DEC-000006.answer.yaml"),
+        &f.rel,
+        &p,
+    ));
+    // The folder itself lies directly in `.kodare/`: refused by both guards.
+    refused(p.check_entry(&f.root, &f.rel));
+    assert!(matches!(
+        ops::rename(&f.root, &f.rel, "old-decisions"),
+        Err(AppError::Invalid(_))
+    ));
+    f.intact();
+    // Its other files are the user's to rename and move.
+    let renamed = ops::rename_protected(&f.root, &f.d("notes.md"), "notes2.md", &p).unwrap();
+    assert_eq!(renamed, ".kodare/decisions/notes2.md");
+    ops::move_protected(&f.root, Path::new(&renamed), notes, &p).unwrap();
+    assert!(f.abs(&notes.join("notes2.md")).is_file());
+    p.check_entry(&f.root, &f.d("README.md")).unwrap();
+}
+
+/// T-INV-50: the archive (`decisions/archive/`) is Kodare's own: its folders and files are neither changed, created,
+/// renamed, moved nor trashed by the file commands; a folder named `archive` cannot be made in `decisions/`.
+#[test]
+fn the_archive_and_everything_in_it_are_refused() {
+    for kind in KINDS {
+        let f = Fixture::new(kind);
+        let arch = f.abs(&f.d("archive/2026/DEC-000003"));
+        fs::create_dir_all(&arch).unwrap();
+        fs::write(arch.join("DEC-000003.decision.yaml"), "archived\n").unwrap();
+        fs::write(arch.join("notes.md"), "x\n").unwrap();
+        let p = f.protected();
+        let aiws_rel = f.rel.parent().unwrap().to_owned();
+        for rel in [
+            "archive",
+            "archive/2026",
+            "archive/2026/DEC-000003",
+            "archive/2026/DEC-000003/DEC-000003.decision.yaml",
+            "archive/2026/DEC-000003/notes.md",
+        ] {
+            refused(p.check_entry(&f.root, &f.d(rel)));
+            refused(ops::rename_protected(&f.root, &f.d(rel), "other", &p));
+            refused(ops::move_protected(
+                &f.root,
+                &f.d(rel),
+                &aiws_rel.join("notes"),
+                &p,
+            ));
+        }
+        refused(write_with(
+            &f,
+            &f.d("archive/2026/DEC-000003/DEC-000003.decision.yaml"),
+            "changed\n",
+        ));
+        refused(write_with(&f, &f.d("archive/2026/new.md"), "new\n"));
+        refused(p.check_new(&f.root, &f.d("archive/2026"), OsStr::new("anything")));
+        fs::remove_dir_all(f.abs(&f.d("archive"))).unwrap();
+        refused(p.check_new(&f.root, &f.rel, OsStr::new("archive")));
+        f.intact();
+    }
+}
+
 #[test]
 fn a_protocol_file_reads_read_only_with_its_decision() {
     for kind in KINDS {
@@ -333,6 +445,25 @@ fn a_protocol_file_reads_read_only_with_its_decision() {
                 } => {
                     assert!(editable);
                     assert_eq!(decision, None);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // T-INV-50: an archived decision's files read read-only with their ID; any other file there read-only.
+        let arch = f.abs(&f.d("archive/2026/DEC-000003"));
+        fs::create_dir_all(&arch).unwrap();
+        fs::write(arch.join("DEC-000003.answer.yaml"), "archived\n").unwrap();
+        fs::write(arch.join("notes.md"), "x\n").unwrap();
+        for (name, id) in [
+            ("DEC-000003.answer.yaml", Some("DEC-000003")),
+            ("notes.md", None),
+        ] {
+            match read(&f.d(&format!("archive/2026/DEC-000003/{name}"))) {
+                FileContent::Text {
+                    editable, decision, ..
+                } => {
+                    assert!(!editable, "{name}");
+                    assert_eq!(decision.as_deref(), id, "{name}");
                 }
                 other => panic!("{other:?}"),
             }

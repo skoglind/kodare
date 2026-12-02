@@ -8,8 +8,6 @@ use zeroize::Zeroizing;
 
 /// The environment variable read when the credential store has no token (or there is none).
 pub const ENV_TOKEN: &str = "KODARE_JIRA_TOKEN";
-const SERVICE: &str = "kodare";
-const ACCOUNT: &str = "jira-token";
 /// Longest token accepted (Atlassian API tokens are about 200 characters).
 pub const MAX_TOKEN: usize = 4096;
 
@@ -41,47 +39,8 @@ pub trait Store: Send + Sync {
     fn delete(&self, host: &str) -> Result<(), String>;
 }
 
-/// The system's credential store through the `keyring` crate (Secret Service).
-pub struct Keyring;
-
-impl Keyring {
-    fn entry(host: &str) -> Result<keyring::Entry, String> {
-        keyring::Entry::new(SERVICE, &format!("{ACCOUNT}@{host}")).map_err(|e| describe(&e))
-    }
-}
-
-/// A keyring error as text; the crate's errors carry no secret values, but only known kinds are described.
-fn describe(e: &keyring::Error) -> String {
-    match e {
-        keyring::Error::NoStorageAccess(_) | keyring::Error::PlatformFailure(_) => {
-            "the system's credential store (Secret Service) is not available".into()
-        }
-        keyring::Error::NoEntry => "no token is stored".into(),
-        keyring::Error::TooLong(..) => "the token is too long for the credential store".into(),
-        _ => "the credential store refused the request".into(),
-    }
-}
-
-impl Store for Keyring {
-    fn get(&self, host: &str) -> Result<Option<Secret>, String> {
-        match Self::entry(host)?.get_password() {
-            Ok(p) => Ok(Some(Secret::new(p))),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(describe(&e)),
-        }
-    }
-    fn set(&self, host: &str, token: &str) -> Result<(), String> {
-        Self::entry(host)?
-            .set_password(token)
-            .map_err(|e| describe(&e))
-    }
-    fn delete(&self, host: &str) -> Result<(), String> {
-        match Self::entry(host)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(describe(&e)),
-        }
-    }
-}
+/// The system's credential store ([`crate::platform::keyring`]).
+pub use crate::platform::keyring::Keyring;
 
 /// Where the token in use comes from (REQ-CRED-02: the UI shows which).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -119,10 +78,19 @@ pub fn capture_env_token() {
     });
 }
 
+/// The app's store: the system's credential store; in the E2E build run against its fake Jira, one in memory (D-264).
+fn app_store() -> Box<dyn Store> {
+    #[cfg(feature = "test-support")]
+    if crate::test_support::jira_base().is_some() {
+        return Box::new(crate::test_support::MemoryStore::default());
+    }
+    Box::new(Keyring)
+}
+
 impl Default for Secrets {
     fn default() -> Self {
         Self::new(
-            Box::new(Keyring),
+            app_store(),
             Box::new(|| {
                 ENV_CAPTURED
                     .get()

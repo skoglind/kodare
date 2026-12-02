@@ -53,18 +53,18 @@ const inBlock =
     return pos;
   };
 
-const TABLE = "Before\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nAfter para\n";
+const HTML_BLOCK = "Before\n\n<details>\n<summary>More</summary>\n</details>\n\nAfter para\n";
 const MERMAID = "Intro\n\n```mermaid\ngraph TD; A-->B\n```\n\nOutro\n";
 
 describe("raw blocks stay as written (F-M13-R-02)", () => {
-  it("Backspace after a table selects it; pressing again removes nothing", () => {
-    const e = editor(TABLE, inBlock(2));
+  it("Backspace after an HTML block selects it; pressing again removes nothing", () => {
+    const e = editor(HTML_BLOCK, inBlock(2));
     e.press("Backspace");
     expect(e.state.selection).toBeInstanceOf(NodeSelection);
     expect((e.state.selection as NodeSelection).node.type.name).toBe("raw");
     e.press("Backspace");
     e.press("Delete");
-    expect(e.text()).toBe(TABLE);
+    expect(e.text()).toBe(HTML_BLOCK);
   });
 
   it("Delete before a Mermaid diagram selects it and removes nothing", () => {
@@ -76,21 +76,21 @@ describe("raw blocks stay as written (F-M13-R-02)", () => {
   });
 
   it("typing over a selection across a raw block is refused", () => {
-    const e = editor(TABLE, (doc) => [inBlock(0)(doc), inBlock(2, true)(doc)]);
+    const e = editor(HTML_BLOCK, (doc) => [inBlock(0)(doc), inBlock(2, true)(doc)]);
     e.run((state, dispatch) => {
       dispatch?.(state.tr.insertText("x"));
       return true;
     });
-    expect(e.text()).toBe(TABLE);
+    expect(e.text()).toBe(HTML_BLOCK);
   });
 
   it("the paragraphs around it still change (the browser deletes characters itself)", () => {
-    const e = editor(TABLE, inBlock(2, true));
+    const e = editor(HTML_BLOCK, inBlock(2, true));
     e.run((state, dispatch) => {
       dispatch?.(state.tr.delete(state.selection.from - 1, state.selection.from));
       return true;
     });
-    expect(e.text()).toBe(TABLE.replace("After para", "After par"));
+    expect(e.text()).toBe(HTML_BLOCK.replace("After para", "After par"));
   });
 });
 

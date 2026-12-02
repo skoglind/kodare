@@ -171,7 +171,7 @@ describe("draft keeper (J12, D-144)", () => {
     await vi.advanceTimersByTimeAsync(DRAFT_DELAY_MS);
     expect(services.write).toHaveBeenCalledTimes(2);
     expect(notify).toHaveBeenCalledTimes(1);
-    expect(notify).toHaveBeenCalledWith("Could not keep a draft of a.txt: disk full");
+    expect(notify).toHaveBeenCalledWith("Could not keep a draft of a.txt: disk full", "error");
   });
 });
 
@@ -216,6 +216,8 @@ describe("draft recovery (J12, D-144)", () => {
     expect(notify.mock.calls.at(-1)![0]).toContain(
       "The file changed on disk since the draft was made",
     );
+    // The comparison with the disk opens (T-INV-65, DOC-17).
+    expect(doc("a.txt")!.compare).toBe(true);
   });
 
   it("Discard deletes the draft; a draft whose file is gone is restored into an untitled document", async () => {

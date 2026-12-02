@@ -6,11 +6,15 @@
 //   hidden element measures 0×0 and fitting it would shrink the PTY to a minimum size.
 // - WebGL renders only while the project is visible (the browser allows few WebGL contexts); otherwise, and after a
 //   lost context, xterm's DOM renderer is used without losing content (AC-M2-26).
+// - Web addresses and project paths in the output open on Ctrl+click (links.ts), and Ctrl+Shift+F searches the
+//   scrollback (TerminalFind.tsx; T-INV-58, UX-09).
 // - Unmounting disposes the view only. The PTY belongs to the project: the backend ends it with the project.
 import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import { useEffect, useRef, useState } from "react";
+import { useStore } from "zustand";
 import { ContextMenu } from "../ui/ContextMenu";
 import {
   CLAUDE_NEWLINE,
@@ -20,6 +24,7 @@ import {
   sanitizePaste,
   terminalKeyAction,
 } from "./keys";
+import { shortcutLabel } from "../ui/shortcuts";
 import { createRestartGuard, STOPPED_TEXT } from "./restartGuard";
 import type { Ipc } from "../ipc/commands";
 import { toIpcError } from "../ipc/errors";
@@ -27,8 +32,12 @@ import type { ExitInfo, SessionStatus } from "../ipc/types";
 import type { StatusPoller } from "./statusPoller";
 import type { ClaudeTracker, ClaudeWorklog } from "./claudeWorklog";
 import type { TerminalRole } from "../state/layout";
-import { terminalTheme } from "./terminalTheme";
+import { homeFolders, tildePath } from "../state/homeFolder";
+import { minimumContrast, terminalTheme } from "./terminalTheme";
+import { fontFamilyOf, lookStore, themeStore } from "../ui/appearance";
 import { visible } from "../widgets/git/visible";
+import { attachLinks, type TerminalLinkTarget } from "./links";
+import { HIGHLIGHT_LIMIT, TerminalFind } from "./TerminalFind";
 
 export type TerminalIpc = Pick<
   Ipc,
@@ -72,6 +81,23 @@ export interface TerminalPaneProps {
   notify(text: string): void;
   zoomed: boolean;
   toggleZoom(): void;
+  /**
+   * The user chose Claude Code in the upper pane's "Choose AI tool" (T-INV-11, D-023 amended): the first start may run
+   * its installer when it is missing. Later restarts never install.
+   */
+  install?: boolean;
+  /**
+   * Ctrl+click on a link in the output (T-INV-58, D-198): opens a web address or a project file (at its line). Without
+   * it links are not shown.
+   */
+  links?: TerminalLinks;
+}
+
+/** What links in terminal output need from the app (T-INV-58). */
+export interface TerminalLinks {
+  /** Whether `path` (a wire path) is a file of the project. */
+  isFile(projectId: string, path: string): Promise<boolean>;
+  open(projectId: string, target: TerminalLinkTarget): void;
 }
 
 /** What the pane's context menu and keys can ask the running terminal to do. */
@@ -81,6 +107,49 @@ interface PaneActions {
   restart(): void;
   clear(): void;
   hasSelection(): boolean;
+  find(): void;
+}
+
+/** The find bar's state: the text it starts with and a counter that refocuses it. */
+interface FindState {
+  initial: string;
+  request: number;
+}
+
+/** The worklog resume line Claude Code of `sessionId` was not started with (untrusted project, T-INV-30). */
+interface Withheld {
+  sessionId: string;
+  line: string;
+  /** "Resume anyway" is typing it. */
+  sending: boolean;
+}
+
+/**
+ * The Claude pane's bar for a resume line the backend withheld because the project is not trusted (T-INV-30,
+ * DEC-000013 `resume_trusted`): "Resume anyway" types it into Claude Code under the safe-send rules. It floats over
+ * the terminal, like the find bar, so it never resizes the PTY.
+ */
+export function ResumeBar(props: { sending: boolean; onResume(): void; onDismiss(): void }) {
+  return (
+    <div className="terminal-resume" role="group" aria-label="Worklog resume" data-keeps-focus="">
+      <span className="terminal-resume__text">
+        This project is not trusted, so Claude Code was not asked to read its worklog.
+      </span>
+      <button type="button" disabled={props.sending} onClick={props.onResume}>
+        {props.sending ? "Resuming…" : "Resume anyway"}
+      </button>
+      <button type="button" aria-label="Dismiss" title="Dismiss" onClick={props.onDismiss}>
+        ×
+      </button>
+    </div>
+  );
+}
+
+/** The terminal's selection as the find bar's first text, when it is one short line. */
+export function findSeed(selection: string): string {
+  return selection.length > 0 && selection.length <= 200 && !/[\r\n]/.test(selection)
+    ? selection
+    : "";
 }
 
 /** Text shown in the terminal when its shell ended. */
@@ -192,14 +261,26 @@ export function canFit(width: number, height: number): boolean {
 }
 
 /**
- * The folder the header shows: absolute, with the home folder as `~`; control characters as "?", direction overrides
- * and invisible characters as U+FFFD (`visible()`, F-M13-S-09).
+ * The folder the header shows: absolute, with the user's home folder (as the backend names it, T-INV-57) as `~`;
+ * control characters as "?", direction overrides and invisible characters as U+FFFD (`visible()`, F-M13-S-09).
  */
-export function headerDir(root: string | undefined, cwd: string | null): string {
+export function headerDir(
+  root: string | undefined,
+  cwd: string | null,
+  homes: readonly string[] = homeFolders(),
+): string {
   const rel = cwd ?? ".";
   const dir = !root ? rel : rel === "." ? root : `${root}/${rel}`;
-  return visible(
-    dir.replace(/^\/(home|Users)\/[^/]+(?=\/|$)/, "~").replace(/[\x00-\x1f\x7f-\x9f]/g, "?"),
+  return visible(tildePath(dir, homes).replace(/[\x00-\x1f\x7f-\x9f]/g, "?"));
+}
+
+/** The pane's slim header: its name and the shell's folder (F14-09); also above the gate and the AI-tool pane. */
+export function TerminalHeader(props: { title: string; root?: string; cwd: string | null }) {
+  return (
+    <div className="terminal__header">
+      <span className="terminal__name">{props.title}</span>
+      <span className="terminal__dir">{headerDir(props.root, props.cwd)}</span>
+    </div>
   );
 }
 
@@ -211,23 +292,45 @@ export function TerminalPane(props: TerminalPaneProps) {
   const refit = useRef<(() => void) | null>(null);
   const actions = useRef<PaneActions | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const search = useRef<SearchAddon | null>(null);
+  const [find, setFind] = useState<FindState | null>(null);
+  /** The resume line the backend withheld in an untrusted project, for "Resume anyway" (T-INV-30). */
+  const [withheld, setWithheld] = useState<Withheld | null>(null);
+  /** Whether the find bar is open: the matches it selects do not become the primary selection. */
+  const finding = useRef(false);
+  finding.current = find !== null;
   const latest = useRef(props);
   latest.current = props;
+  // The window's light/dark theme (T-THEME-d, TH-04): the terminal's colours follow it live.
+  const theme = useStore(themeStore, (s) => s.theme);
+  // The font and cursor of the settings (T-INV-73, SET-08): followed live.
+  const font = useStore(lookStore, (s) => s.look.terminal);
 
   useEffect(() => {
     const el = host.current;
     if (!el) return;
     const { projectId, role, cwd, ipc, scrollback, fontSize } = latest.current;
+    /** Only the first start after "Choose AI tool" may install (T-INV-11). */
+    let install = latest.current.install === true;
+    /** The next start's first prompt for Claude Code (the initialization line, TASK-000073); used once. */
+    let firstPrompt: string | null = null;
     const t = new Terminal({
-      fontFamily: "monospace",
+      // T-INV-73 (SET-08): the font and cursor of the settings, followed live below.
+      fontFamily: fontFamilyOf(lookStore.getState().look.terminal.fontFamily),
+      cursorStyle: lookStore.getState().look.terminal.cursorStyle,
+      cursorBlink: lookStore.getState().look.terminal.cursorBlink,
       fontSize,
       scrollback,
       theme: terminalTheme(),
-      cursorBlink: true,
-      allowProposedApi: false,
+      minimumContrastRatio: minimumContrast(themeStore.getState().theme),
+      // The search addon highlights matches with decorations, which xterm counts as proposed API (T-INV-58).
+      allowProposedApi: true,
     });
     const fit = new FitAddon();
     t.loadAddon(fit);
+    const finder = new SearchAddon({ highlightLimit: HIGHLIGHT_LIMIT });
+    t.loadAddon(finder);
+    search.current = finder;
     t.open(el);
     term.current = t;
 
@@ -286,6 +389,8 @@ export function TerminalPane(props: TerminalPaneProps) {
     /** `replacing`: the session "Restart shell" replaces; ended when the new one cannot start (F-M2-Q-01). */
     const start = (dir: string | null, replacing?: string) => {
       const gen = ++generation;
+      // A new session: the old one's withheld resume line is gone with it.
+      setWithheld(null);
       const current = () => !disposed && gen === generation;
       /** The shell exited before `ptySpawn` resolved: its id must not become the input target. */
       let ended = false;
@@ -325,35 +430,45 @@ export function TerminalPane(props: TerminalPaneProps) {
         return settled;
       };
       starting = true;
-      ipc
-        .ptySpawn(projectId, role, dir, t.cols, t.rows, {
-          onData: (bytes) => {
-            if (!current()) return;
-            if (ready) writeOut(bytes);
-            else early.push(bytes);
-            tracker?.output();
-            const p = latest.current;
-            if (countsAsUnseen() && !p.active) p.onOutput?.();
-          },
-          onExit: (info) => {
-            if (!current()) return;
-            if (!ready) flushEarly();
-            ended = true;
-            sessionId = null;
-            starting = false;
-            unwatch();
-            clearBusy();
-            t.write(exitText(info));
-            // REQ-TERM-12: restart in the last directory, unless the shell keeps exiting.
-            if (guard.exited(Date.now()) === "restart") {
-              start(lastCwd);
-            } else {
-              stopped = true;
-              pending = [];
-              t.write(STOPPED_TEXT);
-            }
-          },
-        })
+      const handlers: Parameters<TerminalIpc["ptySpawn"]>[5] = {
+        onData: (bytes) => {
+          if (!current()) return;
+          if (ready) writeOut(bytes);
+          else early.push(bytes);
+          tracker?.output();
+          const p = latest.current;
+          if (countsAsUnseen() && !p.active) p.onOutput?.();
+        },
+        onExit: (info) => {
+          if (!current()) return;
+          if (!ready) flushEarly();
+          ended = true;
+          setWithheld(null);
+          sessionId = null;
+          starting = false;
+          unwatch();
+          clearBusy();
+          t.write(exitText(info));
+          // REQ-TERM-12: restart in the last directory, unless the shell keeps exiting.
+          if (guard.exited(Date.now()) === "restart") {
+            start(lastCwd);
+          } else {
+            stopped = true;
+            pending = [];
+            t.write(STOPPED_TEXT);
+          }
+        },
+      };
+      const prompt = firstPrompt;
+      firstPrompt = null;
+      const spawned =
+        prompt !== null
+          ? ipc.ptySpawn(projectId, role, dir, t.cols, t.rows, handlers, install, prompt)
+          : install
+            ? ipc.ptySpawn(projectId, role, dir, t.cols, t.rows, handlers, true)
+            : ipc.ptySpawn(projectId, role, dir, t.cols, t.rows, handlers);
+      install = false;
+      spawned
         .then((r) => {
           if (disposed) {
             void ipc.ptyKill(r.sessionId).catch(() => undefined);
@@ -367,6 +482,9 @@ export function TerminalPane(props: TerminalPaneProps) {
           t.write(sessionText(latest.current.root, r.cwd));
           flushEarly();
           if (r.notice) latest.current.notify(r.notice);
+          // Not trusted: Claude Code started without the worklog resume line; the pane offers it (T-INV-30).
+          if (role === "claude" && r.resumeWithheld)
+            setWithheld({ sessionId: r.sessionId, line: r.resumeWithheld, sending: false });
           // Where the shell really started (the recorded directory may have been replaced by the root).
           lastCwd = r.cwd;
           latest.current.onCwd?.(r.cwd);
@@ -382,6 +500,8 @@ export function TerminalPane(props: TerminalPaneProps) {
                   (data) => ipc.ptyWriteClaude(id, data),
                   () => visibleText(t),
                   () => t.modes.bracketedPasteMode,
+                  // Where Claude Code runs, for the worklog folder its lines name (STAB-17).
+                  () => lastCwd,
                 )
               : undefined;
           tracker = track;
@@ -517,7 +637,8 @@ export function TerminalPane(props: TerminalPaneProps) {
       if (!action) return true;
       if (e.type === "keydown") {
         e.preventDefault();
-        if (action === "copy") {
+        if (action === "find") actions.current?.find();
+        else if (action === "copy") {
           copy();
           // Copied: the selection goes, so the next Ctrl+C interrupts again (F14-09).
           if (!e.shiftKey) t.clearSelection();
@@ -533,6 +654,7 @@ export function TerminalPane(props: TerminalPaneProps) {
     const onSelection = t.onSelectionChange(() => {
       clearTimeout(selectionTimer);
       selectionTimer = setTimeout(() => {
+        if (finding.current) return; // a match the find bar selected
         const text = t.getSelection();
         if (text) void ipc.clipboardWrite("primary", text).catch(() => undefined);
       }, 100);
@@ -560,42 +682,84 @@ export function TerminalPane(props: TerminalPaneProps) {
     el.addEventListener("mouseup", onMouseUp, true);
     el.addEventListener("paste", onPasteEvent, true);
 
+    // Links in the output (T-INV-58): only with the app's link handling, and only on Ctrl+click.
+    let detachLinks = () => {};
+    if (latest.current.links)
+      detachLinks = attachLinks(t, {
+        root: () => latest.current.root,
+        cwd: () => lastCwd,
+        isFile: (path) => latest.current.links?.isFile(projectId, path) ?? Promise.resolve(false),
+        open: (target) => latest.current.links?.open(projectId, target),
+        refuse: (reason) => latest.current.notify(`Could not follow the link: ${reason}`),
+        hint: (text) => {
+          if (text === null) el.removeAttribute("title");
+          else el.title = text;
+        },
+      });
+    // Never xterm's own OSC 8 handling (a confirm() and window.open).
+    else t.options.linkHandler = { activate: () => undefined };
+
     actions.current = {
       copy,
       paste,
+      find: () =>
+        setFind((f) => ({
+          initial: f?.initial ?? findSeed(t.getSelection()),
+          request: (f?.request ?? 0) + 1,
+        })),
       clear: () => t.clear(),
       hasSelection: () => t.hasSelection(),
       // Ends the running shell and starts a new one in its current directory (the backend replaces the session).
-      restart: () => {
-        const old = sessionId;
-        if (starting) return;
-        // From here on the running session is stale: its exit (when the new spawn replaces it) is ignored, and input
-        // typed meanwhile waits for the new session.
-        generation++;
-        sessionId = null;
-        starting = true;
-        unwatch();
-        clearBusy(); // the old session's exit is ignored, so its job state ends here (F-T-M2-07-02)
-        stopped = false;
-        guard.reset();
-        const dir = old
-          ? ipc
-              .ptyCwd(projectId, old)
-              .then((d) => d ?? lastCwd)
-              .catch(() => lastCwd)
-          : Promise.resolve(lastCwd);
-        void dir.then((d) => {
-          if (disposed) return;
-          t.write("\r\n\x1b[2m[Restarting the shell.]\x1b[0m\r\n");
-          start(d, old ?? undefined);
-        });
-      },
+      restart: () => restartWith(null),
     };
+    /**
+     * "Restart shell", or — with `prompt` — the upper terminal started again with Claude Code and that first prompt
+     * (the initialization, TASK-000073, REQ-INIT-05): never typed into the user's shell.
+     */
+    function restartWith(prompt: string | null): boolean {
+      const old = sessionId;
+      if (starting) return false;
+      firstPrompt = prompt;
+      // From here on the running session is stale: its exit (when the new spawn replaces it) is ignored, and input
+      // typed meanwhile waits for the new session.
+      generation++;
+      sessionId = null;
+      starting = true;
+      unwatch();
+      clearBusy(); // the old session's exit is ignored, so its job state ends here (F-T-M2-07-02)
+      stopped = false;
+      guard.reset();
+      // With a first prompt Claude Code starts in the project root: the line names its files from there.
+      const dir =
+        prompt !== null
+          ? Promise.resolve(null)
+          : old
+            ? ipc
+                .ptyCwd(projectId, old)
+                .then((d) => d ?? lastCwd)
+                .catch(() => lastCwd)
+            : Promise.resolve(lastCwd);
+      void dir.then((d) => {
+        if (disposed) return;
+        t.write(
+          prompt === null
+            ? "\r\n\x1b[2m[Restarting the shell.]\x1b[0m\r\n"
+            : "\r\n\x1b[2m[Starting Claude Code with Kodare's line.]\x1b[0m\r\n",
+        );
+        start(d, old ?? undefined);
+      });
+      return true;
+    }
+    const unregisterStarter =
+      role === "claude"
+        ? latest.current.worklog?.registerStarter?.(projectId, (line) => restartWith(line))
+        : undefined;
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
     observer?.observe(el);
 
     return () => {
       disposed = true;
+      unregisterStarter?.();
       observer?.disconnect();
       onData.dispose();
       onBinary.dispose();
@@ -607,6 +771,8 @@ export function TerminalPane(props: TerminalPaneProps) {
       el.removeEventListener("mousedown", onMouseDown, true);
       el.removeEventListener("mouseup", onMouseUp, true);
       el.removeEventListener("paste", onPasteEvent, true);
+      detachLinks();
+      search.current = null;
       refit.current = null;
       actions.current = null;
       webgl.current = null;
@@ -648,21 +814,89 @@ export function TerminalPane(props: TerminalPaneProps) {
     refit.current?.();
   }, [props.fontSize, props.scrollback]);
 
+  // A new font changes the cell size: the terminal is fitted again and the shell hears the new grid (T-INV-73). The
+  // first run repeats what the terminal was made with.
+  useEffect(() => {
+    const t = term.current;
+    if (!t) return;
+    const family = fontFamilyOf(font.fontFamily);
+    const refitNeeded = t.options.fontFamily !== family;
+    t.options.fontFamily = family;
+    t.options.cursorStyle = font.cursorStyle;
+    t.options.cursorBlink = font.cursorBlink;
+    // Readable from outside (E2E: the WebGL renderer draws no text in the DOM).
+    if (host.current) {
+      host.current.dataset.fontFamily = family;
+      host.current.dataset.cursorStyle = font.cursorStyle;
+    }
+    if (refitNeeded) refit.current?.();
+  }, [font]);
+
+  // A theme switch recolours the running terminal (T-THEME-d): xterm redraws with the palette `<html data-theme>`
+  // shows now (applyTheme sets it before the store changes). The first run repeats what the terminal was made with.
+  useEffect(() => {
+    const t = term.current;
+    if (!t) return;
+    t.options.theme = terminalTheme();
+    t.options.minimumContrastRatio = minimumContrast(theme);
+    // Readable from outside (E2E: the WebGL renderer draws no colours into the DOM).
+    if (host.current) host.current.dataset.theme = theme;
+  }, [theme]);
+
   const a = actions.current;
   return (
     <>
-      <div className="terminal__header">
-        <span className="terminal__name">{props.title}</span>
-        <span className="terminal__dir">{headerDir(props.root, props.cwd)}</span>
+      <TerminalHeader title={props.title} root={props.root} cwd={props.cwd} />
+      {/* The find bar floats over the terminal's top right corner: opening it never resizes the PTY. */}
+      <div className="terminal__body">
+        <div
+          ref={host}
+          className="terminal__xterm"
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setMenu({ x: e.clientX, y: e.clientY });
+          }}
+        />
+        {withheld && (
+          <ResumeBar
+            sending={withheld.sending}
+            onResume={() => {
+              const w = withheld;
+              const worklog = latest.current.worklog;
+              if (!worklog || w.sending) return;
+              setWithheld({ ...w, sending: true });
+              worklog.resume(w.sessionId, w.line).then(
+                () => setWithheld((cur) => (cur?.sessionId === w.sessionId ? null : cur)),
+                (e: unknown) => {
+                  setWithheld((cur) =>
+                    cur?.sessionId === w.sessionId ? { ...cur, sending: false } : cur,
+                  );
+                  latest.current.notify(
+                    `Could not resume from the worklog: ${e instanceof Error ? e.message : String(e)}`,
+                  );
+                },
+              );
+            }}
+            onDismiss={() => {
+              setWithheld(null);
+              term.current?.focus();
+            }}
+          />
+        )}
+        {find && search.current && (
+          <TerminalFind
+            search={search.current}
+            initial={find.initial}
+            request={find.request}
+            theme={theme}
+            onClose={() => {
+              setFind(null);
+              // Back to typing in the terminal (T-UX-01).
+              term.current?.focus();
+            }}
+          />
+        )}
       </div>
-      <div
-        ref={host}
-        className="terminal__xterm"
-        onContextMenu={(e) => {
-          e.preventDefault();
-          setMenu({ x: e.clientX, y: e.clientY });
-        }}
-      />
       {menu && a && (
         <ContextMenu
           x={menu.x}
@@ -676,9 +910,11 @@ export function TerminalPane(props: TerminalPaneProps) {
           items={[
             { label: "Copy", hint: "Ctrl+C", disabled: !a.hasSelection(), onSelect: a.copy },
             { label: "Paste", hint: "Ctrl+Shift+V", onSelect: () => a.paste("clipboard") },
+            { label: "Find…", hint: "Ctrl+Shift+F", onSelect: a.find },
             {
               label: props.zoomed ? "Restore split" : "Zoom",
-              hint: "Ctrl+Shift+Enter",
+              // The keys in force (UX-06): changed in Settings, or none when turned off.
+              hint: shortcutLabel("zoomTerminal") || undefined,
               onSelect: props.toggleZoom,
             },
             { label: "Restart shell", onSelect: a.restart },

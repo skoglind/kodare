@@ -1,11 +1,10 @@
-// Settings › This project › Search (H9, D-137): whether search and Ctrl+P include the files Git ignores — kept in the
-// project's own `.kodare/settings.json` (`search.includeIgnored`), off by default. Saved as it changes, against the
+// Settings › This project › Files and search (H9, D-137, DEC-000040 `files_search`): whether search and Ctrl+P
+// include the files Git ignores — kept in the project's own `.kodare/settings.json` (`search.includeIgnored`), off by default. Saved as it changes, against the
 // file as last read (a file changed on disk meanwhile is refused and said so, as the other project settings).
-import { useState } from "react";
 import { useStore } from "zustand";
-import { toIpcError } from "../../ipc/errors";
-import { Check, Sub } from "./GeneralSettings";
+import { Check, failedMessage } from "./GeneralSettings";
 import type { ProjectSettingsServices } from "./ProjectSettings";
+import { useStatusNote } from "./statusNote";
 
 export function ProjectSearchSettings({
   projectId,
@@ -18,7 +17,7 @@ export function ProjectSearchSettings({
     services.store,
     (s) => s.byProject[projectId]?.settings?.search.includeIgnored ?? false,
   );
-  const [status, setStatus] = useState<{ error: boolean; text: string } | null>(null);
+  const [status, setStatus] = useStatusNote<{ error: boolean; text: string }>();
   const save = (value: boolean) => {
     setStatus({ error: false, text: "Saving…" });
     services
@@ -28,24 +27,16 @@ export function ProjectSearchSettings({
         services.store.getState().byProject[projectId]?.version ?? null,
       )
       .then(
-        () => setStatus({ error: false, text: "Saved in the project." }),
-        (e: unknown) => {
-          const err = toIpcError(e);
-          setStatus({
-            error: true,
-            text:
-              err.kind === "Changed"
-                ? `${err.message}. The view now shows the file as it is; change the value again.`
-                : `Could not save search.includeIgnored: ${err.message}`,
-          });
-        },
+        () => setStatus({ error: false, text: "Saved." }),
+        (e: unknown) => setStatus({ error: true, text: failedMessage(e) }),
       );
   };
   return (
-    <Sub id="settings-project-search" title="Search">
+    <>
       <Check
         label="Include Git-ignored files"
-        hint="in search and Ctrl+P (off: files .gitignore excludes are skipped)"
+        hint="In search and Ctrl+P"
+        more="Off: the files .gitignore excludes are skipped."
         value={includeIgnored}
         onSave={save}
       />
@@ -57,6 +48,6 @@ export function ProjectSearchSettings({
           {status.text}
         </p>
       )}
-    </Sub>
+    </>
   );
 }

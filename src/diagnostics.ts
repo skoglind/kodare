@@ -2,8 +2,11 @@
 // to Kodare's local log (the backend redacts it) and shown as a notice that points to "Copy diagnostics" in About
 // Kodare. Nothing is sent anywhere.
 
-/** How many entries one window writes at most: a loop of errors cannot fill the log. */
+/** How many entries one window writes per hour at most: a loop of errors cannot fill the log, and in a session of
+ * days the newest errors still reach it (STAB-04: this was a lifetime cap of 50). */
 export const MAX_ENTRIES = 50;
+/** The window of {@link MAX_ENTRIES}. */
+export const ENTRIES_WINDOW_MS = 3_600_000;
 /** The shortest time between two notices about errors. */
 export const NOTICE_GAP_MS = 10_000;
 
@@ -40,9 +43,15 @@ export function installErrorReporting(
   now: () => number = Date.now,
 ): () => void {
   let written = 0;
+  let windowStart = -Infinity;
   let last = "";
   let noticeAt = -Infinity;
   const report = (message: string) => {
+    const at = now();
+    if (at - windowStart >= ENTRIES_WINDOW_MS) {
+      windowStart = at;
+      written = 0;
+    }
     if (message !== last && written < MAX_ENTRIES) {
       last = message;
       written++;

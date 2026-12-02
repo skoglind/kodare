@@ -44,6 +44,7 @@ const status = (patch: Partial<AiwsStatus> = {}): AiwsStatus => ({
   source: "project",
   path: "/home/u/ai/proj",
   wirePath: null,
+  homePath: null,
   insideRoot: false,
   state: "ok",
   needsConfirmation: true,
@@ -58,6 +59,7 @@ function setup(initial: AiwsStatus | null, explorer: Partial<ExplorerState> = {}
   const listings: Record<RootKind, Record<string, DirEntry[]>> = {
     project: structuredClone(PROJECT),
     aiWorkspace: structuredClone(AIWS),
+    prompts: {},
   };
   const fsListDir = vi.fn(
     async (

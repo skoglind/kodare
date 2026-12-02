@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "projects": [
+    "/home/user/code/my-project",
+    "/home/user/code/other"
+  ],
+  "active": 0,
+  "window": {
+    "width": 1600.0,
+    "height": 1000.0,
+    "maximized": false,
+    "fullscreen": false
+  },
+  "recent": [
+    "/home/user/code/my-project",
+    "/home/user/code/other",
+    "/home/user/code/old"
+  ],
+  "inbox": {
+    "width": 1100.0,
+    "height": 720.0,
+    "x": 120,
+    "y": 80,
+    "monitor": "DP-1",
+    "maximized": false,
+    "open": true,
+    "reopen": true,
+    "alwaysOnTop": false
+  }
+}

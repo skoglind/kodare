@@ -1,8 +1,10 @@
 // The Markdown preview (REQ-DOC-07, REQ-SEC-05..08; AC-M3-19..22; D-043, B-003): sanitized HTML (render.ts: raw HTML
-// disabled, DOMPurify allowlist) in a shadow root, so the app's styles and the preview's do not mix. The app's CSP
-// (`script-src 'self'`, no inline script, no event-handler attributes, no `javascript:`) applies here too. Clicks:
-// http(s)/mailto open in the system on click only, `#anchors` scroll, relative `.md` links open in Documents.
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+// reduced to a fixed subset, DOMPurify allowlist) in a shadow root, so the app's styles and the preview's do not mix.
+// The app's CSP (`script-src 'self'`, no inline script, no event-handler attributes, no `javascript:`) applies here
+// too. Clicks:
+// http(s)/mailto open in the system on click only, `#anchors` scroll, relative `.md` links open in Documents (with their
+// `#anchor`, T-INV-66).
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { shownPath } from "../../../state/wirePath";
 import { toIpcError } from "../../../ipc/errors";
 import { scrollReporter } from "../scrollReporter";
@@ -10,6 +12,7 @@ import { classifyLink } from "./links";
 import { renderDiagrams } from "./mermaid";
 import { PREVIEW_CSS } from "./previewStyle";
 import { IMAGE_MAX_BYTES, IMAGE_MAX_COUNT, IMAGE_READS, mimeOf } from "./images";
+import { useOutline } from "./Outline";
 import { renderMarkdown } from "./render";
 
 export interface MarkdownPreviewProps {
@@ -20,7 +23,8 @@ export interface MarkdownPreviewProps {
   text: string;
   readImage(projectId: string, path: string): Promise<ArrayBuffer>;
   openUrl(url: string): Promise<void>;
-  openDocument(path: string): void;
+  /** A project file to open; `anchor`: the heading it should show (`other.md#usage`, T-INV-66). */
+  openDocument(path: string, anchor?: string | null): void;
   notify(text: string): void;
   /** The first visible line, 0-based (lines.ts), restored on mount (AC-M3-27, F-M3-Q-01). */
   scrollTop?: number;
@@ -30,6 +34,13 @@ export interface MarkdownPreviewProps {
   /** A short text inside another view (a comment, D-101): sized to its content, no outline, no own tab stop,
    * background or padding. */
   compact?: boolean;
+  /** `mermaid` fences drawn as diagrams (default). False for text written by others — pull requests, Jira — which
+   * shows them as code and never loads Mermaid (SEC-02). */
+  diagrams?: boolean;
+  /** A heading to show once rendered (by its id, as `#usage` links name it; T-INV-66). */
+  anchor?: string | null;
+  /** The heading of `anchor` was shown (`found`) or is not in the document. */
+  onAnchorDone?(found: boolean): void;
 }
 
 /** Documents larger than this (characters, about 1 MB) show their preview only when asked. */
@@ -54,11 +65,24 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
   const [renderLarge, setRenderLarge] = useState(false);
   const large = props.text.length > PREVIEW_MAX_CHARS && !renderLarge;
   const tasks = props.onToggleTask !== undefined;
+  const diagrams = props.diagrams ?? true;
+  // Bumped when a fence's grammar has arrived (loaded on first use, T-INV-62): the text renders again, highlighted.
+  const [grammars, setGrammars] = useState(0);
   const rendered = useMemo(
-    () => (large ? EMPTY_RENDER : renderMarkdown(props.text, props.path, tasks)),
-    [large, props.text, props.path, tasks],
+    () => (large ? EMPTY_RENDER : renderMarkdown(props.text, props.path, { tasks, diagrams })),
+    // `grammars` is not read: a change only asks for the render again.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [large, props.text, props.path, tasks, diagrams, grammars],
   );
-  const [outline, setOutline] = useState(false);
+  useEffect(() => {
+    if (!rendered.pending) return;
+    let live = true;
+    void rendered.pending.then(() => live && setGrammars((n) => n + 1));
+    return () => {
+      live = false;
+    };
+  }, [rendered]);
+
   // The saved first visible line is applied once (again after the diagrams changed the layout), unless the user
   // scrolled meanwhile.
   const restored = useRef(false);
@@ -203,7 +227,7 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
           focusHeading(root, target.id);
           return;
         case "file":
-          latest.current.openDocument(target.path);
+          latest.current.openDocument(target.path, target.anchor);
           return;
         case "blocked":
           // Nothing is followed, and the user hears why (T-M4-07).
@@ -226,8 +250,25 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
     };
   }, [rendered]);
 
-  const outlineId = useId();
-  const jump = (id: string) => focusHeading(host.current?.shadowRoot, id);
+  // A heading asked for by a link from another document (`this.md#usage`, T-INV-66): shown once the text is
+  // rendered; a missing one is said.
+  useEffect(() => {
+    const anchor = props.anchor;
+    const root = host.current?.shadowRoot;
+    if (!anchor || !root || rendered.html === "") return;
+    const id = root.getElementById(anchor) ? anchor : anchor.toLowerCase();
+    const found = root.getElementById(id) !== null;
+    if (found) {
+      userScrolled.current = true; // the saved scroll position does not move it away again
+      focusHeading(root, id);
+    }
+    latest.current.onAnchorDone?.(found);
+  }, [rendered, props.anchor]);
+
+  const { toggle, nav } = useOutline(props.compact ? [] : rendered.headings, (index) => {
+    const h = rendered.headings[index];
+    if (h) focusHeading(host.current?.shadowRoot, h.id);
+  });
 
   if (large) {
     return (
@@ -245,31 +286,9 @@ export function MarkdownPreview(props: MarkdownPreviewProps) {
 
   return (
     <div className={props.compact ? "md-preview md-preview--compact" : "md-preview"}>
-      {rendered.headings.length > 0 && !props.compact && (
-        <button
-          type="button"
-          className="md-preview__outline-toggle"
-          aria-expanded={outline}
-          aria-controls={outline ? outlineId : undefined}
-          onClick={() => setOutline((o) => !o)}
-        >
-          Outline
-        </button>
-      )}
+      {toggle}
       <div className="md-preview__body">
-        {outline && (
-          <nav id={outlineId} className="md-preview__outline" aria-label="Outline">
-            <ul>
-              {rendered.headings.map((h) => (
-                <li key={h.id} style={{ paddingLeft: (h.level - 1) * 12 }}>
-                  <button type="button" onClick={() => jump(h.id)}>
-                    {h.text}
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </nav>
-        )}
+        {nav}
         <div
           ref={host}
           className="md-preview__content"

@@ -161,7 +161,7 @@ pub fn set(
         )));
     }
     let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    std::fs::create_dir_all(config_dir).map_err(|e| AppError::io_at(config_dir, e))?;
+    crate::paths::create_private_dir(config_dir).map_err(|e| AppError::io_at(config_dir, e))?;
     let file = auto_path(config_dir);
     let loaded = persist::load_app_state::<AutoFile>(&file, Source::Config);
     if !loaded.writable {
@@ -181,52 +181,129 @@ pub fn set(
             countdown_seconds: setting.countdown_seconds,
         });
     }
-    persist::save_versioned(&file, &store)
+    persist::save_versioned_private(&file, &store)
 }
 
-/// Whether Claude may propose an answer to `decision` at `level` now (§7.1): Ok, or the reason it may not, as a
-/// sentence for Claude.
-pub fn eligible(level: AutoLevel, decision: &DecisionState) -> Result<(), String> {
+/// Why a proposal may not be written (the CLI) or committed (Kodare): a stable code that callers match on, never the
+/// English text (T-INV-49, WB-22). Serialised camelCase (`notYet`, …) for the IPC and `--json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum IneligibleReason {
+    /// The project's auto level is `off`.
+    Off,
+    /// The decision is not pending: answered, withdrawn, superseded or invalid.
+    NotPending,
+    /// The decision has a proposal already (one per decision, final).
+    HasProposal,
+    /// `requires_human: true`.
+    RequiresHuman,
+    /// A blocking decision at level `normal`.
+    Blocking,
+    /// Commit only: the decision changed after Kodare first showed it.
+    EditedAfterSeen,
+    /// Commit only: the user paused the proposal (in this window or another one).
+    Paused,
+    /// Commit only: the proposal has not been shown for the whole countdown yet (F-M6-01).
+    NotYet,
+}
+
+impl IneligibleReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::NotPending => "notPending",
+            Self::HasProposal => "hasProposal",
+            Self::RequiresHuman => "requiresHuman",
+            Self::Blocking => "blocking",
+            Self::EditedAfterSeen => "editedAfterSeen",
+            Self::Paused => "paused",
+            Self::NotYet => "notYet",
+        }
+    }
+}
+
+/// Why Claude may not propose an answer: the code and a sentence for Claude.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ineligible {
+    pub reason: IneligibleReason,
+    pub message: String,
+}
+
+impl Ineligible {
+    pub fn new(reason: IneligibleReason, message: impl Into<String>) -> Self {
+        Self {
+            reason,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for Ineligible {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Whether Claude may propose an answer to `decision` at `level` now (§7.1): Ok, or why it may not.
+pub fn eligible(level: AutoLevel, decision: &DecisionState) -> Result<(), Ineligible> {
+    use IneligibleReason as R;
     if level == AutoLevel::Off {
-        return Err(
+        return Err(Ineligible::new(
+            R::Off,
             "auto mode is off for this project: only the user answers its decisions (the level is set in Kodare, \
-             Settings › Project)"
-                .into(),
-        );
+             Settings › Project)",
+        ));
     }
     match decision.status {
         Status::Pending => {}
-        Status::Answered => return Err(format!("{} is already answered", decision.id)),
+        Status::Answered => {
+            return Err(Ineligible::new(
+                R::NotPending,
+                format!("{} is already answered", decision.id),
+            ))
+        }
         Status::Withdrawn | Status::Superseded => {
-            return Err(format!(
-                "{} is closed ({})",
-                decision.id,
-                status_word(decision.status)
+            return Err(Ineligible::new(
+                R::NotPending,
+                format!(
+                    "{} is closed ({})",
+                    decision.id,
+                    status_word(decision.status)
+                ),
             ))
         }
         Status::Invalid => {
-            return Err(format!(
-                "{} is invalid; run kodare-decision validate",
-                decision.id
+            return Err(Ineligible::new(
+                R::NotPending,
+                format!("{} is invalid; run kodare-decision validate", decision.id),
             ))
         }
     }
     if let Some(p) = &decision.proposal {
-        return Err(format!(
-            "{} has a proposal already ({}); there is one proposal per decision and it is final",
-            decision.id, p.file
+        return Err(Ineligible::new(
+            R::HasProposal,
+            format!(
+                "{} has a proposal already ({}); there is one proposal per decision and it is final",
+                decision.id, p.file
+            ),
         ));
     }
     if decision.requires_human {
-        return Err(format!(
-            "{} has requires_human: true; only the user answers it",
-            decision.id
+        return Err(Ineligible::new(
+            R::RequiresHuman,
+            format!(
+                "{} has requires_human: true; only the user answers it",
+                decision.id
+            ),
         ));
     }
     if level == AutoLevel::Normal && decision.priority != Some(Priority::Normal) {
-        return Err(format!(
-            "{} is a blocking decision and the auto level is normal (non-blocking decisions only)",
-            decision.id
+        return Err(Ineligible::new(
+            R::Blocking,
+            format!(
+                "{} is a blocking decision and the auto level is normal (non-blocking decisions only)",
+                decision.id
+            ),
         ));
     }
     Ok(())

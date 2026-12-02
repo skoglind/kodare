@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, SystemTime};
 
+use kodare_core::decisions::auto::IneligibleReason as R;
 use kodare_core::decisions::model::QuestionAnswer;
 use kodare_core::decisions::status::{self, Status, VersionStatus};
 use kodare_core::decisions::validate::{sha256_hex, Code};
@@ -658,7 +659,7 @@ fn a_proposal_is_committed_only_at_a_level_that_allows_it() {
     // Off (the default): refused.
     assert!(matches!(
         p.commit("DEC-000013", &proposal),
-        AnswerOutcome::NotEligible { .. }
+        AnswerOutcome::NotEligible { reason: R::Off, .. }
     ));
     // Normal: DEC-000013 is a normal decision without requires_human.
     p.auto(AutoLevel::Normal, 7);
@@ -744,7 +745,8 @@ fn a_locked_decision_is_never_committed() {
     for level in [AutoLevel::Normal, AutoLevel::AllExceptLocked] {
         q.auto(level, 10);
         match q.commit("DEC-000013", &q_proposal) {
-            AnswerOutcome::NotEligible { message } => {
+            AnswerOutcome::NotEligible { reason, message } => {
+                assert_eq!(reason, R::RequiresHuman);
                 assert!(message.contains("requires_human"), "{message}")
             }
             other => panic!("{level:?}: {other:?}"),
@@ -791,7 +793,8 @@ fn a_blocking_decision_needs_all_except_locked() {
     let sha = sha256_hex(proposed.as_bytes());
     p.auto(AutoLevel::Normal, 10);
     match p.commit("DEC-000014", &sha) {
-        AnswerOutcome::NotEligible { message } => {
+        AnswerOutcome::NotEligible { reason, message } => {
+            assert_eq!(reason, R::Blocking);
             assert!(message.contains("blocking"), "{message}")
         }
         other => panic!("{other:?}"),
@@ -815,7 +818,8 @@ fn a_proposal_is_not_committed_before_its_countdown_could_have_run_out() {
         Some(Duration::from_millis(29_999)),
     ] {
         match p.commit_shown("DEC-000013", &proposal, shown) {
-            AnswerOutcome::NotEligible { message } => {
+            AnswerOutcome::NotEligible { reason, message } => {
+                assert_eq!(reason, R::NotYet);
                 assert!(message.contains("countdown (30 s)"), "{message}")
             }
             other => panic!("{shown:?}: {other:?}"),
@@ -851,7 +855,8 @@ fn a_decision_edited_after_it_was_first_seen_is_not_committed() {
     // The first-seen cache holds another hash: the decision was edited since Kodare first showed it.
     seen_as(&p, &"1".repeat(64));
     match p.commit("DEC-000013", &proposal) {
-        AnswerOutcome::NotEligible { message } => {
+        AnswerOutcome::NotEligible { reason, message } => {
+            assert_eq!(reason, R::EditedAfterSeen);
             assert!(
                 message.contains("changed after Kodare first showed it"),
                 "{message}"
@@ -886,7 +891,8 @@ fn a_paused_proposal_is_never_committed() {
     // Nothing in the project holds it.
     assert!(!p.root.join(".kodare/decisions-paused.json").exists());
     match p.commit("DEC-000013", &proposal) {
-        AnswerOutcome::NotEligible { message } => {
+        AnswerOutcome::NotEligible { reason, message } => {
+            assert_eq!(reason, R::Paused);
             assert!(message.contains("the user paused"), "{message}")
         }
         other => panic!("{other:?}"),

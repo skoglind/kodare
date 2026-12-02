@@ -30,8 +30,19 @@ export interface DialogProps {
   children: ReactNode;
 }
 
-const FOCUSABLE =
-  'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"]), textarea:not([disabled])';
+/** What Tab reaches inside a dialog: links and selects too (UX-11, T-INV-46: the website link in About). A roving
+ * group's other members (tabindex -1) are not stops. */
+const FOCUSABLE = [
+  "a[href]",
+  "button:not([disabled])",
+  "input:not([disabled]):not([type='hidden'])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "summary",
+  '[tabindex]:not([tabindex="-1"])',
+]
+  .map((s) => (s.startsWith("[tabindex]") ? s : `${s}:not([tabindex="-1"])`))
+  .join(", ");
 
 export function Dialog({
   role,
@@ -54,11 +65,20 @@ export function Dialog({
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
     stack.push(box);
+    // Where the focus was in the dialog last (its `autoFocus` answer at first): the focus comes back there, not to the
+    // first button, so a question whose safe answer is not first keeps it focused (UX-21).
+    const now = document.activeElement;
+    let lastInside: HTMLElement | null =
+      now instanceof HTMLElement && box.current?.contains(now) ? now : null;
     const onFocusIn = (e: FocusEvent) => {
       const el = box.current;
       if (stack[stack.length - 1] !== box || !el) return;
-      if (e.target instanceof Node && el.contains(e.target)) return;
-      (el.querySelector<HTMLElement>(FOCUSABLE) ?? el).focus();
+      if (e.target instanceof Node && el.contains(e.target)) {
+        if (e.target instanceof HTMLElement) lastInside = e.target;
+        return;
+      }
+      const back = lastInside?.isConnected && el.contains(lastInside) ? lastInside : null;
+      (back ?? el.querySelector<HTMLElement>(FOCUSABLE) ?? el).focus();
     };
     document.addEventListener("focusin", onFocusIn);
     return () => {
@@ -78,7 +98,7 @@ export function Dialog({
         ref={box}
         tabIndex={-1}
         // Every dialog has the card look (T-UI-01); a caller's `dialog-card--<tone>` picks another tone than info.
-        className={`dialog${className?.includes("dialog-card") ? "" : " dialog-card dialog-card--info"}${className ? ` ${className}` : ""}`}
+        className={`dialog selectable${className?.includes("dialog-card") ? "" : " dialog-card dialog-card--info"}${className ? ` ${className}` : ""}`}
         role={role}
         aria-modal="true"
         aria-label={label}

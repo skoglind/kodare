@@ -93,6 +93,15 @@
   font-family: var(--font-mono);
 }
 
+/* The xterm area and the find bar floating over it (T-INV-58). */
+.terminal__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
 .terminal__xterm {
   flex: 1;
   min-height: 0;
@@ -104,6 +113,197 @@
 
 .terminal:focus-visible {
   box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+/* The Claude pane's "Resume anyway" bar (T-INV-30): over the top left corner, like the find bar it never resizes the
+   PTY. */
+.terminal-resume {
+  position: absolute;
+  top: 4px;
+  left: 8px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 30px);
+  padding: 4px 6px 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 2px 8px var(--shadow-soft);
+  font-family: var(--font-ui);
+  font-size: 12px;
+}
+
+.terminal-resume__text {
+  min-width: 0;
+}
+
+.terminal-resume button {
+  flex: none;
+  min-width: 24px;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.terminal-resume button:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.terminal-resume button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+/* The terminal's find bar (T-INV-58): over the top right corner, clear of xterm's scrollbar. */
+.terminal-find {
+  position: absolute;
+  top: 4px;
+  right: 22px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: calc(100% - 30px);
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 2px 8px var(--shadow-soft);
+  font-family: var(--font-ui);
+  font-size: 12px;
+}
+
+.terminal-find__field {
+  flex: 1 1 14em;
+  min-width: 6em;
+  font: inherit;
+  font-family: var(--font-mono);
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--control-border);
+  border-radius: 4px;
+  padding: 2px 6px;
+}
+
+.terminal-find__field:focus {
+  outline: 1px solid var(--accent);
+  border-color: var(--accent);
+}
+
+.terminal-find button {
+  flex: none;
+  min-width: 24px;
+  padding: 1px 6px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: none;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.terminal-find button:hover {
+  background: var(--hover);
+  border-color: var(--border);
+}
+
+.terminal-find__toggle {
+  font-family: var(--font-mono);
+}
+
+.terminal-find__toggle[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--active-row);
+}
+
+.terminal-find__status {
+  flex: none;
+  min-width: 6em;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* The terminal gate's question in place of a terminal (T-INV-11, SEC-07). */
+.terminal-gate__host {
+  background: var(--panel-2);
+}
+
+/* The upper pane without its AI tool: the logo and "Choose AI tool" (T-INV-11, D-023 amended). */
+.ai-tool {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  background: var(--panel-2);
+}
+
+.ai-tool__logo {
+  opacity: 0.9;
+}
+
+.ai-tool__text {
+  margin: 0;
+  color: var(--muted);
+}
+
+.ai-tool__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  max-width: 480px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-tool__item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+}
+
+.ai-tool__head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.ai-tool__name {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ai-tool__state {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.ai-tool__about {
+  margin: 0;
+  color: var(--muted);
+}
+
+.ai-tool__actions {
+  display: flex;
+  gap: 8px;
 }
 
 /* ---- splitters (4 px, D-008) ---- */
@@ -127,6 +327,16 @@
 .splitter:hover,
 .splitter:active {
   background: var(--accent);
+}
+
+/* From the keyboard (T-INV-46, UX-12): the focused splitter is drawn in the ring's colour, wider than at rest, so the
+   4 px line reads as focused; an edge handle (transparent at rest) shows the same bar. */
+.splitter:focus-visible {
+  outline: none;
+  background: var(--focus-ring);
+  box-shadow: 0 0 0 1px var(--focus-ring);
+  /* A flex item takes z-index unpositioned: the 1 px beside it is drawn over the panels next to it. */
+  z-index: 3;
 }
 
 /* While dragging, keep the resize cursor and avoid text selection anywhere in the window. */
@@ -200,6 +410,159 @@ body.is-dragging * {
   border-color: var(--accent);
 }
 
+/* Recent folders and help links on the start screen (T-INV-57, UX-03, UX-04). */
+.recent {
+  width: min(440px, calc(100% - 32px));
+  margin-top: 16px;
+}
+
+.recent__title {
+  margin: 0 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.recent__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+}
+
+.recent__item {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.recent__item + .recent__item {
+  border-top: 1px solid var(--border);
+}
+
+.recent__folder {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 6px 10px;
+  background: none;
+  border: none;
+  color: var(--text);
+  text-align: left;
+}
+
+button.recent__folder {
+  cursor: pointer;
+}
+
+button.recent__folder:hover {
+  background: var(--panel-2);
+}
+
+.recent__name {
+  flex: none;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recent__path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.recent__folder--missing .recent__name {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.recent__missing {
+  flex: none;
+  font-size: 12px;
+  color: var(--warning);
+}
+
+.recent__remove {
+  flex: none;
+  padding: 0 12px;
+  background: none;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.recent__remove:hover {
+  color: var(--text);
+}
+
+.empty__links {
+  display: flex;
+  gap: 16px;
+  margin: 12px 0 0;
+  font-size: 12px;
+}
+
+/* The start screen's Settings (T-INV-76, SET-06): a button that reads as one of its links. */
+.empty__link {
+  padding: 0;
+  background: none;
+  border: none;
+  color: var(--accent);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+/* Settings with no folder open (T-INV-76, SET-06): the global settings in the start screen's place. */
+.global-settings {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.global-settings__bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.global-settings__back {
+  padding: 3px 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.global-settings__back:hover {
+  border-color: var(--accent);
+}
+
+.global-settings__note {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.global-settings__body {
+  flex: 1;
+  min-height: 0;
+}
+
 /* ---- bottom bar ---- */
 
 .bottombar {
@@ -236,6 +599,31 @@ body.is-dragging * {
   overflow-x: auto;
   border-left: 1px solid var(--border);
   border-right: 1px solid var(--border);
+}
+
+/* Many projects (T-INV-57, UX-16): a thin scrollbar of its own below the tabs, as the document tabs have — WebKitGTK's
+   overlay scrollbar would cover them (F-USER-02). The wheel scrolls sideways (ProjectTabs). */
+.tabs::-webkit-scrollbar {
+  height: 3px;
+}
+
+.tabs::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.tabs::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 2px;
+}
+
+.tabs::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
+}
+
+/* The parent folders of a project whose folder name another open project shares (UX-16). */
+.tab__hint {
+  color: var(--muted);
+  font-size: 11px;
 }
 
 /* Project tabs centred (F14-11); auto margins keep the first tab reachable when they overflow. */
@@ -314,6 +702,18 @@ body.is-dragging * {
   background: var(--accent);
 }
 
+/* Claude Code in a background project (T-INV-19, WB-01): asking you — an amber diamond; waiting for you (it
+   finished) — a blue ring. Shape and colour both differ from the busy ring and the unseen dot. */
+.tab__marker--claude-asking {
+  border-radius: 1px;
+  background: var(--warning);
+  transform: rotate(45deg);
+}
+
+.tab__marker--claude-waiting {
+  border: 1.5px solid var(--accent);
+}
+
 @keyframes tab-busy {
   50% {
     opacity: 0.35;
@@ -344,19 +744,100 @@ body.is-dragging * {
 
 /* ---- notices ---- */
 
+/* The notice strip (TASK-000085, DEC-000038): what Kodare raises by itself, at the top of the window across its whole
+   width — warnings and errors, the shown project's questions (set-up, trust, drafts), the last run, a new version,
+   decisions. It pushes the panels down (covers nothing), is gone while empty and scrolls past its bound. */
+.notice-strip {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 40vh;
+  padding: 6px 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
+
+.notice-strip:not(:has(.notice, .dialog-card)) {
+  display: none;
+}
+
+.notice-strip__group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.notice-strip__group:empty {
+  display: none;
+}
+
+/* In the strip a card is a band, not a floating box. */
+.notice-strip .dialog-card {
+  box-shadow: none;
+}
+
+/* The rebuild prompt shown before it is sent (TASK-000083): scrolls instead of growing the card. */
+.settings__prompt {
+  max-height: 240px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
 .notices {
   position: fixed;
   right: 12px;
   bottom: 40px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
   max-width: 420px;
+  /* Bounded (T-INV-59): a tall stack scrolls instead of covering the window. */
+  max-height: calc(100vh - 120px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   z-index: 10;
+}
+
+/* F-M7-07: in a low window an open answer form's footer (Save, Next) sits where the notices are; the notices move to
+   the top right while the shown project has one, so they never cover it. */
+@media (max-height: 760px) {
+  body:has(.project:not([hidden]) .decision-form__footer) .notices {
+    top: 48px;
+    bottom: auto;
+  }
+}
+
+/* Errors (`role="alert"`), then info, warnings and the cards (`role="status"`). */
+.notices__group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.notices__group:not(:empty) + .notices__group:not(:empty) {
+  margin-top: 6px;
+}
+
+.notices__dismiss-all {
+  align-self: flex-end;
+  margin-bottom: 6px;
+  padding: 2px 8px;
+  color: var(--muted);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.notices__dismiss-all:hover {
+  color: var(--text);
 }
 
 .notice {
   display: flex;
+  flex: none;
   align-items: flex-start;
   gap: 8px;
   padding: 8px 10px;
@@ -364,7 +845,88 @@ body.is-dragging * {
   border: 1px solid var(--border);
   border-left: 3px solid var(--warning);
   border-radius: 4px;
-  user-select: text;
+}
+
+/* Levels (T-INV-59): the edge and the badge in the level's colour, from the palette's tokens in both themes. */
+.notice--info {
+  border-left-color: var(--accent);
+}
+
+.notice--error {
+  border-left-color: var(--danger);
+}
+
+/* Success (TASK-000085): a setting saved — green, and it counts down. */
+.notice--success {
+  border-left-color: var(--success);
+}
+
+.notice--success .notice__icon {
+  background: var(--success);
+}
+
+.notice {
+  position: relative;
+  overflow: hidden;
+}
+
+/* The countdown of an expiring notice: a bar along the bottom edge that runs out with its time. */
+.notice__countdown {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--accent);
+  transform-origin: left;
+  opacity: 0.7;
+}
+
+.notice--success .notice__countdown {
+  background: var(--success);
+}
+
+.notice__countdown--running {
+  animation-name: notice-countdown;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+}
+
+@keyframes notice-countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .notice__countdown--running {
+    animation: none;
+  }
+}
+
+.notice__icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+  color: var(--bg);
+  background: var(--warning);
+}
+
+.notice--info .notice__icon {
+  background: var(--accent);
+}
+
+.notice--error .notice__icon {
+  background: var(--danger);
 }
 
 .notice__text {
@@ -381,12 +943,21 @@ body.is-dragging * {
   border-left-color: var(--accent);
 }
 
+/* Blocking is amber everywhere (WB-28, D-179, D-196): red stays the error colour. */
 .notice--blocking {
-  border-left-color: var(--danger);
+  border-left-color: var(--warning);
 }
 
-.notice--decision p {
+/* How the last run or page ended (T-INV-16): danger edge after a crash, warning after a session end. */
+.notice--run p,
+.notice--decision p,
+.notice--update p {
   margin: 0 0 4px;
+}
+
+/* A new version is available (T-INV-27): news, not a problem. */
+.notice--update {
+  border-left-color: var(--accent);
 }
 
 .notice__line strong {
@@ -429,7 +1000,7 @@ body.is-dragging * {
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 6px;
-  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 6px 24px var(--shadow);
   outline: none;
   font: 13px var(--font-ui);
 }
@@ -450,16 +1021,40 @@ body.is-dragging * {
 
 .menu__item--focus:not(:disabled) {
   background: var(--accent);
-  color: var(--bg);
+  color: var(--on-fill);
+}
+
+/* The filled item is the keyboard's place in a menu: no ring on top of it (D-270). */
+.menu__item:focus-visible {
+  outline: none;
 }
 
 .menu__item:disabled {
   color: var(--muted);
 }
 
+/* An on/off item's mark (menuitemcheckbox). */
+.menu__check {
+  display: inline-block;
+  width: 1.2em;
+}
+
 .menu__hint {
   color: inherit;
   opacity: 0.7;
+}
+
+/* What the menu is for (a Jira issue's key and summary, T-INV-42): not an item. */
+.menu__heading {
+  max-width: 360px;
+  padding: 3px 12px 5px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* Explorer (T-M3-05) */
@@ -496,7 +1091,7 @@ body.is-dragging * {
   font-size: 12px;
   color: var(--text);
   background: var(--panel-2);
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border); /* TH-06 */
   border-radius: 4px;
   padding: 3px 24px 3px 6px;
 }
@@ -596,6 +1191,17 @@ body.is-dragging * {
   color: var(--muted);
 }
 
+/* A hit found in an open document's unsaved text (T-INV-65, DOC-29). */
+.search-results__unsaved {
+  flex: none;
+  margin-left: 6px;
+  padding: 0 4px;
+  font-size: 11px;
+  color: var(--text);
+  border: 1px solid var(--sync-warning);
+  border-radius: 3px;
+}
+
 .search-results__snippet {
   min-width: 0;
   overflow: hidden;
@@ -672,7 +1278,8 @@ body.is-dragging * {
   background: color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
-.explorer__tree:focus .explorer__row--selected {
+/* Every selected row has the background (T-INV-60: several may be); the outline marks the row the keyboard is on. */
+.explorer__tree:focus .explorer__row--focus {
   outline: 1px solid var(--accent);
   outline-offset: -1px;
 }
@@ -862,6 +1469,43 @@ body.is-dragging * {
   white-space: nowrap;
 }
 
+/* The folder that tells same-named tabs apart (T-INV-64, DOC-10), dimmed after the title. */
+.documents__hint {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--muted);
+  opacity: 0.8;
+}
+
+/* A tab being dragged to another place (T-INV-64, DOC-11), and the line where it would land. */
+.documents__tab--dragging {
+  opacity: 0.6;
+}
+
+.documents__tab--drop-before {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.documents__tab--drop-after {
+  box-shadow: inset -2px 0 0 var(--accent);
+}
+
+.documents__tab--active.documents__tab--drop-before {
+  box-shadow:
+    inset 0 -2px 0 var(--accent),
+    inset 2px 0 0 var(--accent);
+}
+
+.documents__tab--active.documents__tab--drop-after {
+  box-shadow:
+    inset 0 -2px 0 var(--accent),
+    inset -2px 0 0 var(--accent);
+}
+
 /* A preview tab: replaced by the next file previewed (REQ-DOC-18). */
 .documents__tab--preview .documents__title {
   font-style: italic;
@@ -999,7 +1643,8 @@ body.is-dragging * {
   display: none;
 }
 
-.decision__hint {
+.decision__hint,
+.decision__next-none {
   font-size: 12px;
   color: var(--muted);
 }
@@ -1021,17 +1666,17 @@ body.is-dragging * {
 }
 
 .decision-pill--pending {
-  color: var(--bg);
+  color: var(--on-fill);
   background: var(--warning);
 }
 
 .decision-pill--answered {
-  color: var(--bg);
+  color: var(--on-fill);
   background: var(--success);
 }
 
 .decision-pill--invalid {
-  color: var(--bg);
+  color: var(--on-fill);
   background: var(--danger);
 }
 
@@ -1042,9 +1687,9 @@ body.is-dragging * {
 }
 
 .decision-pill--blocking {
-  color: var(--danger);
-  border: 1px solid var(--danger);
-  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--warning);
+  border: 1px solid var(--warning);
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
 }
 
 /* Banners: the DialogCard look without buttons (closed, invalid, edited, a proposal, a read error). */
@@ -1180,6 +1825,13 @@ body.is-dragging * {
   max-height: 360px;
 }
 
+/* A narrow card (WB-45): the preview right under the current option, so it changes in view as the arrows move. */
+.decision-q__preview--inline {
+  flex: none;
+  margin: 0 0 2px 26px;
+  max-height: 240px;
+}
+
 .decision-q__preview-title {
   margin: 0 0 6px;
   font-size: 11px;
@@ -1202,11 +1854,6 @@ body.is-dragging * {
 
 .decision-opt:hover {
   border-color: color-mix(in srgb, var(--muted) 60%, var(--border));
-}
-
-.decision-opt:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
 }
 
 .decision-opt--current {
@@ -1233,7 +1880,7 @@ body.is-dragging * {
   justify-content: center;
   font-size: 9px;
   line-height: 1;
-  color: var(--bg);
+  color: var(--on-fill);
   border: 1.5px solid var(--muted);
 }
 
@@ -1269,7 +1916,7 @@ body.is-dragging * {
 }
 
 .decision-opt__desc {
-  --decision-text: #b9c3cf;
+  --decision-text: var(--decision-muted);
 }
 
 .decision-opt__hint,
@@ -1317,7 +1964,7 @@ body.is-dragging * {
 }
 
 .decision-badge--chosen {
-  color: var(--bg);
+  color: var(--on-fill);
   background: var(--success);
 }
 
@@ -1350,6 +1997,29 @@ body.is-dragging * {
 
 .decision-rec__title strong {
   color: var(--text);
+}
+
+/* "Use this" (WB-43, DEC-000014): Claude's recommendation as the user's choice, only on a click. */
+.decision-rec__use {
+  margin-top: 6px;
+  padding: 2px 10px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--control-border);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.decision-rec__use:hover {
+  border-color: var(--accent);
+}
+
+.decision-rec__used {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--muted);
 }
 
 /* The answer form (T-M7-04): the question cards with working inputs. Options are clickable rows with a number key
@@ -1442,7 +2112,7 @@ body.is-dragging * {
   font: inherit;
   color: var(--text);
   background: var(--bg);
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border); /* TH-06 */
   border-radius: 4px;
 }
 
@@ -1458,13 +2128,6 @@ body.is-dragging * {
 
 .decision-q__input[aria-invalid="true"] {
   border-color: var(--danger);
-}
-
-.decision-q__input:focus-visible,
-.decision-q__add-comment:focus-visible,
-.decision__actions button:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
 }
 
 .decision-q__input:disabled {
@@ -1532,7 +2195,13 @@ body.is-dragging * {
   margin: 0 0 12px;
 }
 
+/* "Use Claude's recommendations for the unanswered questions" above the first card (WB-43). */
+.decision-form__use-all {
+  margin: 0 0 12px;
+}
+
 .decision-form__footer {
+  container-type: inline-size;
   position: sticky;
   bottom: -24px;
   display: flex;
@@ -1545,7 +2214,47 @@ body.is-dragging * {
   background: var(--bg);
 }
 
+.decision-form__state {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
 .decision-form__status {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* Review stays operable while questions are missing (WB-42): it looks unavailable, a click finds them. */
+.decision-form__review--incomplete {
+  opacity: 0.6;
+}
+
+/* The missing questions by name (WB-42): each focuses its question. */
+.decision-form__missing {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.decision-form__missing-link {
+  padding: 0 6px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--accent-2);
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  cursor: pointer;
+}
+
+.decision-form__missing-link:hover {
+  border-color: var(--accent);
+}
+
+.decision-form__missing-more {
   font-size: 12px;
   color: var(--muted);
 }
@@ -1554,6 +2263,39 @@ body.is-dragging * {
   margin-left: auto;
   font-size: 11px;
   color: var(--muted);
+}
+
+/* The key hint folds behind "?" in a narrow form (WB-45); "?" unfolds it. */
+.decision-form__keys-toggle {
+  display: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  font: inherit;
+  font-size: 12px;
+  color: var(--muted);
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+@container (max-width: 560px) {
+  .decision-form__keys {
+    display: none;
+    order: 10;
+    flex-basis: 100%;
+    margin-left: 0;
+  }
+
+  .decision-form__keys--shown {
+    display: block;
+  }
+
+  .decision-form__keys-toggle {
+    display: inline-block;
+    margin-left: auto;
+  }
 }
 
 .decision__banner--success {
@@ -1636,15 +2378,6 @@ body.is-dragging * {
   align-items: baseline;
 }
 
-.settings__decision-auto select {
-  font: inherit;
-  color: var(--text);
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 3px;
-  padding: 3px 6px;
-}
-
 /* Files, related decisions, the folder's files. */
 .decision__files,
 .decision__folder,
@@ -1694,7 +2427,6 @@ body.is-dragging * {
 
 .decision__file:focus-visible,
 .decision__link:focus-visible {
-  outline: 2px solid var(--accent);
   outline-offset: 2px;
   border-radius: 2px;
 }
@@ -1938,7 +2670,6 @@ body.is-dragging * {
 
 .decision-history__filter:focus-visible,
 .decision-history__sort select:focus-visible {
-  outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
 
@@ -1956,13 +2687,22 @@ body.is-dragging * {
   font-size: 12px;
   color: var(--text);
   background: var(--panel-2);
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border); /* TH-06 */
   border-radius: 4px;
 }
 
 .decision-history__search:focus {
   outline: 1px solid var(--accent);
   outline-offset: -1px;
+}
+
+/* T-INV-50: "Archived (N)" lists the archived decisions too. */
+.decision-history__archived {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
 }
 
 .decision-history__sort {
@@ -1978,13 +2718,13 @@ body.is-dragging * {
   font-size: 12px;
   color: var(--text);
   background: var(--panel-2);
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border); /* TH-06 */
   border-radius: 4px;
   padding: 3px 6px;
 }
 
 .decision-history__blocking {
-  color: var(--danger);
+  color: var(--warning);
 }
 
 .decision-history__empty {
@@ -2028,17 +2768,12 @@ body.is-dragging * {
   background: color-mix(in srgb, var(--accent) 8%, var(--panel));
 }
 
-.decision-row:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
 .decision-row:disabled {
   cursor: default;
 }
 
 .decision-row--blocking {
-  border-left: 3px solid var(--danger);
+  border-left: 3px solid var(--warning);
 }
 
 .decision-row__dot {
@@ -2086,7 +2821,8 @@ body.is-dragging * {
 }
 
 .documents__close,
-.documents__new {
+.documents__new,
+.documents__list {
   font: inherit;
   color: var(--muted);
   background: none;
@@ -2097,7 +2833,8 @@ body.is-dragging * {
 }
 
 .documents__close:hover,
-.documents__new:hover {
+.documents__new:hover,
+.documents__list:hover {
   color: var(--text);
   background: var(--panel-2);
 }
@@ -2110,6 +2847,15 @@ body.is-dragging * {
   border-right: 1px solid var(--border);
 }
 
+/* At the row's end (T-INV-64, DOC-11): the list of open tabs. */
+.documents__list {
+  flex: none;
+  margin-left: auto;
+  padding: 0 10px;
+  border-radius: 0;
+  border-left: 1px solid var(--border);
+}
+
 .documents__body {
   flex: 1;
   min-height: 0;
@@ -2120,6 +2866,103 @@ body.is-dragging * {
 .documents__note {
   padding: 12px;
   color: var(--muted);
+}
+
+/* The way on from a file that is not shown (T-INV-63, DOC-08). */
+.documents__note-actions {
+  margin: 0;
+  padding: 0 12px 12px;
+}
+
+.documents__note-actions .documents__notice-action {
+  margin-left: 0;
+}
+
+/* A settings file as a settings screen (TASK-000030, REQ-DOC-24). */
+.settings-file {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-file__bar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.settings-file__bar input[type="search"] {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.settings-file__count {
+  color: var(--muted);
+  margin-right: auto;
+}
+
+.settings-file__group {
+  padding: 4px 12px 12px;
+}
+
+.settings-file__section {
+  margin: 12px 0 4px;
+  font-size: 1em;
+  font-family: var(--font-mono);
+}
+
+.settings-file__rows {
+  margin: 0;
+}
+
+.settings-file__row {
+  display: grid;
+  grid-template-columns: minmax(140px, 1fr) minmax(0, 2fr);
+  gap: 4px 16px;
+  align-items: start;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-file__row dd {
+  margin: 0;
+}
+
+.settings-file__key {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.settings-file__description {
+  display: block;
+  margin-top: 2px;
+  font-family: var(--font-ui);
+  color: var(--muted);
+  white-space: pre-line;
+}
+
+.settings-file__value {
+  display: flex;
+  gap: 6px;
+}
+
+.settings-file__input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+}
+
+.settings-file__input--number {
+  flex: 0 1 12em;
 }
 
 /* An empty panel: the logo in the middle (F14-02). */
@@ -2175,15 +3018,109 @@ body.is-dragging * {
   background: var(--panel-2);
 }
 
+/* The mode buttons with the editor's switches on the right (T-INV-61): the indentation Tab uses, Wrap. */
+.documents__bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.documents__options {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.documents__options button {
+  font: inherit;
+  color: var(--muted);
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 1px 8px;
+  cursor: pointer;
+}
+
+.documents__options button[aria-pressed="true"] {
+  color: var(--text);
+  border-color: var(--border);
+  background: var(--panel-2);
+}
+
+.documents__options button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* The CSV table's separator (T-INV-67, DOC-22). */
+.documents__options select {
+  font: inherit;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+
+.documents__indent {
+  white-space: nowrap;
+}
+
+/* The image view (T-INV-67, DOC-24): the bar over a focusable scroll area. The padding is PADDING in ImageView.tsx. */
+.documents__image-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .documents__image {
   flex: 1;
   min-height: 0;
   overflow: auto;
   padding: 12px;
+  /* Centred while it fits (auto margins); zoomed larger, it starts at the edges, all of it reachable by scrolling. */
+  display: flex;
 }
 
+/* A checkerboard behind the image, so transparent parts show as such in either theme. */
 .documents__image img {
-  max-width: 100%;
+  flex: none;
+  margin: auto;
+  background-color: var(--panel-2);
+  background-image: conic-gradient(
+    var(--border) 25%,
+    transparent 0 50%,
+    var(--border) 0 75%,
+    transparent 0
+  );
+  background-size: 16px 16px;
+}
+
+/* An image without a size of its own (an SVG without width / height): the panel's width, as before zoom. */
+.documents__image img.documents__image-unsized {
+  width: 100%;
+  margin: 0;
+}
+
+/* An icon zoomed in: its pixels as squares, not smoothed. */
+.documents__image img.documents__image-pixels {
+  image-rendering: pixelated;
+}
+
+.documents__image-size {
+  white-space: nowrap;
+}
+
+.documents__image-zoom {
+  min-width: 4ch;
+  text-align: center;
 }
 
 /* CSV table view (REQ-DOC-09) */
@@ -2217,7 +3154,7 @@ body.is-dragging * {
   width: 16em;
   color: var(--text);
   background: var(--panel-2);
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border); /* TH-06 */
   border-radius: 4px;
   padding: 2px 6px;
 }
@@ -2273,11 +3210,11 @@ body.is-dragging * {
 }
 
 .tree__row:hover {
-  background: rgb(255 255 255 / 0.03);
+  background: var(--hover);
 }
 
 .tree__row--active {
-  background: rgb(78 161 255 / 0.12);
+  background: var(--active-row);
 }
 
 .tree__rows:focus .tree__row--active {
@@ -2298,7 +3235,7 @@ body.is-dragging * {
 }
 
 .tree__key {
-  color: #89ddff;
+  color: var(--syn-property);
 }
 
 .tree__key--index {
@@ -2326,16 +3263,16 @@ body.is-dragging * {
 }
 
 .tree__value--string {
-  color: #c3e88d;
+  color: var(--syn-string);
 }
 
 .tree__value--number {
-  color: #f78c6c;
+  color: var(--syn-number);
 }
 
 .tree__value--boolean,
 .tree__value--null {
-  color: #f78c6c;
+  color: var(--syn-number);
 }
 
 .tree__value--date,
@@ -2427,7 +3364,7 @@ body.is-dragging * {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgb(0 0 0 / 0.45);
+  background: var(--backdrop);
 }
 
 /* The frame, tint and colours are the card's (.dialog-card, T-UI-01); a modal one floats higher. */
@@ -2440,7 +3377,120 @@ body.is-dragging * {
 
 .dialog.dialog-card {
   padding: 16px 18px;
-  box-shadow: 0 8px 30px rgb(0 0 0 / 0.45);
+  box-shadow: 0 8px 30px var(--shadow);
+}
+
+/* The setup guide (TASK-000087): a wider modal of fixed height, so the footer stays put while steps change; the body
+   scrolls and holds Settings' own controls. */
+.dialog.guide {
+  width: min(640px, 92vw);
+  max-width: min(640px, 92vw);
+  height: min(620px, 88vh);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.guide__header {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.guide__title {
+  flex: 1;
+  margin: 0;
+  font-size: 16px;
+  color: var(--text);
+}
+
+.guide__progress {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.guide__steps {
+  display: flex;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.guide__dot button {
+  width: 22px;
+  height: 6px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: var(--border);
+  cursor: pointer;
+}
+
+.guide__dot--now button {
+  background: var(--accent);
+}
+
+.guide__body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.guide__body > p,
+.guide__lead {
+  margin: 0 0 10px;
+  line-height: 1.5;
+}
+
+.guide__lead {
+  color: var(--text);
+}
+
+.guide__sub {
+  margin: 14px 0 6px;
+  font-size: 13px;
+}
+
+.guide__widgets {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.guide__widget {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.guide__widget input {
+  margin-top: 3px;
+}
+
+.guide__about {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.guide__footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.guide__spacer {
+  flex: 1;
 }
 
 .dialog__title {
@@ -2527,7 +3577,7 @@ body.is-dragging * {
   font-size: 13px;
   color: var(--text);
   background: var(--bg);
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border); /* TH-06 */
   border-radius: 3px;
   padding: 4px 6px;
 }
@@ -2611,6 +3661,15 @@ body.is-dragging * {
   padding: 6px 4px;
 }
 
+/* Deeper headings nested under the one before them (T-INV-66, DOC-21). */
+.md-preview__outline ul ul {
+  padding: 0 0 0 12px;
+}
+
+.md-preview__outline button:focus-visible {
+  outline-offset: -2px;
+}
+
 .md-preview__outline button {
   font: inherit;
   color: var(--muted);
@@ -2648,7 +3707,7 @@ body.is-dragging * {
   justify-content: center;
   align-items: flex-start;
   padding-top: 48px;
-  background: rgb(0 0 0 / 0.25);
+  background: var(--backdrop-soft);
 }
 
 .quick-open {
@@ -2660,7 +3719,7 @@ body.is-dragging * {
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 6px;
-  box-shadow: 0 8px 30px rgb(0 0 0 / 0.45);
+  box-shadow: 0 8px 30px var(--shadow);
   overflow: hidden;
 }
 
@@ -2671,7 +3730,7 @@ body.is-dragging * {
   font-size: 13px;
   color: var(--text);
   background: var(--panel-2);
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border); /* TH-06 */
   border-radius: 4px;
   padding: 5px 8px;
 }
@@ -2738,6 +3797,26 @@ body.is-dragging * {
   color: var(--muted);
 }
 
+/* The command palette (`>`, T-INV-56): the keys at the right; keys only listed are not runnable. */
+.quick-open__keys {
+  margin-left: auto;
+  flex: none;
+  font: inherit;
+  font-size: 12px;
+}
+
+.quick-open__item--listed {
+  cursor: default;
+}
+
+/* Grey text on a selected (22 % accent) row uses --muted-on-selection, which keeps 4.5:1 there (DEC-000019
+   `muted_on_selection`; tests/theme-contrast.test.ts "selected row"). */
+.search-results__row--selected :is(.search-results__line, .search-results__snippet),
+.explorer__row--selected :is(.explorer__twisty, .explorer__link, .explorer__badge--plain),
+.quick-open__item--selected :is(.quick-open__dir, .quick-open__recent) {
+  color: var(--muted-on-selection);
+}
+
 /* File sync (T-M4-04) */
 .documents__view {
   flex: 1;
@@ -2765,7 +3844,7 @@ body.is-dragging * {
 
 .documents__sync--warning {
   color: var(--text);
-  background: color-mix(in srgb, #d9a400 22%, var(--panel));
+  background: color-mix(in srgb, var(--sync-warning) 22%, var(--panel));
 }
 
 .documents__sync button {
@@ -2776,6 +3855,16 @@ body.is-dragging * {
   border-radius: 4px;
   padding: 1px 8px;
   cursor: pointer;
+}
+
+/* A save that failed (T-INV-65): work may be lost, so the danger colour, as an error notice. */
+.documents__sync--danger {
+  color: var(--text);
+  background: color-mix(in srgb, var(--danger) 20%, var(--panel));
+}
+
+.documents__sync button[aria-pressed="true"] {
+  border-color: var(--accent);
 }
 
 /* About Kodare (T-M4-08). */
@@ -2803,6 +3892,18 @@ body.is-dragging * {
 
 .about__note {
   color: var(--muted);
+}
+
+/* The website, the manual and the issue tracker (T-INV-57). */
+.about__links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+
+/* "Check for updates" (T-INV-27): the answer, beside the version. */
+.about__update {
+  color: var(--text);
 }
 
 /* The rendered HTML view (T-M4-12): a bar (reload, open in browser) over the page's frame. */
@@ -2909,7 +4010,7 @@ body.is-dragging * {
   border-left: 4px solid var(--dialog-tone);
   border-radius: 6px;
   background: color-mix(in srgb, var(--dialog-tone) 12%, var(--panel));
-  box-shadow: 0 4px 14px rgb(0 0 0 / 35%);
+  box-shadow: 0 4px 14px var(--shadow-soft);
 }
 
 .dialog-card--warning {
@@ -2964,14 +4065,13 @@ body.is-dragging * {
 }
 
 .dialog-card__button:focus-visible {
-  outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 
 .dialog-card__button--success,
 .dialog-card__button--danger,
 .dialog-card__button--accent {
-  color: var(--bg);
+  color: var(--on-fill);
 }
 
 .dialog-card__button--success {
@@ -2980,7 +4080,7 @@ body.is-dragging * {
 }
 
 .dialog-card__button--success:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--success) 85%, white);
+  background: color-mix(in srgb, var(--success) 85%, var(--hover-mix));
 }
 
 .dialog-card__button--danger {
@@ -2989,7 +4089,7 @@ body.is-dragging * {
 }
 
 .dialog-card__button--danger:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--danger) 85%, white);
+  background: color-mix(in srgb, var(--danger) 85%, var(--hover-mix));
 }
 
 .dialog-card__button--accent {
@@ -2998,7 +4098,7 @@ body.is-dragging * {
 }
 
 .dialog-card__button--accent:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--accent) 85%, white);
+  background: color-mix(in srgb, var(--accent) 85%, var(--hover-mix));
 }
 
 .dialog-card__button--neutral {
@@ -3033,32 +4133,96 @@ body.is-dragging * {
   max-height: 100%;
 }
 
+/* An area that threw while rendering (T-INV-08, STAB-01): its error card fills the area, centred. */
+.crash-card {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+}
+
+.crash-card__error {
+  font-family: var(--font-mono);
+  color: var(--danger);
+  user-select: text;
+}
+
+/* The window's card: the whole window, on the window's background. */
+.crash-window {
+  background: var(--bg);
+}
+
+/* The same in one line (the statusbar, a widget): the text, then the buttons. */
+.crash-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--danger);
+}
+
+.crash-line__text {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.crash-line__button {
+  flex: none;
+  padding: 0 8px;
+  font: inherit;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-2);
+  cursor: pointer;
+}
+
+.crash-line__button:hover {
+  border-color: var(--accent);
+  color: var(--accent-2);
+}
+
 .documents__html-frame {
   flex: 1;
   width: 100%;
   min-height: 0;
   border: 0;
   /* Pages assume a white canvas unless they set their own. */
-  background: #fff;
+  background: var(--paper);
 }
 
 /* JavaScript in View (T-M4-13): Formatted / As written, and a note while formatting or when it failed. */
+/* JavaScript's Formatted / As written, in the document's bar beside the modes (DOC-13: one bar, one look). */
 .documents__format {
   display: flex;
-  gap: 8px;
+  gap: 4px;
   align-items: center;
-  justify-content: flex-end;
-  padding: 4px 8px;
-  border-bottom: 1px solid var(--border);
+  padding: 4px 6px;
+  font-size: 12px;
 }
 
 .documents__format-note {
-  margin-right: auto;
   color: var(--muted);
 }
 
+.documents__format button {
+  font: inherit;
+  color: var(--muted);
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 1px 8px;
+  cursor: pointer;
+}
+
 .documents__format button[aria-pressed="true"] {
-  border-color: var(--accent);
+  color: var(--text);
+  border-color: var(--border);
+  background: var(--panel-2);
 }
 
 /* The PDF view (T-M4-14): a bar (page, zoom, open in browser) over the scrolling pages. */
@@ -3083,6 +4247,17 @@ body.is-dragging * {
   color: var(--muted);
 }
 
+/* "Page [n] of N" (T-INV-67, DOC-25): Enter goes to the page typed. */
+.documents__pdf-page-field {
+  font: inherit;
+  text-align: center;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 2px;
+}
+
 .documents__pdf-zoom {
   min-width: 4ch;
   text-align: center;
@@ -3102,7 +4277,7 @@ body.is-dragging * {
   align-items: flex-start;
   gap: 12px;
   padding: 12px;
-  background: var(--panel-alt, var(--bg));
+  background: var(--bg);
 }
 
 .documents__pdf-sheet {
@@ -3111,8 +4286,8 @@ body.is-dragging * {
   /* Centred while it fits; when zoomed wider than the panel it starts at the left edge, all of it reachable by
      scrolling (F-T-M4-14-05). */
   margin-inline: auto;
-  background: #fff;
-  box-shadow: 0 1px 4px rgb(0 0 0 / 0.3);
+  background: var(--paper);
+  box-shadow: 0 1px 4px var(--shadow-paper);
 }
 
 .documents__pdf-host {
@@ -3185,7 +4360,7 @@ body.is-dragging * {
 }
 
 .documents__pdf-text ::selection {
-  background: rgb(0 0 255 / 0.25);
+  background: var(--paper-selection);
 }
 
 /* Left panel tabs: Files | Workspace (REQ-WS-01). */
@@ -3213,11 +4388,6 @@ body.is-dragging * {
   border-bottom-color: var(--accent);
 }
 
-.panel__tab:focus-visible {
-  outline: 1px solid var(--accent);
-  outline-offset: -1px;
-}
-
 .panel__tabpanel {
   flex: 1;
   min-height: 0;
@@ -3225,12 +4395,19 @@ body.is-dragging * {
   flex-direction: column;
 }
 
-/* The hidden tab keeps its layout (and so its scroll positions, F-M9-R-06): out of view, not display: none. */
-.panel--explorer {
+/* The hidden tab keeps its layout (and so its scroll positions, AC-M9-04, F-M9-R-06): out of view in the same box
+   as the shown one (its size, so no scroll position is clamped), not display: none. `display` is `!important` to win
+   over base.css's `[hidden] { display: none !important }` (the more specific selector wins between the two). */
+.panel__tabpanels {
   position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .panel__tabpanel[hidden] {
+  display: flex !important;
   position: absolute;
   inset: 0;
   visibility: hidden;
@@ -3296,6 +4473,10 @@ body.is-dragging * {
   color: var(--muted);
 }
 
+.widgets__empty p {
+  margin: 0 0 6px;
+}
+
 .widget {
   flex: none;
   border: 1px solid var(--border);
@@ -3343,7 +4524,24 @@ body.is-dragging * {
   font-weight: 400;
 }
 
-.widget__refresh {
+/* A collapsed widget's count: its age beside it, dimmed with the count once it is overdue (T-INV-45, WB-36). */
+.widget__count--old {
+  opacity: 0.55;
+}
+
+.widget__age {
+  flex: none;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.widget__age--old {
+  font-style: italic;
+}
+
+.widget__refresh,
+.widget__menu {
   padding: 2px 8px;
   border: none;
   background: none;
@@ -3352,6 +4550,7 @@ body.is-dragging * {
 }
 
 .widget__refresh:hover,
+.widget__menu:hover,
 .widget__title:hover {
   color: var(--accent-2);
 }
@@ -3370,87 +4569,204 @@ body.is-dragging * {
   color: var(--danger);
 }
 
+/* Something to know that is no failure (a commit that is gone, T-INV-44). */
+.widget__note--warning {
+  color: var(--warning);
+}
+
 .widget__note--stale {
   font-style: italic;
 }
 
-/* Git widget (REQ-GIT-01). */
+/* A button to the settings that fix a widget's state ("Open Jira settings", T-INV-38, WA-29). */
+.widget__action {
+  margin: 4px 0 2px;
+}
+
+/* Git widget (REQ-GIT-01; T-INV-35: the branch line in words, the last commit under it, the changes grouped). */
 .git p {
   margin: 2px 0;
 }
 
 .git__branch {
-  font-family: var(--font-mono);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
   color: var(--text);
+}
+
+.git__branch-name {
+  font-family: var(--font-mono);
 }
 
 .git__upstream,
 .git__summary,
-.git__commit,
+.git__slow,
 .git__more {
   color: var(--muted);
+}
+
+.git__upstream--pending {
+  color: var(--text);
+}
+
+.git__upstream--warning {
+  color: var(--warning);
+}
+
+.git__last {
+  margin: 2px 0 4px;
 }
 
 .git__operation {
   color: var(--warning);
 }
 
+/* The changes (`ChangeList.tsx`): a heading with its count per group, then a letter and the file name per row. */
+.git__group-title {
+  margin: 6px 0 2px;
+  font-size: 0.85em;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.git__group-count {
+  margin-left: 2px;
+  font-weight: normal;
+}
+
 .git__paths {
-  margin: 4px 0;
+  margin: 0;
   padding: 0;
   list-style: none;
-  font-family: var(--font-mono);
 }
 
 .git__path {
   display: flex;
+  align-items: baseline;
   gap: 6px;
   min-width: 0;
+  padding: 0 2px;
+  border-radius: 3px;
 }
 
-.git__code {
+.git__path:hover {
+  background: var(--hover);
+}
+
+.git__letter {
   flex: none;
-  width: 2ch;
-  color: var(--muted);
+  width: 1.5ch;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  text-align: center;
 }
 
-.git__path--conflicted .git__code {
-  color: var(--danger);
+.git__letter--modified {
+  color: var(--warning);
 }
 
-.git__path--untracked .git__code {
+.git__letter--added {
   color: var(--success);
 }
 
-.git__open,
-.git__name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.git__letter--removed {
+  color: var(--danger);
+}
+
+.git__letter--moved {
+  color: var(--link);
 }
 
 .git__open {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
   padding: 0;
   border: none;
   background: none;
   color: var(--text);
   font: inherit;
   text-align: left;
+  white-space: nowrap;
   cursor: pointer;
 }
 
-.git__open:hover {
+/* The name keeps its place; the folder takes what is left and loses its start first (WA-09). */
+.git__file {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.git__dir {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  direction: rtl;
+  text-align: left;
+  color: var(--muted);
+  font-size: 0.9em;
+}
+
+.git__open:hover .git__file {
   color: var(--accent-2);
   text-decoration: underline;
 }
 
-.git__name {
+.git__open--inert {
+  cursor: default;
   color: var(--muted);
 }
 
-.git__hash {
-  font-family: var(--font-mono);
+.git__open--inert:hover .git__file {
+  color: inherit;
+  text-decoration: none;
+}
+
+.git__show-all {
+  padding: 0;
+  font: inherit;
+  color: var(--link);
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+.git__show-all:hover {
+  text-decoration: underline;
+}
+
+/* The unpushed commits and the stashes (T-INV-36): a disclosure button, the list below it when shown. */
+.git__list {
+  margin: 2px 0;
+}
+
+.git__disclosure {
+  padding: 0;
+  font: inherit;
+  color: var(--link);
+  background: none;
+  border: none;
+  cursor: pointer;
+}
+
+.git__disclosure::before {
+  content: "▸ ";
+  color: var(--muted);
+}
+
+.git__disclosure[aria-expanded="true"]::before {
+  content: "▾ ";
+}
+
+.git__disclosure:hover {
+  text-decoration: underline;
 }
 
 /* Statusbar (REQ-SB-01, D-011): a slim bar along the bottom edge; its fields centred (F14-06), each set apart. */
@@ -3471,11 +4787,48 @@ body.is-dragging * {
 }
 
 .statusbar__field {
+  flex: none;
   padding: 0 12px;
 }
 
-.statusbar__field + .statusbar__field {
+/* A separator before every shown field after the first shown one (dropped fields and hidden descriptions between
+   them do not count). */
+.statusbar__field:not([data-dropped]) ~ .statusbar__field:not([data-dropped]) {
   border-left: 1px solid var(--border);
+}
+
+/* A field too wide for the window is dropped whole, in a set order (T-INV-51, WB-32: `statusbarFit.ts`). */
+.statusbar [data-dropped] {
+  display: none;
+}
+
+/* Git and "Claude: asking in …" are never dropped: when even they do not fit, they shorten with an ellipsis. */
+.statusbar__git,
+.statusbar__claude-waiting {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* A field that opens something (T-INV-51, D-196): a flat button the bar's height, the focus ring inside it. */
+.statusbar__button {
+  height: 100%;
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.statusbar__button:hover {
+  background: var(--hover);
+}
+
+.statusbar__button:focus-visible {
+  outline-offset: -2px;
 }
 
 /* Kodare's version and build at the far right (T-UI-02); the spacer on the left is as wide, so the fields between
@@ -3499,8 +4852,29 @@ body.is-dragging * {
   color: var(--text);
 }
 
+/* Possibly outdated (a failed refresh, a usage window reset since): italic and muted; usage also says "(old)". */
 .statusbar__field--stale {
   font-style: italic;
+  color: var(--muted);
+}
+
+/* Usage near (≥ 80 %) or at (≥ 95 %) a limit (WB-31): the warning or danger tone, with a ⚠ in the text. */
+.statusbar__usage--near {
+  color: var(--warning);
+}
+
+.statusbar__usage--full {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+/* Claude Code asking (amber) or waiting (blue) in a background project (T-INV-19): the tab markers' colours. */
+.statusbar__claude-waiting--asking {
+  color: var(--warning);
+}
+
+.statusbar__claude-waiting--waiting {
+  color: var(--accent);
 }
 
 .statusbar__dirty {
@@ -3520,27 +4894,113 @@ body.is-dragging * {
   white-space: nowrap;
 }
 
-/* Settings view (REQ-SET-01). */
+/* Settings view (REQ-SET-01). Every line wraps inside the panel, down to its narrowest width (TASK-000089): nothing
+   in it is wider than the view. No container-type here: its layout containment would make the view the containing
+   block of the modal questions asked in it (position: fixed). */
 .settings {
   height: 100%;
   overflow-y: auto;
   padding: 12px 16px;
+  overflow-wrap: break-word;
 }
 
-/* One setting per row: its label (and hint) left, its control right (F14-13). */
+.settings code {
+  overflow-wrap: anywhere;
+}
+
+/* One look for the fields, selects and buttons in Settings (TASK-000089): the theme's colours, one height, one
+   radius, an accent ring on focus. :where keeps them easy to refine (.settings__keys). */
+.settings
+  :where(
+    input[type="text"],
+    input[type="number"],
+    input[type="url"],
+    input[type="email"],
+    input[type="password"],
+    input:not([type]),
+    select,
+    textarea
+  ) {
+  box-sizing: border-box;
+  max-width: 100%;
+  min-height: 26px;
+  padding: 3px 7px;
+  font: inherit;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--control-border); /* TH-06 */
+  border-radius: 4px;
+}
+
+.settings :where(select) {
+  padding-right: 4px;
+}
+
+/* The app's one focus ring stays (T-INV-46); the border follows it. */
+.settings :where(input, select, textarea):focus-visible {
+  border-color: var(--accent);
+}
+
+.settings :where(input, select, textarea):disabled {
+  opacity: 0.5;
+}
+
+.settings :where(input[type="checkbox"]) {
+  accent-color: var(--accent);
+}
+
+.settings button:not([class]) {
+  min-height: 26px;
+  padding: 3px 12px;
+  border-color: var(--control-border);
+  font: inherit;
+}
+
+/* A coloured answer inside a settings row (Create, Move to config.json): the size of the other buttons there; the
+   modal questions keep the card's larger buttons. */
+.settings
+  :is(
+    .settings__control,
+    .settings__actions,
+    .settings__integration,
+    .settings__layout-share,
+    .settings__widget-body
+  )
+  > .dialog-card__button {
+  min-width: 0;
+  min-height: 26px;
+  padding: 3px 12px;
+  font-weight: 500;
+}
+
+/* One setting per row: its label (and hint) left, its control right (F14-13); in a narrow panel the control goes
+   below the label. */
 .settings__row {
   display: flex;
-  align-items: flex-start;
+  flex-wrap: wrap; /* a save's outcome takes a line of its own (SET-03) */
+  align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  padding: 6px 0;
+  gap: 4px 16px;
+  padding: 7px 0;
   border-bottom: 1px solid var(--border);
+}
+
+.settings__row:last-child {
+  border-bottom: none;
 }
 
 .settings__label {
   display: flex;
+  flex: 1 1 180px;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
+}
+
+.settings__label-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .settings__hint {
@@ -3548,20 +5008,112 @@ body.is-dragging * {
   font-size: 11px;
 }
 
-.settings__control input[type="text"],
-.settings__control input[type="number"],
-.settings__control textarea {
-  width: 220px;
-  font: inherit;
-  color: var(--text);
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 3px;
-  padding: 3px 6px;
+.settings__control {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
-.settings__control input[type="number"] {
+.settings__control :where(input[type="text"], input:not([type]), textarea) {
+  width: 240px;
+}
+
+.settings__control :where(input[type="number"]) {
   width: 90px;
+}
+
+/* The "?" of a setting or a subgroup (TASK-000089): the longer explanation as a tooltip, or below when clicked. */
+.settings__more {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  font: inherit;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid var(--muted);
+  border-radius: 50%;
+  cursor: help;
+}
+
+.settings__more:hover,
+.settings__more:focus-visible,
+.settings__more[aria-expanded="true"] {
+  color: var(--accent-2);
+  border-color: var(--accent);
+}
+
+.settings__more-text {
+  display: block;
+  margin: 2px 0 4px;
+  padding: 4px 8px;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+  background: var(--sunken);
+  border-left: 2px solid var(--accent);
+  border-radius: 3px;
+}
+
+.settings__more-text[hidden] {
+  display: none;
+}
+
+.settings__sub-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings__sub-head .settings__subtitle {
+  margin: 0;
+}
+
+.settings__sub-head + * {
+  margin-top: 4px;
+}
+
+/* A note with its own "?" right after its text, the explanation below. */
+.settings__note--more > .settings__more {
+  display: inline-flex;
+  margin-left: 4px;
+  vertical-align: text-bottom;
+}
+
+/* A standing state that asks for something (a site to confirm, settings not shared yet; TASK-000089): a settings row
+   with a warning bar, not a card. */
+.settings__row--attention {
+  margin: 6px 0;
+  padding: 7px 10px;
+  border: none;
+  border-left: 3px solid var(--warning);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--warning) 8%, transparent);
+}
+
+/* A list that is there to look up (where each shared setting comes from): folded. */
+.settings__details {
+  margin: 4px 0;
+}
+
+.settings__details > summary {
+  width: fit-content;
+  color: var(--accent-2);
+  cursor: pointer;
+}
+
+.settings__details[open] > summary {
+  margin-bottom: 4px;
 }
 
 .settings__saved {
@@ -3576,12 +5128,17 @@ body.is-dragging * {
 /* Project | Global (D-110). */
 .settings__tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 2px;
   margin: 8px 0 4px;
   border-bottom: 1px solid var(--border);
 }
 
+/* A long project name wraps (no ellipsis: overflow: hidden here left WebDriver reading the tab's text as empty). */
 .settings__tab {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: left;
   padding: 5px 12px;
   border: 1px solid transparent;
   border-bottom: none;
@@ -3621,8 +5178,9 @@ body.is-dragging * {
 
 .settings__sub,
 .settings__widget {
+  min-width: 0;
   margin: 8px 0 12px;
-  padding: 6px 12px 4px;
+  padding: 8px 12px 6px;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--panel);
@@ -3635,12 +5193,15 @@ body.is-dragging * {
 
 .settings__widget-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 8px;
 }
 
 .settings__widget-head .settings__subtitle {
+  flex: none;
+  max-width: 100%;
   margin: 2px 0;
 }
 
@@ -3648,14 +5209,21 @@ body.is-dragging * {
   cursor: pointer;
 }
 
+.settings__order {
+  display: flex;
+  flex: none;
+}
+
 .settings__keys-box {
   position: relative;
   display: inline-block;
+  max-width: 100%;
 }
 
 .settings__keys {
   box-sizing: border-box;
-  width: 170px;
+  width: 190px;
+  max-width: 100%;
   padding-right: 20px;
   font-family: var(--font-mono);
   cursor: pointer;
@@ -3685,6 +5253,19 @@ body.is-dragging * {
   color: var(--text);
 }
 
+/* "Use Ctrl+Alt+N" beside a shortcut that is off with suggested keys (T-INV-48). */
+.settings__keys-suggest {
+  margin-left: 6px;
+  padding: 1px 8px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--control-border);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
 .settings__keys:focus {
   outline: none;
   border-color: var(--accent);
@@ -3694,19 +5275,13 @@ body.is-dragging * {
   border-color: var(--warning);
 }
 
-.settings__md-text {
-  box-sizing: border-box;
-  width: 100%;
-  margin: 4px 0 6px;
-  padding: 6px 8px;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--text);
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  resize: vertical;
+/* Kodare's section of KODARE.md in Settings (TASK-000069). */
+.settings__section-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
 }
 
 .settings__note {
@@ -3726,8 +5301,10 @@ body.is-dragging * {
 
 .settings__actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
+  margin: 6px 0;
 }
 
 .settings__status {
@@ -3738,10 +5315,45 @@ body.is-dragging * {
   color: var(--danger);
 }
 
+/* A save's outcome next to the control that changed (SET-03). */
+.settings__row-status {
+  display: block;
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+}
+
+/* Settings files (SET-05): one file per line (not the name / value grid of .settings__values). */
+.settings__values.settings__files {
+  display: block;
+}
+
+.settings__file {
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings__file:last-child {
+  border-bottom: none;
+}
+
+.settings__file dd {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  margin: 2px 0 0;
+  font-family: inherit;
+}
+
+.settings__file-path {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
 .settings__preview pre {
   margin: 2px 0 8px;
   padding: 6px 8px;
-  background: var(--bg-2, rgba(0, 0, 0, 0.25));
+  background: var(--sunken);
   border-radius: 4px;
   font-family: var(--font-mono);
   white-space: pre-wrap;
@@ -3749,16 +5361,29 @@ body.is-dragging * {
   user-select: text;
 }
 
-.settings__values {
-  display: grid;
-  grid-template-columns: max-content 1fr;
+/* Names and values (TASK-000089): a name beside its value, or above it where the panel leaves the value less than
+   10em; then the value takes the whole line, so the next name always starts a line of its own. */
+.settings__values,
+.settings__facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
   gap: 2px 12px;
   margin: 4px 0;
 }
 
-.settings__values dd {
+.settings__values dt,
+.settings__facts dt {
+  flex: 0 0 8em;
+  min-width: 0;
+  color: var(--muted);
+}
+
+.settings__values dd,
+.settings__facts dd {
+  flex: 1 1 max(calc(100% - 8em - 12px), 10em);
+  min-width: 0;
   margin: 0;
-  font-family: var(--font-mono);
 }
 
 .widget__refresh--busy {
@@ -3779,19 +5404,6 @@ body.is-dragging * {
 }
 
 /* Agents widget (REQ-AGT-03). */
-.agents__filter {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin-bottom: 4px;
-}
-
-.agents__filter button[aria-pressed="true"] {
-  color: var(--text);
-  border-color: var(--accent);
-}
-
 .agents__list {
   margin: 0;
   padding: 0;
@@ -3800,10 +5412,17 @@ body.is-dragging * {
 
 .agents__row {
   display: grid;
-  grid-template-columns: 1fr auto;
-  column-gap: 8px;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  column-gap: 6px;
   padding: 3px 0;
   border-bottom: 1px solid var(--border);
+}
+
+/* This project's Claude terminal (T-INV-53): marked with the accent edge. */
+.agents__row--own {
+  padding-left: 6px;
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 
 .agents__name {
@@ -3816,18 +5435,93 @@ body.is-dragging * {
 
 .agents__id {
   font-family: var(--font-mono);
-  color: var(--muted);
 }
 
+/* The state chip beside the name (WB-13): amber asking, blue waiting, as the Claude widget's pill. */
 .agents__state {
-  grid-column: 1 / -1;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 14em;
+  padding: 0 8px 0 2px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+
+.agents__state-icon {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--on-fill);
+  background: var(--muted);
+}
+
+.agents__state--asking {
+  color: var(--warning);
+  border-color: var(--warning);
+}
+
+.agents__state--asking .agents__state-icon {
+  background: var(--warning);
+}
+
+.agents__state--waiting {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.agents__state--waiting .agents__state-icon {
+  background: var(--accent);
+}
+
+.agents__state--busy {
+  color: var(--text);
+}
+
+.agents__menu {
+  padding: 0 6px;
+  font: inherit;
+  line-height: 1.2;
+  color: var(--muted);
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.agents__menu:hover,
+.agents__menu[aria-expanded="true"] {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.agents__menu:focus-visible {
+  border-color: var(--accent);
 }
 
 .agents__meta {
   grid-column: 1 / -1;
   color: var(--muted);
   overflow-wrap: anywhere;
+}
+
+.agents__settings {
+  margin-top: 4px;
+}
+
+.agents__tasks {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .agents__summary {
@@ -3874,63 +5568,86 @@ body.is-dragging * {
   font-variant-numeric: tabular-nums;
 }
 
-.activity__worklog {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 2px 0 4px;
+.activity__choice:focus-visible {
+  outline-offset: -2px;
 }
 
-.activity__link {
-  padding: 0;
-  border: none;
-  background: none;
-  color: var(--accent);
-  font: inherit;
-  cursor: pointer;
-  text-decoration: underline;
+/* The stream (T-INV-54, WB-17): rows under day headings; each row is one button, its text first, then its source
+   (when all are shown) and time dimmed. The text wraps instead of being cut: a long path stays readable (and
+   readable to WebDriver, which skips text in clipped spans). */
+.activity__day + .activity__day {
+  margin-top: 6px;
 }
 
-/* Wraps instead of cutting: a long path stays readable (and readable to WebDriver, which skips clipped text). */
-.activity__open {
-  padding: 0;
-  border: none;
-  background: none;
-  color: var(--text);
-  font: inherit;
-  text-align: left;
-  overflow-wrap: anywhere;
-  cursor: pointer;
-}
-
-.activity__open:hover {
-  text-decoration: underline;
-}
-
-.activity__none {
-  color: var(--muted);
-}
-
-.activity__badge {
-  padding: 0 4px;
-  border: 1px solid var(--border);
-  border-radius: 3px;
+.activity__heading {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin: 0;
+  padding: 2px 4px;
+  background: var(--panel);
   color: var(--muted);
   font-size: 0.85em;
+  font-weight: 600;
 }
 
-.activity__list {
+.activity__list,
+.activity__members {
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
+.activity__members {
+  margin-left: 14px;
+  border-left: 1px solid var(--border);
+}
+
 .activity__row {
-  display: grid;
-  grid-template-columns: auto 1fr;
-  column-gap: 8px;
-  padding: 3px 0;
+  display: block;
+  width: 100%;
+  padding: 3px 4px;
+  border: none;
   border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.activity__row[aria-disabled="true"] {
+  cursor: default;
+}
+
+.activity__row:hover {
+  background: var(--hover);
+}
+
+.activity__row:focus-visible {
+  outline-offset: -2px;
+}
+
+.activity__row--member {
+  padding-left: 8px;
+}
+
+.activity__text {
+  display: block;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.activity__fold {
+  color: var(--muted);
+}
+
+.activity__meta {
+  display: block;
+  color: var(--muted);
+  font-size: 0.85em;
+  font-variant-numeric: tabular-nums;
 }
 
 .activity__source {
@@ -3941,33 +5658,110 @@ body.is-dragging * {
   color: var(--success);
 }
 
-.activity__time {
-  color: var(--muted);
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-
-.activity__text {
-  grid-column: 1 / -1;
-  min-width: 0;
-  overflow-wrap: anywhere;
-  color: var(--text);
-}
-
-/* Changelog widget (REQ-CHG-01): the authored file and the verified commits, visibly apart. */
-.changelog__part + .changelog__part {
-  margin-top: 8px;
-  padding-top: 6px;
-  border-top: 2px solid var(--border);
-}
-
-.changelog__heading {
+/* Changelog widget (REQ-CHG-01, T-INV-44): the release picker, the range sentence with its source, and one line per
+   commit (the shared commit list below); a commit opens its commit document (T-INV-36). */
+.changelog__bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  margin: 0 0 4px;
-  font-size: 1em;
+  margin-bottom: 4px;
+}
+
+.changelog__picker {
+  color: var(--muted);
+}
+
+.changelog__select {
+  min-width: 0;
+  max-width: 100%;
+  padding: 1px 4px;
+  font: inherit;
   color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--control-border);
+  border-radius: 4px;
+}
+
+.changelog__link,
+.changelog__show {
+  padding: 0;
+  font: inherit;
+  color: var(--link);
+  background: none;
+  border: none;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.changelog__range {
+  margin: 0 0 4px;
+  color: var(--text);
+}
+
+.changelog__source {
+  color: var(--muted);
+}
+
+/* A list of commits (T-INV-36; the Changelog's first, T-INV-44): one line per commit — a name or short hash, the
+   subject, then author and age dimmed. The Changelog, the Git widget and the history document draw it. */
+.commits {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.commits__item {
+  border-bottom: 1px solid var(--border);
+}
+
+.commits__row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 2px 4px;
+  font: inherit;
+  text-align: left;
+  color: var(--text);
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.commits__row:hover {
+  background: var(--hover);
+}
+
+.commits__row:focus-visible,
+.changelog__link:focus-visible,
+.changelog__show:focus-visible {
+  outline-offset: -2px;
+}
+
+.commits__hash {
+  flex: none;
+  font-family: var(--font-mono);
+  color: var(--muted);
+}
+
+.commits__subject {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.commits__meta {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 0.9em;
 }
 
 /* Agent output (REQ-AGT-05). */
@@ -3984,6 +5778,17 @@ body.is-dragging * {
   padding: 4px 8px;
   border-bottom: 1px solid var(--border);
   color: var(--muted);
+}
+
+/* A remote document's "read 3 min ago" and Refresh (T-INV-38, WA-23). */
+.remote-bar__end {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.remote-bar__age {
+  font-size: 11px;
 }
 
 .agent-log__text {
@@ -4004,19 +5809,33 @@ body.is-dragging * {
   list-style: none;
 }
 
+/* Two-line rows (T-INV-42, WA-28): the summary on up to two lines, then the key; the status pill beside the key. */
 .jira__row {
   display: flex;
-  align-items: baseline;
+  align-items: flex-end;
   gap: 6px;
-  padding: 2px 0;
+  padding: 3px 4px;
+  margin: 0 -4px;
+  border-radius: 3px;
+  transition: background-color 0.4s;
+}
+
+/* The issue that just moved (a status change, marked for a few seconds). */
+.jira__row--moved {
+  background: color-mix(in srgb, var(--success) 18%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .jira__row {
+    transition: none;
+  }
 }
 
 .jira__open {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  display: flex;
+  flex-direction: column;
   padding: 0;
   border: none;
   background: none;
@@ -4030,8 +5849,33 @@ body.is-dragging * {
   color: var(--accent-2);
 }
 
+.jira__summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
 .jira__key {
   font-family: var(--font-mono);
+  color: var(--muted);
+}
+
+.jira__open .jira__key {
+  font-size: 11px;
+}
+
+/* The key line (T-INV-41, WA-24): the key, then the type, the priority and the updated age, cut with an ellipsis. */
+.jira__line {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 11px;
+}
+
+.jira__fact {
   color: var(--muted);
 }
 
@@ -4044,18 +5888,37 @@ body.is-dragging * {
   color: var(--text);
 }
 
+/* The pill as the status menu's button (T-INV-42, WA-28). */
+.jira__status--button {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: none;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.jira__status--button:hover {
+  filter: brightness(1.1);
+}
+
+.jira__caret {
+  font-size: 9px;
+  opacity: 0.8;
+}
+
 .jira__status--new {
   background: var(--border);
 }
 
 .jira__status--indeterminate {
   background: var(--accent);
-  color: var(--bg);
+  color: var(--on-fill);
 }
 
 .jira__status--done {
   background: var(--success);
-  color: var(--bg);
+  color: var(--on-fill);
 }
 
 .jira-issue {
@@ -4073,37 +5936,125 @@ body.is-dragging * {
 .jira-issue__title {
   margin: 0 0 4px;
   font-size: 15px;
+  user-select: text;
+}
+
+/* The issue's details (T-INV-41, WA-24): label and value rows. */
+.jira-issue__details {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.jira-issue__details dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 3px 12px;
+  margin: 0;
+}
+
+.jira-issue__detail {
+  display: contents;
+}
+
+.jira-issue__detail dt {
+  color: var(--muted);
+}
+
+.jira-issue__detail dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.jira-issue__labels {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.jira-issue__label {
+  padding: 0 6px;
+  border-radius: 3px;
+  font-size: 11px;
+  background: var(--border);
+  color: var(--text);
+}
+
+.jira-issue__refs {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.jira-issue__ref + .jira-issue__ref {
+  margin-top: 2px;
+}
+
+.jira-issue__relation {
+  color: var(--muted);
+}
+
+/* Another issue or an attachment's "Open in browser": a link-like button. */
+.jira-issue__open {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent-2);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .settings__form {
   display: grid;
-  gap: 6px;
-  max-width: 420px;
+  gap: 8px;
+  max-width: 440px;
   margin: 6px 0;
 }
 
 .settings__form label {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
+  min-width: 0;
   color: var(--muted);
+}
+
+.settings__form label > :where(input, textarea, select) {
+  width: 100%;
 }
 
 .settings__form fieldset {
   display: flex;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 4px 8px 6px;
   border: 1px solid var(--border);
+  border-radius: 4px;
   color: var(--muted);
 }
 
 .settings__form fieldset label {
+  flex: none;
   flex-direction: row;
   align-items: center;
+  gap: 4px;
+  min-width: auto;
 }
 
 /* A collapsed widget: its header alone, no line below it. */
 .widget__header:last-child {
   border-bottom: none;
+}
+
+/* The header menu's button (T-INV-52): beside Refresh, tighter. */
+.widget__menu {
+  padding-left: 2px;
 }
 
 /* A file's diff in Documents (F14-12). */
@@ -4128,13 +6079,13 @@ body.is-dragging * {
 }
 
 .diff__line--add {
-  background: rgba(57, 217, 138, 0.12);
-  color: #b9f5d5;
+  background: var(--diff-add-bg);
+  color: var(--diff-add-fg);
 }
 
 .diff__line--del {
-  background: rgba(255, 98, 109, 0.12);
-  color: #ffc9cd;
+  background: var(--diff-del-bg);
+  color: var(--diff-del-fg);
 }
 
 .diff__line--hunk {
@@ -4145,6 +6096,51 @@ body.is-dragging * {
 .diff__line--file,
 .diff__line--meta {
   color: var(--muted);
+}
+
+/* T-INV-34: the bar (All / Unstaged / Staged, previous / next change, open at the line) stays over the lines. */
+.diff__bar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--panel);
+}
+
+.diff__scopes {
+  display: flex;
+  gap: 4px;
+  margin-right: auto;
+}
+
+.diff__text:focus {
+  outline: none;
+}
+
+.diff__text:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
+/* The current line (the arrows move it, Enter opens it): a bar on its left, whatever its colour. */
+.diff__line--current {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+/* Old and new line numbers; not part of copied text. A number that opens the file at its line looks clickable. */
+.diff__gutter {
+  margin-right: 12px;
+  color: var(--muted);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.diff__gutter--opens {
+  cursor: pointer;
+}
+
+.diff__gutter--opens:hover {
+  color: var(--accent-2);
+  text-decoration: underline;
 }
 
 /* Decisions widget and the pending badge (T-M7-02). The rows take the decision card's look (left bar, tint): amber for
@@ -4158,7 +6154,7 @@ body.is-dragging * {
   padding: 0 5px;
   border-radius: 8px;
   background: var(--accent);
-  color: var(--bg);
+  color: var(--on-fill);
   font-size: 11px;
   font-weight: 700;
   line-height: 1;
@@ -4210,6 +6206,12 @@ body.is-dragging * {
   letter-spacing: 0.04em;
 }
 
+/* The Decisions tab (TASK-000052): each group's count beside its heading, as in the Tasks tab. */
+.decisions__count {
+  margin-left: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
 .decisions__list {
   display: flex;
   flex-direction: column;
@@ -4258,11 +6260,6 @@ body.is-dragging * {
   background: var(--panel-2);
 }
 
-.decisions__row:focus-visible {
-  outline: 2px solid var(--accent-2);
-  outline-offset: 1px;
-}
-
 /* In a narrow panel the chip or state moves below the title rather than squeezing it. */
 .decisions__line {
   display: flex;
@@ -4305,7 +6302,7 @@ body.is-dragging * {
 
 .decisions__chip--blocking {
   background: var(--warning);
-  color: var(--bg);
+  color: var(--on-fill);
 }
 
 .decisions__meta {
@@ -4323,6 +6320,61 @@ body.is-dragging * {
 
 .decisions__proposal--auto {
   font-weight: 600;
+}
+
+/* The row's ID in its meta line, the time on a Recent row (WB-27). */
+.decisions__id {
+  font-family: var(--font-mono);
+}
+
+.decisions__when {
+  color: var(--muted);
+  font-weight: normal;
+}
+
+/* Pause beside a counting row (WB-27, D-165). */
+.decisions__item {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.decisions__pause {
+  align-self: flex-end;
+  margin: 2px 0 0;
+  padding: 1px 10px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--warning);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+/* Auto mode's level (WB-24): quiet while Off, the accent colour while Claude Code may answer. */
+.decisions-auto {
+  padding: 1px 8px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--muted);
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  white-space: nowrap;
+}
+
+button.decisions-auto {
+  cursor: pointer;
+}
+
+button.decisions-auto:hover {
+  color: var(--text);
+}
+
+.decisions-auto--on {
+  color: var(--accent-2);
+  border-color: var(--accent);
 }
 
 .decisions__status {
@@ -4363,11 +6415,6 @@ body.is-dragging * {
   cursor: pointer;
 }
 
-.decisions__lost-link:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
-
 .decisions__unavailable {
   display: flex;
   flex-direction: column;
@@ -4381,6 +6428,270 @@ body.is-dragging * {
 }
 
 .decisions__footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Tasks widget and the Tasks tab (T-TASK-d). Rows take the decision rows' look (left bar, tint) in the status's tone:
+   blue In Progress, amber Blocked, green In Review, plain Todo, muted Done. The badge on the tab is the decision
+   badge's shape in the accent colour. */
+.tasks-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--on-fill);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.tasks {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tasks__lists {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tasks__group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tasks__heading {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.tasks__count {
+  margin-left: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tasks__more {
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 400;
+}
+
+.tasks__fold {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+}
+
+.tasks__list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tasks__row {
+  --task-tone: var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid color-mix(in srgb, var(--task-tone) 35%, var(--border));
+  border-left: 3px solid var(--task-tone);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--task-tone) 7%, var(--panel-2));
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tasks__row--in-progress {
+  --task-tone: var(--accent);
+}
+
+.tasks__row--blocked {
+  --task-tone: var(--warning);
+}
+
+.tasks__row--in-review {
+  --task-tone: var(--success);
+}
+
+.tasks__row--todo {
+  background: var(--panel-2);
+}
+
+.tasks__row--done {
+  border-color: transparent;
+  border-left-color: var(--border);
+  background: none;
+}
+
+.tasks__row--done .tasks__title {
+  color: var(--muted);
+}
+
+.tasks__row:hover {
+  border-color: color-mix(in srgb, var(--task-tone) 70%, var(--control-border));
+}
+
+/* Reordering Todo with the pointer: the dragged row fades, a line shows the gap it goes to. */
+.tasks__list--dragging .tasks__row {
+  cursor: grabbing;
+}
+
+.tasks__row--dragging {
+  opacity: 0.5;
+}
+
+.tasks__row--drop-before {
+  box-shadow: 0 -3px 0 var(--accent);
+}
+
+.tasks__row--drop-after {
+  box-shadow: 0 3px 0 var(--accent);
+}
+
+.tasks__line {
+  display: flex;
+  align-items: baseline;
+  column-gap: 6px;
+  min-width: 0;
+}
+
+.tasks__id {
+  flex: none;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.tasks__title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tasks__assignee {
+  flex: none;
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1px solid var(--control-border);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.tasks__assignee--claude {
+  border-color: var(--accent);
+  color: var(--accent-2);
+}
+
+.tasks__labels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.tasks__label {
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.tasks__reason {
+  color: var(--warning);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.tasks__empty,
+.tasks__none {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.tasks__invalid {
+  margin: 0;
+  color: var(--danger);
+}
+
+.tasks__problems {
+  margin: 0;
+  padding-left: 16px;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.tasks code {
+  font-family: var(--font-mono);
+}
+
+.tasks__add,
+.tasks__block {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.tasks__add input,
+.tasks__block input {
+  flex: 1 1 10em;
+  min-width: 0;
+}
+
+.tasks__block {
+  margin: 4px 0 2px 8px;
+}
+
+.tasks__add-error {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.tasks__footer {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
@@ -4410,12 +6721,12 @@ body.is-dragging * {
   padding: 2px 0;
 }
 
+/* Two-line rows (T-INV-38, WA-20): the kind and the title (up to two lines), then the number, author and age. */
 .github__open {
-  display: block;
+  display: flex;
+  flex-direction: column;
   width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-width: 0;
   padding: 0;
   border: none;
   background: none;
@@ -4425,13 +6736,38 @@ body.is-dragging * {
   cursor: pointer;
 }
 
-.github__open:hover:not(:disabled) {
+.github__open:hover:not([aria-disabled="true"]) {
   color: var(--accent-2);
 }
 
-.github__repo,
-.github__reason,
-.github__draft {
+.github__open[aria-disabled="true"] {
+  cursor: default;
+}
+
+.github__line {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+/* The kind as a word in a quiet pill: PR, draft, issue, release, … (text, not colour alone). */
+.github__kind {
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  font-size: 10px;
+  color: var(--muted);
+  vertical-align: 1px;
+}
+
+.github__meta {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 11px;
   color: var(--muted);
 }
 
@@ -4439,10 +6775,194 @@ body.is-dragging * {
   font-family: var(--font-mono);
 }
 
+/* A command to run, with Copy beside it (`gh auth login`, WA-29). */
+.github__command {
+  white-space: nowrap;
+}
+
+.github__copy {
+  margin-left: 4px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+/* An item with an unread notification (T-INV-37, WA-22). */
+.github__unread {
+  color: var(--accent-2);
+}
+
+/* "Mark as read" beside a row and "Mark all as read" in the Notifications heading (T-INV-39, WA-16). */
+.github__row:has(.github__mark) {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.github__row:has(.github__mark) .github__open {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.github__mark,
+.github__mark-all {
+  flex: none;
+  align-self: flex-start;
+  padding: 0 4px;
+  font: inherit;
+  color: var(--muted);
+  background: none;
+  border: none;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.github__mark-all {
+  float: right;
+  font-size: 11px;
+  font-weight: normal;
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+.github__mark:hover,
+.github__mark-all:hover {
+  color: var(--accent-2);
+}
+
+.github__link,
+.settings__link {
+  padding: 0;
+  font: inherit;
+  color: var(--accent-2);
+  background: none;
+  border: none;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 .pr {
   height: 100%;
   display: flex;
   flex-direction: column;
+  overflow: auto;
+}
+
+/* The commit document and a file's or folder's history (T-INV-36) take the pull request's layout (.pr, .pr__head,
+   .pr__section) and add the facts, the message and the changed files, each with its change below it. */
+.commit-doc__facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 12px;
+  margin: 4px 0 0;
+}
+
+.commit-doc__facts dt {
+  color: var(--muted);
+}
+
+.commit-doc__facts dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.commit-doc__hash {
+  font-family: var(--font-mono);
+  user-select: all;
+}
+
+.commit-doc__parent {
+  font-family: var(--font-mono);
+}
+
+.commit-doc__body {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.commit-doc__files-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.commit-doc__files-head h3 {
+  margin: 0 0 6px;
+  font-size: 13px;
+}
+
+.commit-doc__files {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.commit-doc__file {
+  border-bottom: 1px solid var(--border);
+}
+
+.commit-doc__file-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.commit-doc__toggle {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 2px 4px;
+  font: inherit;
+  text-align: left;
+  color: var(--text);
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.commit-doc__toggle::before {
+  content: "▸";
+  color: var(--muted);
+}
+
+.commit-doc__toggle[aria-expanded="true"]::before {
+  content: "▾";
+}
+
+.commit-doc__toggle:hover {
+  background: var(--hover);
+}
+
+.commit-doc__toggle:focus-visible {
+  outline-offset: -2px;
+}
+
+.commit-doc__code {
+  flex: none;
+  width: 1.2em;
+  font-family: var(--font-mono);
+  color: var(--muted);
+}
+
+.commit-doc__name {
+  min-width: 0;
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.commit-doc__change {
+  margin: 0 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
   overflow: auto;
 }
 
@@ -4479,17 +6999,23 @@ body.is-dragging * {
 .pr__state--open,
 .pr__verdict--approved {
   background: var(--success);
-  color: var(--bg);
+  color: var(--on-fill);
 }
 
 .pr__state--merged {
   background: var(--accent);
-  color: var(--bg);
+  color: var(--on-fill);
+}
+
+/* A closed (not merged) pull request (T-INV-38, WA-23). */
+.pr__state--closed {
+  background: var(--danger);
+  color: var(--on-fill);
 }
 
 .pr__verdict--changes_requested {
   background: var(--danger);
-  color: var(--bg);
+  color: var(--on-fill);
 }
 
 .pr__tag {
@@ -4504,6 +7030,113 @@ body.is-dragging * {
 .pr__section > h3 {
   margin: 0 0 6px;
   font-size: 13px;
+}
+
+/* T-INV-40 (WA-17): is the pull request ready — checks, review decision, mergeability (read-only). */
+.pr__facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 12px;
+  margin: 6px 0;
+}
+
+.pr__facts dt {
+  color: var(--muted);
+}
+
+.pr__facts dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pr__check {
+  padding: 0 6px;
+  border-radius: 3px;
+  font-size: 11px;
+  background: var(--border);
+  color: var(--text);
+}
+
+.pr__check--passed {
+  background: var(--success);
+  color: var(--on-fill);
+}
+
+.pr__check--failed {
+  background: var(--danger);
+  color: var(--on-fill);
+}
+
+.pr__check--running {
+  background: color-mix(in srgb, var(--warning) 35%, var(--panel));
+}
+
+.pr__merge--conflicts {
+  color: var(--danger);
+}
+
+.pr__merge--unknown {
+  color: var(--muted);
+}
+
+.pr__checks,
+.pr__commits {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pr__check-row,
+.pr__commit {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  padding: 2px 0;
+}
+
+.pr__check-name,
+.pr__commit-subject {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pr__check-row .pr__check {
+  flex: none;
+  min-width: 5em;
+  text-align: center;
+}
+
+.pr__commits + button {
+  margin-top: 4px;
+}
+
+.pr__added {
+  color: var(--diff-add-fg);
+}
+
+.pr__removed {
+  color: var(--diff-del-fg);
+}
+
+.pr__file-stat {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.pr__clone {
+  margin: 4px 0;
+}
+
+.pr__clone > summary {
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.pr__comment .reply {
+  margin-top: 10px;
 }
 
 /* Comment cards and reply box, shared by pull requests and Jira issues (D-101). */
@@ -4683,7 +7316,7 @@ body.is-dragging * {
   line-height: 1.5;
   color: var(--text);
   background: var(--bg);
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border); /* TH-06 */
   border-radius: 4px;
   padding: 6px 8px;
   resize: vertical;
@@ -4712,7 +7345,7 @@ body.is-dragging * {
   border: 1px solid var(--accent);
   border-radius: 4px;
   background: var(--accent);
-  color: var(--bg);
+  color: var(--on-fill);
   font-weight: 600;
   cursor: pointer;
 }
@@ -4771,6 +7404,59 @@ body.is-dragging * {
 }
 
 /* Claude widget (F14-18). */
+/* The state pill (WB-08, T-INV-19): amber for asking, blue for waiting, muted for busy; a click goes to the
+   terminal. */
+.claude__state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  margin: 0 0 8px;
+  padding: 1px 10px 1px 4px;
+  font: inherit;
+  text-align: left;
+  color: var(--muted);
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.claude__state:hover {
+  background: var(--hover);
+}
+
+.claude__state-icon {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--on-fill);
+  background: var(--muted);
+}
+
+.claude__state--asking {
+  color: var(--warning);
+  border-color: var(--warning);
+}
+
+.claude__state--asking .claude__state-icon {
+  background: var(--warning);
+}
+
+.claude__state--waiting {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.claude__state--waiting .claude__state-icon {
+  background: var(--accent);
+}
+
 .claude__facts {
   display: grid;
   grid-template-columns: auto 1fr;
@@ -4786,6 +7472,12 @@ body.is-dragging * {
   margin: 0;
 }
 
+/* Facts from a snapshot older than a few minutes (WB-06, TASK-000003): dimmed; "As of" says how old. */
+.claude__facts--stale dd {
+  color: var(--muted);
+  font-style: italic;
+}
+
 .claude__facts dt,
 .claude__facts dd {
   align-self: center;
@@ -4798,20 +7490,69 @@ body.is-dragging * {
   margin: 6px 0;
 }
 
+/* A send waiting for Claude Code to be idle, with Cancel (WB-10, T-INV-79). */
+.claude__waiting .widget__note {
+  margin: 0;
+}
+
+/* Context as a slim meter with Compact beside it (WB-09, T-INV-79); the warning tone from 80 %. */
+.claude__context {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+
+.claude__meter {
+  flex: 1 1 auto;
+  min-width: 40px;
+  height: 6px;
+  overflow: hidden;
+  background: var(--hover);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+}
+
+.claude__meter-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+
+.claude__meter--high .claude__meter-fill {
+  background: var(--warning);
+}
+
+.claude__context-text {
+  flex: none;
+  white-space: nowrap;
+}
+
+.claude__context .claude__compact {
+  flex: none;
+  margin-left: auto;
+}
+
 .claude__choice {
   width: 100%;
   min-width: 0;
   font: inherit;
   color: var(--text);
   background: var(--bg);
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border); /* TH-06 */
   border-radius: 4px;
   padding: 2px 6px;
 }
 
 /* The Explorer's "AI workspace" node (T-M5-07) and the folder badge inside the project (D-138). */
+/* A badge gives way before the name does (TASK-000088: a long branch hid the folder's name): it shrinks first, down
+   to a few letters with an ellipsis, and only then the name; its tooltip and the row's label say it in full. */
 .explorer__badge {
-  flex: none;
+  flex: 0 50 auto;
+  min-width: 2.5em;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   margin-left: 6px;
   padding: 0 5px;
   border: 1px solid var(--border);
@@ -4917,21 +7658,115 @@ body.is-dragging * {
   gap: 6px;
 }
 
-/* The AI workspace section in Settings › Project (T-M5-08). */
-.settings__facts {
-  display: grid;
-  grid-template-columns: max-content 1fr;
-  gap: 2px 12px;
-  margin: 6px 0;
-}
-
-.settings__facts dt {
+/* Folder badge tones (T-UX-02; plain is the base look): a branch name, a caution (locked, prunable). */
+.explorer__badge--plain {
   color: var(--muted);
 }
 
-.settings__facts dd {
+.explorer__badge--caution {
+  color: var(--warning);
+}
+
+/* The Explorer's "Worktrees" list (T-UX-02, TASK-000088): the AI workspace node's header and body, one two-line row
+   per worktree — the name and its markers, then what is checked out and where it is. */
+.worktrees-node__count {
+  flex: none;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.worktrees-node__body {
+  overflow: auto;
+}
+
+.worktrees-node__list {
+  flex: none;
   margin: 0;
-  overflow-wrap: anywhere;
+  padding: 0;
+  list-style: none;
+}
+
+.worktrees-node__row {
+  display: flex;
+  align-items: flex-start;
+  width: 100%;
+  min-width: 0;
+  gap: 6px;
+  padding: 3px 8px 3px 20px;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.worktrees-node__row:hover {
+  background: var(--panel-2);
+}
+
+.worktrees-node__row--inert {
+  cursor: default;
+}
+
+.worktrees-node__row .explorer__icon {
+  flex: none;
+  margin-top: 1px;
+}
+
+.worktrees-node__text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.worktrees-node__line {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  line-height: 18px;
+}
+
+/* The name keeps its width up to three quarters of the line; the markers share the rest. */
+.worktrees-node__name {
+  flex: 0 0 auto;
+  max-width: 75%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.worktrees-node__detail {
+  gap: 8px;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--muted);
+}
+
+.worktrees-node__checkout,
+.worktrees-node__where {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.worktrees-node__checkout {
+  flex: 0 1 auto;
+}
+
+.worktrees-node__checkout--branch {
+  color: var(--accent-2);
+}
+
+.worktrees-node__where {
+  flex: 0 2 auto;
+}
+
+/* The AI workspace section in Settings › Project (T-M5-08). */
+.settings__facts {
+  margin: 6px 0;
 }
 
 .settings__aiws-state--ok {
@@ -4967,4 +7802,17 @@ body.is-dragging * {
 .settings__report-list {
   margin: 2px 0 6px;
   padding-left: 18px;
+}
+
+/* T-INV-03: the in-place questions before drafts are deleted. */
+.draft-recovery__ask,
+.settings__ask {
+  color: var(--text);
+  margin-right: 8px;
+}
+.settings__ask {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }

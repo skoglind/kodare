@@ -11,7 +11,6 @@ function setup(over: Partial<InboxServices> = {}) {
   let push: (s: InboxSnapshot) => void = () => undefined;
   const services = {
     listen: vi.fn(async (cb: (s: InboxSnapshot) => void) => void (push = cb)),
-    showing: vi.fn(async () => undefined),
     setOptions: vi.fn(async () => undefined),
     close: vi.fn(async () => undefined),
     drafts: vi.fn(async () => undefined),
@@ -44,8 +43,6 @@ describe("the Inbox window's state", () => {
     send({ projects: [p("a"), p("b")], active: "b" });
     expect(store.getState().current).toBe("b");
     expect(currentProject(store.getState())?.name).toBe("b");
-    await flush();
-    expect(services.showing).toHaveBeenLastCalledWith("b");
   });
 
   it("says so when it cannot connect", async () => {
@@ -233,6 +230,21 @@ describe("the Inbox window's state", () => {
     await store.getState().openFile("a", "../x", null);
     expect(store.getState().fileError).toBe(
       "Could not open ../x in Kodare: not a file path inside the project",
+    );
+  });
+
+  it("opens the auto mode setting in the main window and keeps why it failed (T-INV-48)", async () => {
+    expect(setup().store.getState().canOpenSettings).toBe(false);
+    const openSettings = vi.fn(async (_projectId: string) => undefined);
+    const { store } = setup({ openSettings });
+    expect(store.getState().canOpenSettings).toBe(true);
+    await store.getState().openSettings("a");
+    expect(openSettings).toHaveBeenCalledWith("a");
+    expect(store.getState().fileError).toBeNull();
+    openSettings.mockRejectedValueOnce(new Error("Kodare's main window is not ready"));
+    await store.getState().openSettings("a");
+    expect(store.getState().fileError).toBe(
+      "Could not open Settings in Kodare: Kodare's main window is not ready",
     );
   });
 });

@@ -15,11 +15,11 @@ describe("app shell (M0 smoke)", () => {
     await $("#app-root").waitForExist({ timeout: 10_000 });
   });
 
-  it("native window is titled Kodare", async () => {
+  it("native window is titled Kodare (after the active project's name, T-INV-57)", async () => {
     const title = await browser.execute(() =>
       window.__TAURI_INTERNALS__.invoke("plugin:window|title", { label: "main" }),
     );
-    expect(title).toBe("Kodare");
+    expect(title).toMatch(/^(.+ — )?Kodare$/);
   });
 
   it("the page cannot call commands outside the capability allowlist (REQ-SEC-03, D-024)", async () => {

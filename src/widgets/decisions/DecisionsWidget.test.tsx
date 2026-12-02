@@ -7,19 +7,26 @@ import type {
   DecisionsUpdate,
   EffectiveSettings,
 } from "../../ipc/types";
+import { createStore } from "zustand/vanilla";
+import type { DecisionAutoStore } from "../../state/decisionAuto";
 import { createDecisionsStore, type DecisionsStore } from "../../state/decisions";
+import { settingsTabRequest } from "../../ui/settings/fieldDrafts";
 import { createGlobalSettingsStore } from "../../state/settingsStore";
 import { ProjectTabs } from "../../ui/ProjectTabs";
 import type { OpenProject } from "../../state/projects";
 import { WorkspacePanel } from "../WorkspacePanel";
+import { WidgetFrame } from "../WidgetFrame";
 import { DecisionBadge, pendingText } from "./DecisionBadge";
 import {
+  decisionsTab,
   decisionsWidget,
+  HISTORY_SHOWN,
   recentStatus,
   type AutoCountdown,
   type DecisionsWidgetServices,
 } from "./DecisionsWidget";
 import { returnToWidget } from "./focusReturn";
+import { clearSelection, mouseClick, selectText } from "../../test/selection";
 
 const NOW = Date.parse("2026-11-28T12:00:00Z");
 
@@ -48,6 +55,8 @@ const entry = (over: Partial<DecisionEntry>): DecisionEntry => ({
   reasons: [],
   warnings: 0,
   recordedAnswersLost: 0,
+  used: false,
+  archived: false,
   ...over,
 });
 
@@ -64,6 +73,7 @@ function summary(entries: DecisionEntry[], over: Partial<DecisionsSummary> = {})
       withdrawn: n("withdrawn"),
       invalid: n("invalid"),
       incomplete: 0,
+      archived: 0,
     },
     entries,
     ...over,
@@ -175,6 +185,19 @@ describe("Decisions widget", () => {
     const row = rowsOf(section)[0]!;
     expect(row.tagName).toBe("BUTTON");
     fireEvent.click(row);
+    expect(openView).toHaveBeenCalledWith("p1", "decision:DEC-000001");
+  });
+
+  it("a row's text can be selected: a drag-selection in it does not open the decision (T-INV-13, WB-37)", async () => {
+    const { section, openView } = await show(summary([entry({})]));
+    const row = rowsOf(section)[0]!;
+    expect(row).toHaveAttribute("data-selectable-row");
+    expect(row.closest(".selectable")).not.toBeNull();
+    selectText(row);
+    mouseClick(row);
+    expect(openView).not.toHaveBeenCalled();
+    clearSelection();
+    mouseClick(row);
     expect(openView).toHaveBeenCalledWith("p1", "decision:DEC-000001");
   });
 
@@ -318,11 +341,111 @@ describe("Decisions widget", () => {
     left = 7.2;
     act(() => listeners.forEach((l) => l()));
     expect(within(section).getByRole("timer").textContent).toBe(
-      "Claude will answer in 8 s — open it to stop",
+      "Claude will answer in 8 s — Pause or open it to stop",
     );
+    // Pause beside the row (T-INV-48, WB-27): the countdown stops without opening the decision.
+    fireEvent.click(
+      within(section).getByRole("button", {
+        name: "Pause: Claude Code will not answer DEC-000001",
+      }),
+    );
+    expect(countdown.pause).toHaveBeenCalledWith("p1", "DEC-000001");
+    vi.mocked(countdown.pause!).mockClear();
     // Opening it is the user stepping in (T-M7-04, D-165): the countdown stops.
     fireEvent.click(rowsOf(section)[0]!);
     expect(countdown.pause).toHaveBeenCalledWith("p1", "DEC-000001");
+    // No countdown, no Pause.
+    left = null;
+    act(() => listeners.forEach((l) => l()));
+    expect(within(section).queryByRole("button", { name: /^Pause/ })).toBeNull();
+  });
+
+  it("names each row's ID and when a Recent one was answered (T-INV-48, WB-27)", async () => {
+    const { section } = await show(
+      summary([
+        entry({}),
+        entry({
+          id: "DEC-000002",
+          status: "answered",
+          activeVersion: 1,
+          lastEventAt: "2026-11-28T10:00:00Z",
+        }),
+      ]),
+    );
+    const [pending, recent] = rowsOf(section);
+    expect(pending!.querySelector(".decisions__id")?.textContent).toBe("DEC-000001");
+    expect(recent!.textContent).toContain("Answered · 2 h ago");
+  });
+
+  it("a row's context menu opens it, opens it in the Inbox window or copies its ID (WB-27)", async () => {
+    const openInbox = vi.fn();
+    const copy = vi.fn(async () => undefined);
+    const notify = vi.fn();
+    const pause = vi.fn();
+    const countdown: AutoCountdown = {
+      subscribe: () => () => undefined,
+      secondsLeft: () => null,
+      pause,
+    };
+    const { section, openView } = await show(summary([entry({})]), {
+      openInbox,
+      copy,
+      notify,
+      countdown,
+    });
+    const row = rowsOf(section)[0]!;
+    row.focus();
+    fireEvent.keyDown(row, { key: "F10", shiftKey: true });
+    let menu = screen.getByRole("menu", { name: "Actions for decision DEC-000001" });
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((m) => m.textContent),
+    ).toEqual(["Open", "Open in Inbox window", "Copy ID"]);
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Copy ID" }));
+    await act(async () => undefined);
+    expect(copy).toHaveBeenCalledWith("DEC-000001");
+    expect(notify).toHaveBeenCalledWith("Copied DEC-000001.", "info");
+    fireEvent.contextMenu(row.closest("li")!, { clientX: 20, clientY: 30 });
+    menu = screen.getByRole("menu", { name: "Actions for decision DEC-000001" });
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Open in Inbox window" }));
+    expect(openInbox).toHaveBeenCalledWith("p1", "DEC-000001");
+    expect(pause).toHaveBeenCalledWith("p1", "DEC-000001");
+    fireEvent.keyDown(row, { key: "ContextMenu" });
+    menu = screen.getByRole("menu", { name: "Actions for decision DEC-000001" });
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Open" }));
+    expect(openView).toHaveBeenCalledWith("p1", "decision:DEC-000001");
+  });
+
+  it("shows auto mode's level in the footer; a click opens its setting (T-INV-48, WB-24)", async () => {
+    const auto = createStore(() => ({
+      byProject: { p1: { kind: "ready", settings: { level: "off", countdownSeconds: 10 } } },
+      states: {},
+      at: 0,
+      reload: vi.fn(),
+    })) as unknown as DecisionAutoStore;
+    const { section, openView } = await show(summary([entry({})]), { auto });
+    const chip = within(section).getByRole("button", {
+      name: "Auto: Off. Open the auto mode setting",
+    });
+    expect(chip).not.toHaveClass("decisions-auto--on");
+    fireEvent.click(chip);
+    expect(openView).toHaveBeenCalledWith("p1", "settings");
+    expect(settingsTabRequest.getState().section.p1).toEqual({
+      tab: "project",
+      id: "settings-widget-decisions",
+      focus: true,
+    });
+    act(() =>
+      auto.setState({
+        byProject: {
+          p1: { kind: "ready", settings: { level: "all_except_locked", countdownSeconds: 30 } },
+        },
+      } as never),
+    );
+    expect(
+      within(section).getByRole("button", { name: /^Auto: All except locked · 30 s/ }),
+    ).toHaveClass("decisions-auto--on");
   });
 
   it("follows pushed updates", async () => {
@@ -372,6 +495,108 @@ describe("Decisions widget", () => {
     expect(section.querySelector("img, script, b")).toBeNull();
     expect(section.textContent).toContain("<script>alert(2)</script>");
     expect(section.textContent).not.toContain("‮");
+  });
+});
+
+/** The Decisions tab (TASK-000052) in a frame of its own, as ProjectView shows it. */
+async function showTab(first: DecisionsSummary, extra: Partial<DecisionsWidgetServices> = {}) {
+  vi.setSystemTime(NOW);
+  const { decisions, push } = await storeWith(first);
+  const openView = vi.fn();
+  render(
+    <WidgetFrame
+      projectId="p1"
+      definition={decisionsTab({ decisions, projectName: () => "my-project", ...extra })}
+      domKey="decisions-tab"
+      collapsed={false}
+      standalone
+      shown
+      onCollapse={vi.fn()}
+      openFile={vi.fn()}
+      openView={openView}
+    />,
+  );
+  await act(async () => undefined);
+  return { decisions, push, openView };
+}
+
+describe("Decisions tab (TASK-000052)", () => {
+  it("lists the pending decisions first (blocking first), then every answered and closed one", async () => {
+    const closed = Array.from({ length: 6 }, (_, i) =>
+      entry({ id: `DEC-00010${i}`, title: `Closed ${i}`, status: "answered", activeVersion: 1 }),
+    );
+    await showTab(
+      summary([
+        entry({ id: "DEC-000002", priority: "blocking", title: "Blocking one" }),
+        entry({ id: "DEC-000001", title: "Normal one" }),
+        entry({ id: "DEC-000009", status: "invalid", title: null }),
+        entry({ id: "DEC-000008", status: "invalid", title: null }),
+        entry({ id: "DEC-000007", status: "invalid", title: null }),
+        entry({ id: "DEC-000006", status: "invalid", title: null }),
+        ...closed,
+      ]),
+    );
+    const waiting = screen.getByRole("region", { name: "Waiting for you" });
+    expect(
+      within(waiting)
+        .getAllByRole("button")
+        .map((b) => b.dataset.decisionRow),
+    ).toEqual(["DEC-000002", "DEC-000001"]);
+    expect(rowsOf(waiting)[0]).toHaveClass("decisions__row--blocking");
+    expect(screen.getByRole("heading", { name: "Waiting for you 2" })).toBeInTheDocument();
+    // Every invalid file (the widget lists INVALID_SHOWN), and every closed one (the widget: RECENT).
+    expect(rowsOf(screen.getByRole("region", { name: "Invalid decision files" }))).toHaveLength(4);
+    const history = screen.getByRole("region", { name: "Answered and closed" });
+    expect(within(history).getByRole("heading")).toHaveTextContent("Answered and closed 6");
+    expect(rowsOf(history).map((r) => r.dataset.decisionRow)).toEqual(closed.map((e) => e.id));
+  });
+
+  it("opens a decision as its Documents tab and offers the Decision Inbox window and History", async () => {
+    const openInbox = vi.fn();
+    const openHistory = vi.fn();
+    const { openView } = await showTab(summary([entry({})]), { openInbox, openHistory });
+    fireEvent.click(rowsOf(document.body)[0]!);
+    expect(openView).toHaveBeenCalledWith("decision:DEC-000001");
+    fireEvent.click(screen.getByRole("button", { name: "Open Decision Inbox window" }));
+    expect(openInbox).toHaveBeenCalledWith("p1");
+    fireEvent.click(screen.getByRole("button", { name: "History (0)" }));
+    expect(openHistory).toHaveBeenCalledWith("p1");
+  });
+
+  it("with nothing waiting says so and lists none closed yet", async () => {
+    await showTab(summary([]));
+    expect(screen.getByRole("heading", { name: "Waiting for you 0" })).toBeInTheDocument();
+    expect(screen.getByText(/No open decisions in my-project\./)).toBeInTheDocument();
+    const history = screen.getByRole("region", { name: "Answered and closed" });
+    expect(history).toHaveTextContent("None yet.");
+  });
+
+  it("lists the latest HISTORY_SHOWN closed decisions and points to History for the rest", async () => {
+    const closed = Array.from({ length: HISTORY_SHOWN + 2 }, (_, i) =>
+      entry({ id: `DEC-${String(100 + i).padStart(6, "0")}`, status: "withdrawn" }),
+    );
+    await showTab(summary(closed), { openHistory: vi.fn() });
+    const history = screen.getByRole("region", { name: "Answered and closed" });
+    expect(rowsOf(history)).toHaveLength(HISTORY_SHOWN);
+    expect(history).toHaveTextContent(
+      `The latest ${HISTORY_SHOWN} of ${HISTORY_SHOWN + 2}; the rest in History.`,
+    );
+  });
+
+  it("the view's Esc returns to the row where it is shown, not to a row in a hidden tab", async () => {
+    await showTab(summary([entry({})]));
+    const row = rowsOf(document.body)[0]!;
+    // In a hidden left-panel tab the row cannot take the focus.
+    const panel = row.closest(".widget")!.parentElement!;
+    panel.hidden = true;
+    expect(returnToWidget("p1", "DEC-000001")).toBe(false);
+    panel.hidden = false;
+    let back = false;
+    act(() => {
+      back = returnToWidget("p1", "DEC-000001");
+    });
+    expect(back).toBe(true);
+    expect(document.activeElement).toBe(row);
   });
 });
 

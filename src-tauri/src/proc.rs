@@ -102,6 +102,8 @@ fn run_mode(spec: &Spec<'_>, tail: bool) -> Result<Tail, ProcError> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    // Without the AppImage's additions (T-INV-12, PLAT-03).
+    crate::child_env::apply(&mut command);
     for (key, _) in std::env::vars_os() {
         let key = key.to_string_lossy();
         let removed = spec.env_remove.iter().any(|r| match r.strip_suffix('*') {

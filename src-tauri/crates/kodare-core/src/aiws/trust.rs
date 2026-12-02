@@ -16,7 +16,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
-use crate::persist::{load_app_state, save_versioned, Source, Versioned};
+use crate::persist::{load_app_state, save_versioned_private, Source, Versioned};
 
 pub const TRUST_FILE: &str = "aiws-trust.json";
 pub const TRUST_VERSION: u32 = 2;
@@ -102,7 +102,7 @@ pub fn confirm(
         ))
     })?;
     let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    std::fs::create_dir_all(config_dir).map_err(|e| AppError::io_at(config_dir, e))?;
+    crate::paths::create_private_dir(config_dir).map_err(|e| AppError::io_at(config_dir, e))?;
     let file = trust_path(config_dir);
     let loaded = load_app_state::<TrustFile>(&file, Source::Config);
     if !loaded.writable {
@@ -115,5 +115,5 @@ pub fn confirm(
         return Ok(());
     }
     trust.confirmed.push(want);
-    save_versioned(&file, &trust)
+    save_versioned_private(&file, &trust)
 }

@@ -1,6 +1,16 @@
 /*
- * Kodare theme tokens — values taken verbatim from kodare.se (style.css).
- * Single source of truth for colours; components reference these variables only.
+ * Kodare theme tokens. Two palettes (T-THEME-b, TH-03, REQ-LAY-09 / AC-M0-05): the dark one on :root — the brand
+ * tokens (--bg … --warning) verbatim from kodare.se (style.css) — and the light one under
+ * :root[data-theme="light"], which redefines only what differs (one definition per colour per palette; a token it
+ * leaves out keeps its dark value in both). tests/theme-contrast.test.ts checks the WCAG ratios of both.
+ *
+ * Single source of truth for colours; components reference these variables only (T-THEME-a, TH-01): every colour
+ * under src/ is a token defined here, and tests/theme-literals.test.ts fails on a literal colour anywhere else.
+ * TypeScript that needs a concrete value (xterm, the tab icons' data URIs) reads the computed token at runtime.
+ * The one exception: the native window background while the page loads (`backgroundColor` in tauri.conf.json,
+ * `LOADING_CANVAS` in src-tauri/src/page.rs, `Theme::canvas` in src-tauri/src/appearance.rs for both palettes;
+ * T-THEME-c) is set before any CSS exists, so it repeats each palette's --bg; the guard tests (theme-literals,
+ * src-tauri/tests/appearance.rs) check that they still equal --bg.
  */
 :root {
   --bg: #0b1017;
@@ -9,14 +19,183 @@
   --border: #263443;
   --text: #e8edf3;
   --muted: #8795a6;
+  /* --muted on a selected (22 % accent) row: #8795a6 there is 3.98:1, this is 4.63:1 (DEC-000019 `muted_on_selection`:
+     lighter only on selection, the rest of the dark look unchanged). The selected rows' grey text uses it (shell.css). */
+  --muted-on-selection: #95a1b0;
   --accent: #4ea1ff;
   --accent-2: #77b9ff;
   --success: #39d98a;
   --danger: #ff626d;
   --warning: #f4b740;
 
+  /* Text on a filled accent/status background (pills, chips, filled buttons, the focused menu item). */
+  --on-fill: var(--bg);
+
+  /* The one keyboard focus ring (T-INV-46, UX-19, D-270): base.css draws it on every control; ≥ 3:1 on --bg,
+     --panel and --panel-2 in both palettes (WCAG 1.4.11, 2.4.7), checked in tests/theme-contrast.test.ts. */
+  --focus-ring: var(--accent);
+
+  /* Semantic tokens (T-THEME-a, TH-01); the dark values are the literals they replaced. */
+  /* Outline of text fields and selects: ≥ 3:1 on --bg, --panel and --panel-2 (TH-06, WCAG 1.4.11). Panel
+     dividers keep --border. */
+  --control-border: #5b6b7d;
+  --hover: rgb(255 255 255 / 0.03);
+  --active-row: rgb(78 161 255 / 0.12);
+  /* Mixed into a filled button's colour on hover. */
+  --hover-mix: white;
+  --backdrop: rgb(0 0 0 / 0.45);
+  --backdrop-soft: rgb(0 0 0 / 0.25);
+  --shadow: rgb(0 0 0 / 0.45);
+  --shadow-soft: rgb(0 0 0 / 0.35);
+  --shadow-paper: rgb(0 0 0 / 0.3);
+  /* A recessed block, e.g. the code samples in Settings. */
+  --sunken: rgb(0 0 0 / 0.25);
+  --sync-warning: #d9a400;
+  --decision-muted: #b9c3cf;
+  --diff-add-bg: rgb(57 217 138 / 0.12);
+  --diff-add-fg: #b9f5d5;
+  --diff-del-bg: rgb(255 98 109 / 0.12);
+  --diff-del-fg: #ffc9cd;
+  /* White in every theme: the HTML view's canvas and the PDF sheet (pages and paper assume white). */
+  --paper: #fff;
+  --paper-selection: rgb(0 0 255 / 0.25);
+
+  /* Syntax highlighting: the code editor, the Markdown preview's fences, the JSON/YAML tree. */
+  --syn-keyword: #c792ea;
+  --syn-string: #c3e88d;
+  --syn-number: #f78c6c;
+  --syn-comment: #8b98ad;
+  --syn-function: #82aaff;
+  --syn-type: #ffcb6b;
+  --syn-property: #89ddff;
+  --syn-meta: #9aa5b4;
+
+  /* The Markdown preview, the WYSIWYG editor and decision text (custom properties reach the shadow roots). */
+  --md-text: #d7dde6;
+  --md-muted: #9aa5b4;
+  --md-rule: #253041;
+  --md-code-bg: #1a2330;
+  --md-pre-bg: var(--bg);
+  --md-error: #f07178;
+  --link: #82aaff;
+
+  --terminal-selection: rgba(78, 161, 255, 0.35);
+  /* Find in the terminal (T-INV-58): every match, and the current one; opaque #rrggbb (xterm's decorations). About
+     --warning at 30 % and --accent at 45 % on --panel-2, like the document find panel's matches. */
+  --terminal-match: #52462a;
+  --terminal-match-active: #2a5483;
+  /* The terminals' 16 ANSI colours (T-THEME-d, TH-04, UX-08), each ≥ 4.5:1 on --panel-2 — "black" too, so text a
+     program prints in it stays readable (src/terminal/terminalTheme.ts reads them). */
+  --ansi-black: #8b98ad;
+  --ansi-red: #ff6b75;
+  --ansi-green: #39d98a;
+  --ansi-yellow: #f4b740;
+  --ansi-blue: #5aa8ff;
+  --ansi-magenta: #c792ea;
+  --ansi-cyan: #56d4e0;
+  --ansi-white: #d7dde6;
+  --ansi-bright-black: #9aa5b4;
+  --ansi-bright-red: #ff8a93;
+  --ansi-bright-green: #6ee7a8;
+  --ansi-bright-yellow: #ffcb6b;
+  --ansi-bright-blue: #82aaff;
+  --ansi-bright-magenta: #dcb0f5;
+  --ansi-bright-cyan: #a8ecff;
+  --ansi-bright-white: #ffffff;
+
+  /* Tab icons drawn as data URIs (src/ui/explorer/icons.ts reads these at runtime). */
+  --icon-jira: #2684ff;
+  --icon-jira-mark: #fff;
+  --icon-decision: var(--warning);
+  --icon-task: var(--accent);
+  --icon-pull-request: #3fb950;
+
   --font-ui: Inter, "Adwaita Sans", Cantarell, system-ui, sans-serif;
   --font-mono: monospace;
 
   color-scheme: dark;
+}
+
+/*
+ * The light palette (T-THEME-b, TH-03; values from workspace/quality/inventory-2026-11-28/theme.md section 5, accepted
+ * as a start in DEC-000017): kodare.se's hues darkened for a white page. Shown when the backend resolves
+ * `appearance.theme` to light (src-tauri/src/appearance.rs, T-THEME-c). Shared with the dark palette:
+ * --sync-warning, --paper, --paper-selection, --icon-jira, --icon-jira-mark, the fonts; --md-pre-bg (= --bg) and
+ * --icon-decision (= --warning) and --icon-task (= --accent) follow the palette through var().
+ */
+:root[data-theme="light"] {
+  --bg: #f3f5f8;
+  --panel: #ffffff;
+  --panel-2: #f7f9fb;
+  --border: #c9d1da;
+  --text: #1b2430;
+  /* Darker than theme.md's #5a6878, which is 4.1:1 on a selected (22 % accent) row. */
+  --muted: #4f5d6d;
+  --muted-on-selection: #4f5d6d;
+  --accent: #0b63c9;
+  /* Darker, not lighter, than --accent: it marks hover and emphasis on a light page. */
+  --accent-2: #0a4f9e;
+  --success: #1a7f37;
+  --danger: #c62832;
+  --warning: #8a5a00;
+
+  --on-fill: #ffffff;
+  /* Darker than theme.md's #8c959f, which is below 3:1 on --bg. */
+  --control-border: #848d98;
+  --hover: rgb(0 0 0 / 0.04);
+  --active-row: rgb(11 99 201 / 0.12);
+  /* A filled button darkens on hover, so its white text keeps its contrast. */
+  --hover-mix: black;
+  --backdrop: rgb(0 0 0 / 0.3);
+  --backdrop-soft: rgb(0 0 0 / 0.15);
+  --shadow: rgb(0 0 0 / 0.18);
+  --shadow-soft: rgb(0 0 0 / 0.14);
+  --shadow-paper: rgb(0 0 0 / 0.2);
+  --sunken: rgb(0 0 0 / 0.05);
+  --decision-muted: #3d4752;
+  --diff-add-bg: rgb(26 127 55 / 0.12);
+  --diff-add-fg: #0f5323;
+  --diff-del-bg: rgb(198 40 50 / 0.12);
+  --diff-del-fg: #8e1519;
+
+  --syn-keyword: #8839c4;
+  --syn-string: #2f6f12;
+  --syn-number: #a64b00;
+  --syn-comment: #5f6b7a;
+  --syn-function: #1f5fbf;
+  --syn-type: #8a5a00;
+  --syn-property: #0b6e8a;
+  --syn-meta: #5a6878;
+
+  --md-text: #24303c;
+  --md-muted: #5a6878;
+  --md-rule: #d0d7de;
+  --md-code-bg: #eef1f5;
+  --md-error: #c62832;
+  --link: #1f5fbf;
+
+  --terminal-selection: rgba(11, 99, 201, 0.25);
+  --terminal-match: #d6c9b0;
+  --terminal-match-active: #8db6e4;
+  /* On a light page "white" and "bright white" are dark greys (≥ 4.5:1 like the rest). */
+  --ansi-black: #1b2430;
+  --ansi-red: #c62832;
+  --ansi-green: #1a7f37;
+  --ansi-yellow: #8a5a00;
+  --ansi-blue: #0b63c9;
+  --ansi-magenta: #8839c4;
+  --ansi-cyan: #0b6e8a;
+  --ansi-white: #5f6b7a;
+  --ansi-bright-black: #4f5d6d;
+  --ansi-bright-red: #a3222b;
+  --ansi-bright-green: #116329;
+  --ansi-bright-yellow: #6e4800;
+  --ansi-bright-blue: #0a4f9e;
+  --ansi-bright-magenta: #6e2ba3;
+  --ansi-bright-cyan: #085a70;
+  --ansi-bright-white: #3d4752;
+
+  --icon-pull-request: #1a7f37;
+
+  color-scheme: light;
 }

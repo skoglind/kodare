@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppSession, AppState, AppStateLoaded, ProjectState } from "../ipc/types";
 import { deferred, FakeBackend, settleFakeTimers } from "../test/fixtures";
 import { toggleExplorer } from "./layout";
+import { homeFolders, setHomeFolders } from "./homeFolder";
 import { INBOX_WINDOW_DEFAULT } from "../test/inboxFixtures";
 import {
   createPersistentStore,
@@ -102,6 +103,9 @@ const APP_DEFAULT: AppState = {
   window: { width: 1400, height: 900, maximized: false, fullscreen: false },
   recent: [],
   inbox: INBOX_WINDOW_DEFAULT,
+  tasksWindow: INBOX_WINDOW_DEFAULT,
+  documentsWindow: INBOX_WINDOW_DEFAULT,
+  guideSeen: true,
 };
 
 /** FakeBackend plus the persistence commands; every call is logged in `calls`. */
@@ -110,6 +114,7 @@ class Backend extends FakeBackend implements PersistenceIpc {
   sessions: AppSession[] = [];
   appState: AppState = APP_DEFAULT;
   loadNotices: string[] = [];
+  homes: string[] = [];
   loadFails = false;
   saveError: unknown = null;
   /** When set, project saves wait for this gate. */
@@ -126,7 +131,7 @@ class Backend extends FakeBackend implements PersistenceIpc {
   async appStateLoad(): Promise<AppStateLoaded> {
     this.calls.push("appStateLoad");
     if (this.loadFails) throw { kind: "Io", message: "boom" };
-    return { state: this.appState, notices: this.loadNotices };
+    return { state: this.appState, notices: this.loadNotices, homes: this.homes };
   }
   async appStateSave(session: AppSession): Promise<void> {
     this.calls.push("appStateSave");
@@ -257,8 +262,30 @@ describe("restore (AC-M1-18, REQ-PRJ-08)", () => {
     expect(s().projects.find((p) => p.id === s().activeId)?.root).toBe("/c");
     expect(s().notices.map((n) => n.text)).toEqual([
       "app.json was corrupt",
-      "Could not open /gone: /gone does not exist",
+      "Could not open /gone: it does not exist",
+      "A project folder was not available; Kodare opens it again at the next start. Remove it from the recent list on the start screen (×) to forget it.",
     ]);
+  });
+
+  it("keeps a folder that was not available in the saved session until it is removed from the recent list (STAB-15)", async () => {
+    const backend = new Backend({}, ["/usb"]);
+    backend.appState = {
+      ...APP_DEFAULT,
+      projects: ["/a", "/usb"],
+      active: 0,
+      recent: ["/a", "/usb"],
+    };
+    const { s, persistence } = setup(backend);
+    await persistence.restore();
+    expect(s().projects.map((p) => p.root)).toEqual(["/a"]);
+    await s().open("/b");
+    await vi.advanceTimersByTimeAsync(SAVE_DELAY_MS);
+    // Saved after the open ones: tried again at the next start.
+    expect(backend.sessions.at(-1)?.projects).toEqual(["/a", "/b", "/usb"]);
+    // Removed from the recent list (×): forgotten.
+    s().setRecent(s().recent.filter((r) => r !== "/usb"));
+    await vi.advanceTimersByTimeAsync(SAVE_DELAY_MS);
+    expect(backend.sessions.at(-1)?.projects).toEqual(["/a", "/b"]);
   });
 
   it("falls back to the left neighbour when the active tab was last and is gone", async () => {
@@ -353,6 +380,35 @@ describe("app state saves", () => {
     await s().close(s().activeId!);
     await vi.advanceTimersByTimeAsync(SAVE_DELAY_MS);
     expect(backend.sessions).toEqual([{ projects: [], active: null, recent: [] }]);
+  });
+
+  it("keeps the recent list in the store, where the start screen reads it, and saves a removal (T-INV-57)", async () => {
+    const { backend, s } = await restored({ recent: ["/x", "/y"] });
+    expect(s().recent).toEqual(["/x", "/y"]);
+    await s().open("/a");
+    expect(s().recent).toEqual(["/a", "/x", "/y"]);
+    await vi.advanceTimersByTimeAsync(SAVE_DELAY_MS);
+    backend.sessions = [];
+    s().forgetRecent("/x");
+    s().forgetRecent("/not-there");
+    expect(s().recent).toEqual(["/a", "/y"]);
+    await vi.advanceTimersByTimeAsync(SAVE_DELAY_MS);
+    expect(backend.sessions).toEqual([{ projects: ["/a"], active: 0, recent: ["/a", "/y"] }]);
+  });
+
+  it("saves the new tab order after a tab is moved (T-INV-57)", async () => {
+    const { backend, s } = await restored({ projects: ["/a", "/b"], active: 0 });
+    s().move(s().activeId!, 1);
+    await vi.advanceTimersByTimeAsync(SAVE_DELAY_MS);
+    expect(backend.sessions.at(-1)).toMatchObject({ projects: ["/b", "/a"], active: 1 });
+  });
+
+  it("records the home folder the backend names, for the terminal header's ~ (T-INV-57, UX-07)", async () => {
+    const ctx = setup();
+    ctx.backend.homes = ["/home/u", "/var/home/u"];
+    await ctx.persistence.restore();
+    expect(homeFolders()).toEqual(["/var/home/u", "/home/u"]);
+    setHomeFolders([]);
   });
 });
 

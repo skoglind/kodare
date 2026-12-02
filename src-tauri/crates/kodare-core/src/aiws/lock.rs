@@ -35,7 +35,7 @@ use super::marker::{self, Owner};
 use super::resolve::State;
 use super::AiwsStatus;
 use crate::error::{AppError, AppResult};
-use crate::project::registry::{prepare_kodare_dir, KODARE_DIR};
+use crate::project::registry::{prepare_records_dir, records_dir, records_rel};
 
 /// `<aiws>/.kodare/lock`.
 pub const LOCK_FILE: &str = "lock";
@@ -237,8 +237,8 @@ impl Locks {
             return Ok(Taken::Now);
         }
         held.remove(root);
-        prepare_kodare_dir(aiws)?;
-        let path = aiws.join(KODARE_DIR).join(LOCK_FILE);
+        prepare_records_dir(aiws)?;
+        let path = records_dir(aiws).join(LOCK_FILE);
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -472,9 +472,9 @@ pub fn gate(status: &AiwsStatus, project_id: &uuid::Uuid, root: &Path) -> Result
     gate_with(Locks::global(), status, project_id, root)
 }
 
-/// The lock file of the AI workspace at `dir`.
+/// The lock file of the AI workspace at `dir` (in `dir` itself for the Kodare layout's `.kodare/`, TASK-000078).
 pub fn lock_path(dir: &Path) -> PathBuf {
-    dir.join(KODARE_DIR).join(LOCK_FILE)
+    records_dir(dir).join(LOCK_FILE)
 }
 
 // The gate of a writer that is not Kodare (T-M6-03, AC-M5-15): `kodare-decision`. It cannot hold the `flock` Kodare
@@ -553,7 +553,7 @@ fn take_external(
     shown: &str,
     project: Option<&uuid::Uuid>,
 ) -> Result<ExternalHold, Refusal> {
-    let rel = Path::new(KODARE_DIR).join(LOCK_FILE);
+    let rel = records_rel(aiws).join(LOCK_FILE);
     let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
     let mut file = match crate::fs::beneath::open(aiws, &rel, flags, 0) {
         Ok(fd) => File::from(fd),

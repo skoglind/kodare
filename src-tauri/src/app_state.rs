@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
-use crate::persist::{load_app_state, save_versioned, Source, Versioned};
+use crate::persist::{load_app_state, save_versioned_private, Source, Versioned};
 
 pub const APP_STATE_VERSION: u32 = 1;
 pub const MAX_RECENT: usize = 10;
@@ -32,6 +32,20 @@ pub struct AppState {
     /// The Decision Inbox window (T-M7-06): its geometry, whether it was open, and its two options.
     #[serde(default)]
     pub inbox: InboxWindowState,
+    /// The Tasks window with the kanban board (T-TASK-e): the same kind of state as the Inbox window's.
+    #[serde(default)]
+    pub tasks_window: InboxWindowState,
+    /// The Documents window (TASK-000090): the same kind of state as the Inbox window's.
+    #[serde(default)]
+    pub documents_window: InboxWindowState,
+    /// The setup guide (TASK-000087, DEC-000041) was finished or skipped. Missing in the file of an earlier Kodare:
+    /// true — only a first start offers the guide by itself.
+    #[serde(default = "guide_seen_when_missing")]
+    pub guide_seen: bool,
+}
+
+fn guide_seen_when_missing() -> bool {
+    true
 }
 
 impl Default for AppState {
@@ -43,12 +57,18 @@ impl Default for AppState {
             window: WindowState::default(),
             recent: vec![],
             inbox: InboxWindowState::default(),
+            tasks_window: InboxWindowState::default(),
+            documents_window: InboxWindowState::default(),
+            guide_seen: false,
         }
     }
 }
 
 impl Versioned for AppState {
     const VERSION: u32 = APP_STATE_VERSION;
+    /// After a downgrade the open projects and the window come back from a newer `app.json` as far as they read; the
+    /// file itself is not written (T-INV-21, D-199).
+    const READ_NEWER: bool = true;
     fn version(&self) -> u32 {
         self.version
     }
@@ -115,6 +135,34 @@ impl Default for InboxWindowState {
 /// Bounds for a restored window position, in physical pixels (anything further out is not a real desktop).
 pub const POSITION_LIMIT: i32 = 1_000_000;
 
+impl InboxWindowState {
+    /// A plausible size (else the default's), a position with both coordinates near a real desktop (else none), and
+    /// a monitor name of a sane length (else none).
+    fn normalize(&mut self) {
+        let defaults = Self::default();
+        let plausible = |v: f64| v.is_finite() && (WINDOW_MIN..=WINDOW_MAX).contains(&v);
+        if !plausible(self.width) {
+            self.width = defaults.width;
+        }
+        if !plausible(self.height) {
+            self.height = defaults.height;
+        }
+        let near = |v: Option<i32>| v.filter(|v| v.abs() <= POSITION_LIMIT);
+        let (x, y) = (near(self.x), near(self.y));
+        // A position needs both coordinates.
+        (self.x, self.y) = if x.is_some() && y.is_some() {
+            (x, y)
+        } else {
+            (None, None)
+        };
+        if let Some(name) = &self.monitor {
+            if name.is_empty() || name.len() > 256 {
+                self.monitor = None;
+            }
+        }
+    }
+}
+
 impl AppState {
     /// Enforces invariants on data from disk or from the frontend: current version, at most [`MAX_RECENT`] recent
     /// roots, no duplicate roots (first occurrence wins; `active` follows its root), a valid `active` index and a
@@ -134,26 +182,9 @@ impl AppState {
         if !plausible(self.window.height) {
             self.window.height = defaults.height;
         }
-        let inbox = InboxWindowState::default();
-        if !plausible(self.inbox.width) {
-            self.inbox.width = inbox.width;
-        }
-        if !plausible(self.inbox.height) {
-            self.inbox.height = inbox.height;
-        }
-        let near = |v: Option<i32>| v.filter(|v| v.abs() <= POSITION_LIMIT);
-        let (x, y) = (near(self.inbox.x), near(self.inbox.y));
-        // A position needs both coordinates.
-        (self.inbox.x, self.inbox.y) = if x.is_some() && y.is_some() {
-            (x, y)
-        } else {
-            (None, None)
-        };
-        if let Some(name) = &self.inbox.monitor {
-            if name.is_empty() || name.len() > 256 {
-                self.inbox.monitor = None;
-            }
-        }
+        self.inbox.normalize();
+        self.tasks_window.normalize();
+        self.documents_window.normalize();
         self
     }
 }
@@ -168,6 +199,56 @@ fn dedupe(items: &mut Vec<String>) {
 pub struct AppStateLoaded {
     pub state: AppState,
     pub notices: Vec<String>,
+    /// The home folder as `HOME` names it and, when different, its canonical path (Fedora Atomic's `/home` is a link
+    /// to `/var/home`): the terminal header shows these as `~` (T-INV-57, UX-07). Empty without a usable `HOME`.
+    pub homes: Vec<String>,
+}
+
+/// The home folder's spellings for [`AppStateLoaded::homes`]: `home` without a trailing slash, then its canonical
+/// path when that differs. Nothing for a missing, relative, non-UTF-8 home or for `/` itself (every path would become
+/// `~`).
+pub fn home_folders(home: Option<&Path>) -> Vec<String> {
+    let Some(home) = home.filter(|h| h.is_absolute()) else {
+        return vec![];
+    };
+    let mut homes = Vec::new();
+    let mut push = |p: &Path| {
+        if let Some(s) = p.to_str() {
+            let s = s.trim_end_matches('/');
+            if !s.is_empty() && !homes.iter().any(|h| h == s) {
+                homes.push(s.to_owned());
+            }
+        }
+    };
+    push(home);
+    if let Ok(canonical) = std::fs::canonicalize(home) {
+        push(&canonical);
+    }
+    homes
+}
+
+/// A recently opened folder and whether it is still there (`recent_projects`, T-INV-57, UX-03).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentProject {
+    pub root: String,
+    /// The root is an existing folder (a missing one is listed as "Not found").
+    pub exists: bool,
+}
+
+/// Each of `roots` with whether it is an existing folder (an absolute path only).
+pub fn recent_status(roots: &[String]) -> Vec<RecentProject> {
+    roots
+        .iter()
+        .take(MAX_RECENT)
+        .map(|root| {
+            let path = Path::new(root);
+            RecentProject {
+                root: root.clone(),
+                exists: path.is_absolute() && path.is_dir(),
+            }
+        })
+        .collect()
 }
 
 pub fn app_state_path(config_dir: &Path) -> PathBuf {
@@ -240,9 +321,10 @@ fn read(config_dir: Option<&Path>) -> (AppState, Vec<String>, Option<String>) {
     };
     let path = app_state_path(dir);
     let loaded = load_app_state::<AppState>(&path, Source::Config);
+    // Not writable: an unusable file that could not be moved aside, or a newer Kodare's file (T-INV-21, D-199).
     let blocked = (!loaded.writable).then(|| {
         format!(
-            "{} could not be preserved, so it is not overwritten",
+            "{} is kept as it is (see the notice at start), so it is not overwritten",
             path.display()
         )
     });
@@ -255,12 +337,14 @@ fn read(config_dir: Option<&Path>) -> (AppState, Vec<String>, Option<String>) {
 
 impl AppStateStore {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().expect("app state lock poisoned")
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Writes `snapshot`'s result; the caller holds `writer`.
     fn write(config_dir: &Path, snapshot: AppResult<AppState>) -> AppResult<()> {
-        save_versioned(&app_state_path(config_dir), &snapshot?)
+        save_versioned_private(&app_state_path(config_dir), &snapshot?)
     }
 
     /// Reads `app.json` from `config_dir` on the first call (without a usable config directory: defaults with a
@@ -271,12 +355,16 @@ impl AppStateStore {
         AppStateLoaded {
             state,
             notices: std::mem::take(&mut inner.notices),
+            homes: vec![],
         }
     }
 
     /// Replaces the frontend-owned part of the state and writes `app.json`.
     pub fn save_session(&self, config_dir: &Path, session: AppSession) -> AppResult<()> {
-        let _writer = self.writer.lock().expect("app state writer poisoned");
+        let _writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let snapshot = {
             let mut inner = self.lock();
             let current = inner.ensure_loaded(Some(config_dir));
@@ -306,6 +394,15 @@ impl AppStateStore {
         }
     }
 
+    /// The recently opened roots as last saved by the frontend (or loaded), newest first; none before the load.
+    pub fn recent(&self) -> Vec<String> {
+        self.lock()
+            .current
+            .as_ref()
+            .map(|s| s.recent.clone())
+            .unwrap_or_default()
+    }
+
     /// The Decision Inbox window's state recorded in memory.
     pub fn inbox(&self) -> Option<InboxWindowState> {
         self.lock().current.as_ref().map(|s| s.inbox.clone())
@@ -319,9 +416,60 @@ impl AppStateStore {
         }
     }
 
+    /// The Tasks window's state recorded in memory (T-TASK-e).
+    pub fn tasks_window(&self) -> Option<InboxWindowState> {
+        self.lock().current.as_ref().map(|s| s.tasks_window.clone())
+    }
+
+    /// Changes the Tasks window's state in memory (ignored before the load); written by the next save.
+    pub fn update_tasks_window(&self, change: impl FnOnce(&mut InboxWindowState)) {
+        if let Some(current) = self.lock().current.as_mut() {
+            change(&mut current.tasks_window);
+            *current = current.clone().normalized();
+        }
+    }
+
+    /// The Documents window's state recorded in memory (TASK-000090).
+    pub fn documents_window(&self) -> Option<InboxWindowState> {
+        self.lock()
+            .current
+            .as_ref()
+            .map(|s| s.documents_window.clone())
+    }
+
+    /// Changes the Documents window's state in memory (ignored before the load); written by the next save.
+    pub fn update_documents_window(&self, change: impl FnOnce(&mut InboxWindowState)) {
+        if let Some(current) = self.lock().current.as_mut() {
+            change(&mut current.documents_window);
+            *current = current.clone().normalized();
+        }
+    }
+
+    /// Whether the setup guide was finished or skipped (TASK-000087); loads the state first.
+    pub fn guide_seen(&self, config_dir: Option<&Path>) -> bool {
+        self.lock().ensure_loaded(config_dir).guide_seen
+    }
+
+    /// Records that the setup guide was finished or skipped, and writes `app.json`.
+    pub fn set_guide_seen(&self, config_dir: &Path) -> AppResult<()> {
+        let _writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot = {
+            let mut inner = self.lock();
+            inner.ensure_loaded(Some(config_dir)).guide_seen = true;
+            inner.snapshot(config_dir)
+        };
+        Self::write(config_dir, snapshot)
+    }
+
     /// Writes the current state, e.g. at exit to record the window geometry.
     pub fn save(&self, config_dir: &Path) -> AppResult<()> {
-        let _writer = self.writer.lock().expect("app state writer poisoned");
+        let _writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let snapshot = self.lock().snapshot(config_dir);
         Self::write(config_dir, snapshot)
     }
@@ -329,7 +477,35 @@ impl AppStateStore {
 
 #[tauri::command(async)]
 pub fn app_state_load(store: tauri::State<'_, AppStateStore>) -> AppResult<AppStateLoaded> {
-    Ok(store.load(crate::paths::config_dir().as_deref()))
+    let mut loaded = store.load(crate::paths::config_dir().as_deref());
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    loaded.homes = home_folders(home.as_deref());
+    Ok(loaded)
+}
+
+/// The recent folders Kodare knows (the frontend's last saved list) and which of them still exist, for the start
+/// screen and the `+` menu (T-INV-57, UX-03). Only that list is checked: the page cannot probe other paths.
+#[tauri::command(async)]
+pub fn recent_projects(store: tauri::State<'_, AppStateStore>) -> Vec<RecentProject> {
+    recent_status(&store.recent())
+}
+
+/// Whether Kodare offers the setup guide by itself now (TASK-000087): a first start — the guide was never finished or
+/// skipped, and there is no global settings file yet (a Kodare that was set up some other way is not asked).
+pub fn offers_guide(seen: bool, config_dir: Option<&Path>) -> bool {
+    !seen && config_dir.is_some_and(|d| !d.join("settings.json").exists())
+}
+
+#[tauri::command(async)]
+pub fn guide_status(store: tauri::State<'_, AppStateStore>) -> bool {
+    let dir = crate::paths::config_dir();
+    offers_guide(store.guide_seen(dir.as_deref()), dir.as_deref())
+}
+
+/// The setup guide was finished or skipped: not offered by itself again (Settings and the start screen still run it).
+#[tauri::command(async)]
+pub fn guide_done(store: tauri::State<'_, AppStateStore>) -> AppResult<()> {
+    store.set_guide_seen(&crate::paths::ensure_config_dir()?)
 }
 
 #[tauri::command(async)]

@@ -1,11 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { filterFiles, parseQuery, prepare, touchRecent } from "./quickOpen";
-
-// The 50 ms budget (AC-M3-41) is for a developer machine; shared CI runners are 2-3x slower and noisy, so there the
-// test only guards against a regression of the order of magnitude.
-const onCi = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env
-  .CI;
-const BUDGET_MS = onCi ? 150 : 50;
+import { relativeCost } from "../test/timing";
+import { filterFiles, parseQuery, prepare, QUICK_OPEN_MAX, touchRecent } from "./quickOpen";
+import { deepPaths, linearScan, shortPaths } from "./quickOpen.testkit";
 
 // ≥ 30 paths (AC-M3-41).
 const FIXTURE = [
@@ -132,41 +128,47 @@ describe("quick open matching (AC-M3-41)", () => {
     expect(r).toHaveLength(FIXTURE.length);
   });
 
-  it("filters 50 000 deep paths in under 50 ms (F-T-M3-12-03)", () => {
-    const deep = prepare(
-      Array.from(
-        { length: 50_000 },
-        (_, i) =>
-          `node_modules/.pnpm/@babel+plugin-transform-modules-commonjs@7.${i % 50}.0_@babel+core@7.${i % 20}.0/node_modules/@babel/plugin-transform-modules-commonjs/lib/file_${i}.js`,
-      ),
-    );
-    // The best of a few runs: other test files run in parallel and steal the CPU now and then.
-    const best = (q: string) => {
-      let min = Infinity;
-      for (let k = 0; k < 5; k++) {
-        const start = performance.now();
-        filterFiles(deep, q);
-        min = Math.min(min, performance.now() - start);
+  // The 50 ms budget itself (AC-M3-41) is quickOpen.perf.test.ts (`npm run test:perf`): here, among parallel test
+  // files on a possibly busy machine, a wall-clock budget failed now and then (52-1030 ms, T-INV-70). The gate checks
+  // the scale instead: 50 000 paths cost a small multiple of one plain pass over them (measured about 1.6-2x), and a
+  // query with a character no path holds costs next to nothing (the character mask). Both ratios hold under load;
+  // work per path growing again (F-T-M3-12-03: the best alignment for every path) moves them.
+  // A generous timeout: the runs take a few seconds on a busy machine, and only their ratio is the check.
+  it(
+    "filters 50 000 deep paths at the cost of about one pass over them (F-T-M3-12-03)",
+    { timeout: 60_000 },
+    () => {
+      const deep = deepPaths();
+      for (const q of ["commonjsjs", "babelfile"]) {
+        expect(filterFiles(deep, q), q).toHaveLength(QUICK_OPEN_MAX);
+        const cost = relativeCost(
+          () => filterFiles(deep, q),
+          () => linearScan(deep, q),
+        );
+        expect(cost, q).toBeLessThan(6);
       }
-      return min;
-    };
-    for (const q of ["commonjsjs", "babelfile", "zzz"]) expect(best(q), q).toBeLessThan(BUDGET_MS);
-  });
+      expect(filterFiles(deep, "zzz")).toEqual([]);
+      const cost = relativeCost(
+        () => filterFiles(deep, "zzz"),
+        () => linearScan(deep, "zzz"),
+      );
+      expect(cost, "rejected by the character mask").toBeLessThan(0.25);
+    },
+  );
 
-  it("filters 50 000 paths in under 50 ms", () => {
-    const big = prepare(
-      Array.from({ length: 50_000 }, (_, i) => `src/module${i % 97}/sub${i % 13}/file_${i}.ts`),
-    );
-    let ms = Infinity;
-    let r: ReturnType<typeof filterFiles> = [];
-    for (let k = 0; k < 5; k++) {
-      const start = performance.now();
-      r = filterFiles(big, "mod5file");
-      ms = Math.min(ms, performance.now() - start);
-    }
-    expect(r.length).toBeGreaterThan(0);
-    expect(ms).toBeLessThan(BUDGET_MS);
-  });
+  it(
+    "filters 50 000 short paths at the cost of about one pass over them",
+    { timeout: 60_000 },
+    () => {
+      const short = shortPaths();
+      expect(filterFiles(short, "mod5file").length).toBeGreaterThan(0);
+      const cost = relativeCost(
+        () => filterFiles(short, "mod5file"),
+        () => linearScan(short, "mod5file"),
+      );
+      expect(cost).toBeLessThan(6);
+    },
+  );
 });
 
 describe("quick open queries and recents (AC-M3-42)", () => {

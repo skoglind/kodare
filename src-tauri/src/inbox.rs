@@ -87,6 +87,9 @@ pub struct InboxDraft {
 pub enum InboxMainEvent {
     /// The Inbox window's unsent answers now (whole).
     Drafts { drafts: Vec<InboxDraft> },
+    /// Open a task as its document (a card of the Tasks window, T-TASK-e).
+    #[serde(rename_all = "camelCase")]
+    OpenTask { project_id: String, task_id: String },
     /// Open a project file in Documents, at `line` when given (a link in a decision shown in the Inbox window).
     #[serde(rename_all = "camelCase")]
     OpenFile {
@@ -100,6 +103,12 @@ pub enum InboxMainEvent {
         project_id: String,
         decision_id: String,
     },
+    /// Make a project the active one (a clicked notification that Claude Code asks or waits there, T-INV-19).
+    #[serde(rename_all = "camelCase")]
+    ShowProject { project_id: String },
+    /// Open Settings › Project › Decisions (the Inbox window's auto mode chip, T-INV-48).
+    #[serde(rename_all = "camelCase")]
+    OpenSettings { project_id: String },
 }
 
 /// At most this many unsent answers are kept (a decision folder has few open ones; the rest is ignored).
@@ -362,22 +371,34 @@ impl InboxHub {
         }
     }
 
-    pub fn snapshot(&self) -> InboxSnapshot {
-        self.lock().snapshot()
+    /// The auto mode setting of a project of the Inbox window (its header chip, T-INV-48), for the main window's
+    /// Settings. Refused unless the project is open; the level itself is changed only there.
+    pub fn open_settings(&self, project_id: &str) -> AppResult<()> {
+        let mut inner = self.lock();
+        if !inner.projects.iter().any(|p| p.id == project_id) {
+            return Err(AppError::Invalid(
+                "that project is not open in Kodare".into(),
+            ));
+        }
+        let sent = inner.send_main(InboxMainEvent::OpenSettings {
+            project_id: project_id.to_owned(),
+        });
+        if sent {
+            Ok(())
+        } else {
+            Err(AppError::Unavailable(
+                "Kodare's main window is not ready".into(),
+            ))
+        }
     }
 
-    /// The window title for project `id`: "Decisions — <name>", or [`TITLE`] when it is not open.
-    pub fn title(&self, id: Option<&str>) -> String {
-        let inner = self.lock();
-        match id.and_then(|id| inner.projects.iter().find(|p| p.id == id)) {
-            Some(p) => format!("Decisions — {}", visible_name(&p.name)),
-            None => TITLE.to_owned(),
-        }
+    pub fn snapshot(&self) -> InboxSnapshot {
+        self.lock().snapshot()
     }
 }
 
 /// A folder name for the title bar: control characters dropped, at most 80 characters.
-fn visible_name(name: &str) -> String {
+pub(crate) fn visible_name(name: &str) -> String {
     let clean = visible_text(name, 80);
     if clean.is_empty() {
         "Kodare".into()
@@ -387,7 +408,7 @@ fn visible_name(name: &str) -> String {
 }
 
 /// `text` without control characters, at most `max` characters.
-fn visible_text(text: &str, max: usize) -> String {
+pub(crate) fn visible_text(text: &str, max: usize) -> String {
     text.chars().filter(|c| !c.is_control()).take(max).collect()
 }
 
@@ -439,7 +460,7 @@ impl MonitorArea {
         x >= self.x && y >= self.y && i64::from(x) < right && i64::from(y) < bottom
     }
 
-    fn from_monitor(m: &tauri::Monitor) -> Self {
+    pub(crate) fn from_monitor(m: &tauri::Monitor) -> Self {
         let area = m.work_area();
         Self {
             name: m.name().cloned(),
@@ -489,25 +510,40 @@ pub fn open<R: Runtime>(app: &AppHandle<R>) -> AppResult<()> {
     }
     let store = app.state::<AppStateStore>();
     let saved = store.inbox().unwrap_or_default();
-    let hub = app.state::<InboxHub>();
-    let title = hub.title(hub.snapshot().active.as_deref());
+    // T-THEME-c: built in the effective theme (canvas, GTK theme, `<html data-theme>` before the page paints).
+    let theme = crate::appearance::current(app);
     let window = WebviewWindowBuilder::new(app, INBOX_WINDOW, WebviewUrl::App(INBOX_URL.into()))
-        .title(title)
+        .title(TITLE)
         .inner_size(saved.width, saved.height)
         .min_inner_size(INBOX_MIN.0, INBOX_MIN.1)
         .resizable(true)
         .visible(false)
         .always_on_top(saved.always_on_top)
-        .background_color(tauri::window::Color(0x0b, 0x10, 0x17, 0xff))
+        .background_color(theme.canvas())
+        .theme(Some(theme.native()))
+        .initialization_script(theme.init_script())
         .build()
         .map_err(|e| AppError::Io(format!("could not open the Decision Inbox window: {e}")))?;
     restore(app, &window, &saved);
+    // A crash of its page's web process reloads it (T-INV-16).
+    crate::crash::watch_page(&window);
     store.update_inbox(|s| s.open = true);
     save(app);
     Ok(())
 }
 
 fn restore<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>, saved: &InboxWindowState) {
+    place_and_show(app, window, saved, &report);
+}
+
+/// Gives a secondary window (the Inbox window, the Tasks window) its saved size, position ([`placement`]) and
+/// maximized state, then shows and focuses it; `report` names a failed step.
+pub(crate) fn place_and_show<R: Runtime>(
+    app: &AppHandle<R>,
+    window: &WebviewWindow<R>,
+    saved: &InboxWindowState,
+    report: &dyn Fn(&str, tauri::Result<()>),
+) {
     report(
         "set the size of",
         window.set_size(LogicalSize::new(saved.width, saved.height)),
@@ -535,7 +571,10 @@ fn restore<R: Runtime>(app: &AppHandle<R>, window: &WebviewWindow<R>, saved: &In
 
 fn report(what: &str, r: tauri::Result<()>) {
     if let Err(e) = r {
-        eprintln!("kodare: could not {what} the Decision Inbox window: {e}");
+        crate::diag_warn!(
+            "inbox",
+            "kodare: could not {what} the Decision Inbox window: {e}"
+        );
     }
 }
 
@@ -543,38 +582,63 @@ fn save<R: Runtime>(app: &AppHandle<R>) {
     let saved =
         crate::paths::ensure_config_dir().and_then(|dir| app.state::<AppStateStore>().save(&dir));
     if let Err(e) = saved {
-        eprintln!("kodare: could not save the Decision Inbox window's state: {e}");
+        crate::diag_warn!(
+            "inbox",
+            "kodare: could not save the Decision Inbox window's state: {e}"
+        );
     }
 }
 
-/// Records the window's size, position, monitor and maximized state (the size and position only while it is not
-/// maximized, so un-maximizing after a restart returns to the last normal geometry).
-fn track<R: Runtime>(window: &Window<R>) {
-    let maximized = window.is_maximized().unwrap_or(false);
-    let size = window
-        .inner_size()
-        .and_then(|s| Ok(s.to_logical::<f64>(window.scale_factor()?)))
-        .ok();
-    let position = window.outer_position().ok();
-    let monitor = window
-        .current_monitor()
-        .ok()
-        .flatten()
-        .and_then(|m| m.name().cloned());
-    window.state::<AppStateStore>().update_inbox(|s| {
-        s.maximized = maximized;
-        if maximized {
+/// A secondary window's geometry as measured now ([`measure`]), to record with [`Measured::apply`].
+pub(crate) struct Measured {
+    maximized: bool,
+    size: Option<LogicalSize<f64>>,
+    position: Option<PhysicalPosition<i32>>,
+    monitor: Option<String>,
+}
+
+/// Measures a secondary window's size, position, monitor and maximized state.
+pub(crate) fn measure<R: Runtime>(window: &Window<R>) -> Measured {
+    Measured {
+        maximized: window.is_maximized().unwrap_or(false),
+        size: window
+            .inner_size()
+            .and_then(|s| Ok(s.to_logical::<f64>(window.scale_factor()?)))
+            .ok(),
+        position: window.outer_position().ok(),
+        monitor: window
+            .current_monitor()
+            .ok()
+            .flatten()
+            .and_then(|m| m.name().cloned()),
+    }
+}
+
+impl Measured {
+    /// Records it (the size and position only while the window is not maximized, so un-maximizing after a restart
+    /// returns to the last normal geometry).
+    pub(crate) fn apply(self, s: &mut InboxWindowState) {
+        s.maximized = self.maximized;
+        if self.maximized {
             return;
         }
-        if let Some(size) = size {
+        if let Some(size) = self.size {
             s.width = size.width;
             s.height = size.height;
         }
-        if let Some(p) = position {
+        if let Some(p) = self.position {
             (s.x, s.y) = (Some(p.x), Some(p.y));
-            s.monitor = monitor;
+            s.monitor = self.monitor;
         }
-    });
+    }
+}
+
+/// Records the window's size, position, monitor and maximized state.
+fn track<R: Runtime>(window: &Window<R>) {
+    let measured = measure(window);
+    window
+        .state::<AppStateStore>()
+        .update_inbox(|s| measured.apply(s));
 }
 
 /// Window events of the Inbox window (called from [`crate::window::on_window_event`]).
@@ -624,7 +688,7 @@ pub fn at_start<R: Runtime>(app: &AppHandle<R>) {
     let requested = hub.start();
     if requested || (saved.open && saved.reopen) {
         if let Err(e) = open(app) {
-            eprintln!("kodare: {e}");
+            crate::diag_warn!("inbox", "kodare: {e}");
         }
     } else if saved.open {
         // Not reopened: it is closed now.
@@ -673,19 +737,53 @@ pub fn inbox_open_file<R: Runtime>(
         .open_file(&project_id, &path, line)?;
     if let Some(main) = app.get_webview_window(MAIN_WINDOW) {
         if let Err(e) = main.set_focus() {
-            eprintln!("kodare: could not bring the main window to the front: {e}");
+            crate::diag_warn!(
+                "inbox",
+                "kodare: could not bring the main window to the front: {e}"
+            );
         }
     }
     Ok(())
 }
 
-/// Main window: its open projects in tab order and the active one, on every change.
+/// Inbox window: the auto mode chip — Settings › Project › Decisions of an open project in the main window (which
+/// comes to the front; T-INV-48).
 #[tauri::command]
-pub fn inbox_sync(
+pub fn inbox_open_settings<R: Runtime>(app: AppHandle<R>, project_id: String) -> AppResult<()> {
+    app.state::<InboxHub>().open_settings(&project_id)?;
+    if let Some(main) = app.get_webview_window(MAIN_WINDOW) {
+        if let Err(e) = main.set_focus() {
+            crate::diag_warn!(
+                "inbox",
+                "kodare: could not bring the main window to the front: {e}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Main window: its open projects in tab order and the active one, on every change — for the Inbox window and the
+/// Tasks window (T-TASK-e) alike. The main window's own title names the active project ("my-project — Kodare",
+/// T-INV-57, UX-17), so the task switcher shows it.
+#[tauri::command]
+pub fn inbox_sync<R: Runtime>(
+    app: AppHandle<R>,
     hub: tauri::State<'_, InboxHub>,
+    tasks_window: tauri::State<'_, crate::tasks_window::TasksWindowHub>,
+    documents_window: tauri::State<'_, crate::documents_window::DocumentsWindowHub>,
     projects: Vec<InboxProject>,
     active: Option<String>,
 ) {
+    if let Some(main) = app.get_webview_window(MAIN_WINDOW) {
+        let title = crate::window::main_title(&projects, active.as_deref());
+        if let Err(e) = main.set_title(&title) {
+            crate::diag_warn!("inbox", "kodare: could not set the window title: {e}");
+        }
+    }
+    tasks_window.sync(projects.clone(), active.clone());
+    // The Documents window (TASK-000090) follows the active project; its title names it.
+    documents_window.sync(projects.clone(), active.clone());
+    crate::documents_window::follow_title(&app);
     hub.sync(projects, active);
 }
 
@@ -693,18 +791,6 @@ pub fn inbox_sync(
 #[tauri::command]
 pub fn inbox_listen(hub: tauri::State<'_, InboxHub>, on_change: Channel<InboxSnapshot>) {
     hub.listen(on_change);
-}
-
-/// Inbox window: the project it shows now — its title names it ("Decisions — my-project").
-#[tauri::command]
-pub fn inbox_showing<R: Runtime>(app: AppHandle<R>, project_id: Option<String>) -> AppResult<()> {
-    let title = app.state::<InboxHub>().title(project_id.as_deref());
-    if let Some(window) = app.get_webview_window(INBOX_WINDOW) {
-        window
-            .set_title(&title)
-            .map_err(|e| AppError::Io(format!("could not set the window title: {e}")))?;
-    }
-    Ok(())
 }
 
 /// Inbox window: its options — keep it above other windows, open it at start when it was open — applied and saved.

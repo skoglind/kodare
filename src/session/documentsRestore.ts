@@ -71,10 +71,12 @@ export function restoreDocuments(deps: RestoreDeps, session: ProjectSession): vo
       try {
         tabs.forEach((t, i) => {
           if (results[i] === "ok" && t.view !== null) {
-            // A restored Jira issue waits for a click: a cloned repository's project.json does not choose what
-            // remote content Kodare fetches and shows on open (F-M11-S-03).
-            if (t.view.startsWith("jira:")) viewsOf(projectId).heldPages.add(`view:${t.view}`);
-            docs.getState().openView(t.view);
+            // A restored Jira issue or pull request waits for a click ("Load pull request", D-098): a cloned
+            // repository's project.json does not choose what remote content Kodare fetches and shows on open
+            // (F-M11-S-03).
+            if (t.view.startsWith("jira:") || t.view.startsWith("github:"))
+              viewsOf(projectId).heldPages.add(`view:${t.view}`);
+            docs.getState().openView(t.view, true);
           } else if (results[i] === "ok") {
             // A restored HTML page waits for "Run page" like every opened page (HtmlView, J1).
             docs.getState().open(t.path, {

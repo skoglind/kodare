@@ -13,17 +13,34 @@
 // in the options: Up/Down (Left/Right) move, Home/End, 1–9 pick the n-th row, Enter or Space on a single-choice row
 // selects it and goes on to the next question (`edit.onNext`), Space toggles a checkbox and Enter goes on. In the
 // Other and comment fields Esc goes back to the options (an empty Other is unselected, an empty comment closed).
-import { useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+//
+// T-INV-48: the recommendation box has "Use this" in the form (WB-43, DEC-000014 `use_rec`): the user's explicit click
+// takes Claude's recommendation as the question's choice — never before the click (REQ-DEC-05) — and the answer still
+// goes through Review and the confirmation. In a narrow card (below PREVIEW_BESIDE px) the preview shows directly
+// under the current option instead of below the whole list (WB-45).
+import {
+  Fragment,
+  useCallback,
+  useId,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import type { DecisionFile, DecisionQuestion, DecisionQuestionAnswer } from "../../../ipc/types";
 import {
   charCount,
   pick,
+  recommendedValue,
   setOther,
   toggle,
+  usesRecommendation,
   type QuestionCheck,
   type QuestionValue,
 } from "./answerRules";
 import { DecisionMarkdown } from "./DecisionMarkdown";
+import { selectableRow } from "../../selection";
+import { useElementSize } from "../../useElementSize";
 import { optionsOf, questionKind, recommendationFor, visible } from "./render";
 
 export interface TextLinks {
@@ -56,7 +73,12 @@ export interface QuestionCardProps {
   answered: boolean;
   links: TextLinks;
   edit?: QuestionEdit;
+  /** The decision is withdrawn or superseded (F-M7-06): nothing can be answered, so no "write your own" hint. */
+  closed?: boolean;
 }
+
+/** Below this card width (CSS px) the preview shows under the current option, not beside the options (WB-45). */
+export const PREVIEW_BESIDE = 580;
 
 type Option = ReturnType<typeof optionsOf>[number] & {
   description?: string;
@@ -71,6 +93,7 @@ export function QuestionCard({
   answered,
   links,
   edit,
+  closed = false,
 }: QuestionCardProps) {
   const id = useId();
   const promptId = `${id}-prompt`;
@@ -94,15 +117,30 @@ export function QuestionCard({
     const recPreview = options.findIndex((o) => o.preview && recommended.has(o.id));
     return Math.max(0, recPreview >= 0 ? recPreview : options.findIndex((o) => o.preview));
   });
+  // The option the pointer rests on shows its preview, without moving the keyboard's place (WB-44, T-INV-46): the
+  // arrows and the tab stop follow `current` (the focus) only; a focus or a key takes the preview back.
+  const [pointed, setPointed] = useState<number | null>(null);
   const rows = useRef<(HTMLDivElement | null)[]>([]);
   const otherInput = useRef<HTMLInputElement>(null);
   const commentInput = useRef<HTMLTextAreaElement>(null);
   const commentButton = useRef<HTMLButtonElement>(null);
+  const card = useRef<HTMLElement | null>(null);
+  const [measure, size] = useElementSize<HTMLElement>();
+  const cardRef = useCallback(
+    (el: HTMLElement | null) => {
+      card.current = el;
+      measure(el);
+    },
+    [measure],
+  );
+  // Unmeasured (0) counts as wide.
+  const narrow = size.width > 0 && size.width < PREVIEW_BESIDE;
   const move = (to: number) => {
     const n = rowCount;
     if (n === 0) return;
     const i = (to + n) % n;
     setCurrent(i);
+    setPointed(null);
     rows.current[i]?.focus();
   };
   const locked = edit?.locked ?? false;
@@ -173,7 +211,9 @@ export function QuestionCard({
     e.preventDefault();
     act();
   };
-  const shown = options[current]?.preview ? options[current] : undefined;
+  // The row whose preview shows: the one pointed at (with a preview), else the keyboard's.
+  const previewed = pointed !== null && options[pointed]?.preview ? pointed : current;
+  const shown = options[previewed]?.preview ? options[previewed] : undefined;
   const recLabels = (rec?.option_ids ?? []).map(
     (oid) => options.find((o) => o.id === oid)?.label ?? oid,
   );
@@ -182,6 +222,58 @@ export function QuestionCard({
   const message = check?.error ?? (edit?.tried ? check?.missing : null) ?? null;
   const hint = !message && edit && !check?.answered ? (check?.missing ?? null) : null;
   const problems = edit?.problems ?? [];
+
+  // The focused option's preview: beside the options, or (narrow) right under the current option.
+  const previewBlock = hasPreview && previewed < options.length && (
+    <div
+      className={`decision-q__preview${narrow ? " decision-q__preview--inline" : ""}`}
+      aria-live="polite"
+    >
+      {shown?.preview ? (
+        <>
+          <p className="decision-q__preview-title">Preview · {visible(shown.label)}</p>
+          <DecisionMarkdown
+            key={shown.id}
+            label={`Preview of ${visible(shown.label)}`}
+            {...(shown.preview.kind === "code"
+              ? {
+                  code: {
+                    content: shown.preview.content,
+                    language: shown.preview.language,
+                  },
+                }
+              : { text: shown.preview.content })}
+            {...links}
+          />
+        </>
+      ) : (
+        <p className="decision-q__placeholder">
+          {`${visible(options[previewed]?.label ?? "")} has no preview.`}
+        </p>
+      )}
+    </div>
+  );
+
+  // "Use this" in the recommendation box (WB-43): only in the form, and only while the choice is not already it.
+  const recValue = edit && rec ? recommendedValue(q, rec, edit.value) : null;
+  const canUseRec =
+    !!edit && !locked && recValue !== null && !usesRecommendation(q, rec, edit.value);
+  const useRecommendation = () => {
+    if (!edit || !recValue || locked) return;
+    edit.onChange(recValue);
+    // The focus goes to what was chosen: the (first) recommended option, or the text field.
+    const first = options.findIndex((o) => recValue.options.includes(o.id));
+    if (first >= 0) setCurrent(first);
+    setTimeout(() => {
+      const target =
+        first >= 0
+          ? rows.current[first]
+          : card.current?.querySelector<HTMLElement>(
+              ".decision-q__textbox input, .decision-q__textbox textarea",
+            );
+      target?.focus();
+    }, 0);
+  };
 
   const optionRows = (
     <div
@@ -205,47 +297,56 @@ export function QuestionCard({
           q.type === "multiple" &&
           v!.options.length >= q.max_select;
         return (
-          <div
-            key={o.id}
-            ref={(el) => {
-              rows.current[i] = el;
-            }}
-            role={multiple ? "checkbox" : "radio"}
-            aria-checked={isChosen}
-            aria-readonly={!edit && multiple ? true : undefined}
-            aria-disabled={full || locked ? true : undefined}
-            aria-label={`${visible(o.label)}${isRec ? ", recommended by Claude" : ""}${!edit && isChosen ? ", chosen" : ""}`}
-            aria-keyshortcuts={edit && i < 9 ? String(i + 1) : undefined}
-            tabIndex={i === current ? 0 : -1}
-            className={`decision-opt${edit ? " decision-opt--input" : ""}${isRec ? " decision-opt--recommended" : ""}${isChosen ? " decision-opt--chosen" : ""}${i === current && hasPreview ? " decision-opt--current" : ""}${full ? " decision-opt--full" : ""}`}
-            onFocus={() => setCurrent(i)}
-            onMouseEnter={() => o.preview && setCurrent(i)}
-            onClick={() => (edit ? activate(i, true) : setCurrent(i))}
-          >
-            <span
-              className={`decision-opt__mark decision-opt__mark--${multiple ? "box" : "round"}`}
-              aria-hidden="true"
+          <Fragment key={o.id}>
+            <div
+              ref={(el) => {
+                rows.current[i] = el;
+              }}
+              role={multiple ? "checkbox" : "radio"}
+              aria-checked={isChosen}
+              aria-readonly={!edit && multiple ? true : undefined}
+              aria-disabled={full || locked ? true : undefined}
+              aria-label={`${visible(o.label)}${isRec ? ", recommended by Claude" : ""}${!edit && isChosen ? ", chosen" : ""}`}
+              aria-keyshortcuts={edit && i < 9 ? String(i + 1) : undefined}
+              tabIndex={i === current ? 0 : -1}
+              className={`decision-opt${edit ? " decision-opt--input" : ""}${isRec ? " decision-opt--recommended" : ""}${isChosen ? " decision-opt--chosen" : ""}${i === previewed && hasPreview ? " decision-opt--current" : ""}${full ? " decision-opt--full" : ""}`}
+              onFocus={() => {
+                setCurrent(i);
+                setPointed(null);
+              }}
+              onMouseEnter={() => o.preview && setPointed(i)}
+              {...selectableRow(() => (edit ? activate(i, true) : setCurrent(i)))}
             >
-              {isChosen ? (multiple ? "✓" : "●") : ""}
-            </span>
-            <span className="decision-opt__main">
-              <span className="decision-opt__label">
-                {visible(o.label)}
-                {isRec && <span className="decision-badge decision-badge--rec">Recommended</span>}
-                {!edit && isChosen && (
-                  <span className="decision-badge decision-badge--chosen">Chosen</span>
+              <span
+                className={`decision-opt__mark decision-opt__mark--${multiple ? "box" : "round"}`}
+                aria-hidden="true"
+              >
+                {isChosen ? (multiple ? "✓" : "●") : ""}
+              </span>
+              <span className="decision-opt__main">
+                <span className="decision-opt__label">
+                  {visible(o.label)}
+                  {isRec && <span className="decision-badge decision-badge--rec">Recommended</span>}
+                  {!edit && isChosen && (
+                    <span className="decision-badge decision-badge--chosen">Chosen</span>
+                  )}
+                </span>
+                {o.description && (
+                  <DecisionMarkdown
+                    text={o.description}
+                    className="decision-opt__desc"
+                    {...links}
+                  />
                 )}
               </span>
-              {o.description && (
-                <DecisionMarkdown text={o.description} className="decision-opt__desc" {...links} />
+              {edit && i < 9 && (
+                <kbd className="decision-opt__key" aria-hidden="true">
+                  {i + 1}
+                </kbd>
               )}
-            </span>
-            {edit && i < 9 && (
-              <kbd className="decision-opt__key" aria-hidden="true">
-                {i + 1}
-              </kbd>
-            )}
-          </div>
+            </div>
+            {narrow && i === previewed && previewBlock}
+          </Fragment>
         );
       })}
       {allowOther && edit && (
@@ -260,7 +361,10 @@ export function QuestionCard({
           aria-keyshortcuts={options.length < 9 ? String(options.length + 1) : undefined}
           tabIndex={current === options.length ? 0 : -1}
           className={`decision-opt decision-opt--input decision-opt--other${otherChosen ? " decision-opt--chosen" : ""}`}
-          onFocus={() => setCurrent(options.length)}
+          onFocus={() => {
+            setCurrent(options.length);
+            setPointed(null);
+          }}
           onClick={() => activate(options.length, true)}
         >
           <span
@@ -301,7 +405,7 @@ export function QuestionCard({
             </span>
             {answer?.other_text !== undefined ? (
               <span className="decision-opt__other-text">{visible(answer.other_text)}</span>
-            ) : (
+            ) : closed ? null : (
               <span className="decision-opt__hint">You can write your own answer.</span>
             )}
           </span>
@@ -325,7 +429,8 @@ export function QuestionCard({
 
   return (
     <section
-      className={`decision-q${edit ? " decision-q--edit" : ""}${edit && message ? " decision-q--invalid" : ""}`}
+      ref={cardRef}
+      className={`decision-q${edit ? " decision-q--edit" : ""}${edit && message ? " decision-q--invalid" : ""}${narrow ? " decision-q--narrow" : ""}`}
       aria-labelledby={promptId}
       data-question={q.id}
       data-unanswered={(edit ? !check?.answered : answer === null) ? "" : undefined}
@@ -410,32 +515,7 @@ export function QuestionCard({
               </label>
             )}
           </div>
-          {hasPreview && current < options.length && (
-            <div className="decision-q__preview" aria-live="polite">
-              {shown?.preview ? (
-                <>
-                  <p className="decision-q__preview-title">Preview · {visible(shown.label)}</p>
-                  <DecisionMarkdown
-                    key={shown.id}
-                    label={`Preview of ${visible(shown.label)}`}
-                    {...(shown.preview.kind === "code"
-                      ? {
-                          code: {
-                            content: shown.preview.content,
-                            language: shown.preview.language,
-                          },
-                        }
-                      : { text: shown.preview.content })}
-                    {...links}
-                  />
-                </>
-              ) : (
-                <p className="decision-q__placeholder">
-                  {`${visible(options[current]?.label ?? "")} has no preview.`}
-                </p>
-              )}
-            </div>
-          )}
+          {!narrow && previewBlock}
         </div>
       )}
       {edit && (message || hint) && (
@@ -517,6 +597,20 @@ export function QuestionCard({
             </strong>
           </p>
           <DecisionMarkdown text={rec.rationale} className="decision-rec__why" {...links} />
+          {canUseRec && (
+            <button
+              type="button"
+              className="decision-rec__use"
+              aria-label={`Use Claude's recommendation for ${visible(q.header)}`}
+              title="Choose what Claude recommends; you still review the answer before it is saved"
+              onClick={useRecommendation}
+            >
+              Use this
+            </button>
+          )}
+          {edit && recValue !== null && !canUseRec && !locked && (
+            <p className="decision-rec__used">✓ Your choice is the recommendation.</p>
+          )}
         </div>
       )}
     </section>

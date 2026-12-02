@@ -64,12 +64,12 @@ describe("parse and serialize (D-087)", () => {
     const types: string[] = [];
     doc.forEach((n) => types.push(n.type.name));
     expect(types).toEqual([
-      "paragraph", // raw HTML is text here, as in the preview
+      "raw", // an HTML block (a comment): rendered as the preview renders it (T-INV-66)
       "heading",
       "paragraph",
       "bullet_list",
       "ordered_list",
-      "raw", // table
+      "table", // modelled since T-INV-66
       "raw", // mermaid
       "code_block",
       "blockquote",
@@ -199,6 +199,111 @@ describe("an edit keeps the rest of the source (M13 review, D-089)", () => {
       "",
     ].join("\n");
     expect(touchEveryBlock(tricky)).toEqual([]);
+  });
+});
+
+describe("fidelity of the round trip (T-INV-66)", () => {
+  const FIDELITY = [
+    "---",
+    "name: skill",
+    "description: x",
+    "---",
+    "",
+    "# Title <kbd>K</kbd>",
+    "",
+    "Press <kbd>Ctrl</kbd>+<kbd>S</kbd>, see the note[^n] and <!-- c --> more<br>text.",
+    "",
+    "<details>",
+    "<summary>More</summary>",
+    "",
+    "Inside.",
+    "",
+    "</details>",
+    "",
+    "> [!NOTE]",
+    "> An alert.",
+    "",
+    "| Left | Centre | Right |",
+    "| :--- | :----: | ----: |",
+    "| a    |   b    |     c |",
+    "",
+    "- [ ] task",
+    "- [x] done",
+    "",
+    "[^n]: The note,",
+    "    continued.",
+    "",
+  ].join("\n");
+
+  it("an unedited document is byte for byte the same, and every block edits alone", () => {
+    expect(roundTrip(FIDELITY)).toBe(FIDELITY);
+    expect(touchEveryBlock(FIDELITY)).toEqual([]);
+  });
+
+  it("models what it can and keeps front matter, HTML blocks and footnote definitions as written", () => {
+    const { doc } = parseSource(FIDELITY);
+    const types: string[] = [];
+    doc.forEach((n) => types.push(n.type.name));
+    expect(types).toEqual([
+      "raw", // front matter
+      "heading",
+      "paragraph",
+      "raw", // <details>
+      "paragraph",
+      "raw", // </details>
+      "blockquote",
+      "table",
+      "bullet_list",
+      "raw", // the footnote definition
+    ]);
+    const inline: string[] = [];
+    doc.child(2).forEach((n) => inline.push(n.isText ? "text" : n.type.name));
+    expect(inline).toEqual([
+      "text",
+      "html_inline",
+      "text",
+      "html_inline",
+      "text",
+      "html_inline",
+      "text",
+      "html_inline",
+      "text",
+      "footnote_ref",
+      "text",
+      "html_inline",
+      "text",
+      "html_inline",
+      "text",
+    ]);
+    expect(doc.child(7).child(0).child(1).attrs.align).toBe("center");
+  });
+
+  it("an edit next to inline HTML and a footnote keeps them as written", () => {
+    expect(typeInto(FIDELITY, 2)).toBe(FIDELITY.replace("Press <kbd>", "XPress <kbd>"));
+  });
+
+  it("text typed as HTML stays text: written escaped", () => {
+    const parsed = parseSource("Para\n");
+    const tr = EditorState.create({ doc: parsed.doc }).tr.insertText(" <b>x</b> &copy;", 5);
+    const out = serializeDoc(tr.doc, parsed);
+    expect(out).toBe("Para &lt;b>x&lt;/b> &amp;copy;\n");
+    expect(parseSource(out).doc.textContent).toBe("Para <b>x</b> &copy;");
+  });
+
+  it("a footnote reference is written as one; the same characters typed as text are escaped", () => {
+    const src = "Text.\n\n[^a]: Note.\n";
+    const parsed = parseSource(src);
+    const ref = schema.nodes.footnote_ref.create({ label: "a" });
+    const node = EditorState.create({ doc: parsed.doc }).tr.insert(5, ref);
+    expect(serializeDoc(node.doc, parsed)).toBe("Text[^a].\n\n[^a]: Note.\n");
+    const text = EditorState.create({ doc: parsed.doc }).tr.insertText("[^a]", 5);
+    expect(serializeDoc(text.doc, parsed)).toBe("Text\\[^a\\].\n\n[^a]: Note.\n");
+  });
+
+  it("a table that is edited reads back as the same table", () => {
+    expect(typeInto("| a | b |\n|---|:-:|\n| 1 | 2 |\n", 0)).toBe(
+      "| Xa | b |\n|---|:-:|\n| 1 | 2 |\n",
+    );
   });
 });
 

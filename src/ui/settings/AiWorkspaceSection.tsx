@@ -4,7 +4,8 @@
 // report, Take ownership (after a confirmation, only where no other open project holds the lock, H9), Check again,
 // Show in Files. A path outside the project that is not confirmed points to the Trust subsection above (D-135). After
 // every action the status is asked again, so the worklog and the Explorer node follow (T-M5-06).
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { focusAfterDialog } from "../Dialog";
 import { toIpcError } from "../../ipc/errors";
 import type { AiwsInitReport, AiwsStatus, EffectiveSettings } from "../../ipc/types";
 import {
@@ -19,7 +20,7 @@ import type { AiwsServices } from "../../session/aiwsActions";
 import { visible } from "../../widgets/git/visible";
 import { useAiwsStatus } from "../useAiwsStatus";
 import { DialogButton, DialogCard } from "../common/DialogCard";
-import { Field, Sub, type SaveState } from "./GeneralSettings";
+import { failedMessage, Field, Sub, type OnState, type SaveState } from "./GeneralSettings";
 import type { ProjectSettingsServices } from "./ProjectSettings";
 
 /**
@@ -36,33 +37,36 @@ export function AiWorkspaceSection({
   projectId: string;
   services: ProjectSettingsServices;
   settings: EffectiveSettings | null;
-  onState(s: SaveState): void;
+  onState: OnState;
 }) {
   if (!settings) return null;
   const ai = settings.aiWorkspace;
-  const save = (v: string) => {
+  const at = "aiWorkspace.directory";
+  const save = (v: string): Promise<SaveState> => {
     const value = v.trim() === "" ? null : v.trim();
-    onState({ kind: "saving" });
-    services
+    onState({ kind: "saving" }, at);
+    return services
       .write(
         projectId,
         [{ key: "aiWorkspace.directory", value }],
         services.store.getState().byProject[projectId]?.version ?? null,
       )
       .then(
-        () => onState({ kind: "saved" }),
-        (e: unknown) =>
-          onState({
-            kind: "failed",
-            message: `Could not save aiWorkspace.directory: ${toIpcError(e).message}`,
-          }),
-      );
+        (): SaveState => ({ kind: "saved" }),
+        (e: unknown): SaveState => ({ kind: "failed", message: failedMessage(e) }),
+      )
+      .then((state) => {
+        onState(state, at);
+        return state;
+      });
   };
   return (
     <Sub id="settings-ai-workspace" title="AI workspace">
       <Field
         label="Folder"
-        hint={`relative to the project (e.g. workspace or docs/ai) or outside it (../ai, ~/ai/project or an absolute path); empty: ${visible(ai.defaultDirectory)}`}
+        hint={`Empty: ${visible(ai.defaultDirectory)}`}
+        more="Relative to the project (workspace, docs/ai) or outside it (../ai, ~/ai/project or an absolute path)."
+        at={at}
         value={ai.projectDirectory ?? ""}
         onSave={save}
       />
@@ -70,6 +74,9 @@ export function AiWorkspaceSection({
     </Sub>
   );
 }
+
+/** A backend reason ("it is a hidden folder …") as the start of a sentence. */
+const sentence = (text: string): string => text.charAt(0).toUpperCase() + text.slice(1);
 
 type Pending = "create" | "initialize" | "takeOwnership" | "dismiss" | "checkAgain" | null;
 
@@ -79,6 +86,12 @@ function AiwsStatusView({ projectId, aiws }: { projectId: string; aiws: AiwsServ
   const [error, setError] = useState<string | null>(null);
   const [report, setReport] = useState<AiwsInitReport | null>(null);
   const [confirmTake, setConfirmTake] = useState(false);
+  // The question is modal (TASK-000085): when it closes, the focus goes back to the button that asked.
+  const asker = useRef<HTMLButtonElement>(null);
+  const closeTake = () => {
+    setConfirmTake(false);
+    focusAfterDialog(() => asker.current);
+  };
   // Another AI workspace: the last report, question and failure were about the old one.
   const path = status?.path;
   useEffect(() => {
@@ -118,26 +131,25 @@ function AiwsStatusView({ projectId, aiws }: { projectId: string; aiws: AiwsServ
         <dd className={`settings__aiws-state settings__aiws-state--${status.state}`} role="status">
           {text.label} — {text.explanation}
         </dd>
+        {/* A standing state of the folder: a line of the facts, not a card (TASK-000089). */}
+        {caution && (
+          <>
+            <dt>{status.state === "refused" ? "Refused" : "Caution"}</dt>
+            <dd
+              className={`settings__aiws-caution settings__aiws-note--${status.state === "refused" ? "error" : "warning"}`}
+              aria-label={
+                status.state === "refused"
+                  ? "Kodare does not use this folder as an AI workspace"
+                  : "This AI workspace is a sensitive folder"
+              }
+            >
+              {status.state === "refused"
+                ? `${sentence(visible(caution))}. Nothing there is shown or written; choose another folder above.`
+                : `${sentence(visible(caution))}. Choose another folder unless you mean it.`}
+            </dd>
+          </>
+        )}
       </dl>
-      {caution && (
-        <DialogCard
-          tone={status.state === "refused" ? "danger" : "warning"}
-          className="settings__confirm settings__aiws-caution"
-          title={
-            status.state === "refused"
-              ? "Kodare does not use this folder as an AI workspace"
-              : "This AI workspace is a sensitive folder"
-          }
-          actions={null}
-        >
-          <p>
-            <code>{visible(status.path)}</code>: {visible(caution)}.{" "}
-            {status.state === "refused"
-              ? "Nothing there is shown or written. Choose another folder (Folder, above)."
-              : "Kodare writes its .kodare folder and the worklog there. Choose another folder unless you mean it."}
-          </p>
-        </DialogCard>
-      )}
       {status.state === "unconfirmed" && (
         <p className="settings__note">Kodare uses it once you trust this project (Trust, above).</p>
       )}
@@ -174,7 +186,7 @@ function AiwsStatusView({ projectId, aiws }: { projectId: string; aiws: AiwsServ
           </button>
         )}
         {actions.includes("takeOwnership") && !confirmTake && (
-          <button type="button" disabled={busy} onClick={() => setConfirmTake(true)}>
+          <button ref={asker} type="button" disabled={busy} onClick={() => setConfirmTake(true)}>
             Take ownership…
           </button>
         )}
@@ -196,6 +208,7 @@ function AiwsStatusView({ projectId, aiws }: { projectId: string; aiws: AiwsServ
       </div>
       {confirmTake && (
         <DialogCard
+          modal
           tone="warning"
           className="settings__confirm"
           label="Take ownership"
@@ -204,21 +217,21 @@ function AiwsStatusView({ projectId, aiws }: { projectId: string; aiws: AiwsServ
               Take ownership of <code>{visible(status.path)}</code>?
             </>
           }
-          onEscape={() => setConfirmTake(false)}
+          onEscape={closeTake}
           actions={
             <>
               <DialogButton
                 kind="danger"
                 disabled={busy}
                 onClick={() => {
-                  setConfirmTake(false);
+                  closeTake();
                   run("takeOwnership", () => aiws.takeOwnership(projectId, status.path));
                 }}
               >
                 Take ownership
               </DialogButton>
               {/* The safe answer has the focus (the button that asked is gone). */}
-              <DialogButton autoFocus onClick={() => setConfirmTake(false)}>
+              <DialogButton autoFocus onClick={closeTake}>
                 Cancel
               </DialogButton>
             </>

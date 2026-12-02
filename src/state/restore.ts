@@ -4,6 +4,8 @@
 import type { ProjectState, RootKind } from "../ipc/types";
 import {
   decisionOf,
+  githubPrOf,
+  taskOf,
   DECISION_HISTORY_VIEW,
   fileDocId,
   modesOfName,
@@ -38,15 +40,18 @@ export function plausiblePath(path: unknown): path is string {
  * among them.
  */
 export function savedDocuments(m: DocumentsModel): SavedDocuments {
-  // Of the views Settings, Jira issues and decisions (AC-M7-08; read again from the local decisions folder).
+  // Of the views Settings, Jira issues, pull requests (D-098; T-INV-64, DOC-12), decisions (AC-M7-08; read again from
+  // the local decisions folder) and tasks (T-TASK-e; read again from the tasks folder).
   const kept = m.docs.filter((d) => {
     const view = viewOf(d);
     return (
       (d.kind === "file" && d.path !== null) ||
       view === "settings" ||
       view?.startsWith("jira:") ||
+      (view !== null && githubPrOf(view) !== null) ||
       view === DECISION_HISTORY_VIEW ||
-      (view !== null && decisionOf(view) !== null)
+      (view !== null && decisionOf(view) !== null) ||
+      (view !== null && taskOf(view) !== null)
     );
   });
   const active = kept.findIndex((d) => d.id === m.activeId);
@@ -68,21 +73,24 @@ export function savedDocuments(m: DocumentsModel): SavedDocuments {
   };
 }
 
-/** Views restored from project.json: Settings, Jira issues, decisions and the decision history (an agent-output tab of an older version is dropped). */
+/** Views restored from project.json: Settings, Jira issues, pull requests, decisions, the decision history and tasks
+ * (an agent-output tab of an older version is dropped). */
 const restorableView = (v: string | undefined): v is ViewId =>
   v !== undefined &&
   isViewId(v) &&
   (v === "settings" ||
     v.startsWith("jira:") ||
+    githubPrOf(v) !== null ||
     v === DECISION_HISTORY_VIEW ||
-    decisionOf(v) !== null);
+    decisionOf(v) !== null ||
+    taskOf(v) !== null);
 
 /** A saved file tab's root (T-M5-02): absent is the project; a root this version does not know is null (dropped). */
 const rootOf = (t: SavedDocuments["tabs"][number]): RootKind | null =>
   t.root === undefined || t.root === "project"
     ? "project"
-    : t.root === "aiWorkspace"
-      ? "aiWorkspace"
+    : t.root === "aiWorkspace" || t.root === "prompts"
+      ? t.root
       : null;
 
 /** A saved tab's key, its tab id: a file's id (its path, D-114), or for a view tab, the view's tab id. */
@@ -139,7 +147,9 @@ export function restorableTabs(saved: SavedDocuments): {
             scrollTop: Number.isFinite(t.scrollTop) && t.scrollTop > 0 ? t.scrollTop : 0,
             preview: t.preview === true,
             tree: restorableTreeState(t.tree),
-            ...(rootOf(t) === "aiWorkspace" ? { root: "aiWorkspace" as const } : {}),
+            ...(rootOf(t) === "aiWorkspace" || rootOf(t) === "prompts"
+              ? { root: rootOf(t) as "aiWorkspace" | "prompts" }
+              : {}),
           },
     ),
     active: activeKey !== null && seen.has(activeKey) ? activeKey : null,

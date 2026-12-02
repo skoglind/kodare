@@ -1,6 +1,12 @@
 // T-M3-07 — documents store: loading, saving, Save / Discard / Cancel (AC-M3-16, -17, -43).
 import { describe, expect, it, vi } from "vitest";
-import { IpcError, type Baseline, type FileContent, type WriteOutcome } from "../ipc/types";
+import {
+  IpcError,
+  type Baseline,
+  type EditorConfig,
+  type FileContent,
+  type WriteOutcome,
+} from "../ipc/types";
 import * as D from "./documents";
 import { untitledId } from "./documents";
 import { createDocumentsStore } from "./documentsStore";
@@ -42,6 +48,21 @@ function setup(files: Record<string, string> = { "a.txt": "one", "b.txt": "two" 
 }
 
 describe("documents store", () => {
+  it("opens new tabs of text files in the mode the settings ask for (T-INV-73)", () => {
+    let mode: "view" | "edit" = "edit";
+    const store = createDocumentsStore(
+      "p1",
+      { fsReadFile: vi.fn(() => new Promise(() => {})), fsWriteFile: vi.fn() } as never,
+      vi.fn(),
+      { textMode: () => mode },
+    );
+    store.getState().open("a.ts");
+    store.getState().open("b.md");
+    mode = "view";
+    store.getState().open("c.ts");
+    expect(store.getState().docs.map((d) => d.mode)).toEqual(["edit", "preview", "view"]);
+  });
+
   it("loads a file once and keeps its tab (AC-M3-16)", async () => {
     const { store, fsReadFile, doc, flush } = setup();
     store.getState().open("a.txt");
@@ -53,7 +74,8 @@ describe("documents store", () => {
     await flush();
     expect(doc("missing.txt")!.load).toEqual({
       status: "error",
-      message: "missing.txt does not exist",
+      // The tab names the file; the reason does not again (F-T-M4-07-02).
+      message: "it does not exist",
     });
   });
 
@@ -122,9 +144,9 @@ describe("documents store", () => {
     store.getState().edit(untitledId(1), "# Notes");
     expect(await store.getState().save(untitledId(1))).toBe("needsPath");
     expect(store.getState().saveAs).toBe(untitledId(1));
-    expect(await store.getState().saveUntitledAs(untitledId(1), "taken.md")).toBe("exists");
+    expect(await store.getState().saveAsPath(untitledId(1), "taken.md")).toBe("exists");
     expect(disk["taken.md"]).toBe("x");
-    expect(await store.getState().saveUntitledAs(untitledId(1), "notes.md")).toBe("saved");
+    expect(await store.getState().saveAsPath(untitledId(1), "notes.md")).toBe("saved");
     expect(disk["notes.md"]).toBe("# Notes");
     expect(store.getState().saveAs).toBeNull();
     expect(doc("notes.md")).toMatchObject({
@@ -148,7 +170,7 @@ describe("documents store", () => {
     // Saving from the close question closes the tab after the dialog.
     store.getState().requestClose([untitledId(1)]);
     await store.getState().answerClose("save");
-    expect(await store.getState().saveUntitledAs(untitledId(1), "draft.txt")).toBe("saved");
+    expect(await store.getState().saveAsPath(untitledId(1), "draft.txt")).toBe("saved");
     expect(store.getState().docs).toEqual([]);
     expect(store.getState().pendingClose).toBeNull();
   });
@@ -216,7 +238,7 @@ describe("documents store, review fixes (T-M3-07)", () => {
     delete disk["a.txt"]; // removed on disk, the tab still has edits
     store.getState().newUntitled();
     store.getState().edit(untitledId(1), "new");
-    expect(await store.getState().saveUntitledAs(untitledId(1), "a.txt")).toBe("openDirty");
+    expect(await store.getState().saveAsPath(untitledId(1), "a.txt")).toBe("openDirty");
     expect(fsWriteFile).not.toHaveBeenCalled();
     expect(doc("a.txt")!.text).toBe("unsaved");
 
@@ -226,7 +248,7 @@ describe("documents store, review fixes (T-M3-07)", () => {
       disk[path] = content;
       return { kind: "saved", baseline: base(content.length) };
     });
-    const saving = store.getState().saveUntitledAs(untitledId(1), "b2.txt");
+    const saving = store.getState().saveAsPath(untitledId(1), "b2.txt");
     store.getState().edit(untitledId(1), "newer");
     release();
     expect(await saving).toBe("saved");
@@ -273,7 +295,7 @@ describe("review fixes (M3 milestone)", () => {
     expect(reads.map((r) => r[0])).toEqual(["logo.png", "logo.txt"]);
   });
 
-  it("a line opened in a Markdown tab in Raw switches it to Edit (F-M3-R-04)", () => {
+  it("a line opened in a tab in a mode its file does not offer (an old Raw) switches it to the text mode (F-M3-R-04)", () => {
     let m = D.openFile(D.EMPTY_DOCUMENTS, "a.md", { mode: "raw" });
     m = D.openFile(m, "a.md", { goto: { line: 3 } });
     expect(m.docs[0]!.mode).toBe("edit");
@@ -419,7 +441,7 @@ describe("file sync in the store (T-M4-04 review)", () => {
     store.getState().checkDisk(["a.txt"]);
     await flush();
     expect(notify.mock.calls.filter(([t]) => String(t).startsWith("Could not check"))).toEqual([
-      ["Could not check a.txt on disk: a.txt: permission denied"],
+      ["Could not check a.txt on disk: permission denied"],
     ]);
     expect(doc("a.txt")!.sync).toEqual(D.SYNCED); // what it shows stays
     fsReadFile.mockReset();
@@ -717,6 +739,263 @@ describe("a failed backup (J15, D-144)", () => {
     fsWriteFile.mockRejectedValueOnce(new IpcError("NotWritable", "a.txt: permission denied"));
     expect(await store.getState().save("a.txt")).toBe("failed");
     expect(store.getState().backupFailed).toBeNull();
-    expect(notify).toHaveBeenCalledWith("Could not save a.txt: a.txt: permission denied");
+    expect(notify).toHaveBeenCalledWith("Could not save a.txt: permission denied", "error");
+  });
+});
+
+// T-TASK-g — a view tab's unsaved work held outside the store (a task document's edits) is asked about on close.
+describe("closing a view tab that holds unsaved work (T-TASK-g)", () => {
+  function viewSetup(saves: boolean) {
+    let held = true;
+    const save = vi.fn(async () => {
+      if (saves) held = false;
+      return saves;
+    });
+    const discard = vi.fn(() => {
+      held = false;
+    });
+    const store = createDocumentsStore(
+      "p1",
+      { fsReadFile: vi.fn(), fsWriteFile: vi.fn() },
+      vi.fn(),
+      {
+        viewUnsaved: (doc) =>
+          held && D.viewOf(doc) === D.taskViewOf("TASK-000001") ? { save, discard } : null,
+      },
+    );
+    store.getState().openView(D.taskViewOf("TASK-000001"));
+    const id = store.getState().activeId ?? "";
+    const open = () => store.getState().docs.some((d) => d.id === id);
+    return { store, id, open, save, discard };
+  }
+
+  it("Cancel keeps the tab and the work; Discard drops the work and closes", async () => {
+    const { store, id, open, save, discard } = viewSetup(true);
+    const cancelled = store.getState().requestClose([id]);
+    expect(store.getState().pendingClose).toEqual({ queue: [id] });
+    await store.getState().answerClose("cancel");
+    await expect(cancelled).resolves.toBe(false);
+    expect(open()).toBe(true);
+    const closed = store.getState().requestClose([id]);
+    await store.getState().answerClose("discard");
+    await expect(closed).resolves.toBe(true);
+    expect(discard).toHaveBeenCalledTimes(1);
+    expect(save).not.toHaveBeenCalled();
+    expect(open()).toBe(false);
+  });
+
+  it("Save closes the tab once the view's save worked; a failed save keeps it", async () => {
+    const saved = viewSetup(true);
+    const closed = saved.store.getState().requestClose([saved.id]);
+    await saved.store.getState().answerClose("save");
+    await expect(closed).resolves.toBe(true);
+    expect(saved.save).toHaveBeenCalledTimes(1);
+    expect(saved.open()).toBe(false);
+
+    const failed = viewSetup(false);
+    const kept = failed.store.getState().requestClose([failed.id]);
+    await failed.store.getState().answerClose("save");
+    await expect(kept).resolves.toBe(false);
+    expect(failed.open()).toBe(true);
+    expect(failed.store.getState().pendingClose).toBeNull();
+  });
+
+  it("a view tab without unsaved work closes at once", async () => {
+    const { store, id, open, discard } = viewSetup(true);
+    discard();
+    await expect(store.getState().requestClose([id])).resolves.toBe(true);
+    expect(open()).toBe(false);
+  });
+});
+
+describe("safety of work (T-INV-65)", () => {
+  it("a failed save stays on the tab with its reason; Save as… writes the text to a new file the tab follows (DOC-16)", async () => {
+    const { store, disk, fsWriteFile, doc, flush, created } = setup({ "dir/a.txt": "one" });
+    store.getState().open("dir/a.txt");
+    await flush();
+    const uid = doc("dir/a.txt")!.uid;
+    store.getState().edit("dir/a.txt", "mine");
+    fsWriteFile.mockRejectedValueOnce(new IpcError("NotFound", "dir does not exist"));
+    expect(await store.getState().save("dir/a.txt")).toBe("failed");
+    expect(doc("dir/a.txt")!.saveError).toBe("dir does not exist");
+    // Only text that can be edited can be saved elsewhere.
+    expect(store.getState().requestSaveAs("nope")).toBe(false);
+    expect(store.getState().requestSaveAs("dir/a.txt")).toBe(true);
+    expect(store.getState().saveAs).toBe("dir/a.txt");
+    // An existing file is never overwritten.
+    disk["b.txt"] = "two";
+    expect(await store.getState().saveAsPath("dir/a.txt", "b.txt")).toBe("exists");
+    expect(disk["b.txt"]).toBe("two");
+    expect(await store.getState().saveAsPath("dir/a.txt", "kept/a.txt")).toBe("saved");
+    expect(fsWriteFile).toHaveBeenLastCalledWith("p1", "kept/a.txt", "mine", null, false);
+    expect(disk["kept/a.txt"]).toBe("mine");
+    expect(disk["dir/a.txt"]).toBe("one");
+    expect(doc("dir/a.txt")).toBeUndefined();
+    expect(doc("kept/a.txt")).toMatchObject({ uid, text: null, sync: D.SYNCED });
+    expect(doc("kept/a.txt")!.saveError).toBeUndefined();
+    expect(store.getState()).toMatchObject({ saveAs: null, focusRequest: "kept/a.txt" });
+    expect(created).toEqual(["kept/a.txt"]);
+  });
+
+  it("Save as… of a conflicting tab keeps both versions: the disk's file stays, mine goes to the new one", async () => {
+    const { store, disk, doc, flush } = setup();
+    store.getState().open("a.txt");
+    await flush();
+    store.getState().edit("a.txt", "mine");
+    disk["a.txt"] = "theirs";
+    store.getState().checkDisk(["a.txt"]);
+    await flush();
+    expect(doc("a.txt")!.sync.kind).toBe("conflict");
+    expect(store.getState().requestSaveAs("a.txt")).toBe(true);
+    expect(await store.getState().saveAsPath("a.txt", "a.mine.txt")).toBe("saved");
+    expect(disk).toMatchObject({ "a.txt": "theirs", "a.mine.txt": "mine" });
+    expect(doc("a.mine.txt")!.sync).toEqual(D.SYNCED);
+  });
+
+  it("recheck: a clean tab takes a changed file, a dirty one gets the conflict, a deleted one its banner (DOC-28)", async () => {
+    const { store, disk, doc, flush, notify, fsReadFile } = setup({
+      "a.txt": "one",
+      "b.txt": "two",
+      "c.txt": "three",
+      "d.txt": "four",
+    });
+    for (const p of ["a.txt", "b.txt", "c.txt", "d.txt"]) store.getState().open(p);
+    await flush();
+    store.getState().edit("b.txt", "mine");
+    disk["a.txt"] = "one, changed";
+    disk["b.txt"] = "two, changed";
+    delete disk["c.txt"];
+    fsReadFile.mockClear();
+    const checked = await store.getState().recheck();
+    expect(fsReadFile).toHaveBeenCalledTimes(4);
+    expect(D.currentText(doc("a.txt")!)).toBe("one, changed");
+    expect(doc("b.txt")!.sync).toMatchObject({ kind: "conflict" });
+    expect(doc("c.txt")!.sync.kind).toBe("deleted");
+    expect(doc("d.txt")!.sync).toEqual(D.SYNCED);
+    expect([...checked.values()]).toEqual([true, true, true, true]);
+    // Only the tabs asked for; a file that cannot be read is said each time it is asked for.
+    fsReadFile.mockClear();
+    fsReadFile.mockRejectedValue(new IpcError("Io", "unreadable"));
+    for (let i = 0; i < 2; i++) {
+      const again = await store.getState().recheck(["d.txt"]);
+      expect(again.get(doc("d.txt")!.uid)).toBe(false);
+    }
+    expect(fsReadFile).toHaveBeenCalledTimes(2);
+    expect(
+      notify.mock.calls.filter(([t]) => t === "Could not check d.txt on disk: unreadable"),
+    ).toHaveLength(2);
+  });
+
+  it("compare: shows the disk version against the tab's text with what the view still holds (DOC-17)", async () => {
+    const { store, doc, flush } = setup();
+    store.getState().open("a.txt");
+    await flush();
+    let held = "";
+    store.getState().setFlusher(D.editorKey(doc("a.txt")!), () => {
+      if (held !== "") store.getState().edit("a.txt", held);
+      held = "";
+    });
+    held = "one, typed";
+    store.getState().compare("a.txt", true);
+    expect(doc("a.txt")!.compare).toBe(true);
+    expect(D.compareTexts(doc("a.txt")!)).toEqual({ disk: "one", mine: "one, typed" });
+    store.getState().compare("a.txt", false);
+    expect(doc("a.txt")!.compare).toBeFalsy();
+    expect(store.getState().focusRequest).toBe("a.txt");
+    // A save ends it.
+    store.getState().compare("a.txt", true);
+    expect(await store.getState().save("a.txt")).toBe("saved");
+    expect(doc("a.txt")!.compare).toBeFalsy();
+  });
+});
+
+describe("whitespace hygiene on save by .editorconfig (T-INV-77, DEC-000015 `formatting`)", () => {
+  function withRules(
+    config: EditorConfig | null | Error,
+    files: Record<string, string> = { "a.txt": "one  \n" },
+  ) {
+    const disk: Record<string, string> = { ...files };
+    const fsReadFile = vi.fn(async (_id: string, path: string): Promise<FileContent> => {
+      const text = disk[path]!;
+      return { kind: "text", text, editable: true, baseline: base(text.length) };
+    });
+    const fsWriteFile = vi.fn(async (_id: string, path: string, content: string) => {
+      disk[path] = content;
+      return { kind: "saved", baseline: base(content.length) } as WriteOutcome;
+    });
+    const editorConfig = vi.fn(async (): Promise<EditorConfig | null> => {
+      if (config instanceof Error) throw config;
+      return config;
+    });
+    const store = createDocumentsStore("p1", { fsReadFile, fsWriteFile } as never, vi.fn(), {
+      editorConfig,
+    });
+    return { store, disk, editorConfig, fsWriteFile };
+  }
+  const rules: EditorConfig = {
+    trimTrailingWhitespace: true,
+    insertFinalNewline: true,
+    files: [".editorconfig"],
+  };
+
+  it("applies only what .editorconfig asks, to the text written and to the tab", async () => {
+    const { store, disk, editorConfig } = withRules(rules);
+    store.getState().open("a.txt");
+    await vi.waitFor(() => expect(store.getState().docs[0]!.load.status).toBe("loaded"));
+    store.getState().edit("a.txt", "one  \ntwo\t");
+    expect(await store.getState().save("a.txt")).toBe("saved");
+    expect(editorConfig).toHaveBeenCalledWith("a.txt", "project");
+    expect(disk["a.txt"]).toBe("one\ntwo\n");
+    const doc = store.getState().docs[0]!;
+    expect(D.isDirty(doc)).toBe(false);
+    expect(D.currentText(doc)).toBe("one\ntwo\n");
+  });
+
+  it("writes the text as typed without rules, or when they cannot be read", async () => {
+    for (const config of [null, { files: [] }, new Error("gone")]) {
+      const { store, disk } = withRules(config);
+      store.getState().open("a.txt");
+      await vi.waitFor(() => expect(store.getState().docs[0]!.load.status).toBe("loaded"));
+      store.getState().edit("a.txt", "one  \ntwo\t");
+      expect(await store.getState().save("a.txt")).toBe("saved");
+      expect(disk["a.txt"]).toBe("one  \ntwo\t");
+    }
+  });
+
+  it("never touches a file that was not edited (a clean tab is not saved)", async () => {
+    const { store, disk, editorConfig } = withRules(rules);
+    store.getState().open("a.txt");
+    await vi.waitFor(() => expect(store.getState().docs[0]!.load.status).toBe("loaded"));
+    expect(await store.getState().save("a.txt")).toBe("unchanged");
+    expect(editorConfig).not.toHaveBeenCalled();
+    expect(disk["a.txt"]).toBe("one  \n");
+  });
+
+  it("typing during the save stays as an edit on top of the trimmed text", async () => {
+    const { store, disk, editorConfig } = withRules(rules);
+    store.getState().open("a.txt");
+    await vi.waitFor(() => expect(store.getState().docs[0]!.load.status).toBe("loaded"));
+    store.getState().edit("a.txt", "x ");
+    let release: (() => void) | undefined;
+    editorConfig.mockImplementationOnce(async () => {
+      await new Promise<void>((r) => (release = r));
+      return rules;
+    });
+    const saving = store.getState().save("a.txt");
+    await vi.waitFor(() => expect(release).toBeDefined());
+    store.getState().edit("a.txt", "x y");
+    release!();
+    expect(await saving).toBe("saved");
+    expect(disk["a.txt"]).toBe("x\n");
+    expect(store.getState().docs[0]!.text).toBe("x y");
+  });
+
+  it("Save as applies the rules of the new file's place", async () => {
+    const { store, disk, editorConfig } = withRules(rules, {});
+    store.getState().newUntitled();
+    store.getState().edit(untitledId(1), "draft   ");
+    expect(await store.getState().saveAsPath(untitledId(1), "docs/new.md")).toBe("saved");
+    expect(editorConfig).toHaveBeenCalledWith("docs/new.md", "project");
+    expect(disk["docs/new.md"]).toBe("draft\n");
   });
 });

@@ -106,8 +106,8 @@ describe("DecisionView", () => {
     fireEvent.click(screen.getByRole("button", { name: "docs/reports.md" }));
     expect(openFile).toHaveBeenLastCalledWith("docs/reports.md", null);
     expect(screen.getByText(/DEC-000009 \(not found\)/)).toBeInTheDocument();
-    // The answer form's slot (T-M7-04).
-    expect(screen.getByRole("button", { name: "Answer…" })).toBeDisabled();
+    // Without answering the view is read-only: no answer button (the placeholder is gone, T-INV-49, WB-40).
+    expect(screen.queryByRole("button", { name: "Answer…" })).toBeNull();
     expect(screen.getByRole("button", { name: "All decisions" })).toBeEnabled();
   });
 
@@ -169,7 +169,7 @@ describe("DecisionView", () => {
     expect(screen.getByText("Answered · version 2")).toBeInTheDocument();
     expect(screen.queryByText("Blocking work")).toBeNull();
     expect(screen.getByText(/Was blocking/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Correct answer…" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Correct answer…" })).toBeNull();
     // The active answer (version 2) is chosen; the recommendation stays marked.
     const json = screen.getByRole("radio", { name: "JSON, recommended by Claude, chosen" });
     expect(json).toHaveAttribute("aria-checked", "true");
@@ -289,6 +289,11 @@ describe("DecisionView", () => {
     expect(screen.queryByRole("button", { name: "Answer…" })).toBeNull();
     expect(screen.queryByText("Blocking work")).toBeNull();
     expect(document.querySelector(".decision__doc--closed")).not.toBeNull();
+    // F-M7-06: no "write your own" hint, and the focus is on the view, not its first read-only option.
+    expect(screen.queryByText("You can write your own answer.")).toBeNull();
+    await waitFor(() =>
+      expect(document.activeElement?.getAttribute("aria-label")).toBe("Decision DEC-000012"),
+    );
   });
 
   it("shows a superseded decision with a link to the newer one", async () => {

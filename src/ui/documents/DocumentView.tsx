@@ -1,11 +1,14 @@
 // One document's content by kind and mode. Text is shown in CodeMirror (CodeView.tsx), CSV also as a table
-// (CsvTable.tsx), `.log` files in View without ANSI sequences; images are shown from their bytes through a `blob:` URL
-// (CSP `img-src blob:`); binary and too large files get an explanation (REQ-DOC-09..11, -13).
+// (CsvTable.tsx), `.log` files in View without ANSI sequences; images in ImageView.tsx, PDFs in PdfView.tsx; binary
+// and too large files get an explanation and "Show in file manager" (REQ-DOC-09..11, -13, T-INV-63); text that is
+// not UTF-8 is shown read-only with its encoding named (DEC-000015 `encodings`).
 import { JiraIssueView } from "./JiraIssueView";
 import { PullRequestView } from "./PullRequestView";
 import { DecisionView, type DecisionLinks } from "./decision/DecisionView";
 import { DecisionHistory } from "./decision/DecisionHistory";
 import { NO_DECISIONS } from "../../state/decisions";
+import { NO_TASKS } from "../../state/tasks";
+import { TaskView } from "./task/TaskView";
 import { SettingsView } from "../settings/SettingsView";
 import { PdfView } from "./PdfView";
 import { useFormatted } from "./format/useFormatted";
@@ -14,13 +17,26 @@ import { HtmlView } from "./HtmlView";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { toIpcError } from "../../ipc/errors";
-import type { RootKind } from "../../ipc/types";
+import type { RootKind, TextEncoding } from "../../ipc/types";
 import * as D from "../../state/documents";
 import type { DocumentsStoreApi } from "../../state/documentsStore";
 import { DialogButton, DialogCard } from "../common/DialogCard";
 import { isLog, stripAnsi, viewColumn } from "./ansi";
-import { CodeView, type EditorCache } from "./CodeView";
+import { CodeView, type EditorCache, type EditorCommands } from "./CodeView";
+import { editorPrefsStore, wrapsByDefault } from "./editorPrefs";
+import { detectIndentation, indentationLabel, withEditorConfig } from "./indentation";
+import { useEditorConfig } from "./useEditorConfig";
+import {
+  applyEditorConfig,
+  charsetNote,
+  describeRules,
+  whitespaceRules,
+} from "../../state/whitespace";
+import { languageOf } from "./languages";
 import { CsvTable } from "./CsvTable";
+import { SettingsFileView } from "./SettingsFileView";
+import { CSV_DELIMITERS, sniffDelimiter } from "./csv";
+import { ImageView } from "./ImageView";
 import { lineText } from "./lines";
 import { MarkdownPreview, PREVIEW_MAX_CHARS } from "./markdown/MarkdownPreview";
 import { WysiwygPreview } from "./markdown/wysiwyg/WysiwygPreview";
@@ -29,6 +45,9 @@ import { defaultTreeState } from "./tree/model";
 import { FORMAT_NAMES, parseStructured, treeFormatOf } from "./tree/parse";
 import { TreeView } from "./tree/TreeView";
 import { DiffView } from "./DiffView";
+import { CommitView } from "./CommitView";
+import { HistoryView } from "./HistoryView";
+import { CompareView } from "./CompareView";
 import { useBlame } from "./useBlame";
 import { ProtocolFileNote } from "./decision/ProtocolFileNote";
 import type { DocumentsServices } from "./DocumentsHost";
@@ -41,17 +60,80 @@ export interface DocumentViewProps {
   doc: D.Doc;
   store: DocumentsStoreApi;
   services: DocumentsServices;
+  /** Opens "Restore backup…" for this document (REQ-DOC-25); the settings view offers it (REQ-DOC-24). */
+  onRestoreBackup?: () => void;
 }
 
 const MIB = 1024 * 1024;
 const size = (bytes: number) =>
   bytes >= MIB ? `${(bytes / MIB).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`;
 
+/** How a text's encoding is named when the file is not UTF-8 (T-INV-63, DOC-08). */
+const ENCODING_NAMES: Record<TextEncoding, string> = {
+  "utf-16le": "UTF-16 LE",
+  "utf-16be": "UTF-16 BE",
+  "utf-8-invalid": "UTF-8 with invalid bytes",
+  "windows-1252": "Windows-1252 (Latin-1)",
+};
+
+/** Text up to this size (its file's bytes) is small enough for the tree, as the editable limit (5 MiB). */
+const TREE_MAX_BYTES = 5 * MIB;
+
 export function DocumentView(props: DocumentViewProps) {
+  const { doc, store } = props;
+  // The comparison with the disk (T-INV-65, DOC-17) takes the document's place while it is shown.
+  const texts = doc.compare ? D.compareTexts(doc) : null;
+  const editable =
+    doc.load.status === "loaded" && doc.load.content.kind === "text" && doc.load.content.editable;
   return (
     <div className="documents__view">
-      <SyncBanner doc={props.doc} store={props.store} />
-      <DocumentContent {...props} />
+      <SaveErrorBanner doc={doc} store={store} />
+      <SyncBanner doc={doc} store={store} />
+      {texts ? (
+        <CompareView
+          title={doc.title}
+          disk={texts.disk}
+          mine={texts.mine}
+          conflict={doc.sync.kind === "conflict"}
+          onClose={() => store.getState().compare(doc.id, false)}
+          onOpenLine={(line) => {
+            store.getState().compare(doc.id, false);
+            store.getState().open(doc.path ?? doc.id, {
+              goto: { line },
+              ...(editable ? { mode: "edit" } : {}),
+              root: doc.root,
+            });
+          }}
+        />
+      ) : (
+        <DocumentContent {...props} />
+      )}
+    </div>
+  );
+}
+
+/**
+ * The last save of the tab failed (T-INV-65, DOC-16): why, and "Save as…" to put the text in another file (a folder
+ * deleted under it, no write access, a read-only AI workspace). The notice says it too; this stays with the tab until
+ * a save succeeds or it is dismissed.
+ */
+function SaveErrorBanner({ doc, store }: { doc: D.Doc; store: DocumentsStoreApi }) {
+  if (doc.saveError === undefined) return null;
+  const actions = store.getState();
+  return (
+    <div className="documents__sync documents__sync--danger" role="alert">
+      <span>
+        Could not save {doc.title}: {doc.saveError.replace(/\.$/, "")}. Your text is only in this
+        tab.
+      </span>
+      {D.isEditableText(doc) && (
+        <button type="button" onClick={() => actions.requestSaveAs(doc.id)}>
+          Save as…
+        </button>
+      )}
+      <button type="button" onClick={() => actions.dismissSaveError(doc.id)}>
+        Dismiss
+      </button>
     </div>
   );
 }
@@ -97,9 +179,15 @@ function SyncBanner({ doc, store }: { doc: D.Doc; store: DocumentsStoreApi }) {
         <span>{doc.title} was deleted on disk.</span>
         {/* Only editable text can be written back (F-T-M4-04-12). */}
         {D.isEditableText(doc) && (
-          <button type="button" onClick={() => void actions.save(doc.id)}>
-            Save (recreate)
-          </button>
+          <>
+            <button type="button" onClick={() => void actions.save(doc.id)}>
+              Save (recreate)
+            </button>
+            {/* Its folder may be gone too: Save (recreate) then fails (T-INV-65, DOC-16). */}
+            <button type="button" onClick={() => actions.requestSaveAs(doc.id)}>
+              Save as…
+            </button>
+          </>
         )}
         {/* The banner is the question for the text it still holds; edits on top are still asked about. */}
         <button
@@ -122,6 +210,16 @@ function SyncBanner({ doc, store }: { doc: D.Doc; store: DocumentsStoreApi }) {
           choose.
           {!diskIsText && " The file on disk is no longer text that can be shown."}
         </span>
+        {/* Compare first: choosing blind is what the comparison is for (T-INV-65, DOC-17). */}
+        {diskIsText && (
+          <button
+            type="button"
+            aria-pressed={!!doc.compare}
+            onClick={() => actions.compare(doc.id, !doc.compare)}
+          >
+            Compare
+          </button>
+        )}
         {diskIsText && (
           <button type="button" onClick={() => actions.viewDisk(doc.id, !sync.viewing)}>
             {sync.viewing ? "Back to my version" : "View disk version"}
@@ -133,6 +231,12 @@ function SyncBanner({ doc, store }: { doc: D.Doc; store: DocumentsStoreApi }) {
         <button type="button" onClick={(e) => ask("discard", e.currentTarget)}>
           Discard mine and reload…
         </button>
+        {/* Keeps both: mine in another file, the tab then shows that one (T-INV-65). */}
+        {D.isEditableText(doc) && (
+          <button type="button" onClick={() => actions.requestSaveAs(doc.id)}>
+            Save mine as…
+          </button>
+        )}
       </div>
       {/* Outside the alert, so opening it does not announce the banner again (F-T-M4-04-13). */}
       {confirm && (
@@ -184,7 +288,14 @@ function decisionLinks(store: DocumentsStoreApi, services: DocumentsServices): D
   };
 }
 
-function DocumentContent({ projectId, doc, store, services, cache }: DocumentViewProps) {
+function DocumentContent({
+  projectId,
+  doc,
+  store,
+  services,
+  cache,
+  onRestoreBackup,
+}: DocumentViewProps) {
   const load = doc.load;
   // A PDF has no lines: a "go to line" that reached it is done (F-T-M4-14-10), once it is shown (F-M4-Q-03).
   const pdfGoto =
@@ -194,7 +305,14 @@ function DocumentContent({ projectId, doc, store, services, cache }: DocumentVie
   }, [pdfGoto, store, doc.id]);
   const jiraKey = doc.kind === "view" ? D.jiraKeyOf(D.viewOf(doc)!) : null;
   if (jiraKey !== null)
-    return <JiraIssueView projectId={projectId} issueKey={jiraKey} services={services.jira} />;
+    return (
+      <JiraIssueView
+        projectId={projectId}
+        issueKey={jiraKey}
+        services={services.jira}
+        openIssue={(key) => store.getState().openView(`jira:${key}`)}
+      />
+    );
   const pr = doc.kind === "view" ? D.githubPrOf(D.viewOf(doc)!) : null;
   if (pr !== null)
     return (
@@ -206,6 +324,7 @@ function DocumentContent({ projectId, doc, store, services, cache }: DocumentVie
         openFile={(path, line) =>
           store.getState().open(path, line !== null ? { goto: { line } } : { mode: "edit" })
         }
+        openCommit={(hash) => store.getState().openView(D.commitView(hash))}
       />
     );
   const decisionId = doc.kind === "view" ? D.decisionOf(D.viewOf(doc)!) : null;
@@ -219,12 +338,74 @@ function DocumentContent({ projectId, doc, store, services, cache }: DocumentVie
         answering={services.decisionAnswering}
       />
     );
+  const taskId = doc.kind === "view" ? D.taskOf(D.viewOf(doc)!) : null;
+  if (taskId !== null)
+    return (
+      <TaskView
+        projectId={projectId}
+        taskId={taskId}
+        tasks={services.tasks ?? NO_TASKS}
+        links={{ openUrl: (url) => services.ipc.openUrl(url), notify: services.notify }}
+      />
+    );
   if (doc.kind === "view" && D.viewOf(doc) === D.DECISION_HISTORY_VIEW)
     return (
       <DecisionHistory
         projectId={projectId}
         decisions={services.decisions ?? NO_DECISIONS}
         openDecision={(id) => store.getState().openView(D.decisionViewOf(id))}
+      />
+    );
+  // A file's change without its document (a deleted file, T-INV-33, WA-04).
+  const diffPath = doc.kind === "view" ? D.gitDiffPathOf(D.viewOf(doc)!) : null;
+  if (diffPath !== null)
+    return (
+      <div className="documents__text">
+        <DiffView
+          projectId={projectId}
+          path={diffPath}
+          version=""
+          dirty={false}
+          gitDiff={services.ipc.gitDiff}
+          gitChanges={services.gitChanges}
+        />
+      </div>
+    );
+  // A commit and a file's or folder's history (T-INV-36).
+  const commitHash = doc.kind === "view" ? D.commitOf(D.viewOf(doc)!) : null;
+  if (commitHash !== null)
+    return (
+      <CommitView
+        projectId={projectId}
+        hash={commitHash}
+        services={{
+          gitCommit: services.ipc.gitCommit,
+          gitCommitDiff: services.ipc.gitCommitDiff,
+          copy: (text) => services.ipc.clipboardWrite("clipboard", text),
+          openUrl: services.ipc.openUrl,
+          notify: services.notify,
+          gitChanges: services.gitChanges,
+        }}
+        openFile={(path, line) =>
+          store.getState().open(path, line !== null ? { goto: { line } } : { preview: true })
+        }
+        openCommit={(hash) => store.getState().openView(D.commitView(hash))}
+        openHistory={(path) => store.getState().openView(D.gitHistoryView(path))}
+      />
+    );
+  const historyPath = doc.kind === "view" ? D.gitHistoryPathOf(D.viewOf(doc)!) : null;
+  if (historyPath !== null)
+    return (
+      <HistoryView
+        projectId={projectId}
+        path={historyPath}
+        services={{
+          gitHistory: services.ipc.gitHistory,
+          gitChanges: services.gitChanges,
+          copy: (text) => services.ipc.clipboardWrite("clipboard", text),
+          notify: services.notify,
+        }}
+        openCommit={(hash) => store.getState().openView(D.commitView(hash))}
       />
     );
   if (doc.kind === "view")
@@ -245,17 +426,37 @@ function DocumentContent({ projectId, doc, store, services, cache }: DocumentVie
   switch (content.kind) {
     case "binary":
     case "tooLarge": {
+      const path = doc.path;
+      // The way on (T-INV-63, DOC-08): the file in the system's file manager, where another program can open it.
+      const reveal = () =>
+        path !== null &&
+        void services.ipc
+          .revealInFileManager(projectId, path, ...D.rootArg(doc.root))
+          .catch((e: unknown) =>
+            services.notify(`Could not show ${doc.title}: ${toIpcError(e).message}`),
+          );
       const note = (
-        <p className="documents__note">
-          {content.kind === "binary"
-            ? `${doc.title} looks like a binary file (${size(content.size)}) and is not shown.`
-            : `${doc.title} is too large to show (${size(content.size)}).`}
-        </p>
+        <div className="documents__unshown">
+          <p className="documents__note">
+            {content.kind === "binary"
+              ? `${doc.title} looks like a binary file (${size(content.size)}) and is not shown.`
+              : `${doc.title} is too large to show (${size(content.size)}).`}
+          </p>
+          {path !== null && (
+            <p className="documents__note-actions">
+              <button type="button" className="documents__notice-action" onClick={reveal}>
+                Show in file manager
+              </button>
+            </p>
+          )}
+        </div>
       );
       // An SVG read as text keeps its modes, so Image stays reachable (F-T-M3-11-05).
       return D.isSvg(doc.title) ? (
         <div className="documents__text">
-          <ModeBar doc={doc} store={store} editable={false} />
+          <div className="documents__bar">
+            <ModeBar doc={doc} store={store} editable={false} />
+          </div>
           {note}
         </div>
       ) : (
@@ -272,7 +473,9 @@ function DocumentContent({ projectId, doc, store, services, cache }: DocumentVie
             path={path}
             title={doc.title}
             version={content}
-            readBytes={readPdf(services, doc.root)}
+            readBytes={readBytesOf(services, doc.root)}
+            savedAt={doc.scrollTop}
+            onPlace={(at) => store.getState().setScroll(doc.id, at)}
             openExternal={() =>
               // The page commands serve the project root only (T-M5-02).
               doc.root !== "project"
@@ -286,24 +489,21 @@ function DocumentContent({ projectId, doc, store, services, cache }: DocumentVie
           />
         );
       }
-      return D.isSvg(doc.title) ? (
-        <div className="documents__text">
-          <ModeBar doc={doc} store={store} editable={false} />
-          <ImageView
-            projectId={projectId}
-            doc={doc}
-            mime={content.mime}
-            version={content}
-            services={services}
-          />
-        </div>
-      ) : (
+      if (doc.path === null) return null;
+      return (
         <ImageView
           projectId={projectId}
-          doc={doc}
+          tabKey={D.editorKey(doc)}
+          path={doc.path}
+          title={doc.title}
           mime={content.mime}
+          fileSize={size(content.size)}
           version={content}
-          services={services}
+          readBytes={readBytesOf(services, doc.root)}
+          // An SVG keeps its modes, in the image's bar (DOC-13: one bar for the document's controls).
+          modes={
+            D.isSvg(doc.title) ? <ModeBar doc={doc} store={store} editable={false} /> : undefined
+          }
         />
       );
     case "text":
@@ -312,69 +512,30 @@ function DocumentContent({ projectId, doc, store, services, cache }: DocumentVie
           projectId={projectId}
           doc={doc}
           editable={content.editable}
+          readOnlyFile={!!content.readOnly}
           decision={content.decision}
+          encoding={content.encoding}
+          truncated={content.truncated}
           store={store}
           cache={cache}
           services={services}
+          onRestoreBackup={onRestoreBackup}
         />
       );
   }
 }
 
-function ImageView({
-  projectId,
-  doc,
-  mime,
-  version,
-  services,
-}: {
-  projectId: string;
-  doc: D.Doc;
-  mime: string;
-  /** Changes when the file is read again. */
-  version: unknown;
-  services: DocumentsServices;
-}) {
-  const [url, setUrl] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    if (doc.path === null) return;
-    let created: string | null = null;
-    let live = true;
-    services.ipc.fsReadImage(projectId, doc.path, ...D.rootArg(doc.root)).then(
-      (bytes) => {
-        if (!live) return;
-        created = URL.createObjectURL(new Blob([bytes], { type: mime }));
-        setUrl(created);
-      },
-      (e: unknown) => live && setError(toIpcError(e).message),
-    );
-    return () => {
-      live = false;
-      if (created) URL.revokeObjectURL(created);
-    };
-    // A new content object (reloaded from disk, T-M4-04) reads the image again.
-  }, [projectId, doc.path, doc.root, mime, services, version]);
-  if (error)
-    return (
-      <p className="documents__note" role="alert">
-        Could not show the image: {error}
-      </p>
-    );
-  return <div className="documents__image">{url && <img src={url} alt={doc.title} />}</div>;
-}
-
-/** The modes a document offers (D.modesOfName); the first is the default (D.defaultMode). */
-export function modesOf(name: string): { mode: D.DocMode; label: string }[] {
-  return D.modesOfName(name).map((mode) => ({ mode, label: MODE_LABELS[mode] ?? mode }));
+/** The modes a document offers (D.modesOfDoc: an untitled one Edit only); the first is the default (D.defaultMode). */
+export function modesOf(doc: Pick<D.Doc, "kind" | "title">): { mode: D.DocMode; label: string }[] {
+  return D.modesOfDoc(doc).map((mode) => ({ mode, label: MODE_LABELS[mode] ?? mode }));
 }
 
 const MODE_LABELS: Record<string, string> = {
   preview: "Preview",
   edit: "Edit",
-  raw: "Raw",
   view: "View",
   table: "Table",
+  settings: "Settings",
   image: "Image",
   tree: "Tree",
   rendered: "Rendered",
@@ -394,10 +555,12 @@ function ModeBar({
   /** A decision protocol file: read-only for that reason (T-M6-08). */
   decision?: string;
 }) {
-  const modes = modesOf(doc.title);
+  const modes = modesOf(doc);
   const mode = modes.some((m) => m.mode === doc.mode) ? doc.mode : modes[0]!.mode;
   const dirty = D.isDirty(doc);
-  const kind = doc.load.status === "loaded" ? doc.load.content.kind : null;
+  const content = doc.load.status === "loaded" ? doc.load.content : null;
+  const kind = content?.kind ?? null;
+  const encoding = content?.kind === "text" ? content.encoding : undefined;
   // Why a mode is unavailable, from what was read (F-M3-Q-11).
   const reason = (m: D.DocMode) =>
     m === "edit" && !editable
@@ -406,13 +569,17 @@ function ModeBar({
         : kind === "text"
           ? decision !== undefined
             ? "Decision files are read-only: answer in the decision view"
-            : "Too large to edit (over 5 MB)"
+            : encoding !== undefined
+              ? `Read-only: encoded as ${ENCODING_NAMES[encoding]}; Kodare saves UTF-8 only`
+              : "Too large to edit (over 5 MB)"
           : kind === null
             ? "Loading…"
             : "Not editable: the file is not shown as text"
       : m === "image" && dirty
         ? "Save or discard the changes first"
         : undefined;
+  // One mode (an untitled document: Edit, DOC-13) is nothing to choose.
+  if (modes.length < 2) return null;
   return (
     <div className="documents__modes" role="group" aria-label="Mode">
       {modes.map(({ mode: m, label }) => (
@@ -431,29 +598,49 @@ function ModeBar({
   );
 }
 
+/** How much of a text the indentation is found from (indentation.ts looks at no more). */
+const INDENT_SAMPLE = 64 * 1024;
+
 /** JavaScript files, formatted in View (REQ-DOC-22). */
 export const isJs = (name: string): boolean => /\.(js|mjs|cjs|jsx)$/i.test(name);
 
 function TextView({
   projectId,
   doc,
-  editable,
+  editable: fileEditable,
+  readOnlyFile,
   decision,
+  encoding,
+  truncated,
   store,
   cache,
   services,
+  onRestoreBackup,
 }: {
   projectId: string;
   doc: D.Doc;
   editable: boolean;
+  /** The user may not write the file: editing waits for "Edit anyway", asked once per tab (T-INV-04, DOC-15). */
+  readOnlyFile: boolean;
   /** Set for a decision protocol file (its decision ID): read-only with a way to its decision view (T-M6-08). */
   decision?: string;
+  /** Set when the file is not UTF-8 (T-INV-63): read-only, the notice names the encoding. */
+  encoding?: TextEncoding;
+  /** Set when only the file's head is shown (over 50 MiB; T-INV-71, STAB-20): the file's size. */
+  truncated?: number;
   store: DocumentsStoreApi;
   cache: EditorCache;
   services: DocumentsServices;
+  onRestoreBackup?: () => void;
 }) {
   const actions = store.getState();
-  const modes = modesOf(doc.title);
+  const [editAnyway, setEditAnyway] = useState(
+    () => !!tabView(projectId, D.editorKey(doc)).editReadOnly,
+  );
+  // A read-only file stays read-only in the tab until the user says to edit it anyway (DEC-000015 `readonly_files`).
+  const lockedReadOnly = fileEditable && readOnlyFile && !editAnyway;
+  const editable = fileEditable && !lockedReadOnly;
+  const modes = modesOf(doc);
   const chosen = modes.some((m) => m.mode === doc.mode) ? doc.mode : modes[0]!.mode;
   const focusRequest = useStore(store, (s) => s.focusRequest);
   // The user trusts the project (D-135): its HTML pages run on open.
@@ -487,8 +674,14 @@ function TextView({
   // The tree (REQ-DOC-19, -21), parsed from what is shown, so it follows edits and reloads. A file over 5 MB (read-only)
   // or one that does not parse is shown as text in View, with a notice naming the line.
   const treeText = disk ?? text;
-  // Not editable because it is a decision file is still small enough for the tree.
-  const small = editable || decision !== undefined;
+  // Not editable because it is a decision file, or not UTF-8 up to 5 MiB, is still small enough for the tree.
+  const small =
+    editable ||
+    decision !== undefined ||
+    (encoding !== undefined &&
+      doc.load.status === "loaded" &&
+      doc.load.content.kind === "text" &&
+      doc.load.content.baseline.size <= TREE_MAX_BYTES);
   const parsed = useMemo(
     () => (chosen === "tree" && small ? parseStructured(doc.title, treeText) : null),
     [chosen, small, doc.title, treeText],
@@ -496,9 +689,9 @@ function TextView({
   const treeFailed = chosen === "tree" && (parsed === null || !parsed.ok);
   const mode = treeFailed ? "view" : chosen;
   const editing = mode === "edit" && editable;
-  // Line numbers in Edit and Raw only: View is for reading (user, 2026-11-26, D-060; was View too, AC-M3-44). A file
-  // the tree cannot show keeps them, so the line its notice names can be found.
-  const numbered = mode === "edit" || mode === "raw" || treeFailed;
+  // Line numbers in Edit only: View is for reading (user, 2026-11-26, D-060; was View too, AC-M3-44). A file the tree
+  // cannot show keeps them, so the line its notice names can be found.
+  const numbered = mode === "edit" || treeFailed;
   const logView = isLog(doc.title) && mode === "view" && disk === null;
   const shown = useMemo(
     () => (disk !== null ? disk : logView ? stripAnsi(text) : text),
@@ -531,12 +724,14 @@ function TextView({
   const variant: ViewVariant =
     disk !== null ? "disk" : logView ? "log" : showFormatted ? "formatted" : "text";
   const own = VIEW_VARIANTS[variant].own;
-  // Inline blame on the caret's line where the editor shows the file's own lines (Edit, Raw; D-097).
+  // Inline blame on the caret's line where the editor shows the file's own lines (Edit; D-097).
+  // `documents.inlineBlame` off: no blame is read (T-INV-35, WA-08).
+  const blameOn = useStore(editorPrefsStore, (s) => s.inlineBlame);
   const blame = useBlame({
     projectId,
     // Git covers the project only: no blame for a file of the AI workspace outside it (T-M5-02).
     path: doc.root === "project" ? doc.path : null,
-    enabled: numbered && variant === "text" && doc.load.status === "loaded",
+    enabled: blameOn && numbered && variant === "text" && doc.load.status === "loaded",
     version:
       doc.load.status === "loaded" && doc.load.content.kind === "text"
         ? `${doc.load.content.baseline.mtimeNs}:${doc.load.content.baseline.size}`
@@ -552,36 +747,194 @@ function TextView({
     const [a, b] = doc.goto.range;
     return { ...doc.goto, range: [viewColumn(raw, a), viewColumn(raw, b)] as [number, number] };
   }, [logView, doc.goto, text]);
+  // The text is in the editor (not a tree, table, preview, diff or page): the same cases as the views below.
+  const inEditor = !(
+    (mode === "tree" && parsed?.ok) ||
+    ((mode === "diff" || mode === "rendered") && doc.root !== "project") ||
+    (mode === "diff" && doc.path !== null) ||
+    mode === "table" ||
+    mode === "settings" ||
+    (mode === "rendered" && doc.path !== null && disk === null) ||
+    mode === "preview"
+  );
+  // Wrap (T-INV-61, DOC-04): per tab, by default on for Markdown, plain text and logs (D-197).
+  const [wrapChoice, setWrapChoice] = useState(() => tabView(projectId, tabKey).wrap);
+  const wrap = wrapChoice ?? wrapsByDefault(doc.title);
+  const chooseWrap = (on: boolean) => {
+    tabView(projectId, tabKey).wrap = on;
+    setWrapChoice(on);
+  };
+  // How Tab and Enter indent (DOC-02): what the start of the file uses, else the language's usual indentation.
+  const tabWidth = useStore(editorPrefsStore, (s) => s.tabWidth);
+  const sample = text.length > INDENT_SAMPLE ? text.slice(0, INDENT_SAMPLE) : text;
+  // The project's .editorconfig (T-INV-77): its indentation wins in Edit; Format applies its whitespace rules.
+  const editorConfig = useEditorConfig(
+    services.editorConfig,
+    projectId,
+    doc.kind === "file" ? doc.path : null,
+    doc.root,
+    doc.baseline ? `${doc.baseline.mtimeNs}:${doc.baseline.size}` : "",
+  );
+  const shownTabWidth = editorConfig?.tabWidth ?? tabWidth;
+  const indentation = useMemo(
+    () =>
+      withEditorConfig(
+        detectIndentation(sample, doc.title, languageOf(doc.title, sample), shownTabWidth),
+        editorConfig,
+        shownTabWidth,
+      ),
+    [sample, doc.title, shownTabWidth, editorConfig],
+  );
+  const rules = editing && variant === "text" ? whitespaceRules(editorConfig) : null;
+  const charset = editing ? charsetNote(editorConfig, text) : null;
+  const editorCommands = useRef<EditorCommands | null>(null);
+  /** Format (T-INV-77): the .editorconfig rules, read again now, applied in the editor as one undo step. */
+  const format = async () => {
+    const read = services.editorConfig;
+    if (!read || doc.path === null) return;
+    let config = editorConfig;
+    try {
+      config = await read(projectId, doc.path, doc.root);
+    } catch {
+      // The rules shown are used.
+    }
+    const changed = editorCommands.current?.transform((t) => applyEditorConfig(t, config));
+    if (changed === false) services.notify(`${doc.title} already follows .editorconfig`);
+  };
+  // The CSV table's delimiter (T-INV-67, DOC-22): found in the file, or the one chosen for the tab.
+  const tableText = disk ?? text;
+  const sniffed = useMemo(
+    () => (mode === "table" ? sniffDelimiter(tableText, doc.title) : ","),
+    [mode, tableText, doc.title],
+  );
+  const [delimiterChoice, setDelimiterChoice] = useState(
+    () => tabView(projectId, tabKey).csvDelimiter,
+  );
+  const delimiter = delimiterChoice ?? sniffed;
+  const chooseDelimiter = (chosen: string) => {
+    const next = chosen === sniffed ? undefined : chosen;
+    tabView(projectId, tabKey).csvDelimiter = next;
+    setDelimiterChoice(next);
+  };
 
   return (
     <div className="documents__text">
-      <ModeBar doc={doc} store={store} editable={editable} decision={decision} />
+      <div className="documents__bar">
+        <ModeBar doc={doc} store={store} editable={fileEditable} decision={decision} />
+        {/* One bar for the document's controls (DOC-13): modes, the JavaScript view, the editor's switches. */}
+        {jsView && (
+          <div className="documents__format" role="group" aria-label="JavaScript view">
+            {wantFormatted && formatted.status === "pending" && (
+              <span className="documents__format-note" role="status">
+                Formatting…
+              </span>
+            )}
+            {wantFormatted && formatted.status === "error" && (
+              <span className="documents__format-note" role="status">
+                Could not format{formatted.line !== null ? ` (line ${formatted.line})` : ""}:{" "}
+                {formatted.message}. Showing the code as written.
+              </span>
+            )}
+            <button type="button" aria-pressed={!asWritten} onClick={() => chooseAsWritten(false)}>
+              Formatted
+            </button>
+            <button type="button" aria-pressed={asWritten} onClick={() => chooseAsWritten(true)}>
+              As written
+            </button>
+          </div>
+        )}
+        {mode === "table" && (
+          <div className="documents__options" role="group" aria-label="Table">
+            <label>
+              Separator{" "}
+              <select value={delimiter} onChange={(e) => chooseDelimiter(e.currentTarget.value)}>
+                {CSV_DELIMITERS.map((d) => (
+                  <option key={d.delimiter} value={d.delimiter}>
+                    {d.label}
+                    {d.delimiter === sniffed ? " (found in the file)" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        )}
+        {inEditor && (
+          <div className="documents__options" role="group" aria-label="Editor">
+            {editing && (
+              <span
+                className="documents__indent"
+                title={
+                  indentation.editorConfig
+                    ? `Indentation from ${editorConfig?.files.at(-1) ?? ".editorconfig"}: Tab and Enter indent with it`
+                    : indentation.detected
+                      ? "Indentation found in the file: Tab and Enter indent with it"
+                      : "The usual indentation for this file type: Tab and Enter indent with it"
+                }
+              >
+                {indentationLabel(indentation)}
+                {indentation.editorConfig ? " (.editorconfig)" : ""}
+              </span>
+            )}
+            {rules !== null && (
+              <button
+                type="button"
+                title={`Apply .editorconfig to the text now: ${describeRules(rules)}. Saving applies it too. Undo with Ctrl+Z.`}
+                onClick={() => void format()}
+              >
+                Format
+              </button>
+            )}
+            <button
+              type="button"
+              aria-pressed={wrap}
+              title="Wrap long lines at the panel's edge"
+              onClick={() => chooseWrap(!wrap)}
+            >
+              Wrap
+            </button>
+          </div>
+        )}
+      </div>
+      {lockedReadOnly && (
+        <p className="documents__notice" role="note">
+          {doc.title} is read-only on disk: Kodare will not change it unless you say so. Saving
+          replaces it and keeps its permissions.
+          <button
+            type="button"
+            className="documents__notice-action"
+            onClick={() => {
+              tabView(projectId, D.editorKey(doc)).editReadOnly = true;
+              setEditAnyway(true);
+            }}
+          >
+            Edit anyway
+          </button>
+        </p>
+      )}
+      {encoding !== undefined && (
+        <p className="documents__notice" role="note">
+          {encoding === "utf-8-invalid"
+            ? `${doc.title} is not valid UTF-8: its invalid bytes are shown as �. `
+            : `${doc.title} is encoded as ${ENCODING_NAMES[encoding]}, not UTF-8. `}
+          It is shown read-only, since Kodare saves UTF-8 only.
+        </p>
+      )}
+      {truncated !== undefined && (
+        <p className="documents__notice" role="note">
+          {doc.title} is {size(truncated)}: only its first 5 MB are shown (whole lines), read-only.
+          Open it in another program to see the rest.
+        </p>
+      )}
+      {charset !== null && (
+        <p className="documents__notice" role="note">
+          {charset}
+        </p>
+      )}
       {decision !== undefined && (
         <ProtocolFileNote
           decision={decision}
           openDecision={(id) => store.getState().openView(D.decisionViewOf(id))}
         />
-      )}
-      {jsView && (
-        <div className="documents__format" role="group" aria-label="JavaScript view">
-          {wantFormatted && formatted.status === "pending" && (
-            <span className="documents__format-note" role="status">
-              Formatting…
-            </span>
-          )}
-          {wantFormatted && formatted.status === "error" && (
-            <span className="documents__format-note" role="status">
-              Could not format{formatted.line !== null ? ` (line ${formatted.line})` : ""}:{" "}
-              {formatted.message}. Showing the code as written.
-            </span>
-          )}
-          <button type="button" aria-pressed={!asWritten} onClick={() => chooseAsWritten(false)}>
-            Formatted
-          </button>
-          <button type="button" aria-pressed={asWritten} onClick={() => chooseAsWritten(true)}>
-            As written
-          </button>
-        </div>
       )}
       {treeFailed && (
         <p className="documents__notice" role="status">
@@ -639,12 +992,41 @@ function TextView({
               : ""
           }
           dirty={D.isDirty(doc)}
-          gitDiff={(id, path) => services.ipc.gitDiff(id, path)}
+          gitDiff={services.ipc.gitDiff}
+          gitChanges={services.gitChanges}
+          // A line of the diff opens the file there (T-INV-34): Edit where the file can be edited, else its text
+          // mode (View).
+          onOpenLine={(line) =>
+            actions.open(doc.path!, {
+              goto: { line },
+              ...(editable ? { mode: "edit" as const } : {}),
+              root: doc.root,
+            })
+          }
+        />
+      ) : mode === "settings" && disk === null ? (
+        <SettingsFileView
+          name={doc.title}
+          text={text}
+          editable={editable}
+          dirty={D.isDirty(doc)}
+          onChange={(next) => actions.edit(doc.id, next)}
+          onSave={() => void actions.save(doc.id)}
+          onReset={() =>
+            actions.edit(
+              doc.id,
+              doc.load.status === "loaded" && doc.load.content.kind === "text"
+                ? doc.load.content.text
+                : text,
+            )
+          }
+          onRestoreBackup={onRestoreBackup}
         />
       ) : mode === "table" ? (
         <CsvTable
           name={doc.title}
-          text={disk ?? text}
+          text={tableText}
+          delimiter={delimiter}
           scrollTop={doc.scrollTop}
           onScroll={(top) => actions.setScroll(doc.id, top)}
         />
@@ -670,7 +1052,14 @@ function TextView({
           onChange={(next) => actions.edit(doc.id, next)}
           readImage={(id, path) => services.ipc.fsReadImage(id, path, ...D.rootArg(doc.root))}
           openUrl={(url) => services.ipc.openUrl(url)}
-          openDocument={(path) => actions.open(path, { preview: true, root: doc.root })}
+          openDocument={(path, anchor) =>
+            actions.open(path, { preview: true, root: doc.root, ...(anchor ? { anchor } : {}) })
+          }
+          anchor={doc.anchor ?? null}
+          onAnchorDone={(found) => {
+            actions.anchorDone(doc.id);
+            if (!found) services.notify(`No heading "#${doc.anchor ?? ""}" in ${doc.title}`);
+          }}
           notify={services.notify}
           scrollTop={doc.scrollTop}
           onScroll={(top) => actions.setScroll(doc.id, top)}
@@ -683,7 +1072,14 @@ function TextView({
           text={disk ?? text}
           readImage={(id, path) => services.ipc.fsReadImage(id, path, ...D.rootArg(doc.root))}
           openUrl={(url) => services.ipc.openUrl(url)}
-          openDocument={(path) => actions.open(path, { preview: true, root: doc.root })}
+          openDocument={(path, anchor) =>
+            actions.open(path, { preview: true, root: doc.root, ...(anchor ? { anchor } : {}) })
+          }
+          anchor={doc.anchor ?? null}
+          onAnchorDone={(found) => {
+            actions.anchorDone(doc.id);
+            if (!found) services.notify(`No heading "#${doc.anchor ?? ""}" in ${doc.title}`);
+          }}
           notify={services.notify}
           scrollTop={doc.scrollTop}
           onScroll={(top) => actions.setScroll(doc.id, top)}
@@ -722,6 +1118,14 @@ function TextView({
           onGotoDone={() => actions.gotoDone(doc.id)}
           onFocusDone={() => actions.focusDone()}
           blame={variant === "text" ? blame : null}
+          // A click on the blame (or Ctrl+Alt+B) opens its commit (T-INV-35, WA-08).
+          onOpenCommit={(hash) => actions.openView(D.commitView(hash))}
+          wrap={wrap}
+          indentation={indentation}
+          tabWidth={shownTabWidth}
+          onEditor={
+            variant === "text" ? (commands) => (editorCommands.current = commands) : undefined
+          }
         />
       )}
     </div>
@@ -732,17 +1136,17 @@ function TextView({
  * HTML, open in another application) cover the project root only (T-M5-02). */
 const NOT_IN_AIWS = "Not available for files of the AI workspace outside the project.";
 
-/** The bytes of a PDF, one stable function per services object and root (the view reads again only when the file
- * changes). */
-const pdfReaders = new WeakMap<
+/** The bytes of an image or a PDF, one stable function per services object and root (the view reads again only when
+ * the file changes). */
+const byteReaders = new WeakMap<
   DocumentsServices,
   Map<RootKind, (id: string, path: string) => Promise<ArrayBuffer>>
 >();
-function readPdf(services: DocumentsServices, root: RootKind) {
-  let byRoot = pdfReaders.get(services);
+function readBytesOf(services: DocumentsServices, root: RootKind) {
+  let byRoot = byteReaders.get(services);
   if (!byRoot) {
     byRoot = new Map();
-    pdfReaders.set(services, byRoot);
+    byteReaders.set(services, byRoot);
   }
   let read = byRoot.get(root);
   if (!read) {

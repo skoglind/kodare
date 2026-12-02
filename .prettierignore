@@ -16,3 +16,6 @@ src/ipc/contract.sample.json
 src-tauri/templates/decisions/schema
 # The decision fixture corpus: hand-written, hashed byte for byte, some deliberately broken (T-M6-01)
 src-tauri/crates/kodare-core/tests/fixtures/decisions
+# State files byte for byte as a release wrote them (T-INV-21); never reformatted
+src-tauri/tests/fixtures/state-*
+coverage

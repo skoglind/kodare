@@ -1,10 +1,11 @@
 // Per-project, per-tab view state kept outside the documents store (D-049, F-M4-A-03, T-M9-00): one registry for
 // the editor states (undo, caret), the formatted JavaScript View (result, scroll, "As written"), the PDF view's zoom
-// and position, the rendered HTML view's page token and whether a tab's page was run, and the restored remote views
-// that wait for a click. Tabs are keyed by their editor key (the tab uid, stable through Save As and renames); held
+// and position, the image view's zoom, the CSV delimiter chosen, the rendered HTML view's page token and whether a
+// tab's page was run, and the restored remote views that wait for a click. Tabs are keyed by their editor key (the tab uid, stable through Save As and renames); held
 // views by key (they are held before their tab exists). Closed tabs are pruned when the tab set changes, a closed
 // project is forgotten as a whole.
 import * as D from "../../state/documents";
+import { forgetRemoteTitles } from "../../state/remoteTitles";
 import type { EditorCache } from "./CodeView";
 import type { Formatted } from "./format/useFormatted";
 
@@ -46,12 +47,20 @@ export interface TabView {
   formattedScroll?: number;
   asWritten?: boolean;
   pdf?: PdfPlace;
+  /** The image view's zoom (T-INV-67, DOC-24); unset: fit the panel. */
+  imageZoom?: number;
+  /** The CSV table's delimiter chosen for the tab (T-INV-67, DOC-22); unset: the one found in the file. */
+  csvDelimiter?: string;
   /** An HTML tab whose page the user ran ("Run page", J1): the files' versions it ran with (HtmlView's `version`).
    * Pages never run on open; this tab's page does until the tab is closed (a reopened file is a new tab and waits
    * again) or one of those files changes on disk (RV-07: a new version waits for a new click). */
   pageRun?: string;
   /** The page ran, then a file of it changed on disk: the gate says so. */
   pageChanged?: boolean;
+  /** The user chose to edit this tab's read-only file anyway (T-INV-04): asked once per tab. */
+  editReadOnly?: boolean;
+  /** The tab's Wrap switch (T-INV-61, DOC-04); unset: the file type's default (`wrapsByDefault`). */
+  wrap?: boolean;
 }
 
 export interface ProjectViews {
@@ -64,6 +73,20 @@ export interface ProjectViews {
   /** Restored remote views (Jira issues, pull requests) that wait for a click (F-M11-S-03), by key. HTML pages wait
    * for "Run page" on every open instead (`TabView.pageRun`, J1). */
   readonly heldPages: Set<string>;
+  /** Remote documents (pull requests, Jira issues) by view key: the last result, the scroll position and the texts
+   * typed but not published (T-INV-06, WA-15). Documents mounts only the active tab, so this outlives a tab switch;
+   * the document shows the kept result at once and refreshes in the background. */
+  readonly remote: Map<string, RemoteView>;
+}
+
+/** What one remote document keeps across tab switches. */
+export interface RemoteView {
+  result?: unknown;
+  /** When `result` was read (ms since the epoch): "read 2 min ago" beside Refresh (T-INV-38, WA-23). */
+  readAt?: number;
+  scroll?: number;
+  /** Unpublished texts by box (a thread id, "comment"). */
+  readonly drafts: Map<string, string>;
 }
 
 const projects = new Map<string, ProjectViews>();
@@ -72,7 +95,13 @@ const projects = new Map<string, ProjectViews>();
 export function viewsOf(projectId: string): ProjectViews {
   let views = projects.get(projectId);
   if (!views) {
-    views = { editors: new Map(), tabs: new Map(), pageToken: null, heldPages: new Set() };
+    views = {
+      editors: new Map(),
+      tabs: new Map(),
+      pageToken: null,
+      heldPages: new Set(),
+      remote: new Map(),
+    };
     projects.set(projectId, views);
   }
   return views;
@@ -112,6 +141,7 @@ export function pruneViews(projectId: string, docs: readonly D.Doc[]): void {
 /** Forgets everything of a closed project (its page token is gone in the backend too). */
 export function forgetViews(projectId: string): void {
   projects.delete(projectId);
+  forgetRemoteTitles(projectId);
 }
 
 /** The project's trust was revoked (D-135): every HTML tab's "Run page" click is forgotten, so each page waits behind
@@ -121,4 +151,12 @@ export function resetPageRuns(projectId: string): void {
     view.pageRun = undefined;
     view.pageChanged = false;
   }
+}
+
+/** Remote document `key`'s kept state in project `projectId` (created on first use). */
+export function remoteView(projectId: string, key: string): RemoteView {
+  const remote = viewsOf(projectId).remote;
+  let view = remote.get(key);
+  if (!view) remote.set(key, (view = { drafts: new Map() }));
+  return view;
 }

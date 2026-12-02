@@ -3,27 +3,46 @@
 // Element sizes are stubbed to a 1400×800 window (0×0 inside hidden projects, like display:none) so widths can be
 // computed by hand (see src/state/layout.test.ts). Drags send several pointer moves to `window`, as a browser does
 // while the button is held, so re-renders during a gesture are exercised.
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
-import type { FileList } from "./ipc/types";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi, type Mock } from "vitest";
+import type { FileList, GitStatus } from "./ipc/types";
 import { App, type AppServices } from "./App";
 import { Dialog } from "./ui/Dialog";
 import { createActivityStore, linkActivity } from "./state/activity";
+import { createClaudeWaiting, linkClaudeWaiting } from "./state/claudeWaiting";
 import { createProjectStore } from "./state/projectStore";
 import { FakeBackend } from "./test/fixtures";
-import { matchShortcut, setShortcutOverrides, type ShortcutAction } from "./ui/shortcuts";
+import {
+  matchShortcut,
+  setShortcutOverrides,
+  SUGGESTED_SHORTCUTS,
+  type DocumentAction,
+  type ShortcutAction,
+} from "./ui/shortcuts";
+import { panelOf } from "./ui/panelFocus";
 import { WorkspaceHost, type WorkspaceServices } from "./widgets/WorkspaceHost";
 import { createGlobalSettingsStore } from "./state/settingsStore";
+import { guideRequest, requestGuide } from "./ui/guide/guideRequest";
 import { createSource } from "./state/sources";
 import { defineWidget } from "./widgets/registry";
+import { fakeTasks, tasksOf, tasksSummary } from "./test/taskFixtures";
+import { tasksWidget } from "./widgets/tasks/TasksWidget";
+import { tasksTab } from "./widgets/tasks/TasksTab";
+import { decisionsTab, decisionsWidget } from "./widgets/decisions/DecisionsWidget";
+import { createDecisionsStore } from "./state/decisions";
+import type { DecisionsSummary, DecisionsUpdate } from "./ipc/types";
 import type { EffectiveSettings } from "./ipc/types";
 
 type TestServices = AppServices & {
   pickDirectory: ReturnType<typeof vi.fn>;
   toggleFullscreen: ReturnType<typeof vi.fn>;
   adjustFontSize: ReturnType<typeof vi.fn>;
+  adjustZoom: ReturnType<typeof vi.fn>;
   newDocument: ReturnType<typeof vi.fn>;
   openSettings: ReturnType<typeof vi.fn>;
+  openNextDecision: ReturnType<typeof vi.fn>;
+  openDecisionInbox: ReturnType<typeof vi.fn>;
+  openDocumentsWindow: ReturnType<typeof vi.fn>;
   quickOpen: NonNullable<AppServices["quickOpen"]> & {
     refresh: Mock<(projectId: string) => Promise<FileList>>;
     choose: Mock<(projectId: string, path: string, line: number | null) => void>;
@@ -35,13 +54,22 @@ const FILES = {
   limited: false,
 };
 
-function renderApp(picks: (string | null)[] = [], workspace?: WorkspaceServices) {
+function renderApp(
+  picks: (string | null)[] = [],
+  workspace?: WorkspaceServices,
+  extra: Partial<AppServices> = {},
+) {
   const services: TestServices = {
+    ...extra,
     pickDirectory: vi.fn(async () => picks.shift() ?? null),
     toggleFullscreen: vi.fn(async () => {}),
     adjustFontSize: vi.fn((_step: 1 | -1 | 0) => {}),
+    adjustZoom: vi.fn((_step: 1 | -1 | 0) => {}),
     newDocument: vi.fn((_projectId: string) => {}),
     openSettings: vi.fn((_projectId: string) => {}),
+    openNextDecision: vi.fn((_projectId: string) => {}),
+    openDecisionInbox: vi.fn((_projectId: string) => {}),
+    openDocumentsWindow: vi.fn(() => {}),
     quickOpen: {
       last: () => null,
       refresh: vi.fn(async (_projectId: string) => FILES),
@@ -159,6 +187,71 @@ describe("App shell", () => {
     expect(tabs()).toEqual([]);
   });
 
+  it("with no folder open, Ctrl+, and the start screen's Settings show the global settings (T-INV-76, SET-06)", async () => {
+    const globalSettings = { store: createGlobalSettingsStore(), write: vi.fn(async () => {}) };
+    const { services } = renderApp(["/w/a"], undefined, { globalSettings });
+    await press(",", { ctrlKey: true });
+    expect(services.openSettings).not.toHaveBeenCalled();
+    expect(screen.getByRole("heading", { name: "Settings" })).toBeInTheDocument();
+    expect(screen.getByText(/No folder is open: these are the global settings/)).toBeVisible();
+    // Global only: no Project tab.
+    expect(screen.queryByRole("tab")).toBeNull();
+    expect(document.querySelector('[data-settings-tab="global"]')).not.toBeNull();
+    const back = screen.getByRole("button", { name: "← Start screen" });
+    expect(document.activeElement).toBe(back);
+    expect(screen.queryByText("No folder is open.")).toBeNull();
+    // Back: the start screen, the focus on its Settings button.
+    await act(async () => {
+      fireEvent.click(back);
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const settings = screen.getByRole("button", { name: "Settings" });
+    expect(screen.getByText("No folder is open.")).toBeInTheDocument();
+    expect(document.activeElement).toBe(settings);
+    await act(async () => {
+      fireEvent.click(settings);
+    });
+    expect(screen.getByRole("heading", { name: "Settings" })).toBeInTheDocument();
+    // A folder opened meanwhile (the tab bar's +) replaces them; closing it shows the start screen again.
+    await openFolders(1);
+    expect(tabs()).toEqual(["a"]);
+    expect(screen.queryByRole("button", { name: "← Start screen" })).toBeNull();
+    // With a project, Ctrl+, opens its Settings tab as before.
+    await press(",", { ctrlKey: true });
+    expect(services.openSettings).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Close a" }));
+    });
+    expect(screen.getByText("No folder is open.")).toBeInTheDocument();
+  });
+
+  it("without the global settings services the start screen offers no Settings", () => {
+    renderApp();
+    expect(screen.queryByRole("button", { name: "Settings" })).toBeNull();
+  });
+
+  it("lists the recent folders on the start screen and in the + menu, the missing one marked (T-INV-57)", async () => {
+    const recentProjects = vi.fn(async () => [
+      { root: "/srv/old", exists: true },
+      { root: "/srv/gone", exists: false },
+    ]);
+    const { store } = renderApp([], undefined, { recentProjects });
+    await act(async () => store.getState().setRecent(["/srv/old", "/srv/gone"]));
+    expect(recentProjects).toHaveBeenCalled();
+    expect(await screen.findByText("Not found")).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^old/ }));
+    });
+    expect(tabs()).toEqual(["old"]);
+    // Open now, so no longer offered; + lists the rest under "Open folder…".
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Open folder" }));
+    });
+    expect(screen.getByRole("menuitem", { name: /^Open folder…/ })).toBeEnabled();
+    expect(screen.getByRole("menuitem", { name: "gone — /srv (not found)" })).toBeDisabled();
+    expect(screen.queryByRole("menuitem", { name: /^old/ })).toBeNull();
+  });
+
   it("+ opens the picker; the chosen folder becomes an active tab with the full path as tooltip", async () => {
     // AC-M1-07, AC-M1-08
     const { services } = renderApp(["/home/u/alpha"]);
@@ -170,12 +263,70 @@ describe("App shell", () => {
     expect(screen.queryByText("No folder is open.")).not.toBeInTheDocument();
   });
 
+  it("the setup guide opens by itself at a first start, and from the start screen (TASK-000087)", async () => {
+    const guide = (offered: boolean) => ({
+      settings: { store: createGlobalSettingsStore(), write: vi.fn(async () => undefined) },
+      done: vi.fn(async () => undefined),
+      offered: vi.fn(async () => offered),
+    });
+    const first = guide(true);
+    renderApp([], undefined, { guide: first });
+    expect(await screen.findByRole("dialog", { name: "Welcome to Kodare" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Skip the guide" }));
+    expect(first.done).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    cleanup();
+    const later = guide(false);
+    renderApp([], undefined, { guide: later });
+    await act(async () => undefined);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Set up Kodare" }));
+    expect(screen.getByRole("dialog", { name: "Welcome to Kodare" })).toBeInTheDocument();
+  });
+
+  it("Settings' Run the guide… opens the guide; closing it clears the request (TASK-000087)", async () => {
+    renderApp([], undefined, {
+      guide: {
+        settings: { store: createGlobalSettingsStore(), write: vi.fn(async () => undefined) },
+        done: vi.fn(async () => undefined),
+        offered: vi.fn(async () => false),
+      },
+    });
+    await act(async () => undefined);
+    act(() => requestGuide());
+    expect(screen.getByRole("dialog", { name: "Welcome to Kodare" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Skip the guide" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(guideRequest.getState().open).toBe(false);
+  });
+
+  it("warnings and errors are in the strip at the top, info and success the toast (TASK-000085)", () => {
+    const { store } = renderApp();
+    act(() => {
+      store.getState().notify("Could not copy", "warning");
+      store.getState().notify("Save failed", "error");
+      store.getState().notify("Copied a.txt", "info");
+      store.getState().notify("Saved.", "success");
+    });
+    const strip = screen.getByRole("region", { name: "Notices" });
+    expect(strip).toHaveTextContent("Could not copy");
+    expect(strip).toHaveTextContent("Save failed");
+    expect(strip).not.toHaveTextContent("Copied a.txt");
+    const toast = document.querySelector(".notices")!;
+    expect(toast).toHaveTextContent("Copied a.txt");
+    expect(toast).toHaveTextContent("Saved.");
+    expect(toast).not.toHaveTextContent("Could not copy");
+    // The strip comes before the panels: it pushes them down.
+    expect(strip.nextElementSibling).toHaveClass("workspace");
+  });
+
   it("cancelling the picker changes nothing; Ctrl+Shift+N opens it too", async () => {
     const { services } = renderApp([null]);
     await press("N");
     expect(services.pickDirectory).toHaveBeenCalledTimes(1);
     expect(tabs()).toEqual([]);
-    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+    // Neither the strip (warnings) nor the toast (info) holds a notice.
+    for (const s of screen.getAllByRole("status")) expect(s).toBeEmptyDOMElement();
   });
 
   it("the picker is never shown twice at once, and held keys do not repeat it", async () => {
@@ -332,6 +483,32 @@ describe("App shell", () => {
     expect(width("documents")).toBe("520px");
   });
 
+  it("Ctrl+Shift+H shows the Explorer's Files tab and focuses Search in files (UX-14)", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    try {
+      const { store } = renderApp(["/w/a"]);
+      await openFolders(1);
+      const id = store.getState().activeId!;
+      act(() => store.getState().setLeftTab(id, "workspace"));
+      await press("B");
+      expect(width("explorer")).toBe("collapsed");
+
+      await press("H");
+      expect(width("explorer")).toBe("260px");
+      const files = within(activeView()).getByRole("tab", { name: "Files" });
+      expect(files).toHaveAttribute("aria-selected", "true");
+      // No Explorer services in this test: a stand-in field where the panel puts its own.
+      const field = document.createElement("input");
+      field.dataset.searchInFiles = id;
+      document.getElementById(`left-panel-${id}-files`)!.appendChild(field);
+      await press("H");
+      act(() => vi.runOnlyPendingTimers());
+      expect(document.activeElement).toBe(field);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("panel toggles are disabled without a project", () => {
     renderApp();
     expect(screen.getByRole("button", { name: "Explorer" })).toBeDisabled();
@@ -376,6 +553,16 @@ describe("App shell", () => {
     expect(services.adjustFontSize.mock.calls).toEqual([[1], [-1], [0]]);
   });
 
+  it("Ctrl+Alt+= (or +) / Ctrl+Alt+- / Ctrl+Alt+0 zoom every window; the terminal font keys stay (T-INV-73)", async () => {
+    const { services } = renderApp();
+    await press("=", { ctrlKey: true, altKey: true });
+    await press("+", { ctrlKey: true, altKey: true, shiftKey: true });
+    await press("-", { ctrlKey: true, altKey: true });
+    await press("0", { ctrlKey: true, altKey: true });
+    expect(services.adjustZoom.mock.calls).toEqual([[1], [1], [-1], [0]]);
+    expect(services.adjustFontSize).not.toHaveBeenCalled();
+  });
+
   it("F11 toggles fullscreen one call at a time; a failure becomes a notice", async () => {
     // AC-M1-05; review F-T-M1-06-04
     const { services } = renderApp();
@@ -390,55 +577,93 @@ describe("App shell", () => {
     expect(services.toggleFullscreen).toHaveBeenCalledTimes(2);
     services.toggleFullscreen.mockRejectedValueOnce(new Error("no compositor"));
     await press("F11", {});
-    expect(screen.getByRole("status")).toHaveTextContent(
-      "Could not toggle fullscreen: no compositor",
-    );
+    // A warning: in the notice strip at the top (TASK-000085).
+    expect(
+      within(screen.getByRole("region", { name: "Notices" })).getByRole("status"),
+    ).toHaveTextContent("Could not toggle fullscreen: no compositor");
   });
 });
 
 describe("global shortcuts are stopped before the terminal (F-M2-T-01)", () => {
   // The terminal (xterm) reads keydown on an element inside the terminal area. The app's window listener must run
   // in the capture phase and stop every app shortcut there, or the shell would receive the keys as well.
-  const KEYS: Record<ShortcutAction, KeyboardEventInit> = {
+  // Ctrl+N goes to the shell from a terminal (its own test below); the one-panel focus keys are unbound by default.
+  type Stopped = Exclude<
+    ShortcutAction,
+    "newDocument" | "focusPersonal" | "focusExplorer" | "focusDocuments" | DocumentAction
+  >;
+  const KEYS: Record<Stopped, KeyboardEventInit> = {
     openFolder: { key: "N", ctrlKey: true, shiftKey: true },
     toggleExplorer: { key: "B", ctrlKey: true, shiftKey: true },
+    // After Ctrl+Shift+B: it shows the hidden Explorer again.
+    searchInFiles: { key: "H", ctrlKey: true, shiftKey: true },
+    // From the focused Personal pane to the next / previous shown panel (T-INV-56).
+    nextPanel: { key: "F6" },
+    previousPanel: { key: "F6", shiftKey: true },
     toggleDocuments: { key: "D", ctrlKey: true, shiftKey: true },
     previousProject: { key: "PageUp", ctrlKey: true, shiftKey: true },
     nextProject: { key: "PageDown", ctrlKey: true, shiftKey: true },
+    // Before Ctrl+Shift+Enter: with the Personal pane zoomed, the Claude pane is shown again first (a timeout).
+    focusClaude: { key: "T", ctrlKey: true, shiftKey: true },
     zoomTerminal: { key: "Enter", ctrlKey: true, shiftKey: true },
     toggleFullscreen: { key: "F11" },
     fontBigger: { key: "=", ctrlKey: true },
     fontSmaller: { key: "-", ctrlKey: true },
     fontReset: { key: "0", ctrlKey: true },
-    newDocument: { key: "n", code: "KeyN", ctrlKey: true },
+    zoomIn: { key: "=", ctrlKey: true, altKey: true },
+    zoomOut: { key: "-", ctrlKey: true, altKey: true },
+    zoomReset: { key: "0", ctrlKey: true, altKey: true },
     // Before Ctrl+P: the palette it opens owns the keyboard.
     openSettings: { key: ",", ctrlKey: true },
+    // Off by default (T-INV-48): bound to their suggested keys for this test.
+    nextDecision: { key: "n", code: "KeyN", ctrlKey: true, altKey: true },
+    decisionInbox: { key: "i", code: "KeyI", ctrlKey: true, altKey: true },
+    documentsWindow: { key: "d", code: "KeyD", ctrlKey: true, altKey: true },
     quickOpen: { key: "p", code: "KeyP", ctrlKey: true },
   };
 
   it("every app shortcut runs its action and never reaches a listener in the terminal area", async () => {
+    setShortcutOverrides(SUGGESTED_SHORTCUTS as Record<string, string>);
+    onTestFinished(() => setShortcutOverrides({}));
     const { services } = renderApp(["/w/a", "/w/b"]);
     await openFolders(2); // the picker queue is now empty: Ctrl+Shift+N opens it and gets "cancelled"
     const zoomed = () =>
       activeView().querySelector<HTMLElement>(".terminal--zoomed")?.dataset.terminalRole ?? null;
     /** A value that changes when the action has run. */
-    const effect: Record<ShortcutAction, () => unknown> = {
+    const panel = () => panelOf(activeView().dataset.projectId!, document.activeElement);
+    const effect: Record<Stopped, () => unknown> = {
       openFolder: () => services.pickDirectory.mock.calls.length,
       toggleExplorer: () => width("explorer"),
+      searchInFiles: () => width("explorer"),
+      nextPanel: panel,
+      previousPanel: panel,
       toggleDocuments: () => width("documents"),
       previousProject: selected,
       nextProject: selected,
       zoomTerminal: zoomed,
+      focusClaude: () =>
+        document.activeElement?.closest<HTMLElement>("[data-terminal-role]")?.dataset.terminalRole,
       toggleFullscreen: () => services.toggleFullscreen.mock.calls.length,
       fontBigger: () => services.adjustFontSize.mock.calls.length,
       fontSmaller: () => services.adjustFontSize.mock.calls.length,
       fontReset: () => services.adjustFontSize.mock.calls.length,
-      newDocument: () => services.newDocument.mock.calls.length,
+      zoomIn: () => services.adjustZoom.mock.calls.length,
+      zoomOut: () => services.adjustZoom.mock.calls.length,
+      zoomReset: () => services.adjustZoom.mock.calls.length,
       quickOpen: () => screen.queryAllByRole("dialog", { name: "Quick open" }).length,
       openSettings: () => services.openSettings.mock.calls.length,
+      nextDecision: () => services.openNextDecision.mock.calls.length,
+      decisionInbox: () => services.openDecisionInbox.mock.calls.length,
+      documentsWindow: () => services.openDocumentsWindow.mock.calls.length,
     };
 
-    for (const action of Object.keys(KEYS) as ShortcutAction[]) {
+    // Each Claude pane gets the input xterm would put there (no xterm in these tests): Ctrl+Shift+T focuses it.
+    for (const section of document.querySelectorAll('[data-terminal-role="claude"]')) {
+      const input = document.createElement("textarea");
+      input.className = "xterm-helper-textarea";
+      section.appendChild(input);
+    }
+    for (const action of Object.keys(KEYS) as Stopped[]) {
       const init = { ...KEYS[action], bubbles: true, cancelable: true };
       const keyLike = { key: "", ctrlKey: false, shiftKey: false, altKey: false, metaKey: false };
       expect(matchShortcut({ ...keyLike, ...init }), action).toBe(action);
@@ -462,6 +687,148 @@ describe("global shortcuts are stopped before the terminal (F-M2-T-01)", () => {
       expect(event.defaultPrevented, action).toBe(true);
       expect(effect[action](), action).not.toEqual(before);
     }
+  });
+});
+
+describe("keyboard and terminal defaults (T-INV-56)", () => {
+  const keyOn = async (target: Element, init: KeyboardEventInit) => {
+    const event = new KeyboardEvent("keydown", { ...init, bubbles: true, cancelable: true });
+    await act(async () => {
+      target.dispatchEvent(event);
+    });
+    return event;
+  };
+  const ctrlN = { key: "n", code: "KeyN", ctrlKey: true };
+  const projectId = () => activeView().dataset.projectId!;
+  const focusedPanel = () => panelOf(projectId(), document.activeElement);
+
+  it("Ctrl+N in a terminal goes to the shell; elsewhere it is a new document (DEC-000015 ctrl_pn)", async () => {
+    const { services } = renderApp(["/w/a"]);
+    await openFolders(1);
+    const pane = within(activeView()).getByRole("region", { name: "Personal" });
+    const target = pane.querySelector<HTMLElement>(".terminal__placeholder")!;
+    const seen = vi.fn();
+    target.addEventListener("keydown", seen);
+    const inTerminal = await keyOn(target, ctrlN);
+    expect(seen).toHaveBeenCalledTimes(1);
+    expect(inTerminal.defaultPrevented).toBe(false);
+    expect(services.newDocument).not.toHaveBeenCalled();
+    // Ctrl+P stays Kodare's in a terminal (D-032).
+    await keyOn(target, { key: "p", code: "KeyP", ctrlKey: true });
+    expect(seen).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("dialog", { name: "Quick open" })).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Go to file" }), { key: "Escape" });
+
+    const elsewhere = await keyOn(within(activeView()).getByRole("tab", { name: "Files" }), ctrlN);
+    expect(elsewhere.defaultPrevented).toBe(true);
+    expect(services.newDocument).toHaveBeenCalledTimes(1);
+    // Remapped, the action still leaves its keys to a focused terminal.
+    try {
+      setShortcutOverrides({ newDocument: "Ctrl+Alt+N" });
+      await keyOn(target, { key: "n", ctrlKey: true, altKey: true });
+      expect(services.newDocument).toHaveBeenCalledTimes(1);
+    } finally {
+      setShortcutOverrides({});
+    }
+  });
+
+  it("F6 / Shift+F6 cycle the shown panels; hiding the focused panel gives a terminal the focus (UX-01)", async () => {
+    renderApp(["/w/a"]);
+    await openFolders(1);
+    // Without hosts the Documents panel holds nothing to focus: F6 passes over it.
+    await press("F6", {});
+    expect(focusedPanel()).toBe("explorer");
+    await press("F6", {});
+    expect(focusedPanel()).toBe("claude");
+    await press("F6", {});
+    expect(focusedPanel()).toBe("personal");
+    await press("F6", {});
+    expect(focusedPanel()).toBe("explorer");
+    await press("F6", { shiftKey: true });
+    expect(focusedPanel()).toBe("personal");
+    await press("F6", { shiftKey: true });
+    expect(focusedPanel()).toBe("claude");
+
+    await press("F6", { shiftKey: true });
+    expect(focusedPanel()).toBe("explorer");
+    await press("B");
+    expect(width("explorer")).toBe("collapsed");
+    expect(focusedPanel()).toBe("claude");
+    // Hiding a panel that does not have the focus leaves the focus alone.
+    await press("F6", {});
+    expect(focusedPanel()).toBe("personal");
+    await press("D");
+    expect(focusedPanel()).toBe("personal");
+  });
+
+  it("`>` in Ctrl+P lists the actions with their keys and runs one where the focus was (UX-02)", async () => {
+    renderApp(["/w/a"]);
+    await openFolders(1);
+    const pane = within(activeView()).getByRole("region", { name: "Personal" });
+    pane.focus();
+    await keyOn(pane, { key: "p", code: "KeyP", ctrlKey: true });
+    const input = screen.getByRole("combobox", { name: "Go to file" });
+    fireEvent.change(input, { target: { value: ">zoom focused" } });
+    const options = screen.getAllByRole("option");
+    expect(options.map((o) => o.textContent)).toEqual([
+      "Zoom the focused terminalCtrl+Shift+Enter",
+    ]);
+    await act(async () => {
+      fireEvent.keyDown(input, { key: "Enter" });
+    });
+    expect(screen.queryByRole("dialog", { name: "Quick open" })).toBeNull();
+    expect(pane).toHaveClass("terminal--zoomed");
+    expect(pane).toHaveFocus();
+  });
+
+  it("the one-panel actions (unbound by default) show a hidden panel and focus it", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout"] });
+    try {
+      renderApp(["/w/a"]);
+      await openFolders(1);
+      await press("B");
+      expect(width("explorer")).toBe("collapsed");
+      await press("P", { ctrlKey: true });
+      const input = screen.getByRole("combobox", { name: "Go to file" });
+      fireEvent.change(input, { target: { value: ">focus the explorer" } });
+      await act(async () => {
+        fireEvent.keyDown(input, { key: "Enter" });
+      });
+      await act(async () => {
+        vi.runOnlyPendingTimers();
+      });
+      expect(width("explorer")).toBe("260px");
+      expect(focusedPanel()).toBe("explorer");
+      expect(within(activeView()).getByRole("tab", { name: "Files" })).toHaveFocus();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the document commands run from the palette on the project's documents; their keys never leave a terminal (T-INV-64)", async () => {
+    const documentCommand = vi.fn();
+    renderApp(["/w/a"], undefined, { documentCommand });
+    await openFolders(1);
+    const pane = within(activeView()).getByRole("region", { name: "Personal" });
+    pane.focus();
+    // Ctrl+W, Ctrl+S, Ctrl+PageDown reach the shell untouched.
+    for (const init of [
+      { key: "w", code: "KeyW", ctrlKey: true },
+      { key: "s", code: "KeyS", ctrlKey: true },
+      { key: "PageDown", ctrlKey: true },
+    ])
+      expect((await keyOn(pane, init)).defaultPrevented, init.key).toBe(false);
+    expect(documentCommand).not.toHaveBeenCalled();
+    await keyOn(pane, { key: "p", code: "KeyP", ctrlKey: true });
+    const input = screen.getByRole("combobox", { name: "Go to file" });
+    fireEvent.change(input, { target: { value: ">close the document" } });
+    expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "Close the document tabCtrl+W",
+    ]);
+    await act(async () => {
+      fireEvent.keyDown(input, { key: "Enter" });
+    });
+    expect(documentCommand).toHaveBeenCalledWith(activeView().dataset.projectId, "closeDocument");
   });
 });
 
@@ -502,6 +869,64 @@ describe("tab markers (AC-M2-24)", () => {
     expect(screen.getByRole("img", { name: "A command is running in one" })).toBeInTheDocument();
     act(() => activity.getState().setBusy(one, "claude", false));
     expect(screen.queryByRole("img", { name: /command is running/ })).toBeNull();
+  });
+});
+
+describe("Claude Code waiting in a background project (T-INV-19, WB-01)", () => {
+  it("marks the tab and says it in the statusbar until the project is activated or Claude goes on", async () => {
+    const liveRegion = () => document.querySelector(".statusbar [aria-live='polite']");
+    const store = createProjectStore(new FakeBackend());
+    const claudeWaiting = createClaudeWaiting({
+      isActive: (id) => store.getState().activeId === id,
+    });
+    linkClaudeWaiting(claudeWaiting, store);
+    const services = {
+      pickDirectory: vi.fn(async () => null),
+      toggleFullscreen: vi.fn(async () => {}),
+      adjustFontSize: vi.fn(),
+      claudeWaiting,
+    };
+    render(<App store={store} services={services} />);
+    const one = (await act(() => store.getState().open("/x/one")))!;
+    await act(() => store.getState().open("/x/two"));
+    const asking = {
+      state: "asking" as const,
+      event: "PermissionRequest",
+      detail: null,
+      sessionId: "s",
+      backgroundTasks: null,
+      at: 1,
+      usage: null,
+    };
+    act(() => claudeWaiting.getState().report(one, asking));
+    const marker = screen.getByRole("img", { name: "Claude Code is asking you in one" });
+    expect(
+      screen.getByRole("button", { name: "one" }).getAttribute("aria-describedby")!.split(" "),
+    ).toContain(marker.id);
+    expect(liveRegion()).toHaveTextContent("Claude: asking in one");
+    // The field is a button to that project (T-INV-51), its details as the description.
+    expect(
+      screen.getByRole("button", { name: "Claude: asking in one" }),
+    ).toHaveAccessibleDescription("one: Claude Code is asking you (a question or a permission)");
+
+    // Claude Code goes on: gone.
+    act(() =>
+      claudeWaiting.getState().report(one, { ...asking, state: "busy", event: "PreToolUse" }),
+    );
+    expect(screen.queryByRole("img", { name: /Claude Code is/ })).toBeNull();
+    // It finishes: waiting; activating the project clears it, and it stays cleared once left again.
+    act(() => claudeWaiting.getState().report(one, { ...asking, state: "idle", event: "Stop" }));
+    expect(
+      screen.getByRole("img", { name: "Claude Code is waiting for you in one" }),
+    ).toBeVisible();
+    expect(liveRegion()).toHaveTextContent("Claude: waiting in one");
+    // The statusbar's field activates it (T-INV-51).
+    fireEvent.click(screen.getByRole("button", { name: "Claude: waiting in one" }));
+    expect(store.getState().activeId).toBe(one);
+    expect(screen.queryByRole("img", { name: /Claude Code is/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "two" }));
+    expect(screen.queryByRole("img", { name: /Claude Code is/ })).toBeNull();
+    expect(liveRegion()).toHaveTextContent(/^$/);
   });
 });
 
@@ -849,6 +1274,32 @@ describe("left panel tabs (T-M9-02, AC-M9-04)", () => {
     expect(tab("Workspace")).toHaveAttribute("aria-selected", "true");
     expect(tab("Workspace")).toHaveFocus();
   });
+
+  it("a hidden tab stays laid out in the shown one's box, so its scroll positions are kept (F-M9-R-06)", async () => {
+    renderApp(["/p/a"]);
+    await openFolders(1);
+    const panels = within(activeView()).getAllByRole("tabpanel", { hidden: true });
+    // One box for all the panels: a hidden one has the shown one's size (no scroll position clamped).
+    const box = panels[0]!.parentElement!;
+    expect(box).toHaveClass("panel__tabpanels");
+    expect(panels.every((p) => p.parentElement === box)).toBe(true);
+    // jsdom computes no styles: the rules are read from the stylesheets. base.css hides `[hidden]` with
+    // `display: none !important` (the layout and the scroll positions would be lost); the tab panel's rule wins.
+    const fs = (await import(/* @vite-ignore */ ["node", "fs"].join(":"))) as {
+      readFileSync(p: string, enc: string): string;
+    };
+    const css = (path: string) => fs.readFileSync(path, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    const rule = (text: string, selector: string) =>
+      new RegExp(`(^|\\n)${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\{([^}]*)\\}`).exec(
+        text,
+      )?.[2] ?? "";
+    expect(rule(css("src/styles/base.css"), "[hidden]")).toContain("display: none !important;");
+    const hidden = rule(css("src/styles/shell.css"), ".panel__tabpanel[hidden]");
+    expect(hidden).toContain("display: flex !important;");
+    expect(hidden).toContain("visibility: hidden;");
+    expect(hidden).toContain("inset: 0;");
+    expect(rule(css("src/styles/shell.css"), ".panel__tabpanels")).toContain("position: relative;");
+  });
 });
 
 describe("widget tabs (F14-04)", () => {
@@ -903,6 +1354,176 @@ describe("widget tabs (F14-04)", () => {
   });
 });
 
+describe("the Tasks tab (T-TASK-d)", () => {
+  it("comes after Workspace with the In Progress badge once the AI workspace has tasks/; off in the settings, none", async () => {
+    const f = fakeTasks(tasksSummary([], { unavailable: { reason: "noFolder", detail: null } }));
+    await f.tasks.getState().start();
+    const settings = createGlobalSettingsStore();
+    const widgetsWith = (visible: boolean) => ({
+      settings: {
+        explorer: { exclude: [], showExcluded: false },
+        workspace: {
+          widgets: [{ id: "tasks", visible }],
+          agents: { max: 10, showCompleted: false },
+          github: { notifications: true, showOwner: true },
+        },
+      } as unknown as EffectiveSettings,
+    });
+    settings.setState(widgetsWith(true));
+    const services = { tasks: f.tasks, projectName: () => "a", openTask: vi.fn() };
+    const { store } = renderApp(["/p/a"], {
+      widgets: [tasksWidget(services)],
+      settings,
+      openFile: vi.fn(),
+      tasks: { store: f.tasks, tab: tasksTab(services) },
+    });
+    await openFolders(1);
+    const id = store.getState().activeId!;
+    await act(async () => f.tasks.getState().track(id));
+    const tabs = () =>
+      within(activeView())
+        .getAllByRole("tab")
+        .map((t) => t.textContent);
+    expect(tabs()).toEqual(["Files", "Workspace"]);
+    act(() => f.push(tasksSummary(tasksOf("in_progress", "in_progress", "todo")), id));
+    expect(tabs()).toEqual(["Files", "Workspace", "Tasks2"]);
+    const tab = within(activeView()).getByRole("tab", { name: /^Tasks/ });
+    expect(within(tab).getByRole("img", { name: "2 tasks in progress" })).toBeInTheDocument();
+    fireEvent.click(tab);
+    const panel = within(activeView()).getByRole("tabpanel", { name: /^Tasks/ });
+    expect(within(panel).getByRole("region", { name: /^In Progress/ })).toBeInTheDocument();
+    expect(store.getState().projects[0]!.state.workspace.tab).toBe("tasks");
+    // The widget stays in the Workspace tab.
+    fireEvent.click(within(activeView()).getByRole("tab", { name: "Workspace" }));
+    const workspace = within(activeView()).getByRole("tabpanel", { name: "Workspace" });
+    expect(within(workspace).getByRole("region", { name: /Tasks/ })).toBeInTheDocument();
+    // Turned off in the settings (a list from before TASK-000051, the tab follows its widget): neither.
+    act(() => settings.setState(widgetsWith(false)));
+    expect(tabs()).toEqual(["Files", "Workspace"]);
+    expect(within(workspace).queryByRole("region", { name: /Tasks/ })).toBeNull();
+    // TASK-000051: the Tasks tab is shown on its own, without the widget.
+    const tabOnly = widgetsWith(false);
+    tabOnly.settings.workspace.widgets = [
+      { id: "tasks", visible: false },
+      { id: "tasksTab", visible: true },
+    ];
+    act(() => settings.setState(tabOnly));
+    expect(tabs()).toEqual(["Files", "Workspace", "Tasks2"]);
+    expect(within(workspace).queryByRole("region", { name: /Tasks/ })).toBeNull();
+  });
+});
+
+describe("the Decisions tab (TASK-000052)", () => {
+  it("comes after Workspace and Tasks with the pending badge once the AI workspace has decisions/; the widget stays", async () => {
+    const empty = (over: Partial<DecisionsSummary> = {}): DecisionsSummary => ({
+      revision: 1,
+      unavailable: null,
+      counts: {
+        pending: 0,
+        blocking: 0,
+        answered: 0,
+        superseded: 0,
+        withdrawn: 0,
+        invalid: 0,
+        incomplete: 0,
+        archived: 0,
+      },
+      entries: [],
+      ...over,
+    });
+    let onUpdate: ((u: DecisionsUpdate) => void) | null = null;
+    const decisions = createDecisionsStore({
+      listen: async (cb) => {
+        onUpdate = cb;
+      },
+      list: async () => empty({ unavailable: { reason: "noFolder", detail: null } }),
+      show: () => new Promise(() => undefined),
+    });
+    await decisions.getState().start();
+    const settings = createGlobalSettingsStore();
+    const widgetsWith = (visible: boolean) => ({
+      settings: {
+        explorer: { exclude: [], showExcluded: false },
+        workspace: {
+          widgets: [{ id: "decisions", visible }],
+          agents: { max: 10, showCompleted: false },
+          github: { notifications: true, showOwner: true },
+        },
+      } as unknown as EffectiveSettings,
+    });
+    settings.setState(widgetsWith(true));
+    const services = { decisions, projectName: () => "a" };
+    const { store } = renderApp(["/p/a"], {
+      widgets: [decisionsWidget(services)],
+      settings,
+      openFile: vi.fn(),
+      openView: vi.fn(),
+      decisions,
+      decisionsTab: decisionsTab(services),
+    });
+    await openFolders(1);
+    const id = store.getState().activeId!;
+    await act(async () => decisions.getState().track(id));
+    const tabs = () =>
+      within(activeView())
+        .getAllByRole("tab")
+        .map((t) => t.textContent);
+    // No decisions/ folder: no tab (the widget offers Initialize structure).
+    expect(tabs()).toEqual(["Files", "Workspace"]);
+    const pending = {
+      id: "DEC-000001",
+      status: "pending",
+      title: "Pick a database",
+      priority: "normal",
+      blockedTasks: [],
+      reasons: [],
+    } as unknown as DecisionsSummary["entries"][number];
+    act(() =>
+      onUpdate?.({
+        id,
+        summary: empty({
+          revision: 2,
+          entries: [pending],
+          counts: { ...empty().counts, pending: 1 },
+        }),
+      }),
+    );
+    // The badge on Workspace (the widget, D-161) and on the Decisions tab.
+    expect(tabs()).toEqual(["Files", "Workspace1", "Decisions1"]);
+    const tab = within(activeView()).getByRole("tab", { name: /^Decisions/ });
+    expect(
+      within(tab).getByRole("img", { name: "1 decision waiting for you" }),
+    ).toBeInTheDocument();
+    fireEvent.click(tab);
+    const panel = within(activeView()).getByRole("tabpanel", { name: /^Decisions/ });
+    expect(within(panel).getByRole("region", { name: "Waiting for you" })).toBeInTheDocument();
+    expect(store.getState().projects[0]!.state.workspace.tab).toBe("decisions");
+    // The widget stays in the Workspace tab.
+    fireEvent.click(within(activeView()).getByRole("tab", { name: /^Workspace/ }));
+    const workspace = within(activeView()).getByRole("tabpanel", { name: /^Workspace/ });
+    expect(within(workspace).getByRole("region", { name: /^Decisions/ })).toBeInTheDocument();
+    // Turned off in the settings (a list from before TASK-000051, the tab follows its widget): neither.
+    act(() => settings.setState(widgetsWith(false)));
+    expect(tabs()).toEqual(["Files", "Workspace1"]);
+    expect(within(workspace).queryByRole("region", { name: /^Decisions/ })).toBeNull();
+    // TASK-000051: each on its own — the tab without the widget, and the widget without the tab.
+    const own = (widget: boolean, tab: boolean) => {
+      const next = widgetsWith(widget);
+      next.settings.workspace.widgets = [
+        { id: "decisions", visible: widget },
+        { id: "decisionsTab", visible: tab },
+      ];
+      return next;
+    };
+    act(() => settings.setState(own(false, true)));
+    expect(tabs()).toEqual(["Files", "Workspace1", "Decisions1"]);
+    expect(within(workspace).queryByRole("region", { name: /^Decisions/ })).toBeNull();
+    act(() => settings.setState(own(true, false)));
+    expect(tabs()).toEqual(["Files", "Workspace1"]);
+    expect(within(workspace).getByRole("region", { name: /^Decisions/ })).toBeInTheDocument();
+  });
+});
+
 describe("statusbar (T-M9-05, AC-M9-14)", () => {
   it("is shown with no project, with projects, a zoomed terminal and hidden panels", async () => {
     const { store } = renderApp(["/p/a"]);
@@ -918,5 +1539,71 @@ describe("statusbar (T-M9-05, AC-M9-14)", () => {
       })),
     );
     expect(screen.getByRole("contentinfo", { name: "Status bar" })).toBeVisible();
+  });
+
+  it("its Git field shows the Workspace tab with the Git widget expanded (T-INV-51, D-196)", async () => {
+    const repo: GitStatus = {
+      kind: "repository",
+      branch: "main",
+      head: "abc1234",
+      upstream: null,
+      ahead: null,
+      behind: null,
+      staged: 0,
+      unstaged: 0,
+      untracked: 0,
+      conflicted: 0,
+      paths: [],
+      more: 0,
+      lastCommit: null,
+      operation: null,
+      unpushed: [],
+      stashes: [],
+      moreStashes: false,
+      slow: false,
+      untrackedSkipped: false,
+    };
+    const git = createSource<GitStatus>({ fetch: async () => repo, interval: null });
+    const gitWidget = defineWidget<GitStatus>({
+      id: "git",
+      title: "Git",
+      source: () => git,
+      emptyText: "",
+      Body: () => <p>Git body</p>,
+    });
+    const settings = createGlobalSettingsStore();
+    settings.setState({
+      settings: {
+        explorer: { exclude: [], showExcluded: false },
+        workspace: {
+          widgets: [{ id: "git", visible: true }],
+          agents: { max: 10, showCompleted: false },
+          github: { notifications: true, showOwner: true },
+        },
+      } as unknown as EffectiveSettings,
+    });
+    const { store } = renderApp(
+      ["/p/a"],
+      { widgets: [gitWidget], settings, openFile: vi.fn() },
+      { gitSource: () => git },
+    );
+    await openFolders(1);
+    const id = store.getState().activeId!;
+    act(() => {
+      store.getState().updateLayout(id, (l) => ({ ...l, explorerVisible: false }));
+      store.getState().setWidgetCollapsed(id, "git", true);
+    });
+    await act(async () => undefined);
+    // Enter / Space (a click with detail 0): the tab, the widget expanded, the focus on its header.
+    fireEvent.click(screen.getByRole("button", { name: "Git: main, clean" }));
+    await act(async () => new Promise((r) => setTimeout(r, 0)));
+    const state = store.getState().projects[0]!.state;
+    expect(state.layout.explorerVisible).toBe(true);
+    expect(within(activeView()).getByRole("tab", { name: "Workspace" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    const header = within(activeView()).getByRole("button", { name: /Git/, expanded: true });
+    expect(header).toHaveFocus();
   });
 });

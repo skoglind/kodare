@@ -1,0 +1,66 @@
+.TH KODARE\-TASK 1 "" "Kodare" "User Commands"
+.SH NAME
+kodare\-task \- Claude Code's side of a project's task list in Kodare
+.SH SYNOPSIS
+.nf
+kodare\-task [\-\-dir <path>] <command> [<args>]
+.fi
+.SH DESCRIPTION
+The text of \fBkodare\-task \-\-help\fR:
+.PP
+.nf
+usage: kodare\-task [\-\-dir <path>] <command> [<args>]
+
+Claude Code's side of the project's task list (Kodare's Tasks tab shows it live). One Markdown file per task in the
+AI workspace's tasks/ folder; the order of the backlog is the user's. The rules are tasks/README.md.
+
+commands:
+  list [\-\-status <s>] [\-\-json]           the backlog in order, grouped by status (s: todo, in_progress, in_review,
+                                         blocked, done)
+  list \-\-archived [\-\-json]               the archived tasks (tasks/archive/), newest first
+  next [\-\-json]                          the top todo task: the next one to take (changes nothing)
+  show <id> [\-\-json]                     one task: its fields, description, done\-when list and log (also an
+                                         archived one, marked archived)
+  new <draft>|\- [\-\-top]                  create a task from a draft (front matter: title, and optionally labels,
+                                         refs, assignee; body: ## Description, ## Done when); at the bottom of the
+                                         backlog, or the top with \-\-top; prints its ID and path
+  start <id>                             todo \-> in_progress (refused while you have another task in progress)
+  review <id> \-\-summary <text>           in_progress \-> in_review, the summary logged
+  giveback <id> \-\-reason <text>          in_progress \-> todo, the reason logged
+  block <id> \-\-reason <text>             todo / in_progress / in_review \-> blocked, with the reason
+  unblock <id>                           blocked \-> the status before
+  done <id> [\-\-summary <text>]           \-> done (it leaves the backlog)
+  note <id> <text>                       add a line to the task's log
+  archive <id>                           move a done task to tasks/archive/<year>/ (Kodare also does this by itself
+                                         after the days set in Settings)
+  delete <id> \-\-as user                  the user's: remove a task for good (its ID is never used again); Claude
+                                         Code does not delete tasks
+  init [<state>] [\-\-note <text>]         the AI workspace's initialization status (without a state: show it);
+                                         state: running, waiting (for decisions), completed, failed — written only
+                                         after Kodare delivered the initialization
+  validate [<file>...]                   check files (without arguments: the whole tasks folder); a file not named
+                                         TASK\-NNNNNN.md, backlog.yaml or deleted.yaml is checked as a draft for new
+
+examples:
+  kodare\-task next
+  kodare\-task start TASK\-000012
+  kodare\-task review TASK\-000012 \-\-summary "PATH order kept; tests: vitest green"
+  kodare\-task new draft.md               # or `\-` for standard input
+
+options:
+  \-\-as <who>     who acts: claude (the default) or user; logged, and the agent of the one\-task\-in\-progress rule
+  \-\-dir <path>   the tasks folder to use; otherwise that of the AI workspace of the project $KODARE_PROJECT names
+                 (set in Kodare's terminals), otherwise $KODARE_AIWS/tasks, otherwise the tasks folder of the AI
+                 workspace of the nearest Kodare project above the current folder
+  \-\-help         this text
+  \-\-version      the version
+
+The command never starts Kodare and never reorders the backlog (except new \-\-top); only new creates a missing tasks
+folder. Every change is logged in the task's file; archive moves the file unchanged; archived tasks are read\-only.
+
+exit status: 0 ok, 1 problems found or refused, 2 usage error
+.fi
+.SH SEE ALSO
+kodare(1), kodare\-decision(1), kodare\-statusline(1)
+.PP
+The manual: https://kodare.app/manual

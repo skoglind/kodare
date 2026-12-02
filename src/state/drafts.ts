@@ -15,6 +15,7 @@ import { toIpcError } from "../ipc/errors";
 import type { Draft } from "../ipc/types";
 import * as D from "./documents";
 import type { DocumentsStoreApi } from "./documentsStore";
+import type { NoticeLevel } from "./notices";
 
 /** A draft is written this long after the last change of its document. */
 export const DRAFT_DELAY_MS = 2000;
@@ -70,12 +71,21 @@ function drafted(d: D.Doc): boolean {
   );
 }
 
+/**
+ * How many of `docs` hold unsaved text that no draft keeps (with drafts off, every one): what a session end loses
+ * (T-INV-16).
+ */
+export function unkeptCount(docs: readonly D.Doc[], enabled: boolean): number {
+  return docs.filter((d) => d.kind !== "view" && D.holdsUnsaved(d) && !(enabled && drafted(d)))
+    .length;
+}
+
 export function createDraftKeeper(options: {
   projectId: string;
   docs: DocumentsStoreApi;
   services: DraftServices;
   enabled: boolean;
-  notify(text: string): void;
+  notify(text: string, level?: NoticeLevel): void;
   delayMs?: number;
 }): DraftKeeper {
   const { projectId, docs, services, notify } = options;
@@ -162,7 +172,7 @@ export function createDraftKeeper(options: {
       const fail = (message: string) => {
         // Written again with the next change; said once per run of failures.
         if (written.get(key) === text) written.delete(key);
-        if (!failed) notify(`Could not keep a draft of ${doc.title}: ${message}`);
+        if (!failed) notify(`Could not keep a draft of ${doc.title}: ${message}`, "error");
         failed = true;
       };
       void enqueue(async () => {
@@ -284,7 +294,7 @@ export function createDraftKeeper(options: {
         );
         return;
       }
-      docs.getState().open(draft.path, { root, preview: false });
+      docs.getState().open(draft.path, { root, preview: false, here: true });
       const doc = await whenLoaded(id);
       if (!doc || doc.load.status !== "loaded" || !D.isEditableText(doc)) {
         const why =
@@ -312,13 +322,18 @@ export function createDraftKeeper(options: {
         doc.baseline.size !== draft.baseline.size;
       const after = docs.getState().docs.find((d) => d.id === doc.id);
       if (after && !D.isDirty(after)) {
-        notify(`The draft of ${draft.title} is the same as the file on disk; nothing to restore.`);
+        notify(
+          `The draft of ${draft.title} is the same as the file on disk; nothing to restore.`,
+          "info",
+        );
         return;
       }
+      // The file changed since: the comparison with the disk opens, to check before saving (T-INV-65, DOC-17).
+      if (changedOnDisk) docs.getState().compare(doc.id, true);
       notify(
         changedOnDisk
           ? `Restored the draft of ${draft.title} as unsaved changes. The file changed on disk since the draft was ` +
-              "made: check the difference before you save, as Save replaces what is on disk now."
+              "made: the comparison shows the difference; check it before you save, as Save replaces what is on disk now."
           : `Restored the draft of ${draft.title} as unsaved changes; Save writes it.`,
       );
     },

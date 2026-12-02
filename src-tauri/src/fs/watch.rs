@@ -20,7 +20,8 @@
 //! is a link inside the AI workspace. Its changes are reported like any other (under the project's root, or
 //! `root: "aiWorkspace"` outside it) and handed to a backend hook ([`WatchCore::on_decisions`]). Where the folder is
 //! is asked again when the project's or global settings change, events were lost, or the frontend asks for the AI
-//! workspace's status ([`Watches::sync_decisions`]).
+//! workspace's status ([`Watches::sync_decisions`]). Its `tasks/` folder (T-TASK-c) is watched the same way, beside
+//! it: the same machinery keyed by the folder's name ([`WatchCore::hold_folder`], [`WatchCore::on_folder`]).
 //!
 //! A lost event queue, a watcher error or a storm of more than [`MAX_BATCH`] paths sets `rescan` instead
 //! (F-T-M4-02-04, -10): the frontend then re-lists and re-checks everything it shows.
@@ -93,6 +94,16 @@ type Key = (String, RootKind);
 
 /// The AI workspace's decisions folder (REQ-DEC-01).
 pub const DECISIONS_DIR: &str = "decisions";
+/// The AI workspace's tasks folder (T-TASK-c, D-200).
+pub const TASKS_DIR: &str = kodare_core::tasks::model::TASKS_DIR;
+
+/// A backend-owned folder watch's key: the project and the folder's name in its AI workspace ([`DECISIONS_DIR`],
+/// [`TASKS_DIR`]).
+type FolderKey = (String, &'static str);
+
+fn key(id: &str, folder: &'static str) -> FolderKey {
+    (id.to_owned(), folder)
+}
 
 /// Where a project's decisions folder is looked for: in the AI workspace at `aiws` (relative, empty for the root
 /// itself) under the guard root `root` of kind `kind` — the fields of [`crate::aiws::context::Base`].
@@ -158,9 +169,9 @@ struct DecisionsWatch {
 #[derive(Default)]
 struct Inner {
     projects: HashMap<Key, ProjectWatch>,
-    /// Per project id, the backend-owned decisions watch (T-DEC-06).
-    decisions: HashMap<String, DecisionsWatch>,
-    decision_hooks: HashMap<String, DecisionsHook>,
+    /// Per project id and folder, the backend-owned decisions (T-DEC-06) and tasks (T-TASK-c) watches.
+    decisions: HashMap<FolderKey, DecisionsWatch>,
+    decision_hooks: HashMap<FolderKey, DecisionsHook>,
     /// Directories → how many watch sets use them (nested projects may share one).
     counts: HashMap<PathBuf, usize>,
     /// Counted directories whose watch the kernel dropped (deleted, moved away), watched again when they reappear.
@@ -194,7 +205,10 @@ impl WatchCore {
             });
         })?;
         let watcher = Arc::new(Mutex::new(watcher));
-        let (collector, rewatch) = (Arc::clone(&inner), Arc::clone(&watcher));
+        // The collector holds the watcher weakly: the watcher's callback holds the channel's sender, so a strong
+        // reference here would keep both alive forever and leak the inotify instance when this core is dropped
+        // (T-INV-87). Dropping the core drops the watcher, the sender, and so ends the thread.
+        let (collector, rewatch) = (Arc::clone(&inner), Arc::downgrade(&watcher));
         let sink: Sink = Box::new(sink);
         std::thread::Builder::new()
             .name("kodare-watch".into())
@@ -211,7 +225,22 @@ impl WatchCore {
 
     /// Replaces the watch set of project `id`'s root `kind` (canonical `root`). Only the project's own root gets its
     /// `.kodare/` and Git watches added.
-    pub fn set_root(&self, id: &str, kind: RootKind, root: &Path, mut set: WatchSet) -> usize {
+    pub fn set_root(&self, id: &str, kind: RootKind, root: &Path, set: WatchSet) -> usize {
+        self.set_root_if(id, kind, root, set, || true).unwrap_or(0)
+    }
+
+    /// [`WatchCore::set_root`] when `current()` (asked under the core's own lock, right before the set is applied)
+    /// still says yes; `None` (nothing changed) otherwise. `Watches` passes its "still the newest call of an open
+    /// project" check here, so that check and the inotify calls are atomic without its app-wide generations lock
+    /// being held across them (F-M9-Q-02). `current` must not take a lock that is held while calling into the core.
+    pub fn set_root_if(
+        &self,
+        id: &str,
+        kind: RootKind,
+        root: &Path,
+        mut set: WatchSet,
+        current: impl FnOnce() -> bool,
+    ) -> Option<usize> {
         if kind.is_project() {
             let kodare = root.join(KODARE_DIR);
             // Not through a link (F-T-M4-02-12): the registry refuses a linked `.kodare` too.
@@ -233,6 +262,9 @@ impl WatchCore {
         }
         let key: Key = (id.to_owned(), kind);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !current() {
+            return None;
+        }
         let mut watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
         let old = inner
             .projects
@@ -271,28 +303,52 @@ impl WatchCore {
                 held,
             },
         );
-        failed
+        Some(failed)
     }
 
-    /// Stops watching for project `id` (both its roots and its decisions folder).
+    /// Stops watching for project `id` (both its roots, its decisions and its tasks folder).
     pub fn remove(&self, id: &str) {
         self.remove_root(id, RootKind::Project);
         self.remove_root(id, RootKind::AiWorkspace);
-        self.release_decisions(id);
+        self.remove_root(id, RootKind::Prompts);
+        self.release_folder(id, DECISIONS_DIR);
+        self.release_folder(id, TASKS_DIR);
     }
 
-    /// Holds project `id`'s decisions watch (T-DEC-06): `resolve` says where the folder is now and is asked again
-    /// whenever that may have changed (the project's or global settings, lost events, the folder's own entry). A
-    /// frontend set never touches it; [`WatchCore::clear`] neither. Replaces an earlier resolver and places the watch
-    /// now.
+    /// Holds project `id`'s decisions watch (T-DEC-06): [`WatchCore::hold_folder`] for [`DECISIONS_DIR`].
     pub fn hold_decisions(&self, id: &str, resolve: DecisionsResolver) {
+        self.hold_folder(id, DECISIONS_DIR, resolve);
+    }
+
+    /// Holds project `id`'s watch on the folder `folder` of its AI workspace (`decisions`, T-DEC-06; `tasks`,
+    /// T-TASK-c): `resolve` says where the AI workspace is now and is asked again whenever that may have changed (the
+    /// project's or global settings, lost events, the folder's own entry). A frontend set never touches it;
+    /// [`WatchCore::clear`] neither. Replaces an earlier resolver and places the watch now.
+    pub fn hold_folder(&self, id: &str, folder: &'static str, resolve: DecisionsResolver) {
+        self.hold_folder_if(id, folder, resolve, || true);
+    }
+
+    /// [`WatchCore::hold_folder`] when `open()` (asked under the core's own lock) still says yes: a project closed
+    /// meanwhile is not watched again, because its close releases the folder under the same lock afterwards
+    /// (F-M9-Q-02). The same rule as [`WatchCore::set_root_if`] for `open`.
+    pub fn hold_folder_if(
+        &self,
+        id: &str,
+        folder: &'static str,
+        resolve: DecisionsResolver,
+        open: impl FnOnce() -> bool,
+    ) {
+        let k = key(id, folder);
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            match inner.decisions.get_mut(id) {
+            if !open() {
+                return;
+            }
+            match inner.decisions.get_mut(&k) {
                 Some(d) => d.resolve = Arc::clone(&resolve),
                 None => {
                     inner.decisions.insert(
-                        id.to_owned(),
+                        k.clone(),
                         DecisionsWatch {
                             resolve: Arc::clone(&resolve),
                             located: None,
@@ -302,19 +358,30 @@ impl WatchCore {
                 }
             }
         }
-        refresh_decisions(&self.inner, &self.watcher, id);
+        refresh_folder(&self.inner, &self.watcher, &k);
     }
 
     /// Asks project `id`'s decisions resolver again and moves the watch if the folder moved.
     pub fn refresh_decisions(&self, id: &str) {
-        refresh_decisions(&self.inner, &self.watcher, id);
+        self.refresh_folder(id, DECISIONS_DIR);
+    }
+
+    /// Asks the resolver of project `id`'s watch on `folder` again and moves the watch if the folder moved.
+    pub fn refresh_folder(&self, id: &str, folder: &'static str) {
+        refresh_folder(&self.inner, &self.watcher, &key(id, folder));
     }
 
     /// Ends project `id`'s decisions watch and forgets its hook.
     pub fn release_decisions(&self, id: &str) {
+        self.release_folder(id, DECISIONS_DIR);
+    }
+
+    /// Ends project `id`'s watch on `folder` and forgets its hook.
+    pub fn release_folder(&self, id: &str, folder: &'static str) {
+        let k = key(id, folder);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.decision_hooks.remove(id);
-        if let Some(d) = inner.decisions.remove(id) {
+        inner.decision_hooks.remove(&k);
+        if let Some(d) = inner.decisions.remove(&k) {
             let mut watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
             for dir in &d.held {
                 remove(&mut inner, &mut watcher, dir);
@@ -325,17 +392,28 @@ impl WatchCore {
     /// Calls `hook` with each change in project `id`'s decisions folder (T-M6-06 re-derives from it without a round
     /// trip through the frontend). Replaces an earlier hook; ends with [`WatchCore::release_decisions`].
     pub fn on_decisions(&self, id: &str, hook: DecisionsHook) {
+        self.on_folder(id, DECISIONS_DIR, hook);
+    }
+
+    /// Calls `hook` with each change in project `id`'s folder `folder` (the tasks state, T-TASK-c, as the decisions
+    /// state). Replaces an earlier hook; ends with [`WatchCore::release_folder`].
+    pub fn on_folder(&self, id: &str, folder: &'static str, hook: DecisionsHook) {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .decision_hooks
-            .insert(id.to_owned(), hook);
+            .insert(key(id, folder), hook);
     }
 
     /// The decisions folder watched for project `id` now (its canonical target), if any.
     pub fn decisions_folder(&self, id: &str) -> Option<PathBuf> {
+        self.folder_watched(id, DECISIONS_DIR)
+    }
+
+    /// The folder `folder` watched for project `id` now (its canonical target), if any.
+    pub fn folder_watched(&self, id: &str, folder: &'static str) -> Option<PathBuf> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let d = inner.decisions.get(id)?;
+        let d = inner.decisions.get(&key(id, folder))?;
         d.located
             .as_ref()?
             .folder
@@ -345,7 +423,16 @@ impl WatchCore {
 
     /// Stops watching project `id`'s root `kind`.
     pub fn remove_root(&self, id: &str, kind: RootKind) {
+        self.remove_root_if(id, kind, || true);
+    }
+
+    /// [`WatchCore::remove_root`] when `current()` (asked under the core's own lock) still says yes; the same rule as
+    /// [`WatchCore::set_root_if`].
+    pub fn remove_root_if(&self, id: &str, kind: RootKind, current: impl FnOnce() -> bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !current() {
+            return;
+        }
         if let Some(project) = inner.projects.remove(&(id.to_owned(), kind)) {
             let mut watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
             for dir in &project.held {
@@ -429,17 +516,17 @@ fn remove(inner: &mut Inner, watcher: &mut RecommendedWatcher, dir: &Path) {
 /// Where the decisions folder of `place` is: the AI workspace folder must resolve inside the root and be a folder; the
 /// `decisions` entry is watched at its target when that is a folder inside the AI workspace (a link out of it is not
 /// followed, REQ-AIW-10).
-fn locate(place: &DecisionsPlace) -> Option<Located> {
+fn locate(place: &DecisionsPlace, name: &'static str) -> Option<Located> {
     let parent = guard::resolve_in_root(&place.root, &place.aiws)
         .ok()
         .filter(|p| p.is_dir())?;
-    let rel = place.aiws.join(DECISIONS_DIR);
+    let rel = place.aiws.join(name);
     let folder = guard::resolve_in_root(&place.root, &rel)
         .ok()
         .filter(|t| t.is_dir() && t.starts_with(&parent) && *t != parent);
     Some(Located {
         kind: place.kind,
-        entry: parent.join(DECISIONS_DIR),
+        entry: parent.join(name),
         parent,
         folder,
         wire: relpath::encode(&rel),
@@ -462,7 +549,7 @@ fn add_live(inner: &mut Inner, watcher: &mut RecommendedWatcher, dir: &Path) -> 
 
 /// Asks project `id`'s decisions resolver (outside the lock: it reads settings) and moves its watch: the new folders
 /// are counted before the old ones are released, so a folder in both keeps its watch.
-fn refresh_decisions(inner: &Mutex<Inner>, watcher: &Mutex<RecommendedWatcher>, id: &str) {
+fn refresh_folder(inner: &Mutex<Inner>, watcher: &Mutex<RecommendedWatcher>, id: &FolderKey) {
     let resolve = {
         let inner = inner.lock().unwrap_or_else(|e| e.into_inner());
         match inner.decisions.get(id) {
@@ -470,7 +557,7 @@ fn refresh_decisions(inner: &Mutex<Inner>, watcher: &Mutex<RecommendedWatcher>, 
             None => return,
         }
     };
-    let located = resolve().as_ref().and_then(locate);
+    let located = resolve().as_ref().and_then(|p| locate(p, id.1));
     let mut inner = inner.lock().unwrap_or_else(|e| e.into_inner());
     // Released or given another resolver meanwhile: that call places it.
     if !inner
@@ -549,11 +636,15 @@ fn is_change(kind: &EventKind) -> bool {
 /// Collects events for [`DEBOUNCE`] after the first one of a batch, then hands the batch to `sink`.
 fn collect(
     inner: &Mutex<Inner>,
-    watcher: &Mutex<RecommendedWatcher>,
+    watcher: &std::sync::Weak<Mutex<RecommendedWatcher>>,
     rx: &mpsc::Receiver<Signal>,
     sink: &Sink,
 ) {
     while let Ok(first) = rx.recv() {
+        let Some(watcher) = watcher.upgrade() else {
+            return;
+        };
+        let watcher: &Mutex<RecommendedWatcher> = &watcher;
         let mut signals = vec![first];
         let deadline = std::time::Instant::now() + DEBOUNCE;
         while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
@@ -577,7 +668,7 @@ fn collect(
         };
         // Before anyone hears of the change: a folder that appeared is watched from here on.
         for id in &effects.refresh {
-            refresh_decisions(inner, watcher, id);
+            refresh_folder(inner, watcher, id);
         }
         if !batch.projects.is_empty() || batch.global_settings || batch.rescan {
             sink(batch);
@@ -604,9 +695,9 @@ fn collect(
 /// What a batch means for the decisions watches.
 #[derive(Default)]
 struct DecisionsEffects {
-    changes: HashMap<String, DecisionsChange>,
-    /// Projects whose decisions folder is located again (its entry changed, settings changed, events were lost).
-    refresh: BTreeSet<String>,
+    changes: HashMap<FolderKey, DecisionsChange>,
+    /// Watched folders located again (its entry changed, settings changed, events were lost).
+    refresh: BTreeSet<FolderKey>,
 }
 
 /// The decisions folders' share of one event path: their wire paths in `per_project`, their changes in `effects`.
@@ -640,7 +731,7 @@ fn decisions_of<'a>(
         } else {
             continue;
         };
-        per_project.entry((id, l.kind)).or_default().insert(wire);
+        per_project.entry((&id.0, l.kind)).or_default().insert(wire);
     }
 }
 
@@ -734,9 +825,10 @@ fn batch_of(inner: &Inner, signals: &[Signal]) -> (WatchBatch, DecisionsEffects)
             && paths
                 .iter()
                 .any(|p| p == ".kodare/settings.json" || p == ".kodare/config.json")
-            && inner.decisions.contains_key(*id)
         {
-            effects.refresh.insert((*id).to_owned());
+            effects
+                .refresh
+                .extend(inner.decisions.keys().filter(|k| k.0 == *id).cloned());
         }
     }
     if rescan || global_settings {
@@ -835,12 +927,24 @@ const GIT_STATE: &[&str] = &[
     "rebase-apply",
 ];
 const GIT_DIR: &str = ".git";
+/// The common git directory's folder of worktree records (T-UX-02).
+const WORKTREES: &str = "worktrees";
+/// The entries of one worktree record that change what the Files tab shows: its branch, its lock, where it is.
+const WORKTREE_STATE: &[&str] = &["HEAD", "locked", "gitdir"];
+/// Most worktree records watched per repository.
+const MAX_WORKTREE_DIRS: usize = 64;
 
 /// Whether `rel` (`.git/…`) reflects the repository's state: HEAD, the index, a branch or remote ref (any depth),
 /// an operation marker.
 fn git_state(rel: &Path) -> bool {
     let rest: Vec<_> = rel.components().skip(1).map(|c| c.as_os_str()).collect();
     match rest.as_slice() {
+        // The worktree records (T-UX-02): `git worktree add/remove/lock/prune`, a linked worktree's branch.
+        [w] if *w == WORKTREES => true,
+        [w, _] if *w == WORKTREES => true,
+        [w, _, name] if *w == WORKTREES => WORKTREE_STATE
+            .iter()
+            .any(|s| *name == std::ffi::OsStr::new(s)),
         [name] => GIT_STATE.iter().any(|s| *name == std::ffi::OsStr::new(s)),
         [refs, kind, .., last] if rest.len() >= 3 => {
             *refs == "refs"
@@ -888,6 +992,22 @@ pub fn git_watch_dirs(root: &Path) -> Vec<(PathBuf, String)> {
     let mut out = vec![(git_dir.clone(), GIT_DIR.to_owned())];
     if common != git_dir {
         out.push((common.clone(), GIT_DIR.to_owned()));
+    }
+    // The worktree records (T-UX-02): the folder (a worktree added or removed) and each record (its branch, its
+    // lock), at most [`MAX_WORKTREE_DIRS`]; no links are followed. A project that is itself a linked worktree has its
+    // record watched as its git directory already (the first entry wins).
+    let records = common.join(WORKTREES);
+    if real_dir(&records) {
+        if let Ok(entries) = std::fs::read_dir(&records) {
+            for e in entries.flatten().take(MAX_WORKTREE_DIRS) {
+                let p = e.path();
+                if real_dir(&p) {
+                    let name = relpath::encode(Path::new(&e.file_name()));
+                    out.push((p, format!(".git/{WORKTREES}/{name}")));
+                }
+            }
+        }
+        out.push((records, format!(".git/{WORKTREES}")));
     }
     let mut budget = MAX_REF_DIRS;
     for kind in ["heads", "remotes"] {
@@ -937,15 +1057,29 @@ fn find_git_dir(root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Kodare's own files under `.kodare/` (only `settings.json` and the shared `config.json` there are the user's,
-/// D-147).
+/// Kodare's own files under `.kodare/`: its records directly in it (`project.json`, `activity.jsonl`, `lock`, the
+/// temporary files of atomic writes …) and the init prompts (`prompts/`). Reported: `settings.json`, the shared
+/// `config.json` (D-147), Markdown (`KODARE.md`), and the Kodare layout's AI workspace folders (TASK-000078:
+/// `decisions/`, `tasks/`, `worklog/` … — names without a dot) with everything in them.
 fn ignored(rel: &Path) -> bool {
     let mut parts = rel.components();
     match parts.next() {
         Some(first) if first.as_os_str() == KODARE_DIR => {
-            !(parts.next().is_some_and(|c| {
-                c.as_os_str() == "settings.json" || c.as_os_str() == "config.json"
-            }) && parts.next().is_none())
+            let Some(second) = parts.next() else {
+                return true;
+            };
+            let name = second.as_os_str();
+            if parts.next().is_some() {
+                name == crate::managed::init_prompt::PROMPTS_DIR
+            } else {
+                let folder = !name.as_encoded_bytes().contains(&b'.')
+                    && name != crate::aiws::lock::LOCK_FILE
+                    && name != crate::managed::init_prompt::PROMPTS_DIR;
+                !(folder
+                    || name == "settings.json"
+                    || name == "config.json"
+                    || Path::new(name).extension().is_some_and(|e| e == "md"))
+            }
         }
         None => true,
         _ => false,
@@ -1013,18 +1147,42 @@ pub fn resolve_watch_set(root: &Path, dirs: &[String], files: &[String]) -> Watc
 pub struct Watches {
     core: Option<Arc<WatchCore>>,
     channel: Arc<Mutex<Option<Channel<WatchBatch>>>>,
+    /// The Documents window's receiver (TASK-000090): the same batches, for its open documents. The main window's
+    /// watch sets include those documents' files.
+    side: Arc<Mutex<Option<Channel<WatchBatch>>>>,
     /// The newest `watch_set` call per project and root: an older one finishing later is dropped (F-T-M4-02-09).
     /// Numbered from one counter for the app's life, so a call from before a project was closed and opened again
     /// never matches the reopened project's newest call.
     generations: Arc<Mutex<HashMap<Key, u64>>>,
     next_generation: std::sync::atomic::AtomicU64,
+    /// Told when the global settings file changed (or events were lost), before the page: the backend's own readers
+    /// of a global key (T-THEME-c: `appearance.theme`).
+    global_hook: GlobalHook,
 }
+
+type GlobalHook = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
 
 impl Default for Watches {
     fn default() -> Self {
         let channel: Arc<Mutex<Option<Channel<WatchBatch>>>> = Arc::new(Mutex::new(None));
         let sending = Arc::clone(&channel);
+        let side: Arc<Mutex<Option<Channel<WatchBatch>>>> = Arc::new(Mutex::new(None));
+        let sending_side = Arc::clone(&side);
+        let global_hook: GlobalHook = Arc::new(Mutex::new(None));
+        let hook = Arc::clone(&global_hook);
         let core = WatchCore::new(move |batch| {
+            if batch.global_settings || batch.rescan {
+                if let Some(hook) = hook.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    hook();
+                }
+            }
+            if let Some(channel) = sending_side
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                let _ = channel.send(batch.clone());
+            }
             if let Some(channel) = sending.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 let _ = channel.send(batch);
             }
@@ -1034,8 +1192,10 @@ impl Default for Watches {
         let watches = Self {
             core,
             channel,
+            side,
             generations: Arc::new(Mutex::new(HashMap::new())),
             next_generation: std::sync::atomic::AtomicU64::new(1),
+            global_hook,
         };
         watches.watch_global();
         watches
@@ -1043,6 +1203,21 @@ impl Default for Watches {
 }
 
 impl Watches {
+    /// Calls `hook` whenever the global settings file changed (or events were lost); replaces an earlier one.
+    pub fn on_global_settings(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.global_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    }
+
+    /// The Documents window's receiver of the same batches (TASK-000090); a later call replaces it.
+    pub fn listen_side(&self, channel: Channel<WatchBatch>) {
+        *self.side.lock().unwrap_or_else(|e| e.into_inner()) = Some(channel);
+    }
+
+    /// The Documents window's page is (re)loading or it closed.
+    pub fn side_gone(&self) {
+        *self.side.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// A (re)loading page has no listener, and sends its watch sets again.
     pub fn page_loading(&self) {
         *self.channel.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1055,20 +1230,27 @@ impl Watches {
         }
     }
 
-    /// A closed project's watches end. Under the generations lock, so a `watch_set` finishing later cannot bring them
-    /// back (it checks its generation under the same lock).
+    /// A closed project's watches end. Its generations go first, then its watches: a `watch_set` finishing later
+    /// checks its generation under the core's lock right before applying (F-M9-Q-02), so it either sees the
+    /// generation gone or is applied before `core.remove` removes it. The generations lock is not held across the
+    /// inotify calls: session ids are never reused, and the registry has already let the project go, so no new
+    /// generation for `id` can come in between.
     pub fn remove_project(&self, id: &str) {
-        let mut generations = self.generations.lock().unwrap_or_else(|e| e.into_inner());
-        generations.retain(|(project, _), _| project != id);
+        self.generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(project, _), _| project != id);
         if let Some(core) = &self.core {
             core.remove(id);
         }
     }
 
-    /// Places (or moves) open project `id`'s backend-owned decisions watch (T-DEC-06) on its AI workspace as the
+    /// Places (or moves) open project `id`'s backend-owned decisions watch (T-DEC-06), and its tasks watch (T-TASK-c),
+    /// on its AI workspace as the
     /// resolver sees it now (readable: `ok` or `notWritable`; none otherwise). Called when the project opens and
     /// whenever the frontend asks for the AI workspace's status or changes it; the watcher itself asks again on
-    /// settings changes. Under the generations lock, so a project closed meanwhile is not watched again.
+    /// settings changes. The registry is asked under the core's lock right before the watch is held, so a project
+    /// closed meanwhile is not watched again (its close releases the folders after the registry let it go).
     pub fn sync_decisions(&self, registry: &Registry, id: &str) {
         let Some(core) = &self.core else {
             return;
@@ -1082,16 +1264,23 @@ impl Watches {
                 .as_ref()
                 .map(DecisionsPlace::from)
         });
-        let _generations = self.generations.lock().unwrap_or_else(|e| e.into_inner());
-        if registry.root(id).is_ok() {
-            core.hold_decisions(id, resolve);
-        }
+        let open = || registry.root(id).is_ok();
+        core.hold_folder_if(id, DECISIONS_DIR, Arc::clone(&resolve), open);
+        // The tasks folder beside it (T-TASK-c), on the same AI workspace.
+        core.hold_folder_if(id, TASKS_DIR, resolve, open);
     }
 
     /// See [`WatchCore::on_decisions`].
     pub fn on_decisions(&self, id: &str, hook: DecisionsHook) {
         if let Some(core) = &self.core {
             core.on_decisions(id, hook);
+        }
+    }
+
+    /// Project `id`'s tasks folder changes go to `hook` (T-TASK-c; see [`WatchCore::on_folder`]).
+    pub fn on_tasks(&self, id: &str, hook: DecisionsHook) {
+        if let Some(core) = &self.core {
+            core.on_folder(id, TASKS_DIR, hook);
         }
     }
 
@@ -1140,7 +1329,8 @@ pub async fn watch_set(
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     {
         // The registry is asked again under the lock `remove_project` takes: a `project_close` that released the
-        // project before this point is seen here; one after it removes this generation (F-M9-Q-01).
+        // project before this point is seen here; one after it removes this generation (F-M9-Q-01). Held only for
+        // the map, never across inotify calls (F-M9-Q-02), so an async worker does not wait here for another set.
         let mut generations = watches
             .generations
             .lock()
@@ -1151,33 +1341,36 @@ pub async fn watch_set(
         generations.insert((id.clone(), kind), generation);
     }
     // Resolving the paths and the inotify calls (up to 10 000 watches) run off the async runtime (F-M4-Q-09). The set
-    // is dropped when a newer call came in meanwhile, or the project closed (F-T-M4-02-09): checked and applied under
-    // the generations lock, which `remove_project` holds too (`project_close` calls it after the registry let the
-    // project go, so a closed project's generation is gone before or its watches are removed after).
+    // is dropped when a newer call came in meanwhile, or the project closed (F-T-M4-02-09): checked under the core's
+    // own lock right before it is applied (F-M9-Q-02), with the generations lock taken only for that look-up.
+    // `remove_project` drops the generation before it removes the watches (`project_close` calls it after the
+    // registry let the project go), so a closed project's set is refused before or removed after.
     let core = Arc::clone(core);
     let generations = Arc::clone(&watches.generations);
     let project_key = id.clone();
     let unwatched = tauri::async_runtime::spawn_blocking(move || {
         let key: Key = (id.clone(), kind);
+        let current = || {
+            generations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                == Some(&generation)
+        };
         let selected = guard::select_root(&project, kind, Access::Read, || {
             crate::aiws::resolve_for(&project, &project_id)
         });
         let root = match selected {
             Ok(root) => root,
             Err(e) => {
-                let generations = generations.lock().unwrap_or_else(|e| e.into_inner());
-                if generations.get(&key) == Some(&generation) {
-                    core.remove_root(&id, kind);
-                }
+                core.remove_root_if(&id, kind, current);
                 return Err(e);
             }
         };
         let set = resolve_watch_set(&root, &dirs, &files);
-        let generations = generations.lock().unwrap_or_else(|e| e.into_inner());
-        if generations.get(&key) != Some(&generation) {
-            return Ok(None);
-        }
-        Ok(Some(core.set_root(&id, kind, &root, set) as u32))
+        Ok(core
+            .set_root_if(&id, kind, &root, set, current)
+            .map(|n| n as u32))
     })
     .await
     .map_err(|e| AppError::Io(e.to_string()))??;

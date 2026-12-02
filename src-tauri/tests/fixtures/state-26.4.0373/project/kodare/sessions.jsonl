@@ -1,0 +1,2 @@
+{"version":1,"ts":1795888800500,"source":"session","kind":"session.appeared","data":{"observed":true,"sessionId":"1f2e3d4c","sessionKind":"interactive","state":"busy"},"mac":"383a83a52c6eed9dd509208d1d2f163f86b922afacb2ed6490ff99c637d21637"}
+{"version":1,"ts":1795888801500,"source":"session","kind":"session.changed","data":{"observed":true,"sessionId":"1f2e3d4c","sessionKind":"interactive","state":"idle"},"mac":"7baae6346e30eea7ce76adf27b2baba52f975fb1478af3b982d1270f9ede302e"}

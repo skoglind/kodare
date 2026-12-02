@@ -86,6 +86,23 @@
         "reason": "Empty states are now decided for all views together in DEC-000015."
       }
     },
+    "used": {
+      "file": "DEC-000012.used.yaml",
+      "sha256": "fd4e1674ad78f3ceebc3ea67ca920a5f02d7aa105f8d232d28e097d250f6242b",
+      "current": true,
+      "answerVersion": 2,
+      "problems": [],
+      "reasons": [],
+      "used": {
+        "schema_version": 1,
+        "decision_id": "DEC-000012",
+        "decision_sha256": "d3dee04cb91c89907505423185d21efc37ebab782aa6c76b82e6b98adb1ca8a1",
+        "answer_sha256": "5e109cea4043ae6df245ee0da78edd2c1069d2b3822fd4d5636b1b6e387eb48c",
+        "used_at": "2026-11-30T10:00:00Z",
+        "note": "Exporter T-42 now writes JSON."
+      }
+    },
+    "archived": true,
     "supersededBy": [
       "DEC-000015"
     ],
@@ -250,7 +267,8 @@
       "superseded": 1,
       "withdrawn": 1,
       "invalid": 1,
-      "incomplete": 1
+      "incomplete": 1,
+      "archived": 3
     },
     "entries": [
       {
@@ -279,7 +297,9 @@
           "decision_edited"
         ],
         "warnings": 1,
-        "recordedAnswersLost": 1
+        "recordedAnswersLost": 1,
+        "used": true,
+        "archived": true
       }
     ]
   },
@@ -296,7 +316,8 @@
       "superseded": 0,
       "withdrawn": 0,
       "invalid": 0,
-      "incomplete": 0
+      "incomplete": 0,
+      "archived": 0
     },
     "entries": []
   },
@@ -312,7 +333,8 @@
         "superseded": 1,
         "withdrawn": 1,
         "invalid": 1,
-        "incomplete": 1
+        "incomplete": 1,
+        "archived": 3
       },
       "entries": [
         {
@@ -341,11 +363,218 @@
             "decision_edited"
           ],
           "warnings": 1,
-          "recordedAnswersLost": 1
+          "recordedAnswersLost": 1,
+          "used": true,
+          "archived": true
         }
       ]
     }
   },
+  "taskDetail": {
+    "revision": 3,
+    "archived": false,
+    "file": "TASK-000001.md",
+    "sha256": "2cf24dba",
+    "schemaVersion": 1,
+    "id": "TASK-000001",
+    "title": "Terminals keep the user's PATH order",
+    "status": "blocked",
+    "createdAt": "2026-11-29T15:10:00+01:00",
+    "updatedAt": "2026-11-29T15:40:00+01:00",
+    "createdBy": "user",
+    "assignee": "claude",
+    "labels": [
+      "bug"
+    ],
+    "blockedReason": "waits",
+    "blockedFrom": "in_progress",
+    "refs": [
+      "BUG-04"
+    ],
+    "description": "The PATH order.",
+    "doneWhen": "- [ ] Tests green.",
+    "sections": [
+      {
+        "heading": "Notes",
+        "text": "Kept."
+      }
+    ],
+    "log": [
+      {
+        "at": "2026-11-29 15:40",
+        "by": "claude",
+        "text": "blocked — waits"
+      }
+    ]
+  },
+  "tasksSummary": {
+    "revision": 3,
+    "unavailable": null,
+    "counts": {
+      "todo": 1,
+      "inProgress": 2,
+      "inReview": 3,
+      "blocked": 4,
+      "done": 5,
+      "invalid": 6,
+      "incomplete": 7,
+      "archived": 8
+    },
+    "entries": [
+      {
+        "id": "TASK-000001",
+        "title": "Terminals keep the user's PATH order",
+        "status": "blocked",
+        "assignee": "claude",
+        "labels": [
+          "bug"
+        ],
+        "blockedReason": "waits",
+        "refs": [
+          "BUG-04"
+        ],
+        "createdBy": "user",
+        "createdAt": "2026-11-29T15:10:00+01:00",
+        "updatedAt": "2026-11-29T15:40:00+01:00",
+        "lastLog": {
+          "at": "2026-11-29 15:40",
+          "by": "claude",
+          "text": "blocked — waits"
+        },
+        "rank": 0,
+        "sha256": "2cf24dba"
+      }
+    ],
+    "files": [
+      {
+        "name": "TASK-000002.md",
+        "status": "invalid",
+        "problems": [
+          {
+            "code": "bad_id",
+            "path": "id",
+            "message": "x",
+            "line": 3,
+            "column": 5
+          }
+        ],
+        "detail": "x"
+      }
+    ],
+    "backlogProblems": [
+      {
+        "code": "bad_id",
+        "path": "id",
+        "message": "x",
+        "line": 3,
+        "column": 5
+      }
+    ]
+  },
+  "tasksUnavailable": {
+    "revision": 1,
+    "unavailable": {
+      "reason": "noFolder",
+      "detail": null
+    },
+    "counts": {
+      "todo": 0,
+      "inProgress": 0,
+      "inReview": 0,
+      "blocked": 0,
+      "done": 0,
+      "invalid": 0,
+      "incomplete": 0,
+      "archived": 0
+    },
+    "entries": [],
+    "files": [],
+    "backlogProblems": []
+  },
+  "tasksUpdate": {
+    "id": "p1",
+    "summary": {
+      "revision": 3,
+      "unavailable": null,
+      "counts": {
+        "todo": 1,
+        "inProgress": 2,
+        "inReview": 3,
+        "blocked": 4,
+        "done": 5,
+        "invalid": 6,
+        "incomplete": 7,
+        "archived": 8
+      },
+      "entries": [
+        {
+          "id": "TASK-000001",
+          "title": "Terminals keep the user's PATH order",
+          "status": "blocked",
+          "assignee": "claude",
+          "labels": [
+            "bug"
+          ],
+          "blockedReason": "waits",
+          "refs": [
+            "BUG-04"
+          ],
+          "createdBy": "user",
+          "createdAt": "2026-11-29T15:10:00+01:00",
+          "updatedAt": "2026-11-29T15:40:00+01:00",
+          "lastLog": {
+            "at": "2026-11-29 15:40",
+            "by": "claude",
+            "text": "blocked — waits"
+          },
+          "rank": 0,
+          "sha256": "2cf24dba"
+        }
+      ],
+      "files": [
+        {
+          "name": "TASK-000002.md",
+          "status": "invalid",
+          "problems": [
+            {
+              "code": "bad_id",
+              "path": "id",
+              "message": "x",
+              "line": 3,
+              "column": 5
+            }
+          ],
+          "detail": "x"
+        }
+      ],
+      "backlogProblems": [
+        {
+          "code": "bad_id",
+          "path": "id",
+          "message": "x",
+          "line": 3,
+          "column": 5
+        }
+      ]
+    }
+  },
+  "taskStatuses": [
+    "todo",
+    "in_progress",
+    "in_review",
+    "blocked",
+    "done"
+  ],
+  "taskAssignees": [
+    "claude",
+    "user",
+    "none"
+  ],
+  "taskFileStatuses": [
+    "invalid",
+    "incomplete",
+    "unreadable"
+  ],
   "openResult": {
     "id": "session-1",
     "root": "/home/u/proj",
@@ -408,7 +637,8 @@
         "tab": "workspace",
         "collapsed": [
           "git"
-        ]
+        ],
+        "activityShown": "kodare"
       }
     },
     "notices": [
@@ -441,12 +671,44 @@
         "open": true,
         "reopen": false,
         "alwaysOnTop": false
-      }
+      },
+      "tasksWindow": {
+        "width": 1100.0,
+        "height": 720.0,
+        "x": 0,
+        "y": 0,
+        "monitor": "DP-2",
+        "maximized": false,
+        "open": false,
+        "reopen": true,
+        "alwaysOnTop": false
+      },
+      "documentsWindow": {
+        "width": 1100.0,
+        "height": 720.0,
+        "x": 10,
+        "y": 20,
+        "monitor": "DP-3",
+        "maximized": false,
+        "open": true,
+        "reopen": false,
+        "alwaysOnTop": true
+      },
+      "guideSeen": false
     },
     "notices": [
       "notice"
+    ],
+    "homes": [
+      "/home/u"
     ]
   },
+  "recentProjects": [
+    {
+      "root": "/home/u/old",
+      "exists": false
+    }
+  ],
   "appSession": {
     "projects": [
       "/home/u/proj"
@@ -462,13 +724,18 @@
         "fontSize": 13.0,
         "scrollback": 10000,
         "shell": "/bin/bash",
-        "prompt": "> "
+        "prompt": "> ",
+        "focusReturn": true,
+        "fontFamily": "",
+        "cursorStyle": "block",
+        "cursorBlink": true
       },
       "explorer": {
         "exclude": [
           "target"
         ],
-        "showExcluded": false
+        "showExcluded": false,
+        "showKodareFolder": false
       },
       "search": {
         "includeIgnored": false
@@ -477,21 +744,39 @@
         "defaultDirectory": "workspace",
         "projectDirectory": "ai"
       },
-      "integration": {
-        "autoInstall": false
-      },
       "claude": {
         "autoStart": true,
         "autoInstall": true,
         "path": "/home/u/.local/bin/claude",
         "resumeFromWorklog": true,
         "pollSeconds": 15,
-        "pollUnfocusedSeconds": 60
+        "pollUnfocusedSeconds": 60,
+        "notifyWaiting": false,
+        "followTheme": true,
+        "models": [
+          "default",
+          "opus",
+          "sonnet",
+          "haiku",
+          "fable"
+        ],
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+          "auto"
+        ]
       },
       "workspace": {
         "widgets": [
           {
             "id": "decisions",
+            "visible": true
+          },
+          {
+            "id": "tasks",
             "visible": true
           },
           {
@@ -521,6 +806,14 @@
           {
             "id": "changelog",
             "visible": true
+          },
+          {
+            "id": "tasksTab",
+            "visible": true
+          },
+          {
+            "id": "decisionsTab",
+            "visible": true
           }
         ],
         "agents": {
@@ -529,7 +822,8 @@
         },
         "github": {
           "notifications": true,
-          "showOwner": true
+          "showOwner": true,
+          "repos": null
         }
       },
       "jira": {
@@ -542,7 +836,8 @@
         "projects": [
           "ABC"
         ],
-        "refreshMinutes": 5
+        "refreshMinutes": 5,
+        "jql": null
       },
       "keyboard": {
         "shortcuts": {
@@ -550,7 +845,33 @@
         }
       },
       "documents": {
-        "keepDrafts": false
+        "keepDrafts": false,
+        "fontFamily": "",
+        "fontSize": 13.0,
+        "defaultMode": "view",
+        "tabWidth": 4,
+        "inlineBlame": true,
+        "openIn": "panel"
+      },
+      "appearance": {
+        "theme": "light",
+        "zoom": 100
+      },
+      "updates": {
+        "check": false
+      },
+      "integration": {
+        "autoInstall": false
+      },
+      "rendering": {
+        "safe": false
+      },
+      "decisions": {
+        "archiveAfterDays": 30,
+        "tellClaude": true
+      },
+      "tasks": {
+        "archiveAfterDays": 30
       }
     },
     "notices": [
@@ -566,13 +887,43 @@
       "movable": [
         "aiWorkspace.directory"
       ],
+      "exclude": [
+        "dist"
+      ],
       "gitignore": {
         "state": "offer",
         "current": "*\n",
         "proposed": "*\n!config.json\n"
+      },
+      "layout": {
+        "items": [
+          {
+            "name": "decisions",
+            "folder": true,
+            "shared": true
+          }
+        ],
+        "current": "*\n",
+        "problem": null
       }
     }
   },
+  "settingsFiles": {
+    "global": {
+      "path": "/home/u/.config/kodare/settings.json",
+      "exists": true
+    },
+    "project": {
+      "path": "/home/u/proj/.kodare/settings.json",
+      "exists": false
+    },
+    "shared": null
+  },
+  "settingsFileKinds": [
+    "global",
+    "project",
+    "shared"
+  ],
   "gitignoreShared": {
     "state": "shared"
   },
@@ -603,6 +954,23 @@
     "file",
     "untitled"
   ],
+  "runStatus": {
+    "previous": {
+      "end": "sessionEnd",
+      "startedMs": 1764158700000,
+      "version": "26.4.1",
+      "lostUnsaved": 2
+    },
+    "pageEnd": {
+      "reason": "crashed",
+      "atMs": 1764158700000
+    },
+    "draftsOffered": true
+  },
+  "previousEnds": [
+    "unclean",
+    "sessionEnd"
+  ],
   "worklogInfo": {
     "root": "aiWorkspace",
     "dir": "worklog",
@@ -611,11 +979,47 @@
     ],
     "promptDir": "/home/u/ai/proj/worklog"
   },
+  "blockPlan": {
+    "state": {
+      "kind": "updateAvailable",
+      "installed": 1
+    },
+    "next": "<!-- KODARE:BEGIN kodare-md v=2 sha256=… -->\n…",
+    "refused": null
+  },
+  "blockPlanRefused": {
+    "state": {
+      "kind": "userModified",
+      "installed": 1
+    },
+    "next": null,
+    "refused": "look at the change and confirm it first"
+  },
+  "blockStates": [
+    {
+      "kind": "notInstalled"
+    },
+    {
+      "kind": "upToDate"
+    },
+    {
+      "kind": "newer",
+      "installed": 3
+    },
+    {
+      "kind": "malformed",
+      "reason": "line 2: …"
+    },
+    {
+      "kind": "duplicate"
+    }
+  ],
   "aiwsStatus": {
     "configured": "../ai/proj",
     "source": "project",
     "path": "/home/u/ai/proj",
     "wirePath": "ai",
+    "homePath": "~/ai/proj",
     "insideRoot": false,
     "state": "notWritable",
     "needsConfirmation": true,
@@ -778,13 +1182,16 @@
         "model": "Opus",
         "effort": "high",
         "contextUsed": 12.5
-      }
+      },
+      "unhooked": false,
+      "startedAt": 1795739990000
     }
   },
   "spawnResult": {
     "sessionId": "s-1",
     "cwd": "src",
-    "notice": "notice"
+    "notice": "notice",
+    "resumeWithheld": "Kodare: read ../workspace/worklog/README.md"
   },
   "dirListing": {
     "entries": [
@@ -810,6 +1217,17 @@
       "sha256": "2cf24dba"
     }
   },
+  "fileTextReadOnly": {
+    "kind": "text",
+    "text": "hello",
+    "editable": true,
+    "baseline": {
+      "mtimeNs": "1700000000000000000",
+      "size": 5,
+      "sha256": "2cf24dba"
+    },
+    "readOnly": true
+  },
   "fileTextDecision": {
     "kind": "text",
     "text": "id: DEC-000001",
@@ -821,6 +1239,34 @@
     },
     "decision": "DEC-000001"
   },
+  "fileTextEncoded": {
+    "kind": "text",
+    "text": "café",
+    "editable": false,
+    "baseline": {
+      "mtimeNs": "1700000000000000000",
+      "size": 4,
+      "sha256": "2cf24dba"
+    },
+    "encoding": "windows-1252"
+  },
+  "fileTextTruncated": {
+    "kind": "text",
+    "text": "first lines",
+    "editable": false,
+    "baseline": {
+      "mtimeNs": "1700000000000000000",
+      "size": 11,
+      "sha256": "2cf24dba"
+    },
+    "truncated": 62914560
+  },
+  "fileEncodings": [
+    "utf-16le",
+    "utf-16be",
+    "utf-8-invalid",
+    "windows-1252"
+  ],
   "fileImage": {
     "kind": "image",
     "mime": "image/png",
@@ -839,6 +1285,30 @@
     "size": 5,
     "mtimeNs": "1700000000000000000"
   },
+  "editorConfig": {
+    "indentStyle": "space",
+    "indentSize": 2,
+    "tabWidth": 4,
+    "endOfLine": "lf",
+    "insertFinalNewline": true,
+    "trimTrailingWhitespace": true,
+    "charset": "utf-8",
+    "files": [
+      ".editorconfig"
+    ],
+    "problems": [
+      "x"
+    ]
+  },
+  "editorConfigValues": [
+    "tab",
+    "space"
+  ],
+  "editorConfigEndOfLine": [
+    "lf",
+    "crlf",
+    "cr"
+  ],
   "expectedBaseline": {
     "mtimeNs": "1700000000000000000",
     "size": 5,
@@ -961,7 +1431,26 @@
       "author": "A",
       "time": 1764158700
     },
-    "operation": "cherry-pick"
+    "operation": "cherry-pick",
+    "unpushed": [
+      {
+        "hash": "abc1234",
+        "subject": "Fix",
+        "author": "A",
+        "time": 1764158700
+      }
+    ],
+    "stashes": [
+      {
+        "hash": "def5678",
+        "subject": "WIP on main: abc1234 Fix",
+        "author": "A",
+        "time": 1764158800
+      }
+    ],
+    "moreStashes": true,
+    "slow": true,
+    "untrackedSkipped": true
   },
   "gitNotRepository": {
     "kind": "notRepository"
@@ -995,7 +1484,8 @@
         "waitingFor": "permission",
         "projects": [
           "session-1"
-        ]
+        ],
+        "canonicalCwd": "/home/u/proj"
       }
     ]
   },
@@ -1050,6 +1540,22 @@
     "effort": null,
     "contextUsed": 12.0
   },
+  "initPromptStatus": {
+    "bundledVersion": 2,
+    "copyPath": "/home/u/.config/kodare/prompts/workspace-init.md",
+    "customized": true,
+    "copyVersion": 1,
+    "newerBundled": true,
+    "problem": "x"
+  },
+  "renderedPrompt": {
+    "path": ".kodare/prompts/workspace-init.md",
+    "source": "copy",
+    "version": 1,
+    "unknown": [
+      "mine"
+    ]
+  },
   "statuslineStatus": {
     "path": "/home/u/.claude/settings.json",
     "note": "n",
@@ -1064,15 +1570,63 @@
     "problem": "x"
   },
   "changelogView": {
-    "changelog": {
-      "root": "aiWorkspace",
-      "path": "changelog/changelog.md"
-    },
-    "aiws": "workspace",
     "git": {
-      "kind": "gitMissing"
+      "kind": "commits",
+      "commits": [
+        {
+          "hash": "abc1234",
+          "subject": "s",
+          "author": "a",
+          "time": 1
+        }
+      ],
+      "more": false,
+      "tag": "v1"
     },
-    "gitError": "x"
+    "release": "v2",
+    "tags": [
+      {
+        "name": "v2",
+        "time": 1
+      }
+    ],
+    "github": "o/n"
+  },
+  "commitDetail": {
+    "kind": "commit",
+    "hash": "abc1234abc1234abc1234abc1234abc1234abc12",
+    "message": "s\n\nbody",
+    "author": "A",
+    "email": "a@example.com",
+    "time": 1,
+    "committer": "C <c@example.com>",
+    "commitTime": 2,
+    "parents": [
+      "def5678def5678def5678def5678def5678def56"
+    ],
+    "files": [
+      {
+        "code": "R",
+        "display": "b.txt",
+        "path": "b.txt",
+        "from": "a.txt",
+        "repoPath": "b.txt",
+        "repoFrom": "a.txt"
+      }
+    ],
+    "more": false,
+    "github": "o/n"
+  },
+  "commitNotFound": {
+    "kind": "notFound"
+  },
+  "commitDiff": {
+    "kind": "diff",
+    "text": "@@ -1 +1 @@\n-a\n+b\n",
+    "truncated": false
+  },
+  "commitDiffNotFound": {
+    "kind": "notFound"
   },
   "jiraIssues": {
     "kind": "issues",
@@ -1081,7 +1635,11 @@
         "key": "ABC-1",
         "summary": "s",
         "status": "In Progress",
-        "category": "indeterminate"
+        "category": "indeterminate",
+        "issueType": "Bug",
+        "priority": "High",
+        "updated": "t",
+        "url": "https://acme.atlassian.net/browse/ABC-1"
       }
     ],
     "truncated": false
@@ -1104,14 +1662,74 @@
       "category": "new",
       "description": "d",
       "url": "https://acme.atlassian.net/browse/ABC-7",
+      "issueType": "Bug",
+      "priority": "High",
+      "assignee": "a",
+      "reporter": "r",
+      "labels": [
+        "l"
+      ],
+      "parent": {
+        "key": "ABC-1",
+        "summary": "s",
+        "status": "To Do",
+        "category": "new"
+      },
+      "subtasks": [
+        {
+          "key": "ABC-1",
+          "summary": "s",
+          "status": "To Do",
+          "category": "new"
+        }
+      ],
+      "links": [
+        {
+          "relation": "blocks",
+          "issue": {
+            "key": "ABC-1",
+            "summary": "s",
+            "status": "To Do",
+            "category": "new"
+          }
+        }
+      ],
+      "attachments": [
+        {
+          "name": "n",
+          "size": 1,
+          "url": "u"
+        }
+      ],
+      "due": "2026-12-24",
+      "created": "t",
+      "updated": "t",
       "comments": [
         {
+          "id": "10001",
           "author": "a",
           "created": "t",
           "body": "b"
         }
       ],
-      "moreComments": false
+      "moreComments": false,
+      "commentsTotal": 1,
+      "commentsFailed": "m"
+    }
+  },
+  "jiraComments": {
+    "kind": "comments",
+    "page": {
+      "comments": [
+        {
+          "id": "10001",
+          "author": "a",
+          "created": "t",
+          "body": "b"
+        }
+      ],
+      "total": 1,
+      "more": false
     }
   },
   "gitBlame": {
@@ -1129,6 +1747,25 @@
       0
     ]
   },
+  "gitWorktrees": {
+    "kind": "worktrees",
+    "worktrees": [
+      {
+        "path": "/r",
+        "branch": "main",
+        "head": "abc",
+        "detached": false,
+        "bare": false,
+        "main": true,
+        "locked": "",
+        "prunable": null,
+        "current": true,
+        "inside": "",
+        "browsable": true
+      }
+    ],
+    "limited": false
+  },
   "githubInbox": {
     "kind": "items",
     "repos": [
@@ -1143,7 +1780,14 @@
         "author": "a",
         "draft": false,
         "updatedAt": "t",
-        "pullRequest": true
+        "pullRequest": true,
+        "unread": true,
+        "unreadThreads": [
+          {
+            "threadId": "124",
+            "updatedAt": "t"
+          }
+        ]
       }
     ],
     "totalReviewRequests": 120,
@@ -1156,7 +1800,14 @@
         "author": "a",
         "draft": false,
         "updatedAt": "t",
-        "pullRequest": false
+        "pullRequest": false,
+        "unread": true,
+        "unreadThreads": [
+          {
+            "threadId": "124",
+            "updatedAt": "t"
+          }
+        ]
       }
     ],
     "totalMentions": 1,
@@ -1169,12 +1820,20 @@
         "author": "a",
         "draft": false,
         "updatedAt": "t",
-        "pullRequest": true
+        "pullRequest": true,
+        "unread": true,
+        "unreadThreads": [
+          {
+            "threadId": "124",
+            "updatedAt": "t"
+          }
+        ]
       }
     ],
     "totalMine": 1,
     "notifications": [
       {
+        "threadId": "123",
         "repo": "o/r",
         "title": "t",
         "subjectType": "PullRequest",
@@ -1188,6 +1847,34 @@
   },
   "githubNoRepository": {
     "kind": "noRepository"
+  },
+  "githubNoneChosen": {
+    "kind": "noneChosen"
+  },
+  "githubRepos": {
+    "kind": "found",
+    "repos": [
+      {
+        "repo": "o/r",
+        "folders": [
+          "libs/r"
+        ],
+        "root": false
+      }
+    ],
+    "truncated": false,
+    "unreadable": 0
+  },
+  "githubReposGitMissing": {
+    "kind": "gitMissing"
+  },
+  "githubGitFailed": {
+    "kind": "gitFailed",
+    "message": "m"
+  },
+  "githubRateLimited": {
+    "kind": "rateLimited",
+    "resetAt": 1764000000
   },
   "githubPr": {
     "kind": "pullRequest",
@@ -1242,9 +1929,57 @@
     ],
     "totalReviews": 1,
     "totalComments": 1,
-    "totalThreads": 1
+    "totalThreads": 1,
+    "id": "PR_1",
+    "headOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "reviewDecision": "APPROVED",
+    "mergeable": "MERGEABLE",
+    "checks": {
+      "rollup": "FAILURE",
+      "checks": [
+        {
+          "name": "build",
+          "state": "failed",
+          "outcome": "FAILURE",
+          "url": "https://github.com/o/r/actions/runs/1"
+        }
+      ],
+      "total": 1
+    },
+    "commits": [
+      {
+        "oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "headline": "h",
+        "author": "a",
+        "committedAt": "t"
+      }
+    ],
+    "totalCommits": 1,
+    "files": [
+      {
+        "path": "a.rs",
+        "previousPath": "b.rs",
+        "status": "renamed",
+        "additions": 1,
+        "deletions": 1,
+        "patch": "@@",
+        "patchCut": false
+      }
+    ],
+    "totalFiles": 1,
+    "additions": 1,
+    "deletions": 1,
+    "filesError": "m"
   },
   "githubWriteUnknown": {
+    "kind": "unknown",
+    "message": "m"
+  },
+  "githubMarkReadRateLimited": {
+    "kind": "rateLimited",
+    "resetAt": 1764000000
+  },
+  "githubMarkReadUnknown": {
     "kind": "unknown",
     "message": "m"
   },
@@ -1266,6 +2001,15 @@
       }
     ]
   },
+  "jiraTransitionNotMoved": {
+    "kind": "notMoved",
+    "message": "m",
+    "status": "In Progress"
+  },
+  "jiraTransitionMoved": {
+    "kind": "movedAfterFailure",
+    "message": "m"
+  },
   "jiraTestOk": {
     "kind": "ok",
     "displayName": "Ada"
@@ -1285,9 +2029,42 @@
     "kind": "unconfirmed",
     "host": "h.example"
   },
+  "jiraNotConfigured": {
+    "kind": "notConfigured",
+    "missing": [
+      "the API token"
+    ],
+    "refused": [
+      {
+        "key": "jira.url",
+        "reason": "x"
+      }
+    ]
+  },
   "projectTrust": {
     "trusted": true,
     "root": "/home/u/proj"
+  },
+  "gateStatus": {
+    "allowed": true,
+    "trusted": false
+  },
+  "aiToolStates": [
+    "ready",
+    "missing",
+    "off"
+  ],
+  "aiToolStatus": {
+    "state": "missing",
+    "tools": [
+      {
+        "id": "claude",
+        "name": "Claude Code",
+        "installed": false,
+        "canInstall": true,
+        "installCommand": "curl -fsSL https://claude.ai/install.sh | bash"
+      }
+    ]
   },
   "claudeTest": {
     "ok": true,
@@ -1326,6 +2103,7 @@
     },
     {
       "kind": "notEligible",
+      "reason": "notYet",
       "message": "m"
     },
     {
@@ -1353,6 +2131,62 @@
     "off",
     "normal",
     "all_except_locked"
+  ],
+  "decisionIneligibleReasons": [
+    "off",
+    "notPending",
+    "hasProposal",
+    "requiresHuman",
+    "blocking",
+    "editedAfterSeen",
+    "paused",
+    "notYet"
+  ],
+  "appearanceThemes": [
+    "dark",
+    "light"
+  ],
+  "themePreferences": [
+    "dark",
+    "light",
+    "system"
+  ],
+  "appearanceLook": {
+    "theme": "dark",
+    "zoom": 125,
+    "terminal": {
+      "fontFamily": "\"Fira Code\", monospace",
+      "cursorStyle": "bar",
+      "cursorBlink": false
+    },
+    "editor": {
+      "fontFamily": "JetBrains Mono",
+      "fontSize": 14.0
+    }
+  },
+  "cursorStyles": [
+    "block",
+    "bar",
+    "underline"
+  ],
+  "textModes": [
+    "view",
+    "edit"
+  ],
+  "updateCheck": {
+    "current": "26.4.0373",
+    "latest": "26.4.0380",
+    "available": true,
+    "development": false,
+    "url": "https://github.com/skoglind/kodare/releases/tag/v26.4.380",
+    "install": "deb"
+  },
+  "installKinds": [
+    "appImage",
+    "dnfRepository",
+    "rpm",
+    "deb",
+    "other"
   ],
   "inboxSnapshot": {
     "projects": [
@@ -1387,6 +2221,86 @@
     "kind": "openDecision",
     "projectId": "session-1",
     "decisionId": "DEC-000013"
+  },
+  "inboxMainShowProject": {
+    "kind": "showProject",
+    "projectId": "session-1"
+  },
+  "inboxMainOpenTask": {
+    "kind": "openTask",
+    "projectId": "session-1",
+    "taskId": "TASK-000001"
+  },
+  "tasksWindowSnapshot": {
+    "projects": [
+      {
+        "id": "session-1",
+        "name": "proj",
+        "root": "/home/u/proj"
+      }
+    ],
+    "active": "session-1",
+    "request": {
+      "seq": 1,
+      "projectId": "session-1",
+      "root": "/home/u/proj"
+    },
+    "alwaysOnTop": true,
+    "reopenAtStart": false
+  },
+  "documentsWindowState": {
+    "kind": "state",
+    "projects": [
+      {
+        "id": "session-1",
+        "name": "proj",
+        "root": "/home/u/proj"
+      }
+    ],
+    "active": "session-1",
+    "panelTabs": {
+      "session-1": [
+        "src/main.rs"
+      ]
+    },
+    "alwaysOnTop": false,
+    "reopenAtStart": true,
+    "closeAsked": 1
+  },
+  "documentsWindowMessage": {
+    "kind": "message",
+    "projectId": "session-1",
+    "body": {
+      "kind": "show",
+      "id": "src/main.rs"
+    }
+  },
+  "documentsWindowReturn": {
+    "kind": "return",
+    "seq": 1,
+    "projectIds": [
+      "session-1"
+    ]
+  },
+  "documentsMainTabs": {
+    "kind": "tabs",
+    "projectId": "session-1",
+    "tabs": [
+      {
+        "id": "src/main.rs",
+        "path": "src/main.rs",
+        "root": "aiWorkspace",
+        "unsaved": true
+      }
+    ]
+  },
+  "documentsMainMessage": {
+    "kind": "message",
+    "projectId": "session-1",
+    "body": {
+      "kind": "show",
+      "id": "src/main.rs"
+    }
   },
   "inboxMainOpenFile": {
     "kind": "openFile",

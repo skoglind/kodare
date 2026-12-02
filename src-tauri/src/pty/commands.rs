@@ -24,6 +24,9 @@ pub struct SpawnResult {
     pub cwd: String,
     /// Set when the requested directory could not be used and the root was used instead (AC-M2-25).
     pub notice: Option<String>,
+    /// The worklog resume line Claude Code was not started with because the user does not trust the project
+    /// (T-INV-30, DEC-000013 `resume_trusted`): the pane offers "Resume anyway", which types it. Claude terminals only.
+    pub resume_withheld: Option<String>,
 }
 
 /// The last message on a session's channel.
@@ -136,14 +139,36 @@ pub fn spec_with_hooks(
 /// The variable naming the project's AI workspace for `kodare-decision` (T-DEC-02, D-169).
 pub const ENV_AIWS: &str = "KODARE_AIWS";
 
-/// What a terminal gets for `kodare-decision` (T-DEC-02, D-169), on top of its other environment: `KODARE_AIWS=<the
+/// The variable naming the project's root (T-INV-07, BUG-06): `kodare-decision` resolves the AI workspace from it each
+/// time, so a terminal started before the AI workspace moved writes into the new one, not the old.
+pub const ENV_PROJECT: &str = "KODARE_PROJECT";
+
+/// The variable holding the absolute path of the `kodare-decision` next to the running Kodare: a fallback for a
+/// login profile that assigns `PATH` outright (T-INV-02, BUG-04).
+pub const ENV_DECISION: &str = "KODARE_DECISION";
+
+/// The CLI's file name, next to Kodare's own executable (RPM/.deb `/usr/bin`, the AppImage's `usr/bin`, a build's
+/// target folder).
+pub const DECISION_BIN: &str = "kodare-decision";
+
+/// The variable holding the absolute path of the `kodare-task` next to the running Kodare (T-TASK-b), as
+/// [`ENV_DECISION`].
+pub const ENV_TASK: &str = "KODARE_TASK";
+
+/// The task CLI's file name, next to Kodare's own executable (T-TASK-b, D-200).
+pub const TASK_BIN: &str = "kodare-task";
+
+/// What a terminal gets for `kodare-decision` (T-DEC-02, D-169), on top of its other environment: `KODARE_PROJECT=<the
+/// project root>` (the CLI resolves the AI workspace from it live, BUG-06); `KODARE_AIWS=<the
 /// AI workspace>` when it is usable (`aiws`: state `ok`; an inherited value is removed otherwise, so a Kodare started
-/// from another Kodare's terminal never passes on the wrong folder), and the directory of Kodare's own executable
-/// first on `PATH` (`exe_dir`, `path`: the inherited one), so the command resolves to the binary next to the running
-/// Kodare — also inside an AppImage and from the local install. Returns (set, remove).
+/// from another Kodare's terminal never passes on the wrong folder); and, when the CLI next to the running Kodare is
+/// known (`decision`), its path in `KODARE_DECISION` and `bin` — a private folder holding nothing but a link to it —
+/// first on `PATH` (`path`: the inherited one). The user's own entries keep their order (T-INV-02, BUG-04: putting
+/// `/usr/bin` first used to shadow `~/.local/bin`, `~/.cargo/bin` and `/usr/local/bin`). Returns (set, remove).
 pub fn decision_env(
+    project: Option<&Path>,
     aiws: Option<&Path>,
-    exe_dir: Option<&Path>,
+    decision: Option<(&Path, &Path)>,
     path: Option<std::ffi::OsString>,
 ) -> (
     Vec<(std::ffi::OsString, std::ffi::OsString)>,
@@ -151,30 +176,97 @@ pub fn decision_env(
 ) {
     let mut set = Vec::new();
     let mut remove = Vec::new();
+    match project.filter(|p| p.is_absolute()) {
+        Some(root) => set.push((ENV_PROJECT.into(), root.as_os_str().to_owned())),
+        None => remove.push(ENV_PROJECT.into()),
+    }
     match aiws {
         Some(dir) => set.push((ENV_AIWS.into(), dir.as_os_str().to_owned())),
         None => remove.push(ENV_AIWS.into()),
     }
+    let Some((bin, program)) = decision.filter(|(b, p)| b.is_absolute() && p.is_absolute()) else {
+        remove.push(ENV_DECISION.into());
+        return (set, remove);
+    };
+    set.push((ENV_DECISION.into(), program.as_os_str().to_owned()));
     let inherited: Vec<PathBuf> = path
         .as_deref()
         .map(|p| std::env::split_paths(p).collect())
         .unwrap_or_default();
-    if let Some(dir) = exe_dir.filter(|d| d.is_absolute()) {
-        if inherited.first().map(PathBuf::as_path) != Some(dir) {
-            let joined = std::iter::once(dir.to_path_buf())
-                .chain(inherited.into_iter().filter(|p| p != dir))
-                .collect::<Vec<_>>();
-            // A directory with ':' in its name cannot be on PATH; the inherited PATH stays.
-            if let Ok(value) = std::env::join_paths(joined) {
-                set.push(("PATH".into(), value));
-            }
+    if inherited.first().map(PathBuf::as_path) != Some(bin) {
+        let joined = std::iter::once(bin.to_path_buf())
+            .chain(inherited.into_iter().filter(|p| p != bin))
+            .collect::<Vec<_>>();
+        // A directory with ':' in its name cannot be on PATH; the inherited PATH stays.
+        if let Ok(value) = std::env::join_paths(joined) {
+            set.push(("PATH".into(), value));
         }
     }
     (set, remove)
 }
 
-/// [`decision_env`] for the project at `root` (canonical): its AI workspace as the resolver sees it now, and this
-/// process's executable and `PATH`.
+/// The private folder put on terminals' `PATH` (`$XDG_RUNTIME_DIR/kodare/bin`, 0700) with one entry: a link
+/// `kodare-decision` → `program`, replaced atomically when it points elsewhere. None without a usable runtime folder
+/// or when `program` does not exist (a build without the CLI): the terminals then get no `PATH` change.
+pub fn decision_bin_dir(runtime_dir: Option<&Path>, program: &Path) -> Option<PathBuf> {
+    let runtime = runtime_dir.filter(|d| d.is_absolute())?;
+    if !program.is_absolute() || !program.is_file() {
+        return None;
+    }
+    let ours = runtime.join("kodare");
+    let bin = ours.join("bin");
+    crate::statusline::private_dir(&ours).ok()?;
+    crate::statusline::private_dir(&bin).ok()?;
+    link_into(&bin, DECISION_BIN, program).then_some(bin)
+}
+
+/// Makes `bin/name` a link to `program`, replaced atomically when it points elsewhere; false when it cannot.
+fn link_into(bin: &Path, name: &str, program: &Path) -> bool {
+    let link = bin.join(name);
+    if std::fs::read_link(&link).ok().as_deref() == Some(program) {
+        return true;
+    }
+    let temp = bin.join(format!(".{name}.{}", std::process::id()));
+    let _ = std::fs::remove_file(&temp);
+    if std::os::unix::fs::symlink(program, &temp).is_err() {
+        return false;
+    }
+    if std::fs::rename(&temp, &link).is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return false;
+    }
+    true
+}
+
+/// Adds `kodare-task` → `program` to the private folder `bin` ([`decision_bin_dir`]) and answers the variables for it
+/// (T-TASK-b): `KODARE_TASK=<program>` when the CLI exists next to Kodare and is linked, else `KODARE_TASK` removed (an
+/// inherited value never names another Kodare's CLI). Returns (set, remove).
+pub fn task_env(
+    bin: Option<&Path>,
+    program: Option<&Path>,
+) -> (
+    Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    Vec<std::ffi::OsString>,
+) {
+    let linked = match (bin, program) {
+        (Some(bin), Some(program))
+            if bin.is_absolute() && program.is_absolute() && program.is_file() =>
+        {
+            link_into(bin, TASK_BIN, program).then_some(program)
+        }
+        _ => None,
+    };
+    match linked {
+        Some(program) => (
+            vec![(ENV_TASK.into(), program.as_os_str().to_owned())],
+            Vec::new(),
+        ),
+        None => (Vec::new(), vec![ENV_TASK.into()]),
+    }
+}
+
+/// [`decision_env`] for the project at `root` (canonical): its AI workspace as the resolver sees it now, the CLI next
+/// to this process's executable, and the `PATH` a child of this process gets.
 fn decision_env_for(
     root: &Path,
     project_id: &uuid::Uuid,
@@ -187,36 +279,68 @@ fn decision_env_for(
         .base
         .filter(|_| ctx.status.state == crate::aiws::resolve::State::Ok)
         .map(|b| b.root.join(b.rel));
-    let exe = std::env::current_exe().ok();
-    decision_env(
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let program = exe_dir.as_ref().map(|d| d.join(DECISION_BIN));
+    let runtime = crate::platform::runtime_dir();
+    let bin = program
+        .as_deref()
+        .and_then(|p| decision_bin_dir(runtime.as_deref(), p));
+    let (mut set, mut remove) = decision_env(
+        Some(root),
         aiws.as_deref(),
-        exe.as_deref().and_then(Path::parent),
-        std::env::var_os("PATH"),
-    )
+        bin.as_deref().zip(program.as_deref()),
+        // Without the AppImage's entries (T-INV-12, PLAT-03).
+        crate::child_env::var_os("PATH"),
+    );
+    // `kodare-task` in the same private folder (T-TASK-b).
+    let task = exe_dir.as_ref().map(|d| d.join(TASK_BIN));
+    let (task_set, task_remove) = task_env(bin.as_deref(), task.as_deref());
+    set.extend(task_set);
+    remove.extend(task_remove);
+    (set, remove)
 }
 
 /// Settings are read for every new session; their notices are passed on (repeated per spawn, but the UI shows a
 /// notice only once — F-M2-A-03). The Claude terminal gets Kodare's hooks (T-HOOK-02) when its runtime settings file
-/// could be written; they are dropped (the file removed) when Claude Code is not started.
+/// could be written; they are dropped (the file removed) when Claude Code is not started. `install`: the user chose
+/// Claude Code in the upper pane's "Choose AI tool" (T-INV-11, D-023 amended); only then may the launcher run the
+/// installer when it is missing, and only while `claude.autoInstall` allows Kodare's installer at all. The last item is
+/// the resume line withheld in a project the user does not trust ([`crate::worklog::Resume::withheld`]), only when
+/// Claude Code is started. `first_prompt`: the user's "Start Claude Code with this line" (the initialization,
+/// REQ-INIT-05, TASK-000073): Claude Code starts with it instead of the resume line, also with auto-start off.
 fn session_spec(
     role: Role,
     (root, project_id): (&Path, &uuid::Uuid),
     dir: PathBuf,
-    cols: u16,
-    rows: u16,
+    (cols, rows): (u16, u16),
     session_id: &str,
-) -> (SpawnSpec, Option<String>, Option<HookFiles>) {
-    let loaded = crate::settings::load(crate::paths::config_dir().as_deref(), None);
-    // The worklog resume line (REQ-WLOG-03) through the AI workspace's resolver and write gate (T-M5-06, H9); why
-    // there is none is said with the other notices.
-    let resume = if role == Role::Claude {
-        crate::worklog::resume_prompt(root, project_id)
+    install: bool,
+    first_prompt: Option<&str>,
+) -> (SpawnSpec, Option<String>, Option<HookFiles>, Option<String>) {
+    let mut loaded = crate::settings::load(crate::paths::config_dir().as_deref(), None);
+    loaded.settings.claude.auto_install &= install;
+    let first_prompt = first_prompt.filter(|_| role == Role::Claude);
+    if first_prompt.is_some() {
+        loaded.settings.claude.auto_start = true;
+    }
+    // The worklog resume line (REQ-WLOG-03) through the AI workspace's resolver and write gate (T-M5-06, H9), naming
+    // the worklog as seen from the start directory (STAB-17); why there is none is said with the other notices.
+    let resume = if let Some(line) = first_prompt {
+        crate::worklog::Resume {
+            prompt: Some(line.to_owned()),
+            ..crate::worklog::Resume::default()
+        }
+    } else if role == Role::Claude {
+        let start = dir.strip_prefix(root).unwrap_or(Path::new(""));
+        crate::worklog::resume_prompt(root, project_id, start)
     } else {
         crate::worklog::Resume::default()
     };
     let hooks = (role == Role::Claude)
         .then(|| {
-            let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+            let runtime = crate::platform::runtime_dir();
             let exe = std::env::current_exe().ok()?;
             HookFiles::prepare(runtime.as_deref(), session_id, &hook_command(&exe))
         })
@@ -233,6 +357,9 @@ fn session_spec(
             pty_id: session_id,
         }),
     );
+    // Claude Code is started (a launch command, which comes without a notice) only with auto-start on.
+    let starts_claude =
+        role == Role::Claude && loaded.settings.claude.auto_start && notice.is_none();
     let (set, remove) = decision_env_for(root, project_id);
     spec.env.extend(set);
     spec.env_remove.extend(remove);
@@ -246,33 +373,52 @@ fn session_spec(
         spec,
         (!notices.is_empty()).then(|| notices.join(" ")),
         hooks.filter(|_| hooked),
+        resume.withheld.filter(|_| starts_claude),
     )
 }
 
+/// Starts a terminal of the open project `id`. Refused behind the terminal gate (T-INV-11, SEC-07): a folder Kodare
+/// does not know and the user does not trust gets no shell until the user answers in the pane. `install`: see
+/// [`session_spec`] (the upper terminal's first start after "Choose AI tool").
 #[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
 pub fn pty_spawn(
     registry: State<'_, Registry>,
     manager: State<'_, PtyManager>,
+    gate: State<'_, crate::terminal_gate::TerminalGate>,
     id: String,
     role: Role,
     cwd: Option<String>,
     cols: u16,
     rows: u16,
+    install: Option<bool>,
+    prompt: Option<String>,
     on_output: Channel<InvokeResponseBody>,
 ) -> AppResult<SpawnResult> {
+    if let Some(line) = &prompt {
+        if let Some(why) = first_prompt_problem(line) {
+            return Err(AppError::Invalid(format!("the first prompt {why}")));
+        }
+    }
     let root = registry.root(&id)?;
     let root = root.canonicalize().map_err(|e| AppError::io_at(&root, e))?;
     let project_id = registry.project_id(&id)?;
+    crate::terminal_gate::check(
+        crate::paths::config_dir().as_deref(),
+        &project_id,
+        &root,
+        &gate,
+    )?;
     let (dir, dir_notice) = start_dir(&root, cwd.as_deref());
     let session_id = uuid::Uuid::new_v4().to_string();
-    let (spec, claude_notice, hooks) = session_spec(
+    let (spec, claude_notice, hooks, resume_withheld) = session_spec(
         role,
         (&root, &project_id),
         dir.clone(),
-        cols,
-        rows,
+        (cols, rows),
         &session_id,
+        install == Some(true) && role == Role::Claude,
+        prompt.as_deref(),
     );
     let notice = match (dir_notice, claude_notice) {
         (Some(a), Some(b)) => Some(format!("{a} {b}")),
@@ -298,7 +444,29 @@ pub fn pty_spawn(
         session_id,
         cwd: relative_to(&root, &dir).unwrap_or_else(|| ".".into()),
         notice,
+        resume_withheld,
     })
+}
+
+/// The longest first prompt (the frontend's `promptable`, D-305).
+pub const MAX_FIRST_PROMPT: usize = 4000;
+
+/// Why `line` cannot be Claude Code's first prompt, if it cannot (TASK-000073; as the frontend's `promptable`): empty,
+/// longer than [`MAX_FIRST_PROMPT`], a control character, a backslash (the launcher's quoting), or a slash command or
+/// shell escape (`/…`, `!…`).
+pub fn first_prompt_problem(line: &str) -> Option<&'static str> {
+    if line.trim().is_empty() {
+        Some("is empty")
+    } else if line.chars().count() > MAX_FIRST_PROMPT {
+        Some("is too long")
+    } else if line.chars().any(char::is_control) || line.contains('\\') {
+        Some("must be one plain line")
+    } else if line.starts_with(['/', '!', '-']) {
+        // `-…` would reach Claude Code as an option (`$3` has no `--` before it).
+        Some("must not be a command or an option")
+    } else {
+        None
+    }
 }
 
 // `pty_write`, `pty_write_binary` and `pty_resize` are synchronous commands: they run on the main thread in the order
@@ -455,4 +623,33 @@ pub fn pty_cwd(
         .cwd(&session_id)?
         .filter(|dir| dir.is_dir())
         .and_then(|dir| relative_to(&root, &dir)))
+}
+
+#[cfg(test)]
+mod first_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_plain_line_is_a_first_prompt() {
+        // TASK-000073: as the frontend's `promptable`.
+        assert_eq!(
+            first_prompt_problem(
+                "Read .kodare/prompts/workspace-init.md and follow the instructions in it."
+            ),
+            None
+        );
+        for bad in [
+            "",
+            "  ",
+            "a\nb",
+            "a\u{1b}[2J",
+            "/clear",
+            "!rm -rf x",
+            "a\\b",
+            "--dangerous",
+        ] {
+            assert!(first_prompt_problem(bad).is_some(), "{bad:?}");
+        }
+        assert!(first_prompt_problem(&"a".repeat(MAX_FIRST_PROMPT + 1)).is_some());
+    }
 }

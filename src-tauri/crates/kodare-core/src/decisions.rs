@@ -5,10 +5,13 @@
 //! Every file created in `decisions/` passes its write gate ([`gate`]) and the exclusive create ([`create`], T-M6-03).
 
 pub mod answer;
+pub mod archive;
 pub mod auto;
 pub mod create;
+pub mod draft;
 pub mod gate;
 pub mod model;
+pub mod new;
 pub mod pause;
 pub mod protect;
 pub mod seen;

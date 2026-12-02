@@ -3,18 +3,30 @@ Categories={{categories}}
 {{#if comment}}
 Comment={{comment}}
 {{/if}}
-Exec={{exec}}
+# %F: a file manager's "Open With" can hand Kodare folders (TASK-000092, DEC-000047); without a MimeType Kodare is
+# never a folder's default.
+Exec={{exec}} %F
+# The windows' app id (Wayland app_id, X11 WM_CLASS: the binary's name; TASK-000043, TASK-000093): this entry is
+# Kodare.desktop (the bundler names it after productName), so the desktop finds it for Kodare's windows by this line.
 StartupWMClass={{exec}}
 Icon={{icon}}
 Name={{name}}
 Terminal=false
 Type=Application
+# Launchers (GNOME's dash, Files' "Open With") give Kodare an activation token only with this: without one GNOME only
+# marks a running Kodare as wanting attention instead of raising it (TASK-000056, checked on GNOME Shell 50).
+StartupNotify=true
 {{#if mime_type}}
 MimeType={{mime_type}}
 {{/if}}
-# The Decision Inbox window of the running Kodare (T-M7-06): a second start hands --decisions over to it.
-Actions=decisions;
+# The Decision Inbox window (T-M7-06) and the Tasks window (T-TASK-g) of the running Kodare: a second start hands
+# --decisions / --tasks over to it.
+Actions=decisions;tasks;
 
 [Desktop Action decisions]
 Name=Decision Inbox
 Exec={{exec}} --decisions
+
+[Desktop Action tasks]
+Name=Tasks
+Exec={{exec}} --tasks

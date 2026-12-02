@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { FakeBackend } from "../test/fixtures";
 import { opened } from "../test/fixtures";
+import { MAX_NOTICES } from "./notices";
 import { createProjectStore } from "./projectStore";
 
 const ids = (s: ReturnType<typeof createProjectStore>) => s.getState().projects.map((p) => p.id);
@@ -54,7 +55,7 @@ describe("project store", () => {
     expect(ids(store)).toEqual(["p1"]);
     expect(store.getState().activeId).toBe("p1");
     expect(store.getState().notices.map((n) => n.text)).toEqual([
-      "Could not open /gone: /gone does not exist",
+      "Could not open /gone: it does not exist",
     ]);
   });
 
@@ -211,5 +212,20 @@ describe("project store", () => {
     s().dismissNotice(s().notices[0]!.id);
     s().notify("Claude Code is not started automatically in nu.");
     expect(s().notices).toHaveLength(2);
+  });
+
+  // T-INV-59: levels (warning by default), the bound, Dismiss all.
+  it("notices have a level (warning unless given), are bounded and can all be dismissed", () => {
+    const store = createProjectStore(new FakeBackend());
+    const s = () => store.getState();
+    s().notify("Could not open the link");
+    s().notify("Copied a.txt.", "info");
+    s().notify("Could not save a.txt", "error");
+    expect(s().notices.map((n) => n.level)).toEqual(["warning", "info", "error"]);
+    for (let i = 0; i < 20; i++) s().notify(`w${i}`);
+    expect(s().notices.length).toBeLessThanOrEqual(MAX_NOTICES);
+    expect(s().notices.some((n) => n.level === "error")).toBe(true);
+    s().dismissAllNotices();
+    expect(s().notices).toEqual([]);
   });
 });

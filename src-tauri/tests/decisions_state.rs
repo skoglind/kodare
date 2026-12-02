@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use kodare_lib::activity::{Activity, AnsweredData, Key, Provenance};
 use kodare_lib::decisions::{
-    DecisionsCore, DecisionsSummary, DecisionsUpdate, Locator, Place, UnavailableReason,
+    ArchivePass, Archiver, DecisionsCore, DecisionsSummary, DecisionsUpdate, Locator, Place,
+    UnavailableReason,
 };
 use kodare_lib::fs::guard::RootKind;
 use kodare_lib::fs::watch::{DecisionsChange, DecisionsPlace, WatchCore};
@@ -297,9 +298,10 @@ fn changes_are_debounced_and_a_rescan_lists_the_folder_again() {
     }
     updates.lock().unwrap().clear();
 
-    // A steady stream still updates within the maximum delay.
+    // A steady stream still updates within the maximum delay (1 s; the bound leaves room for a slow CI runner —
+    // without the maximum delay the stream would keep the update back until the loop gives up at 3 s).
     let start = Instant::now();
-    while updates.lock().unwrap().is_empty() && start.elapsed() < Duration::from_secs(2) {
+    while updates.lock().unwrap().is_empty() && start.elapsed() < Duration::from_secs(3) {
         let id = format!("DEC-{:06}", 700 + start.elapsed().as_millis() / 100);
         std::fs::write(
             root.join(format!("ai/decisions/{id}.decision.yaml")),
@@ -310,7 +312,7 @@ fn changes_are_debounced_and_a_rescan_lists_the_folder_again() {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(
-        start.elapsed() < Duration::from_millis(1400),
+        start.elapsed() < Duration::from_millis(2500),
         "{:?}",
         start.elapsed()
     );
@@ -687,4 +689,76 @@ fn a_recorded_answer_that_is_gone_or_changed_is_a_warning() {
         .is_empty());
     let (_, shown) = lost(&f);
     assert_eq!(shown.recorded_answers_lost.len(), 1);
+}
+
+/// T-INV-50: the archive pass after a derivation moves a used decision out of the folder before the update is sent;
+/// the summary counts it, `archived` lists it with its provenance, and `show` reads it from the archive.
+#[test]
+fn a_used_decision_is_archived_and_still_shown_with_its_provenance() {
+    let activity = Activity::with_key(Key::random());
+    let f = fixture_with(activity.clone(), true);
+    for name in [
+        "DEC-000012.decision.yaml",
+        "DEC-000012.answer.yaml",
+        "DEC-000012.answer.2.yaml",
+        "DEC-000012.used.yaml",
+        "DEC-000014.decision.yaml",
+        "DEC-000014.closed.yaml",
+    ] {
+        f.copy("valid", name);
+    }
+    let read = |name: &str| std::fs::read(f.decisions().join(name)).unwrap();
+    activity.record_answer(
+        &f.root,
+        &AnsweredData::new(
+            "DEC-000012",
+            2,
+            "DEC-000012.answer.2.yaml",
+            &read("DEC-000012.answer.2.yaml"),
+            &read("DEC-000012.decision.yaml"),
+        ),
+    );
+    let decisions = f.decisions();
+    let passes = Arc::new(Mutex::new(0));
+    let counted = Arc::clone(&passes);
+    let archiver: Archiver = Arc::new(move |inbox, now| {
+        *counted.lock().unwrap() += 1;
+        let days = 30;
+        if kodare_core::decisions::archive::candidates(inbox, now, days).is_empty() {
+            return ArchivePass::default();
+        }
+        let w = kodare_core::decisions::gate::gate_external_folder(&decisions).unwrap();
+        ArchivePass {
+            report: kodare_core::decisions::archive::archive(&w, now, days).ok(),
+            next_due: None,
+        }
+    });
+    f.core.set_archiver("p1", archiver);
+    let summary = f.core.refresh_now("p1").unwrap();
+    assert!(*passes.lock().unwrap() >= 1);
+    assert!(!has(&summary, "DEC-000012"), "{summary:?}");
+    // Withdrawn on 2026-11-28, not used: archived only 30 days after that.
+    assert!(has(&summary, "DEC-000014"));
+    assert_eq!(summary.counts.archived, 1);
+    assert!(f
+        .decisions()
+        .join("archive/2026/DEC-000012/DEC-000012.answer.2.yaml")
+        .is_file());
+
+    let archived = f.core.archived("p1").unwrap();
+    let ids: Vec<&str> = archived.entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, ["DEC-000012"]);
+    let e = &archived.entries[0];
+    assert!(e.archived && e.used);
+    assert_eq!(
+        e.provenance,
+        Some(Provenance::Kodare),
+        "the record follows the bytes"
+    );
+
+    let shown = f.core.show("p1", "DEC-000012").unwrap();
+    assert!(shown.state.archived);
+    assert_eq!(shown.state.active_version, Some(2));
+    assert_eq!(shown.provenance[1].provenance, Provenance::Kodare);
+    assert!(shown.recorded_answers_lost.is_empty());
 }

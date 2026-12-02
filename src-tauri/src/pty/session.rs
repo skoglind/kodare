@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 
 use crate::error::{AppError, AppResult};
+use crate::platform::process;
 
 /// Maximum bytes per delivered output batch.
 pub const BATCH_BYTES: usize = 64 * 1024;
@@ -65,27 +66,45 @@ pub struct FlowControl {
 impl FlowControl {
     /// Blocks while more than [`FLOW_HIGH_WATER`] bytes are unacknowledged, unless closed.
     fn wait_for_room(&self) {
-        let mut st = self.state.lock().expect("flow control poisoned");
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while st.0 > FLOW_HIGH_WATER && !st.1 {
-            st = self.changed.wait(st).expect("flow control poisoned");
+            st = self
+                .changed
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
     fn sent(&self, n: usize) {
-        self.state.lock().expect("flow control poisoned").0 += n as u64;
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0 += n as u64;
     }
     /// The frontend has written `n` more bytes.
     pub fn ack(&self, n: u64) {
-        let mut st = self.state.lock().expect("flow control poisoned");
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.0 = st.0.saturating_sub(n);
         self.changed.notify_all();
     }
     pub fn close(&self) {
-        self.state.lock().expect("flow control poisoned").1 = true;
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1 = true;
         self.changed.notify_all();
     }
     /// Bytes sent but not acknowledged (tests and diagnostics).
     pub fn unacknowledged(&self) -> u64 {
-        self.state.lock().expect("flow control poisoned").0
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
     }
 }
 
@@ -250,20 +269,9 @@ struct Wake {
 
 impl Wake {
     fn new() -> AppResult<Wake> {
-        let mut fds = [0 as RawFd; 2];
-        // SAFETY: pipe2 fills `fds` with two new descriptors on success; each is owned exactly once below.
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-            return Err(AppError::Io(format!(
-                "could not create a pipe: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-        Ok(unsafe {
-            Wake {
-                read: OwnedFd::from_raw_fd(fds[0]),
-                write: OwnedFd::from_raw_fd(fds[1]),
-            }
-        })
+        let (read, write) = crate::platform::pipe::cloexec_pipe(true)
+            .map_err(|e| AppError::Io(format!("could not create a pipe: {e}")))?;
+        Ok(Wake { read, write })
     }
 
     fn fire(&self) {
@@ -360,6 +368,14 @@ impl Session {
         let mut cmd = CommandBuilder::new(&spec.program);
         cmd.args(&spec.args);
         cmd.cwd(&spec.cwd);
+        // Without the AppImage's additions (T-INV-12, PLAT-03); `spec.env` may still set them (the `PATH` it sets is
+        // built from the scrubbed one, `child_env::var_os`).
+        for (k, v) in crate::child_env::current() {
+            match v {
+                Some(v) => cmd.env(k, v),
+                None => cmd.env_remove(k),
+            }
+        }
         for k in &spec.env_remove {
             cmd.env_remove(k);
         }
@@ -398,7 +414,7 @@ impl Session {
             return Err(AppError::Io("the shell has no process id".into()));
         };
         // The child has called setsid + TIOCSCTTY before exec, and spawn returns after exec.
-        let tty = stat_fields(pid).map(|f| f.tty).unwrap_or(0);
+        let tty = process::session_tty(pid).map(|f| f.tty).unwrap_or(0);
 
         let (tx, rx) = mpsc::sync_channel::<Msg>(QUEUE_CHUNKS);
         let exit_tx = tx.clone();
@@ -483,7 +499,7 @@ impl Session {
     pub fn resize(&self, cols: u16, rows: u16) -> AppResult<()> {
         self.master
             .lock()
-            .expect("pty master poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .resize(PtySize {
                 rows: rows.max(1),
                 cols: cols.max(1),
@@ -500,7 +516,7 @@ impl Session {
         }
         self.master
             .lock()
-            .expect("pty master poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .process_group_leader()
     }
 
@@ -510,7 +526,7 @@ impl Session {
             && self
                 .master
                 .lock()
-                .expect("pty master poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .process_group_leader()
                 .is_some_and(|pg| pg != self.pid)
     }
@@ -571,7 +587,9 @@ impl KillPlan {
             .iter()
             .copied()
             .filter(|&pid| pid != self.sid || !exited)
-            .filter(|&pid| stat_fields(pid).is_some_and(|f| f.session == self.sid && !f.zombie))
+            .filter(|&pid| {
+                process::session_tty(pid).is_some_and(|f| f.session == self.sid && !f.zombie)
+            })
             .collect()
     }
 
@@ -723,43 +741,14 @@ pub fn terminal_members(sid: i32, tty: i32) -> Vec<i32> {
     if tty == 0 {
         return Vec::new();
     }
-    proc_pids()
-        .filter(|&pid| stat_fields(pid).is_some_and(|f| f.session == sid && f.tty == tty))
+    process::pids()
+        .filter(|&pid| process::session_tty(pid).is_some_and(|f| f.session == sid && f.tty == tty))
         .collect()
 }
 
 /// Process ids whose session id is `sid`, whatever their terminal (tests and diagnostics).
 pub fn session_members(sid: i32) -> Vec<i32> {
-    proc_pids()
-        .filter(|&pid| stat_fields(pid).is_some_and(|f| f.session == sid))
+    process::pids()
+        .filter(|&pid| process::session_tty(pid).is_some_and(|f| f.session == sid))
         .collect()
-}
-
-fn proc_pids() -> impl Iterator<Item = i32> {
-    std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
-}
-
-struct StatFields {
-    session: i32,
-    tty: i32,
-    zombie: bool,
-}
-
-/// Fields 6 (session) and 7 (tty_nr) of `/proc/<pid>/stat`. The command name in field 2 may contain spaces and
-/// parentheses, so parsing starts after the last `)`.
-fn stat_fields(pid: i32) -> Option<StatFields> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let mut rest = stat[stat.rfind(')')? + 1..].split_whitespace();
-    // rest: state ppid pgrp session tty_nr ...
-    let zombie = rest.next()? == "Z";
-    let session = rest.nth(2)?.parse().ok()?;
-    let tty = rest.next()?.parse().ok()?;
-    Some(StatFields {
-        session,
-        tty,
-        zombie,
-    })
 }

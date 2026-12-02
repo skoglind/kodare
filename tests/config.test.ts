@@ -4,6 +4,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { parse } from "yaml";
 
 const root = join(import.meta.dirname, "..");
 const read = (p: string) => readFileSync(join(root, p), "utf8");
@@ -33,6 +34,16 @@ describe("main window (AC-M0-01)", () => {
     expect(win.label).toBe("main");
     expect(win.title).toBe("Kodare");
     expect(win.backgroundColor.toLowerCase()).toBe("#0b1017");
+  });
+
+  it("is built by the backend in the effective theme (T-THEME-c)", () => {
+    // `create: false`: setup builds it from this entry with the theme's canvas and an initialization script that sets
+    // <html data-theme> before the first paint.
+    const [win] = tauriConf.app.windows;
+    expect(win.create).toBe(false);
+    const lib = read("src-tauri/src/lib.rs");
+    expect(lib).toMatch(/WebviewWindowBuilder::from_config\(app\.handle\(\), &config\)/);
+    expect(lib).toMatch(/\.initialization_script\(theme\.init_script\(\)\)/);
   });
 });
 
@@ -72,8 +83,15 @@ describe("content security policy (AC-M0-06, REQ-SEC-07)", () => {
     // hand the key to project pages in the frame.
     const sources = rustFiles().map(rust);
     for (const src of sources) {
-      expect(src).not.toMatch(/initialization_script|for_main_frame_only|all_frames/);
+      expect(src).not.toMatch(/for_main_frame_only|all_frames/);
+      // T-THEME-c: the one initialization script is the theme's (`<html data-theme>`, main frame only, no secret).
+      const scripts = src.match(/initialization_script/g)?.length ?? 0;
+      const theme = src.match(/\.initialization_script\(theme\.init_script\(\)\)/g)?.length ?? 0;
+      expect(scripts).toBe(theme);
     }
+    const appearance = rust("src-tauri/src/appearance.rs");
+    const script = appearance.slice(appearance.indexOf("pub fn init_script"));
+    expect(script.slice(0, script.indexOf("\n    }\n"))).not.toMatch(/__TAURI|invoke|ipc/i);
     expect(rust("src-tauri/src/lib.rs")).toMatch(
       /\.invoke_handler\(nav_guard::app_only\(tauri::generate_handler!\[/,
     );
@@ -158,26 +176,69 @@ describe("permissions (REQ-SEC-03)", () => {
     "allow-project-close",
     "allow-app-state-load",
     "allow-app-state-save",
+    // T-INV-57 (UX-03): which of the backend's own recent folders still exist; no path argument, nothing written.
+    "allow-recent-projects",
+    // TASK-000087: whether the setup guide is offered at start, and that it was finished or skipped.
+    "allow-guide-status",
+    "allow-guide-done",
     "allow-settings-load",
     "allow-settings-set-font-size",
     "allow-settings-write-global",
     "allow-settings-write-project", // D-103: display keys of the project's .kodare/settings.json only
+    // T-THEME-c: the effective light/dark theme now and on every change, over this page's channel (no argument but
+    // the channel; nothing is written).
+    "allow-appearance-listen",
     "allow-settings-share-project", // T-P10-06 (Q2, D-147): moves shareable keys from settings.json to config.json
+    // T-INV-55 (SET-05): the settings files' paths (read only), and showing one of the three fixed files in the file
+    // manager (no path from the page, nothing is opened or run).
+    "allow-settings-files",
+    "allow-settings-reveal",
     "allow-project-gitignore-share", // T-P10-06 (Q2, D-147): adds the config.json exception after a preview
+    "allow-project-layout-share", // TASK-000078: the Kodare layout shares chosen items of .kodare/ in Git
+    "allow-init-status", // TASK-000073: the initialization status (read only)
+    "allow-init-delivered", // TASK-000073: running + the Activity row after a delivery the user confirmed
+    "allow-rebuild-prompt-render", // TASK-000083: renders the rebuild prompt into .kodare/prompts/ (nothing sent)
     "allow-git-status",
     "allow-git-diff",
     "allow-git-blame", // D-097: inline blame, guarded as git_diff
+    "allow-git-commit", // T-INV-44: one commit's message and changed files (read-only; a checked hash, no path)
+    // T-INV-36: one file's change in a commit (a checked hash; the path only named to Git as a literal pathspec of
+    // the commit's trees, no file opened) and a project file's or folder's history (guarded as git_diff).
+    "allow-git-commit-diff",
+    "allow-git-history",
+    // T-UX-02 (D-195): the repository's worktrees; a worktree outside the project revealed, only
+    // one `git worktree list` names now whose own `.git` claims it, every path guarded under it.
+    "allow-git-worktrees",
+    "allow-git-worktree-reveal",
     // T-CHG-13 (D-098): GitHub through the user's gh; reply / resolve post on GitHub, on a click only.
     "allow-github-inbox",
     "allow-github-pr",
     "allow-github-reply",
     "allow-github-resolve",
+    // T-INV-40 (DEC-000014 `pr_comment`): a conversation comment on a pull request, after its preview, one request.
+    "allow-github-comment",
+    // T-INV-39 (DEC-000014): notifications marked as read on GitHub, on a click only, one request each; "all" only
+    // for the project's own repositories.
+    "allow-github-mark-read",
+    "allow-github-mark-all-read",
+    // TASK-000031: the github.com repositories of the Git repositories under the project, for its settings; reads
+    // remotes only (no `gh`, nothing sent).
+    "allow-github-repositories",
     "allow-activity-read",
     "allow-changelog-read",
     "allow-statusline-status",
     "allow-usage-read",
     "allow-statusline-install",
     "allow-statusline-uninstall",
+    // TASK-000072 (REQ-INIT-02/03): the initialization prompt's source — the bundled one or the user's copy in
+    // Kodare's own config folder (`prompts/workspace-init.md`): its status, Customize (created only when missing),
+    // Reset (the copy moved aside, never deleted), shown in the file manager; and rendering it into the project's
+    // `.kodare/prompts/workspace-init.md` (the only file it writes there).
+    "allow-init-prompt-status",
+    "allow-init-prompt-customize",
+    "allow-init-prompt-reset",
+    "allow-init-prompt-reveal",
+    "allow-init-prompt-render",
     "allow-claude-info",
     "allow-claude-test",
     "allow-agents-list",
@@ -187,9 +248,13 @@ describe("permissions (REQ-SEC-03)", () => {
     "allow-jira-site-confirm", // T-SAFE-06 (J4): confirms the site a project's file names; the host is compared only
     "allow-project-trust-status", // T-TRUST-01 (D-135): whether the user trusts the project (UUID + canonical root)
     "allow-project-trust-set", // T-TRUST-01 (D-135): trust / revoke in Kodare's own project-trust.json, on the user's click
+    "allow-terminal-gate-status", // T-INV-11 (SEC-07): whether a project's terminals may start (trusted, known, started)
+    "allow-terminal-gate-start", // T-INV-11: "Start terminals" for this session only, on the user's click
+    "allow-ai-tool-status", // T-INV-11 (D-023 amended): whether Claude Code is found; never installs anything
     "allow-jira-search",
     "allow-jira-test",
     "allow-jira-issue",
+    "allow-jira-comments", // T-INV-41: "Load older comments", a read
     "allow-jira-transitions",
     "allow-jira-transition",
     "allow-jira-comment", // T-CHG-14, T-SAFE-04: posts a comment on Jira once, after its preview
@@ -222,6 +287,7 @@ describe("permissions (REQ-SEC-03)", () => {
     "allow-fs-create-dir",
     "allow-worklog-ensure",
     "allow-aiws-status", // T-M5-01: the effective AI workspace and its state (nothing created)
+    "allow-managed-block-plan", // TASK-000069: a managed block's install planned on given text (no file access)
     "allow-aiws-confirm", // T-M5-01 (D-112): records a confirmed outside path in Kodare's own aiws-trust.json
     "allow-aiws-take-ownership", // T-M5-03: rewrites only <aiws>/.kodare/owner.json, on the user's explicit action
     "allow-aiws-create", // T-M5-04: creates the missing AI workspace (+ parents) and its owner marker, on the user's action
@@ -230,7 +296,27 @@ describe("permissions (REQ-SEC-03)", () => {
     "allow-decisions-listen", // T-M6-06: derived decisions summaries over a Channel (no event permission)
     "allow-decisions-list", // T-M6-06: a project's decisions summary (id only; read-only, derived in the backend)
     "allow-decision-show", // T-M6-06: one decision in full (id + a checked DEC-NNNNNN; read-only)
+    "allow-decisions-archived", // T-INV-50: the archived decisions for History (id only; read-only, derived in the backend)
+    // T-TASK-c (D-200): the project's tasks, derived in the backend from <aiws>/tasks/ (read-only), over a Channel.
+    "allow-tasks-listen",
+    "allow-tasks-list",
+    "allow-task-show",
+    // T-TASK-c: the user's changes to a task file in <aiws>/tasks/, through the AI workspace's write gate: fields (with
+    // the version read), status, a comment, quick-add (the only one that may create tasks/) and the backlog's order
+    // (backlog.yaml only). Every change is validated and logged in the task as `user`.
+    "allow-task-update",
+    "allow-task-set-status",
+    "allow-task-reorder",
+    "allow-task-comment",
+    "allow-task-create",
+    // TASK-000050: a done task moved unchanged into <aiws>/tasks/archive/<year>/, and a task deleted after the user's
+    // confirmation (its ID recorded in tasks/deleted.yaml, the version confirmed checked), through the same write gate;
+    // the archived tasks read (id only; read-only, derived in the backend).
+    "allow-task-archive",
+    "allow-task-delete",
+    "allow-tasks-archived",
     "allow-fs-backups",
+    "allow-fs-editorconfig", // T-INV-77: the .editorconfig rules for a document (id + relative path, read-only, bounded)
     "allow-page-token",
     "allow-page-open-external",
     "allow-fs-backup-read",
@@ -238,6 +324,9 @@ describe("permissions (REQ-SEC-03)", () => {
     "allow-drafts-list",
     "allow-drafts-delete",
     "allow-drafts-clear",
+    "allow-run-status", // T-INV-16: how the last run or page ended, told once; whether drafts were offered
+    "allow-run-unsaved-lost", // T-INV-16: the number of unsaved documents a session end loses (a count only)
+    "allow-run-drafts-offered", // T-INV-16 (DEC-000015): drafts were offered once; an empty file in the state folder
     "allow-fs-rename",
     "allow-fs-trash",
     "allow-fs-move",
@@ -256,6 +345,9 @@ describe("permissions (REQ-SEC-03)", () => {
     "allow-watch-set", // T-M4-02: watch set of a project, every path guarded
     "allow-diagnostics-log", // REQ-DIAG-01: an unhandled window error into Kodare's own local log (redacted)
     "allow-diagnostics-report", // REQ-DIAG-01: the redacted text "Copy diagnostics" shows; nothing is sent
+    // T-INV-27 (DEC-000016 `update_notice`): one GET of the fixed https://kodare.app/latest.json (no identifiers; the
+    // automatic one only while `updates.check` is on, at most once a day — the backend reads the setting itself).
+    "allow-update-check",
     // T-M6-04: a new answer file in <aiws>/decisions/, created exclusively through the write gate, on the user's
     // confirmed save — or, in auto mode, Claude's proposal after the countdown; never an existing file changed.
     "allow-decision-answer",
@@ -269,6 +361,9 @@ describe("permissions (REQ-SEC-03)", () => {
     // D-187 (as approved, T-M7-07): a new pending decision on the desktop while no Kodare window is focused — the ID,
     // its title as plain text and the project's name, through the session bus's notification service; nothing else.
     "allow-decision-desktop-notify",
+    // T-INV-19: that Claude Code asks or waits in a project, on the desktop while no Kodare window is focused (opt-in,
+    // `claude.notifyWaiting`) — fixed words and the project's name as plain text, at most one per project per 30 s.
+    "allow-claude-waiting-notify",
     // T-M7-06: opens (or focuses) the Decision Inbox window; the project only selects what it shows.
     "allow-inbox-open",
     // T-M7-06: the open projects' ids, tab names and roots and the active tab, for the Inbox window to follow (no
@@ -277,6 +372,21 @@ describe("permissions (REQ-SEC-03)", () => {
     // T-M7-07: the Inbox window's unsent answers (decision ids and titles, for the close question) and the project
     // files its decisions link to, which this window opens in Documents through its own path guard.
     "allow-inbox-main-listen",
+    // T-TASK-e: opens (or focuses) the Tasks window; the project only selects what it shows (it follows the projects
+    // `inbox_sync` reports).
+    "allow-tasks-window-open",
+    // TASK-000090: opens (or focuses) the Documents window.
+    "allow-documents-window-open",
+    // TASK-000090: a message for the Documents window's page (an open request, a tab moved there with its unsaved
+    // text), relayed whole for an open project only; the window checks it and reads through its own path guard.
+    "allow-documents-window-send",
+    // TASK-000090: the panel's tab ids per project, so the window opens a document where it is.
+    "allow-documents-window-panel-tabs",
+    // TASK-000090: the window's tabs (ids, paths, unsaved or not) and its messages (a tab moved to the panel).
+    "allow-documents-window-main-listen",
+    // TASK-000090: before projects or Kodare close, the window's unsaved documents come back to the panel, where the
+    // close questions ask about them.
+    "allow-documents-window-return",
   ];
   const EXPECTED_PERMISSIONS = [...CORE_PERMISSIONS, ...APP_PERMISSIONS];
   // The Decision Inbox window's own capability (T-M7-06, ADR-0001 least privilege): only reading and answering
@@ -286,6 +396,7 @@ describe("permissions (REQ-SEC-03)", () => {
     "allow-decisions-listen", // its own channel, per webview (T-M7-06 fixed the single shared channel)
     "allow-decisions-list",
     "allow-decision-show",
+    "allow-decisions-archived", // History's archived decisions, read only (T-INV-50)
     "allow-decision-answer", // the confirmed answer, through the same write gate as the main window
     "allow-decision-commit-proposal", // auto mode's commit after the countdown (the backend writes one answer)
     "allow-decision-auto-status", // the level, read only (it is set in the main window's Settings)
@@ -293,7 +404,6 @@ describe("permissions (REQ-SEC-03)", () => {
     "allow-decision-proposals-paused",
     "allow-diagnostics-log", // an unhandled error of this page into Kodare's local log (redacted)
     "allow-inbox-listen", // the open projects, open requests and its options over a Channel
-    "allow-inbox-showing", // the project it shows: the backend sets the title from its own list
     "allow-inbox-options-set", // "Always on top" and "Open at start", applied and saved by the backend
     "allow-inbox-close", // Ctrl+W closes this window only
     // T-M7-07: which decisions hold an unsent answer (ids and titles only), so closing this window or Kodare asks
@@ -303,13 +413,94 @@ describe("permissions (REQ-SEC-03)", () => {
     // project and a relative path inside it; the main window reads it through its path guard. This window itself
     // still reads no file.
     "allow-inbox-open-file",
+    // T-INV-48: the auto mode chip opens Settings › Project › Decisions in the main window (an open project only);
+    // the level is still changed there only, and this window still has no settings permission.
+    "allow-inbox-open-settings",
+    // T-THEME-c: the effective light/dark theme over its own channel, so this window follows Settings and the desktop
+    // without any settings permission (read only; the setting is changed in the main window).
+    "allow-appearance-listen",
+  ];
+
+  // The Tasks window's own capability (T-TASK-e, ADR-0001 least privilege): reading the tasks, the board's two changes
+  // (status, backlog order), a task's fields and comments in its task pane (TASK-000053, D-249), the error log, the
+  // theme and its own window commands. No task creation, no file, terminal, settings, network or core window
+  // permission.
+  const TASKS_WINDOW_PERMISSIONS = [
+    "allow-tasks-listen", // its own channel, per webview (T-TASK-c)
+    "allow-tasks-list",
+    "allow-task-show",
+    // A card dropped on another column: the status, through the same write gate and logged as `user`.
+    "allow-task-set-status",
+    // A card dropped elsewhere in Todo: only backlog.yaml is written.
+    "allow-task-reorder",
+    // The task pane (TaskView, TASK-000053): a task's fields saved against its hash, and a comment appended to its log,
+    // both through the same write gate and logged as `user`, as in the main window's task document.
+    "allow-task-update",
+    "allow-task-comment",
+    // TASK-000050: the task document's Archive and Delete… (after a confirmation), through the same write gate.
+    "allow-task-archive",
+    "allow-task-delete",
+    "allow-diagnostics-log", // an unhandled error of this page into Kodare's local log (redacted)
+    "allow-tasks-window-listen", // the open projects, open requests and its options over a Channel
+    "allow-tasks-window-options-set", // "Always on top" and "Open at start", applied and saved by the backend
+    "allow-tasks-window-close", // Ctrl+W closes this window only
+    // A card's task opened as its document in the main window: an open project and a well-formed task ID only.
+    "allow-tasks-window-open-task",
+    // T-THEME-c: the effective light/dark theme over its own channel (read only).
+    "allow-appearance-listen",
+  ];
+
+  // The Documents window's own capability (TASK-000090, ADR-0001 least privilege): the Documents panel's commands for
+  // its file tabs, through the same registry and path guard, and its own window commands. No terminals, Explorer
+  // file operations, settings writes, trust changes, decisions, tasks, network or core window permission.
+  const DOCUMENTS_WINDOW_PERMISSIONS = [
+    // A file tab's read and save (baseline-checked, backed up), its image bytes, as in the panel.
+    "allow-fs-read-file",
+    "allow-fs-read-image",
+    "allow-fs-write-file",
+    "allow-fs-list-dir", // the save dialog's folders (Save as… of an untitled document)
+    "allow-fs-editorconfig", // the whitespace rules applied on save, the indentation in Edit
+    "allow-fs-backups", // Restore backup…
+    "allow-fs-backup-read",
+    // The HTML view (T-M4-12): a page token for the sandboxed frame, and "Open in browser"; the CSP and sandbox are
+    // the same as in the panel.
+    "allow-page-token",
+    "allow-page-open-external",
+    "allow-open-url", // a link in a Markdown preview, through the same allow-list as in the panel
+    "allow-clipboard-write", // Copy path, a commit's hash
+    "allow-reveal-in-file-manager",
+    // The read-only Git views of a file tab: its diff, the inline blame, a commit, a history.
+    "allow-git-diff",
+    "allow-git-blame",
+    "allow-git-commit",
+    "allow-git-commit-diff",
+    "allow-git-history",
+    // Drafts of its unsaved documents (J12, D-144) while `documents.keepDrafts` is on; the main window offers them.
+    "allow-drafts-write",
+    "allow-drafts-delete",
+    "allow-settings-load", // the editor's settings and keys, read only
+    "allow-project-trust-status", // an HTML page runs without its gate in a trusted project; trust is set elsewhere
+    "allow-diagnostics-log", // an unhandled error of this page into Kodare's local log (redacted)
+    "allow-appearance-listen", // the theme and the editor's font (read only)
+    "allow-documents-window-listen", // its state, the main window's messages and hand-back requests
+    "allow-documents-window-watch-listen", // the watcher's change batches for its open files
+    "allow-documents-window-tabs", // its tabs per project (ids, paths, unsaved or not)
+    "allow-documents-window-to-main", // a tab moved to the panel, an open of a document open there
+    "allow-documents-window-returned", // its unsaved documents handed back before a project closes
+    "allow-documents-window-options-set", // "Always on top" and "Open at start"
+    "allow-documents-window-close", // closes this window only (after its own questions)
   ];
 
   it("each registered command is granted, and each granted app permission names a registered command", () => {
     // Cross-check only: the expected set itself is the literal list above.
-    expect(APP_PERMISSIONS).toHaveLength(111);
-    // Every command is granted to one of the two windows; the Inbox window's own commands to it only.
-    const granted = new Set([...APP_PERMISSIONS, ...INBOX_PERMISSIONS]);
+    expect(APP_PERMISSIONS).toHaveLength(164);
+    // Every command is granted to one of the four windows; a secondary window's own commands to it only.
+    const granted = new Set([
+      ...APP_PERMISSIONS,
+      ...INBOX_PERMISSIONS,
+      ...TASKS_WINDOW_PERMISSIONS,
+      ...DOCUMENTS_WINDOW_PERMISSIONS,
+    ]);
     expect(APP_COMMANDS.map((c) => `allow-${c.replaceAll("_", "-")}`).sort()).toEqual(
       [...granted].sort(),
     );
@@ -332,11 +523,98 @@ describe("permissions (REQ-SEC-03)", () => {
 
   it("grants exactly the documented permissions, across file and inline capabilities", () => {
     expect(inlineCaps).toEqual([]);
-    expect(fileCaps.map((c) => c.identifier).sort()).toEqual(["decisions-window", "default"]);
+    expect(fileCaps.map((c) => c.identifier).sort()).toEqual([
+      "decisions-window",
+      "default",
+      "documents-window",
+      "tasks-window",
+    ]);
     const main = fileCaps.find((c) => c.identifier === "default")!;
     expect(permissionIds(main).sort()).toEqual([...EXPECTED_PERMISSIONS].sort());
     const inbox = fileCaps.find((c) => c.identifier === "decisions-window")!;
     expect(permissionIds(inbox).sort()).toEqual([...INBOX_PERMISSIONS].sort());
+    const tasksWindow = fileCaps.find((c) => c.identifier === "tasks-window")!;
+    expect(permissionIds(tasksWindow).sort()).toEqual([...TASKS_WINDOW_PERMISSIONS].sort());
+    const documentsWindow = fileCaps.find((c) => c.identifier === "documents-window")!;
+    expect(permissionIds(documentsWindow).sort()).toEqual([...DOCUMENTS_WINDOW_PERMISSIONS].sort());
+  });
+
+  it("the Documents window's capability applies to its webview only and grants nothing beyond its documents (TASK-000090)", () => {
+    const cap = fileCaps.find((c) => c.identifier === "documents-window") as Capability & {
+      webviews?: string[];
+      windows?: string[];
+    };
+    expect(cap.webviews).toEqual(["documents"]);
+    expect(cap.windows).toBeUndefined();
+    // The label the backend creates the window with, and the page it loads.
+    expect(rust("src-tauri/src/documents_window.rs")).toContain(
+      'pub const DOCUMENTS_WINDOW: &str = "documents";',
+    );
+    expect(rust("src-tauri/src/documents_window.rs")).toContain(
+      'pub const DOCUMENTS_URL: &str = "index.html?mode=documents";',
+    );
+    for (const p of permissionIds(cap)) expect(p, p).not.toMatch(/^(core|dialog|fs|shell):/);
+    for (const forbidden of [
+      "allow-pty-spawn",
+      "allow-pty-write",
+      "allow-fs-rename",
+      "allow-fs-trash",
+      "allow-fs-move",
+      "allow-fs-create-file",
+      "allow-fs-import-drop",
+      "allow-watch-set",
+      "allow-watch-listen",
+      "allow-settings-write-global",
+      "allow-settings-write-project",
+      "allow-project-trust-set",
+      "allow-project-open",
+      "allow-drafts-list",
+      "allow-drafts-clear",
+      "allow-decisions-list",
+      "allow-task-create",
+      "allow-documents-window-send",
+      "allow-documents-window-return",
+      "allow-inbox-sync",
+      "allow-jira-issue",
+      "allow-github-pr",
+    ])
+      expect(permissionIds(cap)).not.toContain(forbidden);
+  });
+
+  it("the Tasks window's capability applies to its webview only and grants nothing beyond the board and the task pane (T-TASK-e)", () => {
+    const cap = fileCaps.find((c) => c.identifier === "tasks-window") as Capability & {
+      webviews?: string[];
+      windows?: string[];
+    };
+    expect(cap.webviews).toEqual(["tasks"]);
+    expect(cap.windows).toBeUndefined();
+    // The label the backend creates the window with, and the page it loads.
+    expect(rust("src-tauri/src/tasks_window.rs")).toContain(
+      'pub const TASKS_WINDOW: &str = "tasks";',
+    );
+    expect(rust("src-tauri/src/tasks_window.rs")).toContain(
+      'pub const TASKS_URL: &str = "index.html?mode=tasks";',
+    );
+    for (const p of permissionIds(cap)) {
+      expect(p, p).toMatch(
+        /^allow-(tasks-list$|tasks-listen$|task-show$|task-set-status$|task-reorder$|task-update$|task-comment$|task-archive$|task-delete$|tasks-window-|diagnostics-log$|appearance-listen$)/,
+      );
+      expect(p, p).not.toMatch(/^(core|dialog|fs|shell):/);
+    }
+    for (const forbidden of [
+      "allow-fs-write-file",
+      "allow-fs-read-file",
+      "allow-pty-spawn",
+      "allow-settings-write-project",
+      "allow-project-open",
+      "allow-open-url",
+      "allow-task-create",
+      "allow-tasks-window-open",
+      "allow-inbox-sync",
+      "allow-inbox-main-listen",
+      "allow-decisions-list",
+    ])
+      expect(permissionIds(cap)).not.toContain(forbidden);
   });
 
   it("the Decision Inbox window's capability applies to its webview only and grants nothing beyond decisions (T-M7-06)", () => {
@@ -352,7 +630,7 @@ describe("permissions (REQ-SEC-03)", () => {
       'pub const INBOX_URL: &str = "index.html?mode=inbox";',
     );
     for (const p of permissionIds(inbox)) {
-      expect(p, p).toMatch(/^allow-(decisions?-|inbox-|diagnostics-log$)/);
+      expect(p, p).toMatch(/^allow-(decisions?-|inbox-|diagnostics-log$|appearance-listen$)/);
       expect(p, p).not.toMatch(/^(core|dialog|fs|shell):/);
     }
     // No file, terminal, settings, project, network or close-flow command (a forged call is refused by the ACL).
@@ -370,6 +648,7 @@ describe("permissions (REQ-SEC-03)", () => {
       "allow-inbox-open",
       "allow-inbox-main-listen",
       "allow-decision-desktop-notify",
+      "allow-claude-waiting-notify",
     ])
       expect(permissionIds(inbox)).not.toContain(forbidden);
   });
@@ -500,6 +779,7 @@ describe("command arguments (F-M2-T-09, AC-M3-09)", () => {
       "fs_create_dir",
       "fs_create_file",
       "fs_duplicate",
+      "fs_editorconfig",
       "fs_import_drop",
       "fs_list_dir",
       "fs_list_files",
@@ -536,9 +816,20 @@ describe("command arguments (F-M2-T-09, AC-M3-09)", () => {
       drop_listen: "fs::drop::Drops",
       watch_listen: "fs::watch::Watches",
       decisions_listen: "decisions::Decisions",
+      // T-TASK-c: per webview, as the decisions channel.
+      tasks_listen: "tasks::Tasks",
       inbox_listen: "inbox::InboxHub",
       // T-M7-07: the main window's side of the Inbox hub.
       inbox_main_listen: "inbox::InboxHub>().main_loading",
+      // T-TASK-e: the Tasks window's projects and options.
+      tasks_window_listen: "tasks_window::TasksWindowHub",
+      // TASK-000090: the Documents window's state and messages, the main window's side of it, and the window's
+      // second watch channel.
+      documents_window_listen: "documents_window::DocumentsWindowHub",
+      documents_window_main_listen: "documents_window::DocumentsWindowHub>().main_loading",
+      documents_window_watch_listen: "fs::watch::Watches>().side_gone",
+      // T-THEME-c: the theme's channel, per webview.
+      appearance_listen: "appearance::Appearance",
     };
     const listen = rustCommands.filter((c) => c.name.endsWith("_listen")).map((c) => c.name);
     expect(listen.sort()).toEqual(Object.keys(LISTENERS).sort());
@@ -606,7 +897,7 @@ describe("command arguments (F-M2-T-09, AC-M3-09)", () => {
     expect([...cancel.params.keys()]).toEqual(["searchId"]);
   });
 
-  it("outside fs, only project_open (the folder to register), reveal, terminal_cd, watch_set, page_open_external (guarded), git_diff and git_blame (lexically checked and guarded), aiws_confirm, aiws_take_ownership, aiws_create, aiws_dismiss_previous and aiws_init_structure (compared only) take a path", () => {
+  it("outside fs, only project_open (the folder to register), reveal, terminal_cd, watch_set, page_open_external (guarded), git_diff, git_blame and git_history (lexically checked and guarded), git_commit_diff (lexically checked, read from the commit's trees only), git_worktree_reveal (a checked worktree, then guarded), aiws_confirm, aiws_take_ownership, aiws_create, aiws_dismiss_previous and aiws_init_structure (compared only) take a path", () => {
     const withPath = rustCommands
       .filter((c) => !c.name.startsWith("fs_"))
       .filter((c) => [...c.params.keys()].some((n) => /path|dir|file/i.test(n)));
@@ -617,7 +908,15 @@ describe("command arguments (F-M2-T-09, AC-M3-09)", () => {
       "aiws_init_structure",
       "aiws_take_ownership",
       "git_blame",
+      // T-INV-36: a path of the repository, plain components only, named to Git as a `:(top,literal)` pathspec of a
+      // commit's trees (no work-tree file is read).
+      "git_commit_diff",
       "git_diff",
+      // T-INV-36: guarded as git_diff (folders too); empty for the project folder.
+      "git_history",
+      // T-UX-02: a wire path under a worktree outside the project that `git worktree list` names now and whose own
+      // `.git` claims it; guarded under it like a project root.
+      "git_worktree_reveal",
       // T-M7-07: lexically checked (relative, inside the project) and handed to the main window, which reads it
       // through the guard like any file it opens.
       "inbox_open_file",
@@ -704,9 +1003,24 @@ describe("command arguments (F-M2-T-09, AC-M3-09)", () => {
     // git_diff: plain relative components only, passed to git as a `:(literal)` pathspec (F14-12).
     expect(rust("src-tauri/src/git.rs")).toMatch(/Component::Normal\(_\)/);
     expect(rust("src-tauri/src/git.rs")).toMatch(/:\(literal\)/);
+    // git_history (T-INV-36): the same check and path guard, folders allowed.
+    expect(rust("src-tauri/src/git.rs")).toMatch(
+      /let \(rel, file\) = guarded_entry\(root, rel\)\?;[\s\S]*:\(literal\)/,
+    );
+    // git_commit_diff (T-INV-36): plain components only, a `top` literal pathspec.
+    expect(rust("src-tauri/src/git.rs")).toMatch(/repo_path\(file\)\?;/);
+    expect(rust("src-tauri/src/git.rs")).toMatch(/:\(top,literal\)/);
     // git_blame (D-097): the same check and path guard as git_diff.
     expect(rust("src-tauri/src/git.rs")).toMatch(
       /let guarded = guarded_file\(root, rel\)\?;[\s\S]*blame/,
+    );
+    expect([...rustCommands.find((c) => c.name === "git_worktree_reveal")!.params]).toEqual([
+      ["id", "String"],
+      ["worktree", "String"],
+      ["path", "String"],
+    ]);
+    expect(rust("src-tauri/src/worktrees.rs")).toMatch(
+      /let base = outside_worktree\(&root, &worktree\)\?;\s*crate::fs::reveal::locate\(&base, &path\)/,
     );
     const reveal = rustCommands.find((c) => c.name === "reveal_in_file_manager")!;
     expect([...reveal.params]).toEqual([
@@ -739,33 +1053,718 @@ describe("settings lists agree between Rust and TypeScript (T-M9-08, F-M9-Q-04)"
     );
     expect(tsIds).toEqual(list(settings, "WIDGET_IDS"));
     const defaults = read("src/state/settingsStore.ts");
-    expect([...defaults.matchAll(/\{ id: "([a-z]+)", visible: true \}/g)].map((m) => m[1])).toEqual(
-      tsIds,
-    );
+    expect(
+      [...defaults.matchAll(/\{ id: "([A-Za-z]+)", visible: true \}/g)].map((m) => m[1]),
+    ).toEqual(tsIds);
   });
 });
 
-describe("desktop entries offer the Decision Inbox (T-M7-06)", () => {
-  const action = (entry: string, exec: RegExp) => {
-    expect(entry).toMatch(/^Actions=decisions;$/m);
-    const section = entry.slice(entry.indexOf("[Desktop Action decisions]"));
-    expect(section).toMatch(/^Name=Decision Inbox$/m);
-    expect(section).toMatch(exec);
+describe("desktop entries offer the Decision Inbox (T-M7-06) and the Tasks window (T-TASK-g)", () => {
+  /** The entry's actions: the Decision Inbox and Tasks, each with its Exec line (`exec` the command before it). */
+  const actions = (entry: string, exec: string, end = "") => {
+    expect(entry).toMatch(/^Actions=decisions;tasks;$/m);
+    const section = (id: string) => {
+      const from = entry.indexOf(`[Desktop Action ${id}]`);
+      expect(from, id).toBeGreaterThan(-1);
+      const next = entry.indexOf("[Desktop Action", from + 1);
+      return entry.slice(from, next === -1 ? undefined : next);
+    };
+    const line = (text: string) =>
+      new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m");
+    expect(section("decisions")).toMatch(/^Name=Decision Inbox$/m);
+    expect(section("decisions")).toMatch(line(`Exec=${exec} --decisions`));
+    expect(section("tasks")).toMatch(/^Name=Tasks$/m);
+    expect(section("tasks")).toMatch(line(`Exec=${exec} --tasks${end}`));
   };
 
-  it("the RPM / .deb / AppImage entry is Kodare's own template, with the action", () => {
+  it("the RPM and the .deb install the four commands' man pages (TASK-000095)", () => {
+    const linux = tauriConf.bundle.linux;
+    for (const cmd of ["kodare", "kodare-decision", "kodare-task", "kodare-statusline"]) {
+      for (const kind of ["rpm", "deb"] as const)
+        expect(linux[kind].files[`/usr/share/man/man1/${cmd}.1`], `${kind} ${cmd}`).toBe(
+          `man/${cmd}.1`,
+        );
+      expect(read(`src-tauri/man/${cmd}.1`)).toMatch(/^\.TH /);
+    }
+    expect(read("build/install-local.sh")).toContain("src-tauri/man/*.1");
+  });
+
+  it("the RPM / .deb / AppImage entry is Kodare's own template, with the actions", () => {
     const linux = tauriConf.bundle.linux;
     expect(linux.rpm.desktopTemplate).toBe("desktop/kodare.desktop");
     expect(linux.deb.desktopTemplate).toBe("desktop/kodare.desktop");
     const template = read("src-tauri/desktop/kodare.desktop");
-    expect(template).toMatch(/^Exec=\{\{exec\}\}$/m);
-    action(template, /^Exec=\{\{exec\}\} --decisions$/m);
+    // %F: folders from a file manager's "Open With" (TASK-000092); no MimeType, so never a folder's default.
+    expect(template).toMatch(/^Exec=\{\{exec\}\} %F$/m);
+    expect(template).not.toMatch(/^MimeType=.*inode\/directory/m);
+    actions(template, "{{exec}}");
   });
 
-  it("the Flatpak / Snap entry and the local install have it too", () => {
-    action(read("flatpak/app.kodare.Kodare.desktop"), /^Exec=kodare --decisions$/m);
-    // The Snap rewrites the main Exec line only.
-    expect(read("snap/snapcraft.yaml")).toContain("'/--decisions/!s|^Exec=.*|Exec=kodare %F|'");
-    action(read("build/install-local.sh"), /^Exec=\$dest\/kodare --decisions"$/m);
+  it("the Flatpak / Snap entry and the local install have them too", () => {
+    actions(read("flatpak/app.kodare.Kodare.desktop"), "kodare");
+    // The Snap rewrites the main Exec line only (every action's line starts `Exec=kodare --`).
+    expect(read("snap/snapcraft.yaml")).toContain("'/^Exec=kodare --/!s|^Exec=.*|Exec=kodare %F|'");
+    actions(read("build/install-local.sh"), "$dest/kodare", '"');
+    expect(read("build/install-local.sh")).toMatch(/^Exec=\$dest\/kodare %F$/m);
+  });
+});
+
+describe("dependency watch and the pinned Rust toolchain (T-INV-10, SEC-01, STAB-10)", () => {
+  const workflows = readdirSync(join(root, ".github/workflows"))
+    .filter((f) => f.endsWith(".yml"))
+    .sort()
+    .map((f) => ({ name: f, text: read(`.github/workflows/${f}`) }));
+  const readChannel = `sed -n 's/^channel = "\\(.*\\)"$/\\1/p' rust-toolchain.toml`;
+
+  it("rust-toolchain.toml pins one exact stable version", () => {
+    expect(read("rust-toolchain.toml")).toMatch(/^\[toolchain\]\nchannel = "\d+\.\d+\.\d+"$/m);
+  });
+
+  it("every workflow and the Snap install that version, read from rust-toolchain.toml", () => {
+    const steps = workflows.flatMap((w) =>
+      [...w.text.matchAll(/uses: dtolnay\/rust-toolchain@.*\n\s+with:\n\s+toolchain: (.*)/g)].map(
+        (m) => `${w.name}: ${m[1]}`,
+      ),
+    );
+    expect(steps).toEqual([
+      // The backend, e2e and coverage jobs (T-INV-70).
+      "ci.yml: ${{ steps.rust.outputs.channel }}",
+      "ci.yml: ${{ steps.rust.outputs.channel }}",
+      "ci.yml: ${{ steps.rust.outputs.channel }}",
+      // The build job and the sbom job (T-INV-26).
+      "release.yml: ${{ steps.rust.outputs.channel }}",
+      "release.yml: ${{ steps.rust.outputs.channel }}",
+    ]);
+    for (const w of workflows) {
+      expect(w.text, w.name).not.toMatch(/toolchain: stable|rustup default stable/);
+      if (w.text.includes("steps.rust.outputs.channel"))
+        expect(w.text, w.name).toContain(readChannel);
+    }
+    const snap = read("snap/snapcraft.yaml");
+    expect(snap).toContain(readChannel);
+    expect(snap).not.toMatch(/rustup (toolchain install|default) stable/);
+  });
+
+  it("Dependabot covers the actions, npm, cargo and the toolchain", () => {
+    const config = parse(read(".github/dependabot.yml")) as {
+      updates: { "package-ecosystem": string; directory: string }[];
+    };
+    expect(config.updates.map((u) => `${u["package-ecosystem"]} ${u.directory}`).sort()).toEqual([
+      "cargo /src-tauri",
+      "github-actions /",
+      "npm /",
+      "rust-toolchain /",
+    ]);
+  });
+
+  it("the audit workflow checks npm and cargo on pushes, pull requests and a schedule", () => {
+    const audit = read(".github/workflows/audit.yml");
+    const on = (parse(audit) as { on: Record<string, unknown> }).on;
+    expect(Object.keys(on)).toEqual(expect.arrayContaining(["push", "pull_request", "schedule"]));
+    expect(audit).toMatch(/run: npm audit --omit=dev --audit-level=(low|moderate|high)\n/);
+    expect(audit).toMatch(/run: cargo-audit audit\n/);
+  });
+
+  it("every workflow job runs only in the public repository", () => {
+    for (const w of workflows) {
+      const jobs = (parse(w.text) as { jobs: Record<string, { if?: string }> }).jobs;
+      for (const [id, job] of Object.entries(jobs))
+        expect(job.if ?? "", `${w.name}: ${id}`).toContain(
+          "github.repository == 'skoglind/kodare'",
+        );
+    }
+  });
+
+  it("every action is pinned to a full commit SHA with its release in a comment (PR-B-10)", () => {
+    for (const w of workflows)
+      for (const m of w.text.matchAll(/uses: (.*)/g))
+        expect(m[1], w.name).toMatch(/^[\w.-]+\/[\w./-]+@[0-9a-f]{40} # \S/);
+  });
+});
+
+describe("the Linux build base (T-INV-22, PLAT-02, DEC-000016)", () => {
+  type Step = { uses?: string; run?: string; env?: Record<string, unknown> };
+  type Job = {
+    "runs-on": string;
+    if?: string;
+    container?: { image: string };
+    strategy?: { matrix: { include?: { runner: string; arch: string }[]; runner?: string[] } };
+    steps: Step[];
+  };
+  const jobs = (file: string) =>
+    (parse(read(`.github/workflows/${file}`)) as { jobs: Record<string, Job> }).jobs;
+  const files = readdirSync(join(root, ".github/workflows")).filter((f) => f.endsWith(".yml"));
+  const job = (file: string, id: string) => {
+    const j = jobs(file)[id];
+    if (!j) throw new Error(`${file} has no job ${id}`);
+    return j;
+  };
+  const build = job("release.yml", "build");
+  const backend = job("ci.yml", "backend");
+
+  it("no job runs on the ubuntu-22.04 runners any more (removed 2027-04-17)", () => {
+    for (const file of files)
+      for (const [id, job] of Object.entries(jobs(file))) {
+        const m = job.strategy?.matrix;
+        const runners = job["runs-on"].includes("matrix.runner")
+          ? [...(m?.include?.map((i) => i.runner) ?? []), ...(m?.runner ?? [])]
+          : [job["runs-on"]];
+        expect(runners.length, `${file}: ${id}`).toBeGreaterThan(0);
+        for (const r of runners) expect(r, `${file}: ${id}`).toMatch(/^ubuntu-24\.04(-arm)?$/);
+      }
+  });
+
+  it("Linux builds run in the pinned ubuntu:22.04 container, for x86_64 and aarch64", () => {
+    expect(build.strategy?.matrix.include).toEqual([
+      { runner: "ubuntu-24.04", arch: "x86_64" },
+      { runner: "ubuntu-24.04-arm", arch: "aarch64" },
+    ]);
+    // The digest of the multi-architecture index, so both runners pull the same release of the image.
+    expect(build.container?.image).toMatch(/^ubuntu:22\.04@sha256:[0-9a-f]{64}$/);
+    // CI compiles and tests the Rust code against the same libraries.
+    expect(backend.container?.image).toBe(build.container?.image);
+  });
+
+  it("container jobs install git before the checkout, use no sudo and trust the workspace", () => {
+    for (const { steps } of [build, backend]) {
+      const apt = steps.findIndex((s) => /apt-get install -y [^]*\bgit\b/.test(s.run ?? ""));
+      const checkout = steps.findIndex((s) => s.uses?.startsWith("actions/checkout@"));
+      expect(apt).toBeGreaterThanOrEqual(0);
+      expect(apt).toBeLessThan(checkout);
+      expect(steps[checkout + 1]?.run).toBe(
+        'git config --global --add safe.directory "$GITHUB_WORKSPACE"',
+      );
+      for (const s of steps) expect(s.run ?? "").not.toMatch(/\bsudo\b/);
+    }
+  });
+
+  it("CI's Rust tests run as a plain user (root ignores file permissions)", () => {
+    const test = backend.steps.find((s) => s.run?.includes("cargo test"));
+    expect(test?.run).toMatch(/^useradd --uid 1001 /m);
+    expect(test?.run).toMatch(
+      /^setpriv --reuid=tester --regid=tester --clear-groups -- cargo test --workspace/m,
+    );
+  });
+
+  it("a test-* tag builds the packages but publishes nothing", () => {
+    const on = (
+      parse(read(".github/workflows/release.yml")) as { on: { push: { tags: string[] } } }
+    ).on;
+    expect(on.push.tags).toEqual(["v*", "test-*"]);
+    for (const id of ["publish", "dnf-repo", "apt-repo", "snap"])
+      expect(job("release.yml", id).if, id).toContain("startsWith(github.ref_name, 'v')");
+    // The version check applies to a v* tag only; the on-main check to every tag.
+    const check = build.steps.find((s) => s.run?.includes("merge-base --is-ancestor"));
+    expect(check?.run).toMatch(/if \[\[ "\$GITHUB_REF_NAME" == v\* \]\]; then\n\s+test "v\$v" =/);
+    expect(check?.run).toMatch(/\nfi\ngit fetch[^\n]*\ngit merge-base --is-ancestor/);
+  });
+
+  it("the AppImage tools run extracted (a container has no FUSE)", () => {
+    const step = build.steps.find((s) => s.run?.includes("build/release.sh"));
+    expect(step?.env?.APPIMAGE_EXTRACT_AND_RUN).toBe(1);
+    expect(build.steps.map((s) => s.run ?? "").join("\n")).not.toContain("libfuse2");
+  });
+
+  it("the build asserts the glibc floors: 2.34 for the binaries, 2.35 for the AppImage", () => {
+    const steps = build.steps;
+    const built = steps.findIndex((s) => s.run?.includes("build/release.sh"));
+    const floor = steps.findIndex((s) => s.run?.includes("build/glibc-floor.sh"));
+    expect(floor).toBeGreaterThan(built);
+    const [binaries, appimage] = (steps[floor]?.run ?? "").split("build/glibc-floor.sh ").slice(1);
+    expect(binaries).toMatch(/^2\.34 /);
+    for (const bin of ["kodare", "kodare-statusline", "kodare-decision"])
+      expect(binaries).toMatch(new RegExp(`src-tauri/target/release/${bin}(\\s|$)`));
+    expect(appimage).toBe('2.35 "release-assets/kodare-$(uname -m).AppImage"\n');
+    expect(read("build/glibc-floor.sh")).toContain("objdump -T");
+  });
+});
+
+describe("test infrastructure in CI (T-INV-70, STAB-05, STAB-07, STAB-24)", () => {
+  type Step = { uses?: string; run?: string; if?: string; with?: Record<string, unknown> };
+  type Job = {
+    "runs-on": string;
+    "continue-on-error"?: boolean;
+    strategy?: { matrix: { runner?: string[] } };
+    steps: Step[];
+  };
+  const jobs = (parse(read(".github/workflows/ci.yml")) as { jobs: Record<string, Job> }).jobs;
+  const runs = (job: Job) => job.steps.map((s) => s.run ?? "").join("\n");
+
+  it("the unit and integration tests run on x86_64 and aarch64", () => {
+    for (const id of ["frontend", "backend"]) {
+      expect(jobs[id]?.["runs-on"], id).toBe("${{ matrix.runner }}");
+      expect(jobs[id]?.strategy?.matrix.runner, id).toEqual(["ubuntu-24.04", "ubuntu-24.04-arm"]);
+    }
+    expect(runs(jobs.frontend!)).toContain("npx vitest run --maxWorkers=4");
+    expect(runs(jobs.backend!)).toContain("cargo test --workspace --no-fail-fast");
+  });
+
+  it("the wall-clock budgets run alone, after the parallel gate", () => {
+    const steps = jobs.frontend!.steps.map((s) => s.run);
+    expect(steps.indexOf("npm run test:perf")).toBeGreaterThan(
+      steps.indexOf("npx vitest run --maxWorkers=4"),
+    );
+    expect(JSON.parse(read("package.json")).scripts["test:perf"]).toBe(
+      "vitest run -c vitest.perf.config.ts",
+    );
+  });
+
+  it("E2E runs the smoke and M1-M4 specs on a virtual display; coverage is an artifact", () => {
+    const e2e = runs(jobs.e2e!);
+    expect(e2e).toMatch(/^xvfb-run -a /m);
+    for (const spec of ["smoke", "m1", "m2", "m3", "m4"])
+      expect(e2e).toContain(`--spec e2e/specs/${spec}.e2e.ts`);
+    const coverage = jobs.coverage!;
+    expect(runs(coverage)).toContain("npx vitest run --maxWorkers=4 --coverage");
+    expect(runs(coverage)).toContain("cargo llvm-cov --workspace");
+    const upload = coverage.steps.find((s) => s.uses?.startsWith("actions/upload-artifact@"));
+    expect(upload?.with).toMatchObject({ name: "coverage", path: "coverage/" });
+  });
+});
+
+describe("install tests of the release packages (T-INV-23, PLAT-06, STAB-02)", () => {
+  type Step = {
+    uses?: string;
+    run?: string;
+    with?: Record<string, unknown>;
+    env?: Record<string, unknown>;
+  };
+  type Job = {
+    if?: string;
+    needs?: string | string[];
+    "continue-on-error"?: string | boolean;
+    strategy?: { matrix: { include?: { runner: string; arch: string }[] } };
+    steps: Step[];
+  };
+  const jobs = (parse(read(".github/workflows/release.yml")) as { jobs: Record<string, Job> }).jobs;
+  const test = jobs["install-test"];
+  const script = read("build/install-test.sh");
+  // The matrix rows: target|kind|image|expect|reason|setup.
+  const rows = [
+    ...script.matchAll(/^ {2}"([\w.-]+)\|(rpm|deb|appimage|aur)\|([^|]+)\|(pass|fail)\|/gm),
+  ].map((m) => ({ target: m[1], kind: m[2], image: m[3] ?? "", expect: m[4] }));
+
+  it("runs after the build, for a v* and a test-* tag, on both architectures", () => {
+    expect(test).toBeDefined();
+    expect(test?.needs).toBe("build");
+    expect(test?.if).toBe("github.repository == 'skoglind/kodare'");
+    expect(test?.strategy?.matrix.include).toEqual([
+      { runner: "ubuntu-24.04", arch: "x86_64" },
+      { runner: "ubuntu-24.04-arm", arch: "aarch64" },
+    ]);
+    // Only the aarch64 run may fail without holding the release back.
+    expect(test?.["continue-on-error"]).toBe("${{ matrix.arch == 'aarch64' }}");
+  });
+
+  it("tests the build job's packages of its architecture with the script, through docker", () => {
+    const steps = test?.steps ?? [];
+    const download = steps.find((s) => s.uses?.startsWith("actions/download-artifact@"));
+    expect(download?.with).toEqual({ name: "packages-${{ matrix.arch }}", path: "release-assets" });
+    const run = steps.find((s) => s.run?.includes("build/install-test.sh"));
+    expect(run?.run).toBe("build/install-test.sh release-assets");
+    expect(run?.env?.CONTAINER_ENGINE).toBe("docker");
+  });
+
+  it("the release waits for it", () => {
+    expect(jobs.publish?.needs).toEqual(["build", "install-test", "sbom"]);
+  });
+
+  it("the script covers every package kind and pins each image by digest", () => {
+    expect(new Set(rows.map((r) => r.kind))).toEqual(new Set(["rpm", "deb", "appimage", "aur"]));
+    for (const r of rows)
+      expect(r.image, r.target).toMatch(/^docker\.io\/[\w/.-]+:[\w.-]+@sha256:[0-9a-f]{64}$/);
+    // The README's targets pass; the known gaps stay in the matrix as expected failures.
+    const pass = rows.filter((r) => r.expect === "pass").map((r) => r.target);
+    expect(pass).toEqual(
+      expect.arrayContaining([
+        "fedora-45-rpm",
+        "ubuntu-22.04-deb",
+        "ubuntu-24.04-deb",
+        "debian-12-deb",
+        "ubuntu-22.04-appimage",
+        "arch-appimage",
+        "arch-aur",
+      ]),
+    );
+    expect(rows.find((r) => r.target === "alma-9-rpm")?.expect).toBe("fail");
+    expect(script).toMatch(
+      /command -v podman[^\n]*engine=podman[^\n]*command -v docker[^\n]*engine=docker/,
+    );
+  });
+
+  it("runs the binaries without a display and checks the version", () => {
+    expect(script).toContain('"$root/usr/bin/kodare" statusline');
+    expect(script).toContain("--appimage-extract-and-run statusline");
+    expect(script).toMatch(/\[ "\$out" = "kodare-decision \$version" \]/);
+    expect(script).toContain("LD_BIND_NOW=1");
+  });
+
+  it("the README offers the dnf repository to no RHEL 9 (no WebKitGTK 4.1 there)", () => {
+    const readme = read("README.md");
+    expect(readme).not.toMatch(/RHEL 9,|# RHEL 9/);
+    // The AppImage needs no libfuse2 (its runtime is static); without FUSE it runs extracted.
+    expect(readme).not.toContain("`libfuse2`) to run");
+    expect(readme).toContain("--appimage-extract-and-run");
+  });
+
+  it("checks the four binaries and the packages' declared dependencies (T-INV-25)", () => {
+    expect(script).toContain("local bins=(kodare kodare-statusline kodare-decision kodare-task)");
+    expect(script).toContain('deps=$(rpm -qpR "$pkg")');
+    expect(script).toContain('deps=$(dpkg-deb -f "$pkg" Depends)');
+    for (const need of [
+      "'libdbus-1.so.3()(64bit)'",
+      "'libc.so.6(GLIBC_2.34)(64bit)'",
+      "'libdbus-1-3'",
+      "'libc6 (>= 2.34)'",
+    ])
+      expect(script).toContain(need);
+  });
+});
+
+describe("package dependencies and the README's platform claims (T-INV-25, PLAT-15)", () => {
+  const linux = tauriConf.bundle.linux as Record<string, { depends?: string[] }>;
+  const readme = read("README.md");
+  // The floors the release build asserts (build/glibc-floor.sh in release.yml): binaries 2.34, AppImage 2.35.
+  const floor = "2.34";
+
+  it("the RPM requires the D-Bus library by soname and the glibc floor, not a distribution's package name", () => {
+    // openSUSE calls the package libdbus-1-3, Fedora dbus-libs: the soname is what both provide.
+    expect(linux.rpm?.depends).toEqual([
+      "curl",
+      "libdbus-1.so.3()(64bit)",
+      `libc.so.6(GLIBC_${floor})(64bit)`,
+    ]);
+  });
+
+  it("the .deb depends on libc6 (>= the floor); the bundler adds WebKitGTK and GTK", () => {
+    expect(linux.deb?.depends).toEqual(["curl", "libdbus-1-3", `libc6 (>= ${floor})`]);
+  });
+
+  it("the floor matches what the release build asserts", () => {
+    expect(read(".github/workflows/release.yml")).toContain(`build/glibc-floor.sh ${floor} `);
+  });
+
+  it("the README states the glibc floors, the FUSE need and no RHEL 9", () => {
+    expect(readme).toContain(`glibc ${floor} or newer`);
+    expect(readme).toContain("glibc 2.35 or newer");
+    expect(readme).toMatch(/`fusermount3`/);
+    expect(readme).toContain("does not need `libfuse2`");
+    expect(readme).toMatch(/\*\*RHEL 9\*\*[^.]*cannot run Kodare/);
+  });
+});
+
+describe("the signed apt repository (T-INV-24, PLAT-04, DEC-000013)", () => {
+  type Step = {
+    uses?: string;
+    run?: string;
+    name?: string;
+    if?: string;
+    env?: Record<string, string>;
+  };
+  type Job = {
+    if?: string;
+    needs?: string | string[];
+    concurrency?: { group: string; "cancel-in-progress": boolean };
+    steps: Step[];
+  };
+  const jobs = (parse(read(".github/workflows/release.yml")) as { jobs: Record<string, Job> }).jobs;
+  const apt = jobs["apt-repo"];
+  const dnf = jobs["dnf-repo"];
+  const steps = apt?.steps ?? [];
+  const runs = steps.map((s) => s.run ?? "").join("\n");
+  const script = read("build/apt-repo.sh");
+  const sources =
+    /cat >"\$tmp\/repo\/kodare\.sources" <<'EOF'\n([^]*?)\nEOF\n/.exec(script)?.[1] ?? "";
+  const rule =
+    "/apt/pool/:tag/:file https://github.com/skoglind/kodare/releases/download/:tag/:file 302";
+
+  it("runs after the release, for a v* tag only, one at a time, beside dnf-repo", () => {
+    expect(apt).toBeDefined();
+    expect(apt?.needs).toBe("publish");
+    expect(apt?.if).toBe(dnf?.if);
+    expect(apt?.concurrency).toEqual({ group: "apt-repo", "cancel-in-progress": false });
+  });
+
+  it("signs with the dnf repository's key, from the same secrets, and forgets the passphrase", () => {
+    const imports = (j: Job | undefined) =>
+      j?.steps.find((s) => s.run === "build/signing-key.sh import");
+    expect(imports(apt)).toBeDefined();
+    expect(imports(apt)?.env).toEqual(imports(dnf)?.env);
+    expect(imports(apt)?.run).toBe(imports(dnf)?.run);
+    const forget = steps.find((s) => s.run === 'rm -f "$RUNNER_TEMP/rpm-passphrase"');
+    expect(forget?.if).toBe("always()");
+    expect(script).toContain("RPM_SIGN_KEY:?");
+  });
+
+  it("lists the .deb files of the newest five releases", () => {
+    expect(runs).toContain(
+      "gh release download \"$tag\" --dir debs --pattern 'kodare_*_amd64.deb' --pattern 'kodare_*_arm64.deb'",
+    );
+    expect(runs).toContain("head -n 5");
+    expect(runs).toContain("build/apt-repo.sh --keep 5 debs apt-out");
+  });
+
+  it("pushes the metadata to the site and adds the pool redirect to GitHub Releases once", () => {
+    const push = steps.find((s) => s.run?.includes("public/apt"))?.run ?? "";
+    expect(push).toContain("rm -rf public/apt/dists\ncp -r ../apt-out/. public/apt/");
+    expect(push).toContain(`rule='${rule}'`);
+    expect(push).toContain('grep -qxF "$rule" public/_redirects || printf');
+    expect(push).toContain("git add public/apt public/_redirects");
+    expect(push).toContain('commit --quiet -m "apt repository: Kodare ${GITHUB_REF_NAME#v}"');
+    // The pool path the redirect answers is the one Packages names.
+    expect(script).toContain('echo "Filename: pool/v$v/$f"');
+    expect(script).toContain("https://github.com/skoglind/kodare/releases/download/:tag/:file");
+  });
+
+  it("writes a signed dists/ layout for amd64 and arm64 and checks the signatures like apt", () => {
+    expect(script).toContain("archs=(amd64 arm64)");
+    expect(script).toMatch(/--digest-algo SHA512 --clearsign --output "\$dist\/InRelease"/);
+    expect(script).toMatch(
+      /--digest-algo SHA512 --armor --detach-sign \\\n\s+--output "\$dist\/Release\.gpg"/,
+    );
+    expect(script).toMatch(/gpgv --quiet --keyring "\$tmp\/kodare\.kbx" "\$dist\/InRelease"/);
+    expect(script).toContain('echo "SHA256: $(sha256sum "$src/$f" | cut -d\' \' -f1)"');
+  });
+
+  it("the sources file and the README agree", () => {
+    expect(sources).toMatch(
+      /^Types: deb\nURIs: https:\/\/kodare\.app\/apt\/\nSuites: stable\nComponents: main\nSigned-By: \/etc\/apt\/keyrings\/kodare\.asc$/m,
+    );
+    // No Architectures line: apt would fetch the other architecture's list and offer kodare:arm64 on amd64.
+    expect(sources).not.toContain("Architectures:");
+    const readme = read("README.md");
+    for (const line of [
+      "sudo install -d -m 0755 /etc/apt/keyrings",
+      "sudo wget -qO /etc/apt/keyrings/kodare.asc https://kodare.app/apt/kodare.asc",
+      "sudo wget -qO /etc/apt/sources.list.d/kodare.sources https://kodare.app/apt/kodare.sources",
+    ]) {
+      expect(readme).toContain(`\n${line}\n`);
+      expect(sources).toContain(`#   ${line}\n`);
+    }
+    expect(readme).toContain("sudo apt update && sudo apt install kodare");
+  });
+});
+
+describe("release pipeline hardening (T-INV-26, SEC-05, SEC-06, SEC-08, PLAT-05, DEC-000013)", () => {
+  type Step = {
+    uses?: string;
+    run?: string;
+    name?: string;
+    if?: string;
+    env?: Record<string, string>;
+    with?: Record<string, unknown>;
+  };
+  type Job = {
+    if?: string;
+    needs?: string | string[];
+    environment?: string;
+    permissions?: Record<string, string>;
+    steps: Step[];
+  };
+  const text = read(".github/workflows/release.yml");
+  const workflow = parse(text) as {
+    env: Record<string, string>;
+    permissions: Record<string, string>;
+    jobs: Record<string, Job>;
+  };
+  const jobs = workflow.jobs;
+  const job = (id: string) => {
+    const j = jobs[id];
+    if (!j) throw new Error(`release.yml has no job ${id}`);
+    return j;
+  };
+  const publish = job("publish");
+  const sbom = job("sbom");
+  const runs = (j: Job) => j.steps.map((s) => s.run ?? "").join("\n");
+  const signing = read("build/signing-key.sh");
+  const tools = read("build/appimage-tools.sh");
+  const releaseSh = read("build/release.sh");
+  const readme = read("README.md");
+  const securityMd = read("SECURITY.md");
+  const fingerprint = workflow.env.RELEASE_SIGNER_FINGERPRINT ?? "";
+
+  it("the jobs that read release secrets, and only those, run in the environment `release`", () => {
+    // The build job's one secret is the read-only token for the reviewed AppImage tools (DEC-000046): test-* tags
+    // build AppImages too, so it is read outside the environment, and nothing else is.
+    const buildSecrets = JSON.stringify(job("build")).match(/secrets\.\w+/g) ?? [];
+    expect([...new Set(buildSecrets)].sort()).toEqual([
+      "secrets.BUILD_TOOLS_REPOSITORY",
+      "secrets.BUILD_TOOLS_TOKEN",
+    ]);
+    const withSecrets = Object.entries(jobs)
+      .filter(([id, j]) => id !== "build" && JSON.stringify(j).includes("secrets."))
+      .map(([id]) => id)
+      .sort();
+    expect(withSecrets).toEqual(["apt-repo", "aur", "dnf-repo", "publish", "snap"]);
+    for (const [id, j] of Object.entries(jobs))
+      expect(j.environment, id).toBe(withSecrets.includes(id) ? "release" : undefined);
+    // Never for a test-* tag (D-205), and no secret at the workflow level.
+    for (const id of withSecrets)
+      expect(job(id).if, id).toContain("startsWith(github.ref_name, 'v')");
+    expect(JSON.stringify(workflow.env)).not.toContain("secrets.");
+  });
+
+  it("every job imports the key with build/signing-key.sh, which accepts only the release key", () => {
+    expect(fingerprint).toMatch(/^[0-9A-F]{40}$/);
+    // The fingerprint the README and SECURITY.md publish (in groups of four).
+    const shown = (doc: string) =>
+      [...doc.matchAll(/`((?:[0-9A-F]{4} {1,2}){9}[0-9A-F]{4})`/g)].map((m) =>
+        (m[1] ?? "").replace(/ /g, ""),
+      );
+    expect(shown(readme)).toEqual([fingerprint]);
+    expect(shown(securityMd)).toEqual([fingerprint]);
+    const imports = Object.entries(jobs).flatMap(([id, j]) =>
+      j.steps.filter((s) => s.env?.RPM_GPG_PRIVATE_KEY !== undefined).map((s) => ({ id, s })),
+    );
+    expect(imports.map((i) => i.id).sort()).toEqual(["apt-repo", "dnf-repo", "publish"]);
+    for (const { id, s } of imports) {
+      expect(s.run, id).toBe("build/signing-key.sh import");
+      expect(s.env, id).toEqual({
+        RPM_GPG_PRIVATE_KEY: "${{ secrets.RPM_GPG_PRIVATE_KEY }}",
+        RPM_GPG_PASSPHRASE: "${{ secrets.RPM_GPG_PASSPHRASE }}",
+      });
+    }
+    expect(text).not.toContain("--import");
+    expect(signing).toContain("local expected=${RELEASE_SIGNER_FINGERPRINT:?");
+    expect(signing).toContain('[ "$fpr" = "$expected" ]');
+    // Exactly one key, and a warning while the primary's secret part is still in CI (DEC-000013: subkey only).
+    expect(signing).toContain(`[ "$(printf '%s\\n' "$keys" | grep -c .)" = 1 ]`);
+    expect(signing).toContain('$15 == "#"');
+    expect(signing).toContain("::warning::RPM_GPG_PRIVATE_KEY holds the release key's primary");
+  });
+
+  it("publish signs SHA256SUMS once it is complete, checks the signature, then forgets the passphrase", () => {
+    const at = (pred: (s: Step) => boolean) => publish.steps.findIndex(pred);
+    const rpms = at((s) => s.run?.includes("build/rpm-repo.sh sign") ?? false);
+    const sums = at((s) => s.run?.includes("xargs sha256sum > SHA256SUMS") ?? false);
+    const sign = at((s) => s.run === "build/signing-key.sh sign-sums release-assets/SHA256SUMS");
+    const forget = at((s) => s.run === 'rm -f "$RUNNER_TEMP/rpm-passphrase"');
+    const attest = at((s) => s.uses?.startsWith("actions/attest-build-provenance@") ?? false);
+    const upload = at((s) => s.run?.includes("gh release upload") ?? false);
+    expect(rpms).toBeGreaterThan(0);
+    expect(sums).toBeGreaterThan(rpms);
+    expect(sign).toBeGreaterThan(sums);
+    expect(forget).toBeGreaterThan(sign);
+    expect(publish.steps[forget]?.if).toBe("always()");
+    expect(attest).toBeGreaterThan(sign);
+    expect(upload).toBeGreaterThan(attest);
+    expect(publish.steps[upload]?.run).toContain("release-assets/* --clobber");
+    // A detached, armoured signature, checked with gpgv against only the release key's public part; gpgv's exit
+    // status alone would pass a revoked subkey.
+    expect(signing).toMatch(/--armor --detach-sign \\\n\s+--output "\$sums\.asc" "\$sums"/);
+    expect(signing).toContain('gpg --batch --export "$expected" >"$tmp/release-key.gpg"');
+    expect(signing).toContain(
+      'gpgv --status-fd 1 --keyring "$tmp/release-key.gpg" "$sums.asc" "$sums"',
+    );
+    expect(signing).toContain("grep -q '^\\[GNUPG:\\] GOODSIG '");
+    expect(signing).toContain('[ "$primary" != "$expected" ]');
+  });
+
+  it("publish attests every file of SHA256SUMS, with only the permissions that needs", () => {
+    const attest = publish.steps.find((s) =>
+      s.uses?.startsWith("actions/attest-build-provenance@"),
+    );
+    expect(attest?.uses).toMatch(/^actions\/attest-build-provenance@[0-9a-f]{40}$/);
+    expect(attest?.with).toEqual({ "subject-checksums": "release-assets/SHA256SUMS" });
+    expect(publish.permissions).toEqual({
+      contents: "write",
+      "id-token": "write",
+      attestations: "write",
+    });
+    expect(workflow.permissions).toEqual({ contents: "read" });
+    for (const [id, j] of Object.entries(jobs))
+      if (id !== "publish")
+        expect(JSON.stringify(j.permissions ?? {}), id).not.toMatch(/id-token|attestations/);
+  });
+
+  it("the sbom job writes CycloneDX SBOMs with pinned tools, never package.json dependencies", () => {
+    // For a test-* tag too (an artifact only), without secrets.
+    expect(sbom.if).toBe("github.repository == 'skoglind/kodare'");
+    const r = runs(sbom);
+    expect(r).toMatch(/^cargo install cargo-cyclonedx --version \d+\.\d+\.\d+ --locked$/m);
+    expect(r).toMatch(
+      /npx -y @cyclonedx\/cyclonedx-npm@\d+\.\d+\.\d+ --package-lock-only --omit dev --spec-version 1\.5 /,
+    );
+    expect(r).toContain("--format json --spec-version 1.5");
+    for (const f of ["sbom-cargo", "sbom-cargo-kodare-decision", "sbom-npm"])
+      expect(r).toContain(`"sbom/kodare-$v-${f}.cdx.json"`);
+    expect(r).toContain(
+      "diff <(purls x86_64-unknown-linux-gnu) <(purls aarch64-unknown-linux-gnu)",
+    );
+    const upload = sbom.steps.find((s) => s.uses?.startsWith("actions/upload-artifact@"));
+    expect(upload?.with).toEqual({ name: "sbom", path: "sbom/", "if-no-files-found": "error" });
+    const pkg = JSON.parse(read("package.json")) as Record<string, Record<string, string>>;
+    expect(Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).join(" ")).not.toContain(
+      "cyclonedx",
+    );
+    // publish attaches them: SHA256SUMS lists them, so they are signed and attested too.
+    expect(publish.needs).toContain("sbom");
+    const download = publish.steps.find(
+      (s) => s.uses?.startsWith("actions/download-artifact@") && s.with?.name === "sbom",
+    );
+    expect(download?.with).toEqual({ name: "sbom", path: "release-assets" });
+  });
+
+  it("the build job downloads nothing unpinned: exact Node.js, no cache, no install scripts", () => {
+    expect(workflow.env.NODE_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
+    for (const id of ["build", "sbom"]) {
+      const node = job(id).steps.find((s) => s.uses?.startsWith("actions/setup-node@"));
+      expect(node?.with, id).toEqual({ "node-version": "${{ env.NODE_VERSION }}" });
+    }
+    expect(runs(job("build"))).toMatch(/^npm ci --ignore-scripts$/m);
+    expect(text).not.toMatch(/cache: npm|rust-cache|actions\/cache@/);
+    expect(releaseSh).toContain("LDAI_RUNTIME_FILE=$(build/appimage-tools.sh fetch)");
+    expect(releaseSh).toContain('build/appimage-tools.sh check "$out/kodare-$arch.AppImage"');
+  });
+
+  it("every AppImage tool is pinned by an https URL (or our build-tools release) and SHA-256, for both architectures", () => {
+    const table = (/^pins='\n([^']*)'$/m.exec(tools)?.[1] ?? "").trim().split("\n");
+    const pins = table.map((line) => {
+      const [file = "", arch = "", url = "", want = "", kept = ""] = line.split("|");
+      return { file, arch, url, want, kept };
+    });
+    expect(pins.length).toBe(8);
+    for (const p of pins) {
+      // `mirror:<asset id>`: the reviewed copy in a private repository's build-tools release (DEC-000045/-046).
+      expect(p.url, p.file).toMatch(
+        /^(https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/releases\/download\/[\w.-]+\/[\w.-]+|mirror:\d+)$/,
+      );
+      expect(p.want, p.file).toMatch(/^[0-9a-f]{64}$/);
+      expect(p.kept, p.file).toMatch(/^[0-9a-f]{64}$/);
+      // Only linuxdeploy is patched by the bundler after the download.
+      expect(p.want === p.kept, p.file).toBe(!/^linuxdeploy-[0-9a-f]{7}-/.test(p.file));
+    }
+    for (const arch of ["x86_64", "aarch64"]) {
+      const files = pins.filter((p) => p.arch === arch).map((p) => p.file.replace(arch, "<arch>"));
+      expect(files.length, arch).toBe(4);
+      expect(files, arch).toEqual(
+        expect.arrayContaining([
+          "AppRun-<arch>",
+          "linuxdeploy-plugin-appimage.AppImage",
+          "kodare-appimage-runtime-<arch>",
+          expect.stringMatching(/^linuxdeploy-[0-9a-f]{7}-<arch>\.AppImage$/),
+        ]),
+      );
+    }
+    expect(tools).toContain("curl --proto '=https' --tlsv1.2 -fsSL");
+    expect(tools).toContain("https://api.github.com/repos/$repo/releases/assets/${url#mirror:}");
+    expect(tools).toContain('-H "Authorization: Bearer $token"');
+    expect(tools).toContain('runtime="kodare-appimage-runtime-$arch"');
+  });
+
+  it("the README and SECURITY.md say how to verify a release and what to do when the key changes", () => {
+    for (const line of [
+      "wget -qO- https://kodare.app/rpm/kodare.gpg | gpg --dearmor > kodare-keyring.gpg",
+      "gpgv --keyring ./kodare-keyring.gpg SHA256SUMS.asc SHA256SUMS",
+      "sha256sum -c --ignore-missing SHA256SUMS",
+      "gh attestation verify kodare-x86_64.rpm --repo skoglind/kodare",
+    ])
+      expect(readme).toContain(`\n${line}\n`);
+    expect(readme).toContain("(SECURITY.md#release-signing)");
+    expect(securityMd).toContain("\n## Release signing\n");
+    expect(securityMd).toContain(
+      "`sudo wget -qO /etc/apt/keyrings/kodare.asc https://kodare.app/apt/kodare.asc`",
+    );
+    expect(securityMd).toContain("`sudo rpm --import https://kodare.app/rpm/kodare.gpg`");
   });
 });

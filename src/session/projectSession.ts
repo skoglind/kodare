@@ -28,6 +28,10 @@ export interface WatchState {
   retries: number;
   /** The AI workspace's set last sent (its JSON; T-M5-02): the open files of the AI workspace outside the project. */
   aiwsSent: string | null;
+  /** The prompts root's set last sent (its open files, TASK-000076). */
+  promptsSent: string | null;
+  /** A Git status refresh pending after work-tree changes (T-INV-33, WA-02). */
+  gitTimer: ReturnType<typeof setTimeout> | null;
 }
 
 /** The project settings checks (settingsReload.ts). */
@@ -39,6 +43,27 @@ export interface SettingsState {
   /** The newest read: an older reply is ignored. */
   reads: number;
 }
+
+/** A project's own data sources (F-M9-A-03): one per kind, shared by its widgets and the statusbar. The window's focus
+ * reaches each of them and `dispose()` ends each: a new kind is added here and in the composition root's factory. */
+export interface ProjectSources {
+  /** Git (T-M9-03). */
+  git: Source<GitStatus>;
+  /** Activity (T-M12-02). */
+  activity: Source<ActivityView>;
+  /** Changelog (T-M12-03). */
+  changelog: Source<ChangelogView>;
+  /** Jira, with the project's filters (D-109). */
+  jira: Source<JiraSearch>;
+  /** GitHub, the project's own repositories only (H9, D-145). */
+  github: Source<GithubInbox>;
+}
+
+type AnySource = ProjectSources[keyof ProjectSources];
+
+/** Every source of `sources` (for the focus fan-out and dispose). */
+export const sourcesOf = (sources: Partial<ProjectSources>): AnySource[] =>
+  Object.values(sources).filter((s): s is AnySource => s !== undefined);
 
 export interface ProjectSession {
   readonly id: string;
@@ -56,16 +81,9 @@ export interface ProjectSession {
   pendingReveal: string | null;
   /** The repository's state files changed (`.git`: HEAD, index, refs, operation markers; REQ-GIT-04). */
   readonly gitChanges: Listeners<void>;
-  /** The project's Git source (created on first use, disposed with the session). */
-  git: Source<GitStatus> | null;
-  /** The project's Activity source (T-M12-02; created on first use, disposed with the session). */
-  activity: Source<ActivityView> | null;
-  /** The project's Changelog source (T-M12-03; created on first use, disposed with the session). */
-  changelog: Source<ChangelogView> | null;
-  /** The project's Jira source, with its filters (D-109; created on first use, disposed with the session). */
-  jira: Source<JiraSearch> | null;
-  /** The project's GitHub source, its own repositories only (H9, D-145; created on first use, disposed with the session). */
-  github: Source<GithubInbox> | null;
+  /** The project's data sources, created with the session (a source does nothing until shown) and disposed with it
+   * (F-M9-A-03); empty in a session made without them (tests). */
+  readonly sources: Partial<ProjectSources>;
   /** The active file tab's path, for the Explorer's selected row. */
   readonly activeFiles: Listeners<string | null>;
   /**
@@ -98,7 +116,12 @@ export interface ProjectSession {
   dispose(): void;
 }
 
-export function createProjectSession(id: string, docs: DocumentsStoreApi): ProjectSession {
+/** `sources` makes the project's sources once the session exists (they may listen to its channels). */
+export function createProjectSession(
+  id: string,
+  docs: DocumentsStoreApi,
+  sources?: (session: ProjectSession) => ProjectSources,
+): ProjectSession {
   const cleanups: (() => void)[] = [];
   let disposed = false;
   const session: ProjectSession = {
@@ -114,11 +137,7 @@ export function createProjectSession(id: string, docs: DocumentsStoreApi): Proje
     aiws: null,
     aiwsStatus: createListeners(),
     gitChanges: createListeners(),
-    git: null,
-    activity: null,
-    changelog: null,
-    jira: null,
-    github: null,
+    sources: {},
     explorerFolder: null,
     fileList: null,
     refreshes: 0,
@@ -133,6 +152,8 @@ export function createProjectSession(id: string, docs: DocumentsStoreApi): Proje
       files: new Set(),
       retries: 0,
       aiwsSent: null,
+      promptsSent: null,
+      gitTimer: null,
     },
     settings: { notices: null, exclude: undefined, reads: 0 },
     get disposed() {
@@ -147,6 +168,8 @@ export function createProjectSession(id: string, docs: DocumentsStoreApi): Proje
       disposed = true;
       if (session.watch.timer !== null) clearTimeout(session.watch.timer);
       session.watch.timer = null;
+      if (session.watch.gitTimer !== null) clearTimeout(session.watch.gitTimer);
+      session.watch.gitTimer = null;
       for (const cleanup of cleanups.splice(0)) cleanup();
       session.folderChanges.clear();
       session.fileChanges.clear();
@@ -156,14 +179,11 @@ export function createProjectSession(id: string, docs: DocumentsStoreApi): Proje
       session.activeFiles.clear();
       session.aiwsStatus.clear();
       session.gitChanges.clear();
-      session.git?.dispose();
-      session.activity?.dispose();
-      session.changelog?.dispose();
-      session.jira?.dispose();
-      session.github?.dispose();
+      for (const source of sourcesOf(session.sources)) source.dispose();
       // Per-tab view state kept outside the documents store (F-M4-A-03).
       forgetViews(id);
     },
   };
+  if (sources) Object.assign(session.sources, sources(session));
   return session;
 }

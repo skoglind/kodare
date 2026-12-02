@@ -4,14 +4,16 @@
 import { useMemo } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
-import { toIpcError } from "../../ipc/errors";
 import type { EffectiveSettings, ProjectWritableSetting, WritableSetting } from "../../ipc/types";
 import type { ProjectSettingsState } from "../../state/projectSettingsStore";
-import type { SaveState } from "./GeneralSettings";
+import { failedMessage, type SaveState } from "./GeneralSettings";
 import type { SettingsViewServices } from "./SettingsView";
 
-/** A widget choice: kept per project, and globally for a view without a project. */
-export type WidgetKey = Extract<ProjectWritableSetting, WritableSetting>;
+/** A widget choice: kept per project, and globally for a view without a project. `jira.jql` is project only: the
+ * Jira form that writes it shows only in a project's Settings (TASK-000004). `explorer.exclude` is no widget choice: a
+ * project's own patterns extend the global ones (SET-07) and have a field of their own. */
+export type WidgetKey =
+  Exclude<Extract<ProjectWritableSetting, WritableSetting>, "explorer.exclude"> | "jira.jql";
 
 export interface WidgetPatch {
   key: WidgetKey;
@@ -49,17 +51,16 @@ export function useWidgetScope(
               patch,
               project.store.getState().byProject[projectId]?.version ?? null,
             );
-          else await services.write(patch, services.store.getState().version);
+          else {
+            // The global file has no project-only key (the backend would refuse it as well).
+            const global = patch.filter(
+              (p): p is WidgetPatch & { key: WritableSetting } => p.key !== "jira.jql",
+            );
+            await services.write(global, services.store.getState().version);
+          }
           return { kind: "saved" };
         } catch (e) {
-          const err = toIpcError(e);
-          return {
-            kind: "failed",
-            message:
-              err.kind === "Changed"
-                ? `${err.message}. The view now shows the file as it is; change the value again.`
-                : `Could not save ${patch.map((p) => p.key).join(", ")}: ${err.message}`,
-          };
+          return { kind: "failed", message: failedMessage(e) };
         }
       });
       queue = run;

@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   ERROR_NOTICE,
+  ENTRIES_WINDOW_MS,
   MAX_ENTRIES,
   NOTICE_GAP_MS,
   describe as describeError,
@@ -56,6 +57,10 @@ describe("installErrorReporting", () => {
     expect(notify).toHaveBeenCalledTimes(2);
     for (let i = 0; i < MAX_ENTRIES * 2; i++) fire(rejection(`n${i}`));
     expect(log).toHaveBeenCalledTimes(MAX_ENTRIES);
+    // An hour later the window logs again (STAB-04: a rate, not a lifetime cap).
+    advance(ENTRIES_WINDOW_MS);
+    fire(rejection("an hour later"));
+    expect(log).toHaveBeenCalledTimes(MAX_ENTRIES + 1);
   });
 
   it("a failing log raises nothing, and uninstalling stops it", async () => {

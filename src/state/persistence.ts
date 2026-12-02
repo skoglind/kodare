@@ -8,6 +8,7 @@ import { toIpcError } from "../ipc/errors";
 import type { AppSession, ProjectState } from "../ipc/types";
 import { createProjectStore, type ProjectStoreApi } from "./projectStore";
 import type { OpenProject } from "./projects";
+import { setHomeFolders } from "./homeFolder";
 
 export const SAVE_DELAY_MS = 500;
 /** Key of the app-state saver's last error notice (project ids are UUIDs, so it cannot clash). */
@@ -143,8 +144,12 @@ export function attachPersistence(
   // --- App state -----------------------------------------------------------------------------------------------
   /** Set once app.json has been loaded; until then the app state is never written. */
   let loaded = false;
-  let recent: string[] = [];
   let lastSession = "";
+  /** The store's recent list with `root` first (T-INV-57: the list lives in the store, so the start screen shows it). */
+  const recentWith = (root: string): string[] => {
+    const recent = store.getState().recent;
+    return [root, ...recent.filter((r) => r !== root)].slice(0, MAX_RECENT);
+  };
   const appSaver = createSaver<AppSession>(async (session) => {
     try {
       await ipc.appStateSave(session);
@@ -157,10 +162,22 @@ export function attachPersistence(
     }
   }, delayMs);
 
+  /**
+   * Saved projects whose folder could not be opened at the restore (STAB-15: a drive not mounted yet at login). They
+   * stay in the saved session — after the open ones — and are tried again at the next start, until they open or the
+   * user removes them from the recent list (×).
+   */
+  let unavailable: string[] = [];
   const session = (): AppSession => {
-    const { projects, activeId } = store.getState();
+    const { projects, activeId, recent } = store.getState();
     const active = projects.findIndex((p) => p.id === activeId);
-    return { projects: projects.map((p) => p.root), active: active < 0 ? null : active, recent };
+    const open = new Set(projects.map((p) => p.root));
+    const kept = unavailable.filter((root) => !open.has(root) && recent.includes(root));
+    return {
+      projects: [...projects.map((p) => p.root), ...kept],
+      active: active < 0 ? null : active,
+      recent: [...recent],
+    };
   };
   const scheduleSession = () => {
     if (!loaded) return;
@@ -177,13 +194,13 @@ export function attachPersistence(
       seen.set(p.id, p.state);
       if (before !== undefined && before !== p.state && p.persistent) saverFor(p).schedule(p.state);
     }
-    if (s.projects === prev.projects && s.activeId === prev.activeId) return;
-    if (loaded) {
+    if (s.projects === prev.projects && s.activeId === prev.activeId && s.recent === prev.recent)
+      return;
+    if (loaded && s.projects !== prev.projects) {
       // Projects opened from now on are "recent" (restored ones were already recorded when first opened).
       const known = new Set(prev.projects.map((p) => p.id));
       for (const p of s.projects) {
-        if (!known.has(p.id))
-          recent = [p.root, ...recent.filter((r) => r !== p.root)].slice(0, MAX_RECENT);
+        if (!known.has(p.id)) store.getState().setRecent(recentWith(p.root));
       }
     }
     scheduleSession();
@@ -211,24 +228,29 @@ export function attachPersistence(
         const result = await ipc.appStateLoad();
         result.notices.forEach(notify);
         state = result.state;
+        // The terminal header's `~` (T-INV-57, UX-07); the backend names the home folder.
+        setHomeFolders(result.homes ?? []);
       } catch (e) {
         notify(
           `Could not load the application state; open projects will not be remembered: ${toIpcError(e).message}`,
         );
         return;
       }
-      recent = state.recent.slice(0, MAX_RECENT);
       const s = store.getState();
+      s.setRecent(state.recent.slice(0, MAX_RECENT));
       // Opens are queued by the store, so tabs appear in the saved order. Missing roots resolve to null (with a
       // notice from `open`).
       const ids = await Promise.all(state.projects.map((root) => s.open(root)));
+      unavailable = state.projects.filter((_, i) => ids[i] === null);
+      if (unavailable.length > 0)
+        notify(
+          `${unavailable.length === 1 ? "A project folder was" : `${unavailable.length} project folders were`} not available; Kodare opens ${unavailable.length === 1 ? "it" : "them"} again at the next start. Remove ${unavailable.length === 1 ? "it" : "them"} from the recent list on the start screen (×) to forget ${unavailable.length === 1 ? "it" : "them"}.`,
+        );
       // Projects the user (or later the CLI) opened before or during the restore are new: they go to the front of
       // "recent" and the newest of them stays active instead of the restored active tab (F-T-M1-07-02).
       const restored = new Set(ids);
       const opened = store.getState().projects.filter((p) => !restored.has(p.id));
-      for (const p of opened) {
-        recent = [p.root, ...recent.filter((r) => r !== p.root)].slice(0, MAX_RECENT);
-      }
+      for (const p of opened) s.setRecent(recentWith(p.root));
       const newest = opened.at(-1);
       if (newest) {
         s.activate(newest.id);

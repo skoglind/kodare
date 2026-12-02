@@ -23,6 +23,7 @@ export const createGlobalSettingsStore = (): GlobalSettingsStore =>
 /** The widget order and visibility before settings are loaded: every widget, shown (REQ-WS-04). */
 export const DEFAULT_WIDGETS: readonly WidgetSetting[] = [
   { id: "decisions", visible: true },
+  { id: "tasks", visible: true },
   { id: "jira", visible: true },
   { id: "github", visible: true },
   { id: "git", visible: true },
@@ -30,4 +31,6 @@ export const DEFAULT_WIDGETS: readonly WidgetSetting[] = [
   { id: "claude", visible: true },
   { id: "activity", visible: true },
   { id: "changelog", visible: true },
+  { id: "tasksTab", visible: true },
+  { id: "decisionsTab", visible: true },
 ];

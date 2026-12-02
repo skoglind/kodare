@@ -6,7 +6,7 @@
 // previous one to show (D-119), and the new status reaches the session's listeners.
 import type { Ipc } from "../ipc/commands";
 import { toIpcError } from "../ipc/errors";
-import type { SettingsLoaded } from "../ipc/types";
+import type { EffectiveSettings, SettingsLoaded } from "../ipc/types";
 import type { ProjectStoreApi } from "../state/projectStore";
 import type { createFontSizeControl, TerminalSettingsStore } from "../terminal/liveTerminals";
 import type { ProjectSession } from "./projectSession";
@@ -39,11 +39,16 @@ export interface SettingsReload {
   checkProject(id: string): Promise<void>;
 }
 
+/** What decides which entries the trees list: the exclude patterns and whether `.kodare/` is shown (TASK-000078). */
+const excludeKey = (settings: EffectiveSettings) =>
+  JSON.stringify([settings.explorer.exclude, settings.explorer.showKodareFolder]);
+
 export function createSettingsReload(deps: SettingsReloadDeps): SettingsReload {
   const { ipc, store, terminalSettings, fontSize, notify } = deps;
   // The global settings notices shown last: a reload shows only new ones (the app writes the file itself: font size).
   let globalNotices = new Set<string>();
-  /** The global exclude list last applied: a reload re-lists the trees only when it changed (F-T-M4-05-10). */
+  /** The global exclude list (and whether `.kodare/` is shown, TASK-000078) last applied: a reload re-lists the trees
+   * only when it changed (F-T-M4-05-10). */
   let globalExclude: string | null = null;
   let globalReads = 0;
 
@@ -54,7 +59,7 @@ export function createSettingsReload(deps: SettingsReloadDeps): SettingsReload {
     deps.globalSettings?.setState({ settings, version: globalVersion });
     notices.filter((n) => !globalNotices.has(n)).forEach(notify);
     globalNotices = new Set(notices);
-    globalExclude = JSON.stringify(settings.explorer.exclude);
+    globalExclude = excludeKey(settings);
     terminalSettings.setState({
       // A font size change of this session not written yet (or when the file was read) wins over the file (AC-M4-08,
       // F-T-M4-05-09).
@@ -123,7 +128,7 @@ export function createSettingsReload(deps: SettingsReloadDeps): SettingsReload {
         const key = JSON.stringify(own);
         if (state.notices !== key) own.forEach(notify);
         state.notices = key;
-        const exclude = JSON.stringify(settings.explorer.exclude);
+        const exclude = excludeKey(settings);
         const before = state.exclude;
         state.exclude = exclude;
         if (before !== undefined && before !== exclude) deps.relist(id);

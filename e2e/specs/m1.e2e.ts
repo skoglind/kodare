@@ -8,7 +8,8 @@
 // - AC-M1-08 native directory picker: a GTK/portal dialog cannot be driven over WebDriver (D-019).
 // - AC-M1-20 close flush: deleting a WebDriver session terminates the app instead of closing its window, so the
 //   close handshake never runs.
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ChainablePromiseElement } from "webdriverio";
 import { drag, LOCKED } from "../helpers";
@@ -119,6 +120,43 @@ describe("M1: projects, layout and persistence", () => {
     expect(Math.abs((await $(panel).getSize()).width - width)).toBeLessThanOrEqual(1);
   });
 
+  it("moves a splitter from the keyboard: arrows, Shift+arrow, Enter resets (T-INV-46, UX-12)", async () => {
+    const panel = `${B} .panel--explorer`;
+    const splitter = `${B} [aria-label='Resize Explorer']`;
+    const width = async () => (await $(panel).getSize()).width;
+    // Tab reaches it; focused here directly, so the test does not depend on the tab order before it.
+    await browser.execute((sel) => document.querySelector<HTMLElement>(sel)?.focus(), splitter);
+    await expect($(splitter)).toBeFocused();
+    await browser.keys("Enter");
+    await browser.waitUntil(async () => Math.abs((await width()) - 260) <= 1, {
+      timeout: 5_000,
+      timeoutMsg: "Enter did not put the Explorer at its default width",
+    });
+    // The focus ring: the splitter is drawn in the ring's colour (no outline). Read after a key: a script's focus()
+    // alone does not match :focus-visible in every WebKitGTK (CI's Ubuntu one: not after an earlier click).
+    await browser.waitUntil(
+      async () =>
+        (await browser.execute(
+          (sel) => getComputedStyle(document.querySelector(sel)!).boxShadow,
+          splitter,
+        )) !== "none",
+      { timeout: 5_000, timeoutMsg: "the focused splitter shows no focus ring after a key" },
+    );
+    await browser.keys("ArrowRight");
+    await browser.waitUntil(async () => Math.abs((await width()) - 276) <= 1, {
+      timeout: 5_000,
+      timeoutMsg: "ArrowRight did not widen the Explorer by 16 px",
+    });
+    await browser.keys(["Shift", "ArrowLeft"]);
+    await browser.waitUntil(async () => Math.abs((await width()) - 212) <= 1, {
+      timeout: 5_000,
+      timeoutMsg: "Shift+ArrowLeft did not narrow the Explorer by 64 px",
+    });
+    await expect($(splitter)).toBeFocused();
+    await browser.keys("Enter");
+    await browser.waitUntil(async () => Math.abs((await width()) - 260) <= 1, { timeout: 5_000 });
+  });
+
   it("zooms the focused terminal with Ctrl+Shift+Enter and restores the split (AC-M1-06)", async () => {
     const zoomed = async (sel: string) =>
       String(await $(sel).getAttribute("class")).includes("terminal--zoomed");
@@ -199,6 +237,43 @@ describe("M1: projects, layout and persistence", () => {
     await browser.waitUntil(() => appJson().projects.length === 3, { timeout: 5_000 });
   });
 
+  it("a second start hands its folders over: an invalid one gives a notice in the running Kodare (AC-M1-21/22, TASK-000057)", async () => {
+    // The running app's environment (its private D-Bus bus, HOME, display): the second start must find it there.
+    const app = readdirSync("/proc")
+      .filter((p) => /^\d+$/.test(p))
+      .find((p) => {
+        try {
+          return readlinkSync(`/proc/${p}/exe`) === E2E_APPLICATION;
+        } catch {
+          return false;
+        }
+      });
+    expect(app).toBeDefined();
+    const env = Object.fromEntries(
+      readFileSync(`/proc/${app}/environ`, "utf8")
+        .split("\0")
+        .filter((kv) => kv.includes("="))
+        .map((kv) => [kv.slice(0, kv.indexOf("=")), kv.slice(kv.indexOf("=") + 1)]),
+    );
+    const missing = join(E2E_TMP, "no-such-folder");
+    const second = spawnSync(E2E_APPLICATION, [missing], {
+      env,
+      encoding: "utf8",
+      timeout: 20_000,
+    });
+    // Handed over and ended at once (no second window).
+    expect(second.status).toBe(0);
+    await browser.waitUntil(
+      async () =>
+        (await $$(".notice__text").map((n) => n.getText())).some(
+          (t) =>
+            t.startsWith(`Could not open ${missing}`) || t.includes(`${missing} does not exist`),
+        ),
+      { timeout: 10_000, timeoutMsg: "the running Kodare showed no notice for the invalid folder" },
+    );
+    expect((await browser.getWindowHandles()).length).toBe(1);
+  });
+
   it("replaces a corrupt project.json with defaults, keeps the corrupt file and shows a notice (AC-M1-16)", async () => {
     await $$(".tab__label")[0]!.click(); // alpha
     await $(".tab--active .tab__close").click();
@@ -236,5 +311,7 @@ describe("M1: projects, layout and persistence", () => {
     }
     await $(".empty__open").waitForDisplayed();
     expect(await text($(".empty__open"))).toMatch(/open folder/i);
+    // T-INV-57 (UX-03): the folders just closed are offered again, by their full path.
+    await $(`button.recent__folder[title='${ALPHA}']`).waitForDisplayed();
   });
 });

@@ -1,9 +1,10 @@
 // The CSV table view (REQ-DOC-09, AC-M3-24, AC-M3-44): the first record as the header, at most 5 000 rows and 200
 // columns with a notice when the file has more, no line numbers. Parsing stops at the caps (csv.ts); rows are
 // virtualised with a fixed height and columns have fixed widths, so a large or wide file never blocks the UI
-// (F-T-M3-10-03). A cell shows one line (line breaks as ⏎); its full value is its tooltip (F-T-M3-10-09).
+// (F-T-M3-10-03). A cell shows one line (line breaks as ⏎); its full value is its tooltip (F-T-M3-10-09). The delimiter
+// is found in the file (csv.ts `sniffDelimiter`); the document's bar names it and offers the others (T-INV-67, DOC-22).
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { CSV_MAX_COLUMNS, CSV_MAX_ROWS, delimiterOf, parseCsv } from "./csv";
+import { CSV_MAX_COLUMNS, CSV_MAX_ROWS, parseCsv } from "./csv";
 import { lineOf, startOfLine } from "./lines";
 import { scrollReporter } from "./scrollReporter";
 
@@ -35,6 +36,8 @@ export interface CsvTableProps {
   /** The first visible line (of the first visible row), 0-based; restored on mount (AC-M3-27, F-M3-Q-01). */
   scrollTop: number;
   onScroll(line: number): void;
+  /** The field delimiter (found in the file, or chosen for the tab). */
+  delimiter: string;
 }
 
 /** The last record starting at or before `position`. */
@@ -49,8 +52,8 @@ function recordAt(starts: number[], position: number): number {
   return lo;
 }
 
-function CsvTableView({ name, text, scrollTop, onScroll }: CsvTableProps) {
-  const table = useMemo(() => parseCsv(text, delimiterOf(name)), [name, text]);
+function CsvTableView({ name, text, scrollTop, onScroll, delimiter }: CsvTableProps) {
+  const table = useMemo(() => parseCsv(text, delimiter), [delimiter, text]);
   const latest = useRef({ onScroll, starts: table.starts, text });
   latest.current = { onScroll, starts: table.starts, text };
   const [header = [], ...body] = table.rows;
@@ -182,4 +185,7 @@ function CsvTableView({ name, text, scrollTop, onScroll }: CsvTableProps) {
 }
 
 /** Re-rendered only for a new text (the scroll props are read once / through a ref). */
-export const CsvTable = memo(CsvTableView, (a, b) => a.name === b.name && a.text === b.text);
+export const CsvTable = memo(
+  CsvTableView,
+  (a, b) => a.name === b.name && a.text === b.text && a.delimiter === b.delimiter,
+);

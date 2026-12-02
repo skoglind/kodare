@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use serde::Serialize;
 
 use crate::claude_hooks::{self, ClaudeState, SETTINGS, STATE, USAGE};
+use crate::platform::process::{process_group, started_at_ms};
 use crate::statusline::{private_dir, read_snapshot, write_private, UsageSnapshot};
 
 /// One Claude terminal's hook state for the frontend (`pty_status`'s `claude`).
@@ -30,6 +31,13 @@ pub struct ClaudeStatus {
     /// This terminal's own statusline snapshot (model, effort, context; no account limits) when the user's statusline
     /// is Kodare's (H7).
     pub usage: Option<UsageSnapshot>,
+    /// The Claude Code in the terminal's foreground is not the one the hooks came from: a `claude` started by hand
+    /// (after Kodare's ended or crashed) gets no hooks (DEC-000013 `hand_claude`: not wrapped). The state is then
+    /// `unknown` and the event fields are null (T-INV-31).
+    pub unhooked: bool,
+    /// When the Claude Code in the terminal's foreground started (ms since the epoch, to the second; its process's
+    /// start in `/proc`); null when none runs there. With no event since, its hooks may not work (T-INV-31b).
+    pub started_at: Option<i64>,
 }
 
 /// The files of one Claude terminal's hooks. Dropped with the terminal's entry (killed, replaced, project closed,
@@ -100,10 +108,40 @@ impl HookFiles {
 
     /// The state now, from the state file, the last interrupt and this terminal's usage file.
     pub fn status(&self) -> ClaudeStatus {
+        self.status_for(None)
+    }
+
+    /// [`HookFiles::status`] while Claude Code runs as the terminal's foreground process group `claude_group`: when
+    /// the Claude Code the last hook came from (its recorded `CLAUDE_PID`) is not in that group, the one running is
+    /// another — started by hand, without hooks — and its state is unknown (`unhooked`). A record without a pid (a
+    /// hook binary from before T-INV-31) is taken as it is. The group leader is that Claude Code: its start is
+    /// `started_at` (T-INV-31b).
+    pub fn status_for(&self, claude_group: Option<i32>) -> ClaudeStatus {
         let record = claude_hooks::read_state(&self.state);
+        let started_at = claude_group
+            .and_then(|g| u32::try_from(g).ok())
+            .and_then(started_at_ms);
+        let other = match (claude_group, record.as_ref().and_then(|r| r.claude_pid)) {
+            (Some(group), Some(pid)) => process_group(pid) != Some(group),
+            _ => false,
+        };
+        if other {
+            return ClaudeStatus {
+                state: ClaudeState::Unknown,
+                event: None,
+                detail: None,
+                session_id: None,
+                background_tasks: None,
+                at: None,
+                usage: read_snapshot(&self.usage),
+                unhooked: true,
+                started_at,
+            };
+        }
         let state =
             claude_hooks::derive(record.as_ref(), self.interrupted_at.load(Ordering::Relaxed));
         ClaudeStatus {
+            unhooked: false,
             state,
             event: record.as_ref().map(|r| r.event.clone()),
             detail: record.as_ref().and_then(|r| r.detail.clone()),
@@ -111,6 +149,7 @@ impl HookFiles {
             background_tasks: record.as_ref().and_then(|r| r.background_tasks),
             at: record.as_ref().map(|r| r.at),
             usage: read_snapshot(&self.usage),
+            started_at,
         }
     }
 }
@@ -119,6 +158,10 @@ impl Drop for HookFiles {
     fn drop(&mut self) {
         for path in [&self.settings, &self.state, &self.usage] {
             let _ = std::fs::remove_file(path);
+        }
+        // The hook processes' lock (BUG-03).
+        if let Some(lock) = claude_hooks::lock_file(&self.state) {
+            let _ = std::fs::remove_file(lock);
         }
     }
 }

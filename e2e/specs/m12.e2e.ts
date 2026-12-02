@@ -30,6 +30,13 @@ function git(...args: string[]) {
 }
 
 const widget = (id: string) => $(`${B} section.widget[aria-labelledby$='-${id}-title']`);
+/**
+ * A commit's row in the Changelog, by its subject (T-INV-44: one line per commit). Found by its DOM text, not by the
+ * widget's visible text: WebKitWebDriver's Get Element Text leaves out text in a span with `overflow: hidden` (the
+ * row's ellipsized subject and meta), though it is shown.
+ */
+const commitRow = (subject: string) =>
+  widget("changelog").$("ul[aria-label='Commits']").$(`button*=${subject}`);
 
 describe("M12 Activity and Changelog", () => {
   before(async () => {
@@ -82,9 +89,15 @@ describe("M12 Activity and Changelog", () => {
       wait: 5_000,
     });
     // Showing Git alone leaves out Kodare's own events.
-    await widget("activity").$("button*=Git").click();
+    await widget("activity")
+      .$("[role='radiogroup'][aria-label='Show']")
+      .$("[role='radio']*=Git")
+      .click();
     await expect(widget("activity")).not.toHaveText(expect.stringContaining(`Saved ${WORKLOG}`));
-    await widget("activity").$("button*=All").click();
+    await widget("activity")
+      .$("[role='radiogroup'][aria-label='Show']")
+      .$("[role='radio']*=All")
+      .click();
   });
 
   it("Changelog lists the commits with no tag (AC-M12-05, -06)", async () => {
@@ -93,7 +106,7 @@ describe("M12 Activity and Changelog", () => {
     await expect(changelog).toHaveText(expect.stringContaining("No tag yet: 1 commit"), {
       wait: 10_000,
     });
-    await expect(changelog).toHaveText(expect.stringContaining("First notes"));
+    await expect(commitRow("First notes")).toBeDisplayed();
   });
 
   it("a tag shows the commits since the tag, with no link to the changelog file (AC-M12-05, D-094)", async () => {
@@ -106,8 +119,8 @@ describe("M12 Activity and Changelog", () => {
     await expect(changelog).toHaveText(expect.stringContaining("1 commit since v1"), {
       wait: 5_000,
     });
-    await expect(changelog).toHaveText(expect.stringContaining("Second notes"));
-    await expect(changelog).not.toHaveText(expect.stringContaining("First notes"));
+    await expect(commitRow("Second notes")).toBeDisplayed({ wait: 5_000 });
+    await expect(commitRow("First notes")).not.toBeExisting();
     await expect(changelog.$("button=workspace/changelog/changelog.md")).not.toBeExisting();
   });
 });

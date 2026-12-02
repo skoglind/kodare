@@ -9,6 +9,7 @@ const status = (path: string, previous: AiwsStatus["previous"] = null): AiwsStat
   source: "project",
   path: `/p/${path}`,
   wirePath: path,
+  homePath: null,
   insideRoot: true,
   state: "missing",
   needsConfirmation: false,

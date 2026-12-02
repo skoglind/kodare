@@ -1,0 +1,25 @@
+[package]
+name = "kodare-task"
+version = "0.1.0"
+description = "Kodare's task CLI: Claude Code's side of the project's task list"
+authors = ["Fredrik Skoglind <info@kodare.app>"]
+edition = "2021"
+rust-version = "1.85"
+# MIT with the Commons Clause (no selling), D-067: not an SPDX expression, so the file is named.
+license-file = "../../../LICENSE"
+publish = false
+
+# A small binary that ships next to `kodare` and `kodare-decision` (T-TASK-b, D-200): it links `kodare-core` only — no
+# Tauri, GTK, WebKit, D-Bus or single-instance plugin, so it never starts or focuses the GUI (tests/no_gui.rs checks the
+# tree and `ldd`). The arguments are parsed by hand, as `kodare-decision`'s (D-169): no CLI crate.
+[[bin]]
+name = "kodare-task"
+path = "src/main.rs"
+
+[dependencies]
+kodare-core = { path = "../kodare-core" }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }

@@ -11,7 +11,8 @@
 //!   as it is and counts as existing.
 //! - [`DIRECTORIES`] and [`TEMPLATES`] are what "Initialize structure" creates (D-120): the folder layout of Kodare's
 //!   own `workspace/` (D-006) and templates only where Kodare owns the text, including the decision protocol's
-//!   `decisions/` with its README and the four JSON Schemas (T-M6-01, REQ-DEC-12).
+//!   `decisions/` with its README and the four JSON Schemas (T-M6-01, REQ-DEC-12), and `tasks/` with its README
+//!   (T-TASK-b).
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsFd;
@@ -44,20 +45,21 @@ pub struct Template {
     pub content: &'static str,
 }
 
-/// The methodology README of the AI workspace.
+/// The methodology README of the AI workspace (v2: the `decisions/` row and `kodare-decision`, T-INV-20).
 pub const AIWS_README: Template = Template {
     name: "aiws-README",
     path: "README.md",
-    version: 1,
+    version: 2,
     kind: Kind::Stamped,
     content: include_str!("../../templates/aiws-README.md"),
 };
 
-/// The worklog's README, a generic convention for the log (REQ-WLOG-02; v3 rewritten generically, D-132 Q4).
+/// The worklog's README, a generic convention for the log (REQ-WLOG-02; v3 rewritten generically, D-132 Q4; v4 names
+/// the decision protocol, T-INV-20).
 pub const WORKLOG_README: Template = Template {
     name: "worklog-README",
     path: "worklog/README.md",
-    version: 3,
+    version: 4,
     kind: Kind::Stamped,
     content: include_str!("../../templates/worklog-README.md"),
 };
@@ -71,11 +73,13 @@ pub const WORKLOG_SEED: Template = Template {
     content: "# Worklog\n\n## Current state\n\n- Nothing recorded yet.\n",
 };
 
-/// The decision protocol for agents (`project/decision-protocol.md` rendered for Claude, T-DEC-04, AC-M6-12).
+/// The decision protocol for agents (`project/decision-protocol.md` rendered for Claude, T-DEC-04, AC-M6-12; v2: answer
+/// provenance in the CLI and two machines, T-INV-49; v3: `used` and the archive, T-INV-50; v4: Kodare's line when an
+/// answer is saved and `wait`, T-DEC-07).
 pub const DECISIONS_README: Template = Template {
     name: "decisions-README",
     path: "decisions/README.md",
-    version: 1,
+    version: 4,
     kind: Kind::Stamped,
     content: include_str!("../../templates/decisions-README.md"),
 };
@@ -116,6 +120,27 @@ pub const PROPOSED_SCHEMA: Template = Template {
     content: include_str!("../../templates/decisions/schema/proposed.schema.json"),
 };
 
+/// The JSON Schema of `DEC-NNNNNN.used.yaml` (T-INV-50).
+pub const USED_SCHEMA: Template = Template {
+    name: "used-schema",
+    path: "decisions/schema/used.schema.json",
+    version: 1,
+    kind: Kind::Stamped,
+    content: include_str!("../../templates/decisions/schema/used.schema.json"),
+};
+
+/// The task protocol for agents (T-TASK-b, D-200): the rules of `tasks/` and the `kodare-task` command (v2: the task
+/// in progress first, notes, the options and how the folder is found, T-TASK-f; v3: the archive, deleting and
+/// `deleted.yaml`, TASK-000050; v4: `init`, TASK-000073). Created by "Initialize structure", and where `tasks/`
+/// exists without it ([`crate::tasks::ensure_readme`]).
+pub const TASKS_README: Template = Template {
+    name: "tasks-README",
+    path: "tasks/README.md",
+    version: 4,
+    kind: Kind::Stamped,
+    content: include_str!("../../templates/tasks-README.md"),
+};
+
 /// Every bundled template, in the order they are created.
 pub const TEMPLATES: &[Template] = &[
     AIWS_README,
@@ -126,7 +151,158 @@ pub const TEMPLATES: &[Template] = &[
     ANSWER_SCHEMA,
     CLOSED_SCHEMA,
     PROPOSED_SCHEMA,
+    USED_SCHEMA,
+    TASKS_README,
 ];
+
+/// The Kodare layout's `INDEX.md` (TASK-000079): what the folder holds, AI-only, read before its files.
+pub const INDEX_KODARE: Template = Template {
+    name: "index-kodare",
+    path: "INDEX.md",
+    version: 1,
+    kind: Kind::Stamped,
+    content: include_str!("../../templates/kodare/INDEX.md"),
+};
+
+/// The Kodare layout's `workspace/INDEX.md` (TASK-000079): what the folder holds, AI-only, read before its files.
+pub const INDEX_WORKSPACE: Template = Template {
+    name: "index-workspace",
+    path: "workspace/INDEX.md",
+    version: 1,
+    kind: Kind::Stamped,
+    content: include_str!("../../templates/kodare/workspace/INDEX.md"),
+};
+
+/// The Kodare layout's `decisions/INDEX.md` (TASK-000079): what the folder holds, AI-only, read before its files.
+pub const INDEX_DECISIONS: Template = Template {
+    name: "index-decisions",
+    path: "decisions/INDEX.md",
+    version: 1,
+    kind: Kind::Stamped,
+    content: include_str!("../../templates/kodare/decisions/INDEX.md"),
+};
+
+/// The Kodare layout's `tasks/INDEX.md` (TASK-000079): what the folder holds, AI-only, read before its files.
+pub const INDEX_TASKS: Template = Template {
+    name: "index-tasks",
+    path: "tasks/INDEX.md",
+    version: 1,
+    kind: Kind::Stamped,
+    content: include_str!("../../templates/kodare/tasks/INDEX.md"),
+};
+
+/// The Kodare layout's `memory/INDEX.md` (TASK-000079): what the folder holds, AI-only, read before its files.
+pub const INDEX_MEMORY: Template = Template {
+    name: "index-memory",
+    path: "memory/INDEX.md",
+    version: 1,
+    kind: Kind::Stamped,
+    content: include_str!("../../templates/kodare/memory/INDEX.md"),
+};
+
+/// The Kodare layout's `documentation/INDEX.md` (TASK-000079): what the folder holds, AI-only, read before its files.
+pub const INDEX_DOCUMENTATION: Template = Template {
+    name: "index-documentation",
+    path: "documentation/INDEX.md",
+    version: 1,
+    kind: Kind::Stamped,
+    content: include_str!("../../templates/kodare/documentation/INDEX.md"),
+};
+
+/// The Kodare layout's `worklog/INDEX.md` (TASK-000079): what the folder holds, AI-only, read before its files.
+pub const INDEX_WORKLOG: Template = Template {
+    name: "index-worklog",
+    path: "worklog/INDEX.md",
+    version: 1,
+    kind: Kind::Stamped,
+    content: include_str!("../../templates/kodare/worklog/INDEX.md"),
+};
+
+/// The Kodare layout's `changelog/INDEX.md` (TASK-000079): what the folder holds, AI-only, read before its files.
+pub const INDEX_CHANGELOG: Template = Template {
+    name: "index-changelog",
+    path: "changelog/INDEX.md",
+    version: 1,
+    kind: Kind::Stamped,
+    content: include_str!("../../templates/kodare/changelog/INDEX.md"),
+};
+
+/// The Kodare layout's `worktrees/INDEX.md` (TASK-000079): what the folder holds, AI-only, read before its files.
+pub const INDEX_WORKTREES: Template = Template {
+    name: "index-worktrees",
+    path: "worktrees/INDEX.md",
+    version: 1,
+    kind: Kind::Stamped,
+    content: include_str!("../../templates/kodare/worktrees/INDEX.md"),
+};
+
+/// The Kodare layout's `build/INDEX.md` (TASK-000079): what the folder holds, AI-only, read before its files.
+pub const INDEX_BUILD: Template = Template {
+    name: "index-build",
+    path: "build/INDEX.md",
+    version: 1,
+    kind: Kind::Stamped,
+    content: include_str!("../../templates/kodare/build/INDEX.md"),
+};
+
+/// What "Initialize structure" creates in the Kodare layout (`.kodare/` is the AI workspace, TASK-000078/79): an
+/// `INDEX.md` in every folder, the protocols of `decisions/`, `tasks/` and `worklog/` as in [`TEMPLATES`]; no
+/// methodology README (`KODARE.md` is the method, TASK-000080).
+pub const LAYOUT_TEMPLATES: &[Template] = &[
+    INDEX_KODARE,
+    INDEX_WORKSPACE,
+    INDEX_DECISIONS,
+    INDEX_TASKS,
+    INDEX_MEMORY,
+    INDEX_DOCUMENTATION,
+    INDEX_WORKLOG,
+    INDEX_CHANGELOG,
+    INDEX_WORKTREES,
+    INDEX_BUILD,
+    WORKLOG_README,
+    WORKLOG_SEED,
+    DECISIONS_README,
+    DECISION_SCHEMA,
+    ANSWER_SCHEMA,
+    CLOSED_SCHEMA,
+    PROPOSED_SCHEMA,
+    USED_SCHEMA,
+    TASKS_README,
+];
+
+/// The folders "Initialize structure" creates in the Kodare layout, parents first: the documents of the layout
+/// before under `workspace/`, and the layout's own folders (TASK-000077).
+pub const LAYOUT_DIRECTORIES: &[&str] = &[
+    "workspace",
+    "workspace/project",
+    "workspace/project/adr",
+    "workspace/requirements",
+    "workspace/requirements/acceptance-criteria",
+    "workspace/requirements/sources",
+    "workspace/planning",
+    "workspace/planning/tasks",
+    "workspace/quality",
+    "workspace/quality/findings",
+    "decisions",
+    "decisions/schema",
+    "tasks",
+    "memory",
+    "documentation",
+    "worklog",
+    "changelog",
+    "worktrees",
+    "build",
+];
+
+/// The folders and templates "Initialize structure" creates: [`LAYOUT_DIRECTORIES`] / [`LAYOUT_TEMPLATES`] in the
+/// Kodare layout, else [`DIRECTORIES`] / [`TEMPLATES`].
+pub fn set_for(layout: bool) -> (&'static [&'static str], &'static [Template]) {
+    if layout {
+        (LAYOUT_DIRECTORIES, LAYOUT_TEMPLATES)
+    } else {
+        (DIRECTORIES, TEMPLATES)
+    }
+}
 
 /// The folders "Initialize structure" creates, relative to the AI workspace, parents first (D-120).
 pub const DIRECTORIES: &[&str] = &[
@@ -143,6 +319,7 @@ pub const DIRECTORIES: &[&str] = &[
     "changelog",
     "decisions",
     "decisions/schema",
+    "tasks",
 ];
 
 /// The largest existing file compared with a template; a larger one is the user's.
@@ -276,7 +453,10 @@ mod tests {
 
     #[test]
     fn every_stamped_template_carries_its_own_stamp() {
-        for t in TEMPLATES {
+        for (dirs, t) in [false, true].into_iter().flat_map(|layout| {
+            let (dirs, ts) = set_for(layout);
+            ts.iter().map(move |t| (dirs, t))
+        }) {
             match t.kind {
                 Kind::Stamped => assert_eq!(
                     parse_stamp(t.content.as_bytes()),
@@ -292,7 +472,7 @@ mod tests {
             // Its folder is created by "Initialize structure".
             let dir = Path::new(t.path).parent().unwrap();
             assert!(
-                dir.as_os_str().is_empty() || DIRECTORIES.contains(&dir.to_str().unwrap()),
+                dir.as_os_str().is_empty() || dirs.contains(&dir.to_str().unwrap()),
                 "{}",
                 t.path
             );
@@ -319,12 +499,29 @@ mod tests {
 
     #[test]
     fn directories_come_after_their_parents() {
-        for (i, d) in DIRECTORIES.iter().enumerate() {
-            if let Some((parent, _)) = d.rsplit_once('/') {
-                assert!(DIRECTORIES[..i].contains(&parent), "{d}");
+        for dirs in [DIRECTORIES, LAYOUT_DIRECTORIES] {
+            for (i, d) in dirs.iter().enumerate() {
+                if let Some((parent, _)) = d.rsplit_once('/') {
+                    assert!(dirs[..i].contains(&parent), "{d}");
+                }
+                assert!(!d.starts_with(['.', '/']) && !d.contains(".."));
             }
-            assert!(!d.starts_with(['.', '/']) && !d.contains(".."));
         }
+    }
+
+    #[test]
+    fn every_layout_folder_has_an_index() {
+        // TASK-000079: each top folder of the Kodare layout, and `.kodare/` itself, gets an INDEX.md.
+        let top = LAYOUT_DIRECTORIES.iter().filter(|d| !d.contains('/'));
+        for d in std::iter::once(&"").chain(top) {
+            let index = if d.is_empty() {
+                "INDEX.md".to_owned()
+            } else {
+                format!("{d}/INDEX.md")
+            };
+            assert!(LAYOUT_TEMPLATES.iter().any(|t| t.path == index), "{index}");
+        }
+        assert!(!LAYOUT_TEMPLATES.iter().any(|t| t.path == "README.md"));
     }
 
     #[test]
@@ -384,15 +581,32 @@ mod tests {
             t.judge(b"<!-- Kodare template worklog-README v2. old -->\n"),
             Found::Older { on_disk: 2 }
         );
+        // The previous bundled version, unchanged (T-INV-20 bumped v3 to v4): a newer one is reported.
+        assert_eq!(
+            t.judge(b"<!-- Kodare template worklog-README v3. Kodare creates this file -->\n"),
+            Found::Older { on_disk: 3 }
+        );
+        assert_eq!(
+            AIWS_README
+                .judge(b"<!-- Kodare template aiws-README v1. Kodare creates this file -->\n"),
+            Found::Older { on_disk: 1 }
+        );
+        // T-TASK-f bumped the task protocol to v2: the README T-TASK-b wrote is reported as older.
+        assert_eq!(
+            TASKS_README
+                .judge(b"<!-- Kodare template tasks-README v1. Kodare creates this file when it is missing -->\n"),
+            Found::Older { on_disk: 1 }
+        );
+        // TASK-000050 bumped it to v3 (archive, delete): a v2 README is older.
+        assert_eq!(
+            TASKS_README
+                .judge(b"<!-- Kodare template tasks-README v2. Kodare creates this file when it is missing -->\n"),
+            Found::Older { on_disk: 2 }
+        );
         // The same version edited, a newer one, another template's stamp, no stamp: the user's.
-        assert_eq!(
-            t.judge(b"<!-- Kodare template worklog-README v3. edited -->\n"),
-            Found::UserFile
-        );
-        assert_eq!(
-            t.judge(b"<!-- Kodare template worklog-README v4. -->\n"),
-            Found::UserFile
-        );
+        let stamp = |v: u32| format!("<!-- Kodare template worklog-README v{v}. edited -->\n");
+        assert_eq!(t.judge(stamp(t.version).as_bytes()), Found::UserFile);
+        assert_eq!(t.judge(stamp(t.version + 1).as_bytes()), Found::UserFile);
         assert_eq!(
             t.judge(b"<!-- Kodare template aiws-README v1. -->\n"),
             Found::UserFile

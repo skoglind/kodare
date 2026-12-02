@@ -3,6 +3,7 @@
 // workspace (`workspace/`, inside the project; KODARE_AIWS names it, the current folder is beta's root).
 //
 // - The widget, its badges and the notice for a new decision (AC-M7-01, -02); `kodare-decision list` opens no window.
+// - TASK-000052: the Decisions tab beside Workspace lists it with the badge and opens it; the widget stays.
 // - The mouse path through every question type, the confirmation, Answered at once, the Activity line, a correction
 //   (two versions, both "Answered in Kodare") (AC-M7-03, -04, -06, -10); hostile decision text stays inert (AC-M7-07).
 // - The keyboard-only path through a multi-question decision, with no pointer event and a visible focus ring
@@ -23,6 +24,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { E2E_APPLICATION, E2E_DECISION_CLI, E2E_PROJECTS, E2E_TMP } from "../paths";
+import { expectSaved } from "../helpers";
 
 const [ALPHA, BETA] = [E2E_PROJECTS[0]!, E2E_PROJECTS[1]!];
 const B = "[aria-label='beta']";
@@ -99,8 +101,8 @@ async function openFromWidget(id: string) {
   await expect(doc().$(".decision__id")).toHaveText(id, { wait: 10_000 });
 }
 
-/** The decision's status pill. */
-const pill = () => doc().$(".decision__badges .decision-pill");
+/** The decision's status pill (a blocking decision also has a "Blocking work" pill until it is answered). */
+const pill = () => doc().$(".decision__badges .decision-pill:not(.decision-pill--blocking)");
 
 const HEADER = `schema_version: 1
 category: product
@@ -288,7 +290,51 @@ describe("M7 Decision Inbox", () => {
     expect(list.status).toBe(0);
     expect(list.stdout).toContain("DEC-000001");
     expect(await browser.getWindowHandles()).toEqual(handles);
+    // As from an ordinary terminal (no KODARE_* variables; the project is found from the folder): the list, no
+    // window, no project opened (AC-M6-09, TASK-000057).
+    const tabs = await $$(".tab__label").length;
+    const plain = (cwd: string) => {
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: join(E2E_TMP, "home"),
+        XDG_CONFIG_HOME: join(E2E_TMP, "config"),
+      };
+      for (const k of Object.keys(env)) if (k.startsWith("KODARE_")) delete env[k];
+      delete env.DBUS_SESSION_BUS_ADDRESS;
+      return spawnSync(E2E_DECISION_CLI, ["list"], { cwd, env, encoding: "utf8" });
+    };
+    const found = plain(BETA);
+    expect(found.status).toBe(0);
+    expect(found.stdout).toContain("DEC-000001");
+    // In a folder without .kodare/: refused with the reason, and no .kodare/ is created.
+    const bare = join(E2E_TMP, "no-project");
+    mkdirSync(bare, { recursive: true });
+    const refused = plain(bare);
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr.length).toBeGreaterThan(0);
+    expect(existsSync(join(bare, ".kodare"))).toBe(false);
+    await browser.pause(500);
+    expect(await browser.getWindowHandles()).toEqual(handles);
+    expect(await $$(".tab__label").length).toBe(tabs);
     await dismiss(ids.mouse);
+  });
+
+  it("the Decisions tab beside Workspace lists the decision with the badge and opens it; the widget stays (TASK-000052)", async () => {
+    const leftTab = (name: string) =>
+      $(`${B} [role='tablist'][aria-label='Explorer'] [role='tab'][id$='-${name}']`);
+    const panel = () => $(`${B} [role='tabpanel'][id$='-decisions']`);
+    await expect(leftTab("decisions")).toBeDisplayed({ wait: 5_000 });
+    await expect(leftTab("decisions").$("[data-testid='decision-badge']")).toHaveText("1");
+    await leftTab("decisions").click();
+    const tabRow = panel().$(`[data-decision-row='${ids.mouse}']`);
+    await expect(tabRow).toBeDisplayed({ wait: 5_000 });
+    await expect(panel().$("button=Open Decision Inbox window")).toBeDisplayed();
+    await shot("decisions-tab");
+    await tabRow.click();
+    await expect(tab(ids.mouse)).toHaveAttribute("aria-selected", "true", { wait: 10_000 });
+    // The widget in the Workspace tab stays.
+    await showWorkspace();
+    await expect(row(ids.mouse)).toBeDisplayed();
   });
 
   it("the decision view shows the fields, the file link and the recommendation, and hostile text stays inert (AC-M7-04, -07)", async () => {
@@ -407,12 +453,25 @@ describe("M7 Decision Inbox", () => {
     await shot("corrected");
   });
 
+  it("kodare-decision wait returns the active answer of a decision answered in Kodare at once (T-DEC-07, D-295)", async () => {
+    const res = cli(["wait", ids.mouse!, "--timeout", "10"]);
+    expect(res.status).toBe(0);
+    expect(res.stdout).toContain(`version 2 (${ids.mouse}.answer.2.yaml): active`);
+    expect(res.stdout).toContain("answered in Kodare");
+    expect(res.stderr).not.toContain("waiting for");
+  });
+
   it("keyboard only: list, arrows, 1–9, Space, Enter, Tab, Ctrl+Enter, Esc — no pointer event, a visible focus ring (AC-M7-09)", async () => {
     ids.keyboard = create("keyboard", KEYBOARD);
     await showWorkspace();
     await row(ids.keyboard).waitForExist({ timeout: 5_000 });
     await dismiss(ids.keyboard);
-    await expect($(`${B} [data-testid='decision-badge'][aria-label$='1 blocking']`)).toExist();
+    // The Workspace tab's badge (the Decisions tab carries the same one, TASK-000052).
+    await expect(
+      $(
+        `${B} [id^='left-tab-'][id$='-workspace'] [data-testid='decision-badge'][aria-label$='1 blocking']`,
+      ),
+    ).toExist();
     // From here on: keys only. Pointer events would be counted.
     await browser.execute(() => {
       const w = window as unknown as { pointerEvents: number };
@@ -609,17 +668,118 @@ describe("M7 Decision Inbox", () => {
     await dismiss(ids.newer);
   });
 
+  it("a fake auto level outside Kodare never makes Kodare answer (F-M6-08, TASK-000057)", async () => {
+    // Kodare's own level is still off here: the CLI refuses and names Settings.
+    ids.fake = create("fake", simple("Faked auto level"));
+    mkdirSync(DRAFTS, { recursive: true });
+    writeFileSync(join(DRAFTS, "proposal.yaml"), PROPOSAL);
+    const refused = cli(["answer", ids.fake, join(DRAFTS, "proposal.yaml")]);
+    expect(refused.status).not.toBe(0);
+    expect(refused.stderr).toContain("Settings");
+    // A level file of the CLI's own making (another config folder) may let it write a proposal…
+    const fake = join(E2E_TMP, "fake-config");
+    mkdirSync(join(fake, "kodare"), { recursive: true });
+    const { projectId } = JSON.parse(readFileSync(join(BETA, ".kodare/project.json"), "utf8")) as {
+      projectId: string;
+    };
+    writeFileSync(
+      join(fake, "kodare/decisions-auto.json"),
+      JSON.stringify({
+        version: 1,
+        projects: [{ projectId, root: BETA, level: "all_except_locked", countdownSeconds: 1 }],
+      }),
+    );
+    const env: NodeJS.ProcessEnv = { ...process.env, XDG_CONFIG_HOME: fake, KODARE_AIWS: AIWS };
+    delete env.DBUS_SESSION_BUS_ADDRESS;
+    spawnSync(E2E_DECISION_CLI, ["answer", ids.fake, join(DRAFTS, "proposal.yaml")], {
+      cwd: BETA,
+      env,
+      encoding: "utf8",
+    });
+    // …but Kodare, whose own level is off, never commits it.
+    await browser.pause(4_000);
+    expect(existsSync(join(DIR, `${ids.fake}.answer.yaml`))).toBe(false);
+    await dismiss(ids.fake);
+    // Withdrawn, so the later tests' counts of waiting decisions stay as they were.
+    expect(cli(["withdraw", ids.fake, "--reason", "test done"]).status).toBe(0);
+  });
+
+  it("a long (≈ 30 KiB) code preview scrolls in its box, the page stays responsive and arrows still move (TASK-000057)", async () => {
+    const code = Array.from(
+      { length: 600 },
+      (_, i) => `            const line_${String(i).padStart(4, "0")} = "${"x".repeat(24)}";`,
+    ).join("\n");
+    ids.long = create(
+      "long",
+      `${HEADER}title: A long preview
+priority: normal
+blocking: []
+context:
+  description: One option shows a long code preview.
+  why_human_input: Yours to decide.
+  impact: Little.
+questions:
+  - id: pick
+    header: Pick
+    prompt: Which one?
+    type: single
+    options:
+      - id: one
+        label: One
+        preview:
+          kind: code
+          language: javascript
+          content: |
+${code}
+      - { id: two, label: Two }
+`,
+    );
+    await dismiss(ids.long);
+    await openFromWidget(ids.long);
+    const preview = doc().$(".decision-q__preview");
+    await preview.waitForDisplayed({ timeout: 10_000 });
+    // Responsive: a round trip to the page is quick right after the preview drew.
+    const start = Date.now();
+    await browser.execute(() => performance.now());
+    expect(Date.now() - start).toBeLessThan(1_000);
+    // The preview scrolls inside its box; the decision document does not grow by the whole code.
+    const sizes = await browser.execute(() => {
+      const box = document.querySelector<HTMLElement>(".decision-q__preview")!;
+      const scroller = [box, ...box.querySelectorAll<HTMLElement>("*")].find(
+        (e) => e.scrollHeight > e.clientHeight + 10 && getComputedStyle(e).overflowY !== "visible",
+      );
+      return { scrolls: scroller !== undefined, height: box.getBoundingClientRect().height };
+    });
+    expect(sizes.scrolls).toBe(true);
+    expect(sizes.height).toBeLessThan(2_000);
+    // The keyboard still moves between the options.
+    const options = doc().$$("section[data-question='pick'] .decision-opt");
+    await browser.execute((el) => (el as unknown as HTMLElement).focus(), await options[0]!);
+    await browser.keys("ArrowDown");
+    await browser.waitUntil(
+      () =>
+        browser.execute(() => document.activeElement?.closest(".decision-opt")?.textContent ?? ""),
+      { timeout: 3_000 },
+    );
+    expect(
+      await browser.execute(
+        () => document.activeElement?.closest(".decision-opt")?.textContent ?? "",
+      ),
+    ).toContain("Two");
+    expect(cli(["withdraw", ids.long, "--reason", "test done"]).status).toBe(0);
+  });
+
   it("auto mode: a proposal counts down in the decision, the widget and a notice; Pause stops it for good (AC-M7-13)", async () => {
     // The level and the countdown are set in Settings › Project.
     await $(B).$("[role='tablist'][aria-label='Right panel']").$("button=Settings").click();
     const auto = $(`${B} [aria-label='Decision auto mode']`);
     await auto.waitForDisplayed({ timeout: 10_000 });
     await auto.$("select").selectByVisibleText("Normal");
-    await expect(auto.$(".settings__status")).toHaveText("Saved.", { wait: 5_000 });
+    await expectSaved();
     const seconds = auto.$("input[aria-label='Countdown (seconds)']");
     await seconds.setValue("10");
     await browser.keys("Tab");
-    await expect(auto.$(".settings__status")).toHaveText("Saved.", { wait: 5_000 });
+    await expectSaved();
     expect(cli(["list"]).stdout).toContain("auto: normal");
 
     ids.paused = create(
@@ -663,7 +823,7 @@ describe("M7 Decision Inbox", () => {
     const seconds = auto.$("input[aria-label='Countdown (seconds)']");
     await seconds.setValue("3");
     await browser.keys("Tab");
-    await expect(auto.$(".settings__status")).toHaveText("Saved.", { wait: 5_000 });
+    await expectSaved();
     ids.auto = create("auto", simple("Left to Claude"));
     const proposed = cli(["answer", ids.auto, join(DRAFTS, "proposal.yaml")]);
     expect(proposed.status).toBe(0);
@@ -694,6 +854,11 @@ describe("M7 Decision Inbox", () => {
     });
     const inboxHandle = (await browser.getWindowHandles()).find((h) => h !== main)!;
     await browser.switchToWindow(inboxHandle);
+    // The title says Kodare, not the project folder (TASK-000053).
+    await browser.waitUntil(async () => (await browser.getTitle()) === "Decisions — Kodare", {
+      timeout: 5_000,
+      timeoutMsg: 'the Inbox window\'s title is not "Decisions — Kodare"',
+    });
     await $(".inbox").waitForExist({ timeout: 10_000 });
     const select = $(".inbox__select");
     await expect(select).toHaveText(expect.stringContaining("beta"), { wait: 5_000 });
@@ -751,18 +916,18 @@ describe("M7 Decision Inbox", () => {
     await dialog.waitForDisplayed({ timeout: 5_000 });
     await shot("inbox-confirmation");
     await dialog.$("button=Save answer").click();
-    await expect($(".inbox__detail .decision-pill")).toHaveText(
-      expect.stringContaining("Answered"),
+    // T-INV-48 (WB-25): saved, the window moves on to the next waiting decision and says so.
+    await expect($(".inbox__notice--info")).toHaveText(
+      expect.stringContaining(`Answer to ${ids.inbox} saved.`),
       { wait: 5_000 },
     );
+    await expect($(".inbox__detail .decision__id")).not.toHaveText(ids.inbox!, { wait: 5_000 });
     expect(existsSync(join(DIR, `${ids.inbox}.answer.yaml`))).toBe(true);
     await browser.switchToWindow(ids.main!);
     // Three were waiting; two left (the replacement and the paused proposal).
-    await expect($(`${B} [data-testid='decision-badge']`)).toHaveAttribute(
-      "aria-label",
-      "2 decisions waiting for you",
-      { wait: 5_000 },
-    );
+    await expect(
+      $(`${B} [id^='left-tab-'][id$='-workspace'] [data-testid='decision-badge']`),
+    ).toHaveAttribute("aria-label", "2 decisions waiting for you", { wait: 5_000 });
     // The file link of the paused decision, from the Inbox window.
     await browser.switchToWindow(ids.inboxHandle!);
     await inboxRow(ids.paused!).click();

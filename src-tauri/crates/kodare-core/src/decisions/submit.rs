@@ -25,7 +25,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use super::auto::{eligible, AutoSetting};
+use super::auto::{eligible, AutoSetting, IneligibleReason};
 use super::create::CreateError;
 use super::gate::{Writable, DECISIONS_DIR};
 use super::model::{
@@ -40,7 +40,7 @@ use super::yaml;
 /// One answer write at a time in this process: two submits from two views (the widget and the Inbox window) are
 /// checked and created in turn, so the second sees the first's file. Other processes are kept out by the AI
 /// workspace's lock (Kodare) and the exclusive create (a racing hand-written file).
-static WRITES: Mutex<()> = Mutex::new(());
+pub(crate) static WRITES: Mutex<()> = Mutex::new(());
 
 /// What the user filled in (`decision_answer`): the answers in the file's spelling (§5.2, so the UI can send the
 /// active answer back pre-filled, D-163), the optional reason for a correction, and the proposal the form showed as
@@ -101,8 +101,12 @@ pub enum AnswerOutcome {
         message: String,
         status: Option<Status>,
     },
-    /// Auto mode: the level does not allow committing this proposal (or is off).
-    NotEligible { message: String },
+    /// Auto mode: the level does not allow committing this proposal (or is off), the user paused it, or it has not
+    /// been shown for the whole countdown yet; `reason` is what callers match on (WB-22), `message` is for people.
+    NotEligible {
+        reason: IneligibleReason,
+        message: String,
+    },
     /// The answer breaks the protocol's rules (§5): every problem, nothing written.
     Invalid { problems: Vec<Problem> },
     /// Reading the folder or creating the file failed; nothing was written (a file system without hard links
@@ -433,11 +437,13 @@ pub fn commit_proposal(
     };
     if let Err(why) = eligible(auto.level, &without_proposal) {
         return Err(AnswerOutcome::NotEligible {
+            reason: why.reason,
             message: format!("{why}; the proposal stays a suggestion"),
         });
     }
     if d.edited_after_seen {
         return Err(AnswerOutcome::NotEligible {
+            reason: IneligibleReason::EditedAfterSeen,
             message: format!(
                 "{id} was changed after Kodare first showed it; only the user answers it now, the proposal stays a \
                  suggestion"

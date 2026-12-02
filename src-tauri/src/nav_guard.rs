@@ -75,7 +75,11 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             };
             let ok = allowed(url, dev);
             if !ok {
-                eprintln!("kodare: refused navigation to {}", url.scheme());
+                crate::diag_warn!(
+                    "navigation",
+                    "kodare: refused navigation to {}",
+                    url.scheme()
+                );
             }
             ok
         })

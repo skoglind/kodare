@@ -175,14 +175,14 @@ fn is_hook(v: &Value) -> bool {
     })
 }
 
-struct Read {
-    path: PathBuf,
-    root: Value,
+pub(crate) struct Read {
+    pub(crate) path: PathBuf,
+    pub(crate) root: Value,
     /// The file's text as read (None: no file).
-    text: Option<String>,
+    pub(crate) text: Option<String>,
     /// The file's permission bits (None: no file).
-    mode: Option<u32>,
-    version: Option<String>,
+    pub(crate) mode: Option<u32>,
+    pub(crate) version: Option<String>,
 }
 
 /// The file at `path` now: its bytes (None: there is none).
@@ -196,7 +196,7 @@ fn read_bytes(path: &Path) -> AppResult<Option<Vec<u8>>> {
 
 /// Reads the Claude settings (through a link, as Claude Code does). A missing file is `{}` with no version. A link
 /// whose target is missing is refused: writing would replace the user's link with a file (PR-A-06).
-fn read(link: &Path) -> AppResult<Read> {
+pub(crate) fn read(link: &Path) -> AppResult<Read> {
     use std::os::unix::fs::PermissionsExt;
     let path = match std::fs::canonicalize(link) {
         Ok(path) => path,
@@ -291,8 +291,27 @@ fn record_path(config_dir: &Path) -> PathBuf {
 /// file; F-M13-S-07): Remove then only removes the key, a repair keeps no previous statusline.
 fn read_record(config_dir: &Path) -> Option<Value> {
     crate::statusline::read_record(config_dir).filter(|v| {
-        v.get("version").and_then(Value::as_u64) == Some(1) && v.get("previous").is_some()
+        v.get("version").and_then(Value::as_u64) == Some(RECORD_VERSION)
+            && v.get("previous").is_some()
     })
+}
+
+/// The record's format version.
+pub const RECORD_VERSION: u64 = 1;
+
+/// Err when the record is a newer Kodare's (T-INV-21, D-199): this one can neither read the statusline to put back
+/// from it nor replace it without losing that, so Install and Remove leave both files as they are.
+fn refuse_newer_record(config_dir: &Path) -> AppResult<()> {
+    let version = crate::statusline::read_record(config_dir)
+        .and_then(|v| v.get("version").and_then(Value::as_u64));
+    match version {
+        Some(v) if v > RECORD_VERSION => Err(AppError::NotWritable(format!(
+            "{} was written by a newer Kodare (format version {v}); install or remove the statusline with that \
+             version. Nothing was changed",
+            record_path(config_dir).display()
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Opens a new file `path` (no link followed, never an existing one) with exactly `mode`: the mode at creation is
@@ -328,7 +347,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> AppResult<()> {
     let dir = path
         .parent()
         .ok_or_else(|| AppError::Invalid("no folder".into()))?;
-    std::fs::create_dir_all(dir).map_err(|e| AppError::io_at(dir, e))?;
+    crate::paths::create_private_dir(dir).map_err(|e| AppError::io_at(dir, e))?; // SEC-09
     let tmp = dir.join(format!(
         ".statusline.json.tmp-{}",
         uuid::Uuid::new_v4().simple()
@@ -474,13 +493,14 @@ pub fn set_before_recheck(hook: Option<Hook>) {
     BEFORE_RECHECK.with(|h| *h.borrow_mut() = hook);
 }
 
-/// Writes `bytes` over the settings `r` read: a whole-file backup first (no write without it), a temporary file with
-/// an explicit mode, then — just before the rename — the file read again: changed since `r` (Claude Code wrote it
-/// meanwhile), nothing is written (S-D4).
-fn write_settings(r: &Read, bytes: &[u8], config_dir: &Path) -> AppResult<()> {
+/// Writes `bytes` over the settings `r` read: a whole-file backup into `backups` first (no write without it; Claude
+/// Code's theme, T-THEME-d, keeps its own folder so its frequent copies do not push out older ones), a temporary file
+/// with an explicit mode, then — just before the rename — the file read again: changed since `r` (Claude Code wrote
+/// it meanwhile), nothing is written (S-D4).
+pub(crate) fn write_settings(r: &Read, bytes: &[u8], backups: &Path) -> AppResult<()> {
     use std::io::Write;
     if let Some(old) = &r.text {
-        backup(&backup_dir(config_dir), old.as_bytes())?;
+        backup(backups, old.as_bytes())?;
     }
     let dir = r
         .path
@@ -550,11 +570,12 @@ pub fn install(
     if current.as_ref() == Some(&hook) {
         return Ok(()); // already this Kodare's
     }
+    refuse_newer_record(config_dir)?;
     let record = if current.as_ref().is_some_and(is_hook) {
         // A repair: the user's statusline from before stays the one to chain and put back.
         read_record(config_dir).map_or(Value::Null, |old| {
             serde_json::json!({
-                "version": 1,
+                "version": RECORD_VERSION,
                 "previous": old.get("previous").cloned().unwrap_or(Value::Null),
                 "previousText": old.get("previousText").cloned().unwrap_or(Value::Null),
                 "installed": hook,
@@ -570,7 +591,7 @@ pub fn install(
             .filter(|_| current.as_ref().is_some_and(|c| !is_hook(c)))
             .and_then(|t| json_edit::member_text(t, KEY));
         serde_json::json!({
-            "version": 1,
+            "version": RECORD_VERSION,
             "previous": current.as_ref().filter(|c| !is_hook(c)).cloned().unwrap_or(Value::Null),
             "previousText": previous_text,
             "installed": hook,
@@ -594,7 +615,7 @@ pub fn install(
             &json_edit::render(&hook, &json_edit::lead_of(text)),
         )
     });
-    write_settings(&r, &bytes, config_dir)
+    write_settings(&r, &bytes, &backup_dir(config_dir))
 }
 
 /// Removes the hook (AC-M13-03): the previous value back exactly (its text as it was in the file, when Kodare has
@@ -610,6 +631,7 @@ pub fn uninstall(settings: &Path, config_dir: &Path, version: Option<&str>) -> A
             "the statusline is not Kodare's (it was changed since the install); nothing was changed".into(),
         ));
     }
+    refuse_newer_record(config_dir)?;
     let record = read_record(config_dir).unwrap_or(Value::Null);
     let mut expected = r.root.clone();
     let obj = expected.as_object_mut().expect("checked: an object");
@@ -630,11 +652,11 @@ pub fn uninstall(settings: &Path, config_dir: &Path, version: Option<&str>) -> A
             })
         }
         _ => {
-            obj.remove(KEY);
+            obj.shift_remove(KEY); // the other keys keep their order (BUG-02)
             new_text(&r, &expected, |text| json_edit::remove_member(text, KEY))
         }
     };
-    write_settings(&r, &bytes, config_dir)?;
+    write_settings(&r, &bytes, &backup_dir(config_dir))?;
     let _ = std::fs::remove_file(record_path(config_dir));
     Ok(())
 }
@@ -655,7 +677,7 @@ fn exe() -> AppResult<PathBuf> {
 }
 
 /// The AppImage file to name in the hook, when `current` runs from inside that AppImage's mount.
-fn appimage_exe(
+pub(crate) fn appimage_exe(
     current: &Path,
     appimage: Option<PathBuf>,
     appdir: Option<PathBuf>,
@@ -697,7 +719,7 @@ pub fn statusline_uninstall(version: Option<String>) -> AppResult<InstallStatus>
     let ((s, note), c) = (settings()?, crate::paths::ensure_config_dir()?);
     uninstall(&s, &c, version.as_deref())?;
     // The last snapshot goes too: nothing updates it any more (F-M13-R-10).
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let runtime = crate::platform::runtime_dir();
     if let Some(p) = crate::statusline::snapshot_path(runtime.as_deref()) {
         let _ = std::fs::remove_file(p);
     }

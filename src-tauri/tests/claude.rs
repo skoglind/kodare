@@ -2,7 +2,6 @@
 //! scripts stand in for the real ones; nothing is downloaded. The integration tests run bash as a login shell with an
 //! empty HOME and a PATH of fakes plus /usr/bin:/bin.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,11 +14,11 @@ use kodare_lib::pty::manager::{Foreground, PtyManager, Role};
 use kodare_lib::pty::session::{SessionEvent, SpawnSpec};
 use kodare_lib::settings::ClaudeSettings;
 
+mod support;
+
+/// An executable file, safe to run at once (see `support`).
 fn executable(path: &Path, body: &str) -> PathBuf {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, body).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path.to_path_buf()
+    support::write_program(path, body)
 }
 
 fn settings(auto_start: bool, auto_install: bool, path: Option<&str>) -> ClaudeSettings {
@@ -98,6 +97,18 @@ fn the_first_command_runs_then_an_interactive_shell_takes_over_without_a_second_
     let spec = SpawnSpec::login_shell("/bin/bash".into(), "/tmp".into(), 80, 24);
     let spec = with_first_command(spec, "true");
     assert_eq!(spec.args, ["-l", "-i", "-c", "true; exec '/bin/bash' -i"]);
+    // fish gives the command a foreground process group of its own only with full job control (TASK-000066).
+    let fish = SpawnSpec::login_shell("/usr/bin/fish".into(), "/tmp".into(), 80, 24);
+    let fish = with_first_command(fish, "true");
+    assert_eq!(
+        fish.args,
+        [
+            "-l",
+            "-i",
+            "-c",
+            "status job-control full; true; exec '/usr/bin/fish' -i"
+        ]
+    );
 }
 
 #[test]

@@ -1,7 +1,9 @@
 //! A project's `.kodare/` folder: its names and creation ([`registry`]), the `project.json` schema ([`state`]), its
-//! `.gitignore` ([`gitignore`]) and a read-only lookup of the project's identity ([`lookup`]).
+//! `.gitignore` ([`gitignore`]), the Kodare layout ([`layout`], TASK-000078) and a read-only lookup of the project's
+//! identity ([`lookup`]).
 
 pub mod gitignore;
+pub mod layout;
 pub mod registry;
 pub mod state;
 

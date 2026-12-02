@@ -2,7 +2,8 @@
 // or danger border, left bar and tint), a coloured title, the text, then the answers below it — one coloured primary
 // (green to allow / run / trust, red for what destroys or ends something, blue for a plain confirmation) and neutral
 // secondaries. The safest answer takes the focus where the question is a destructive or security one (`autoFocus` on
-// that button); Escape answers Cancel where there is one (`onEscape`).
+// that button); Escape answers Cancel where there is one (`onEscape`). Order (UX-21): the primary answer first, the
+// other answers after it, Cancel (or the safe "Keep …") last — whichever has the focus.
 //
 // `modal`: a blocking question over the window (role alertdialog, the backdrop, Tab kept inside: Dialog). Otherwise a
 // non-blocking card in place (role group); `centred` puts it in the middle of the area it replaces (max ~480px).

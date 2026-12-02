@@ -1,0 +1,532 @@
+/* The task document (T-TASK-e, a `task:` tab in Documents) and the Tasks window's kanban board. The window's frame is
+   the Inbox window's (inbox.css); the cards reuse the Tasks tab's parts (shell.css `.tasks__*`). Colours come from
+   theme.css tokens only. */
+
+/* ---- The task document ---- */
+.task-doc {
+  height: 100%;
+  overflow: auto;
+  padding: 14px 18px 24px;
+}
+
+.task-doc:focus {
+  outline: none;
+}
+
+.task-doc__body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 920px;
+}
+
+.task-doc__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+
+.task-doc__id {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.task-doc__refreshing {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.task-doc__title-field {
+  flex: 1 1 100%;
+  display: flex;
+}
+
+.task-doc input,
+.task-doc select,
+.task-doc textarea {
+  font: inherit;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--control-border); /* TH-06 */
+  border-radius: 4px;
+  padding: 3px 6px;
+}
+
+.task-doc input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.task-doc__title {
+  flex: 1;
+  min-width: 0;
+  font-size: 18px;
+  font-weight: 600;
+  padding: 4px 8px;
+}
+
+.task-doc__fields {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px 14px;
+}
+
+.task-doc__field {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.task-doc__control {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.task-doc__control input {
+  max-width: 480px;
+}
+
+.task-doc__control select {
+  align-self: flex-start;
+}
+
+.task-doc__status {
+  border-left-width: 3px;
+}
+
+.task-doc__status--in-progress {
+  border-left-color: var(--accent);
+}
+
+.task-doc__status--blocked {
+  border-left-color: var(--warning);
+}
+
+.task-doc__status--in-review {
+  border-left-color: var(--success);
+}
+
+.task-doc__block {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border));
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--warning) 8%, var(--panel-2));
+}
+
+.task-doc__block input {
+  flex: 1 1 16em;
+  min-width: 0;
+}
+
+.task-doc__hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.task-doc__error {
+  margin: 0;
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.task-doc__note {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 4px;
+  font-size: 13px;
+}
+
+.task-doc__note p {
+  margin: 0 0 6px;
+}
+
+.task-doc__note--warning {
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border));
+  background: color-mix(in srgb, var(--warning) 10%, var(--panel-2));
+}
+
+.task-doc__note--error {
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--border));
+  background: color-mix(in srgb, var(--danger) 8%, var(--panel-2));
+}
+
+.task-doc__section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.task-doc__section-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.task-doc__heading {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.task-doc__toggle {
+  padding: 1px 8px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--control-border);
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.task-doc__toggle:hover {
+  border-color: var(--accent);
+}
+
+.task-doc__text {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  line-height: 1.45;
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+
+.task-doc__save {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+}
+
+.task-doc__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.task-doc__log {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.task-doc__log-at {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.task-doc__log-by {
+  font-weight: 600;
+}
+
+.task-doc__log-by--user {
+  color: var(--accent-2);
+}
+
+.task-doc__comment {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.task-doc__meta {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.task-doc__meta code {
+  font-family: var(--font-mono);
+}
+
+/* ---- The Tasks window ---- */
+/* The Documents window (TASK-000090): the Inbox window's frame around the Documents panel's tab row and view. */
+.documents-window__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.tasks-window__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* The board and, when a card is opened, its task beside it (TASK-000053). */
+.tasks-window__split {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.tasks-window__split > .board-wrap {
+  min-width: 0;
+}
+
+.tasks-window__task {
+  flex: 0 0 min(560px, 50%);
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.tasks-window__task > :last-child {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.tasks-window__task-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.tasks-window__close {
+  padding: 0 6px;
+  font: inherit;
+  font-size: 16px;
+  line-height: 1;
+  color: var(--muted);
+  background: none;
+  border: none;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.tasks-window__close:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.tasks-window__refresh {
+  padding: 1px 8px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--muted);
+  background: none;
+  border: 1px solid var(--control-border);
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.tasks-window__refresh:hover:not(:disabled) {
+  color: var(--text);
+}
+
+/* ---- The kanban board ---- */
+.board-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+}
+
+.board__note {
+  padding: 14px;
+  color: var(--muted);
+}
+
+.board__note p {
+  margin: 0 0 6px;
+}
+
+.board__note-title {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.board {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(200px, 1fr));
+  gap: 10px;
+  overflow-x: auto;
+}
+
+.board__column {
+  --task-tone: var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-top: 3px solid var(--task-tone);
+  border-radius: 6px;
+  background: var(--panel-2);
+  overflow-y: auto;
+}
+
+.board__column--in-progress {
+  --task-tone: var(--accent);
+}
+
+.board__column--blocked {
+  --task-tone: var(--warning);
+}
+
+.board__column--in-review {
+  --task-tone: var(--success);
+}
+
+.board__column--drop {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, var(--panel-2));
+}
+
+.board__heading {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.board__cards {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.board__card {
+  --task-tone: var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--task-tone) 35%, var(--border));
+  border-left: 3px solid var(--task-tone);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: grab;
+  touch-action: none;
+}
+
+.board__card--in-progress {
+  --task-tone: var(--accent);
+}
+
+.board__card--blocked {
+  --task-tone: var(--warning);
+}
+
+.board__card--in-review {
+  --task-tone: var(--success);
+}
+
+.board__card--done .board__card-title {
+  color: var(--muted);
+}
+
+.board__card:hover {
+  border-color: color-mix(in srgb, var(--task-tone) 70%, var(--control-border));
+}
+
+.board--dragging .board__card {
+  cursor: grabbing;
+}
+
+.board__card--dragging {
+  opacity: 0.5;
+}
+
+.board__card--drop-before {
+  box-shadow: 0 -3px 0 var(--accent);
+}
+
+.board__card--drop-after {
+  box-shadow: 0 3px 0 var(--accent);
+}
+
+.board__card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.board__card-title {
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
+
+.board__card-log {
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
+}
+
+.board__problems {
+  font-size: 12px;
+}
+
+.board__reason {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 6px;
+  font: inherit;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--control-border);
+  border-radius: 4px;
+  padding: 4px 6px;
+}
+
+/* A narrow window: the columns scroll sideways at a readable width. */
+@media (max-width: 760px) {
+  .board {
+    grid-template-columns: repeat(5, minmax(220px, 80vw));
+  }
+}

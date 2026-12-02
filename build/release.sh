@@ -16,11 +16,25 @@
 #   aarch64:  kodare-<v>-1.aarch64.rpm   kodare_<v>_arm64.deb    kodare_<v>_aarch64.AppImage
 #             kodare-aarch64.rpm         kodare-arm64.deb        kodare-aarch64.AppImage
 #
+# Beside the stable AppImage: kodare-<arch>.AppImage.zsync (T-PUB-10, D-192). The AppImage carries the update
+# information `gh-releases-zsync|skoglind|kodare|latest|kodare-<arch>.AppImage.zsync` (passed to the bundler's AppImage
+# plugin in LDAI_UPDATE_INFORMATION and checked afterwards), so AppImageUpdate and the tools built on it fetch that
+# file from the latest GitHub release and from it only the changed blocks of kodare-<arch>.AppImage (the .zsync names
+# that file, relatively: build/appimage-tools.sh zsync). The versioned AppImage is the same file with the same
+# information.
+#
 # Tauri's own names (Kodare-<v>-1.<arch>.rpm, Kodare_<v>_<debarch>.deb, Kodare_<v>_{amd64,aarch64}.AppImage) stay in
-# <target>/release/bundle/. The AppImage step downloads linuxdeploy and its plugins from GitHub on the first build
-# (cached in ~/.cache/tauri). Building a .deb needs no dpkg: Tauri's bundler writes it itself.
+# <target>/release/bundle/. The AppImage step needs linuxdeploy, its AppImage plugin and the AppImage runtime: they are
+# fetched first at pinned versions with checked SHA-256 into the bundler's tool directory (~/.cache/tauri), the runtime
+# is passed in LDAI_RUNTIME_FILE, and afterwards the AppImage and that directory are checked (build/appimage-tools.sh,
+# T-INV-26), so nothing unpinned is downloaded. Building a .deb needs no dpkg: Tauri's bundler writes it itself.
 # The full release profile (Cargo.toml: fat LTO, one codegen unit) is used; CARGO_TARGET_DIR and CARGO_BUILD_JOBS are
 # honoured. Default output: <target>/release-assets.
+#
+# Every package also carries the AppStream MetaInfo, /usr/share/metainfo/app.kodare.Kodare.metainfo.xml (T-PUB-07g,
+# PLAT-07): build/metainfo.ts writes it for <v> from src-tauri/desktop/app.kodare.Kodare.metainfo.xml, with a <release>
+# for <v> and every earlier CHANGELOG section and the screenshot docs/images/overview.png at the tag v<v>. It is checked
+# with appstreamcli when that is installed (build/metainfo-check.sh and CI's metainfo job check the same file).
 #
 # --sign <key> signs the RPM with that GnuPG key (fingerprint or user ID; build/rpm-repo.sh sign, rpmsign from
 # rpm-sign), as the release workflow does with the dnf repository's key (T-PUB-04, D-157). Without it the RPM is
@@ -58,25 +72,46 @@ case "$arch" in
 esac
 
 # The binaries every package carries in /usr/bin (the AppImage in its usr/bin): the app, the statusline hook (D-090;
-# a bin of the app's package, which Tauri bundles itself) and the decision CLI (T-DEC-02, D-169; its own workspace
-# member, built here first and added through the bundle's `files`, which take an absolute path).
-binaries=(kodare kodare-statusline kodare-decision)
+# a bin of the app's package, which Tauri bundles itself), the decision CLI (T-DEC-02, D-169) and the task CLI
+# (T-TASK-b, D-200; each its own workspace member, built here first and added through the bundle's `files`, which take
+# an absolute path).
+binaries=(kodare kodare-statusline kodare-decision kodare-task)
 decision="$target/release/kodare-decision"
+task="$target/release/kodare-task"
+# The AppStream MetaInfo (T-PUB-07g): written for this version, installed at $metainfo_path by every package.
+metainfo_path=/usr/share/metainfo/app.kodare.Kodare.metainfo.xml
+metainfo="$target/metainfo/app.kodare.Kodare.metainfo.xml"
+# The AppImage's update information (T-PUB-10, D-192; see the top).
+update_info="gh-releases-zsync|skoglind|kodare|latest|kodare-$arch.AppImage.zsync"
 if [ "$build" = 1 ]; then
   echo "Building Kodare $version ($(build/version.sh display))"
   KODARE_VERSION="$version" CARGO_TARGET_DIR="$target" \
-    cargo build --release --locked --manifest-path src-tauri/Cargo.toml -p kodare-decision
-  # It must start without the GUI stack (AC-M6-09; also crates/kodare-decision/tests/no_gui.rs).
-  if ldd "$decision" | grep -E 'lib(gtk|gdk|webkit2gtk|javascriptcore|soup|dbus)'; then
-    echo "$decision links a GUI or D-Bus library" >&2
-    exit 1
+    cargo build --release --locked --manifest-path src-tauri/Cargo.toml -p kodare-decision -p kodare-task
+  # They must start without the GUI stack (AC-M6-09; also crates/kodare-{decision,task}/tests/no_gui.rs).
+  for cli in "$decision" "$task"; do
+    if ldd "$cli" | grep -E 'lib(gtk|gdk|webkit2gtk|javascriptcore|soup|dbus)'; then
+      echo "$cli links a GUI or D-Bus library" >&2
+      exit 1
+    fi
+  done
+  node build/metainfo.ts --version "$version" "$metainfo"
+  if command -v appstreamcli >/dev/null; then
+    appstreamcli validate --no-net "$metainfo"
+  else
+    echo "  (no appstreamcli here: the MetaInfo is validated by CI's metainfo job and build/metainfo-check.sh)"
   fi
-  extra="{\"/usr/bin/kodare-decision\":\"$decision\"}"
+  extra="{\"/usr/bin/kodare-decision\":\"$decision\",\"/usr/bin/kodare-task\":\"$task\",\"$metainfo_path\":\"$metainfo\"}"
+  if [[ ",$bundles," == *,appimage,* ]]; then
+    echo "AppImage tools (pinned, build/appimage-tools.sh):"
+    LDAI_RUNTIME_FILE=$(build/appimage-tools.sh fetch)
+    LDAI_UPDATE_INFORMATION=$update_info
+    export LDAI_RUNTIME_FILE LDAI_UPDATE_INFORMATION
+  fi
   KODARE_VERSION="$version" CARGO_TARGET_DIR="$target" npm run tauri build -- --bundles "$bundles" \
     --config "{\"version\":\"$version\",\"bundle\":{\"linux\":{\"rpm\":{\"files\":$extra},\"deb\":{\"files\":$extra},\"appimage\":{\"files\":$extra}}}}"
 fi
 
-# Lists a package's files and fails unless every one of $binaries is in its usr/bin.
+# Lists a package's files and fails unless every one of $binaries is in its usr/bin and the MetaInfo is there.
 check_contents() { # <kind> <package>
   local files tmp pkg
   pkg=$(realpath "$2")
@@ -88,13 +123,13 @@ check_contents() { # <kind> <package>
     appimage) files=$(cd "$tmp" && "$pkg" --appimage-extract >/dev/null && cd squashfs-root && find . | sed 's|^\./|/|') ;;
   esac
   rm -rf "$tmp"
-  for b in "${binaries[@]}"; do
-    grep -qx "/usr/bin/$b" <<<"$files" || {
-      echo "$2 has no /usr/bin/$b" >&2
+  for f in "${binaries[@]/#//usr/bin/}" "$metainfo_path"; do
+    grep -qx "$f" <<<"$files" || {
+      echo "$2 has no $f" >&2
       exit 1
     }
   done
-  echo "  $(basename "$2"): /usr/bin/{$(IFS=,; echo "${binaries[*]}")}"
+  echo "  $(basename "$2"): /usr/bin/{$(IFS=,; echo "${binaries[*]}")}, $metainfo_path"
 }
 
 bundle="$target/release/bundle"
@@ -116,11 +151,20 @@ for b in ${bundles//,/ }; do
       copy "${app:-$bundle/appimage/Kodare_${version}_$debarch.AppImage}" "kodare_${version}_$arch.AppImage" \
         "kodare-$arch.AppImage"
       chmod 755 "$out/kodare_${version}_$arch.AppImage" "$out/kodare-$arch.AppImage"
+      # The update information it carries, and the .zsync it names (T-PUB-10).
+      embedded=$(build/appimage-tools.sh update-info "$out/kodare-$arch.AppImage")
+      [ "$embedded" = "$update_info" ] ||
+        { echo "the AppImage's update information is '$embedded', not '$update_info'" >&2; exit 1; }
+      build/appimage-tools.sh zsync "$out/kodare-$arch.AppImage"
       ;;
     *) echo "unknown bundle: $b" >&2; exit 1 ;;
   esac
 done
-echo "Contents (T-DEC-02):"
+if [ "$build" = 1 ] && [[ ",$bundles," == *,appimage,* ]]; then
+  echo "AppImage tools (T-INV-26):"
+  build/appimage-tools.sh check "$out/kodare-$arch.AppImage"
+fi
+echo "Contents (T-DEC-02, T-PUB-07g):"
 for b in ${bundles//,/ }; do
   case "$b" in
     rpm) check_contents rpm "$out/kodare-$arch.rpm" ;;
@@ -132,6 +176,7 @@ if [ -n "$sign" ] && [ -f "$out/kodare-$version-1.$arch.rpm" ]; then
   RPM_SIGN_KEY="$sign" build/rpm-repo.sh sign "$out/kodare-$version-1.$arch.rpm"
   install -m 644 "$out/kodare-$version-1.$arch.rpm" "$out/kodare-$arch.rpm"
 fi
-# One SHA256SUMS over everything in the directory (several architectures can be collected in the same one).
+# One SHA256SUMS over everything in the directory (several architectures can be collected in the same one): the
+# packages and the .zsync files, never SHA256SUMS itself (the redirection creates it before find runs).
 (cd "$out" && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs -r sha256sum >SHA256SUMS)
 echo "  SHA256SUMS"

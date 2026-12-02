@@ -21,6 +21,25 @@ body {
   user-select: none;
 }
 
+/* Text that can be selected and copied (T-INV-13; WA-35, WB-37, UX-13): widget bodies, notices, the documents
+   (diff, decisions, pull requests, Settings), dialogs and the statusbar carry `.selectable`. Controls in them keep
+   their labels unselectable (buttons, tabs, editor gutters); a row that opens something opts back in with
+   `data-selectable-row`, and its click is ignored after a drag-selection (`src/ui/selection.ts`). */
+.selectable {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.selectable :is(button, [role="tab"], .cm-gutters) {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.selectable [data-selectable-row] {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
 [hidden] {
   display: none !important;
 }
@@ -28,4 +47,27 @@ body {
 button {
   font: inherit;
   color: inherit;
+}
+
+/* One keyboard focus ring (T-INV-46; UX-19, WA-36, WB-38; D-270): every control focused from the keyboard — buttons,
+   links, fields, tabs, rows, splitters — shows the same 2 px --focus-ring outline (≥ 3:1 on every panel in both
+   themes). `:where()` keeps it at zero specificity, so a component sets only what differs: the offset where the
+   control sits in a bar that clips (tabs, the bottom bar, widget headers: drawn inside), or `outline: none` where it
+   shows the keyboard's place otherwise (a list's container whose current row is outlined, a menu's filled item, the
+   terminal's inset line). */
+:where(:focus-visible) {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+/* Controls in a bar that clips or ends at the window's edge: the ring is drawn inside them. */
+:where(
+  [role="tab"],
+  .tab__label,
+  .tab__close,
+  .tabs__add,
+  .bottombar__toggle,
+  .widget__title
+):where(:focus-visible) {
+  outline-offset: -2px;
 }

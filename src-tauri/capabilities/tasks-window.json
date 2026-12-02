@@ -1,0 +1,23 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "tasks-window",
+  "description": "Permissions for the Tasks window only (T-TASK-e, ADR-0001 least privilege): reading the tasks, the kanban board's two changes (a task's status, the backlog's order), a task's fields and comments in its task pane (TASK-000053), its own window commands, a card's task opened in the main window, the error log and the effective light/dark theme (read only). No files, terminals, settings, network, task creation or core window permissions. Every entry is listed and justified in tests/config.test.ts.",
+  "webviews": ["tasks"],
+  "permissions": [
+    "allow-tasks-listen",
+    "allow-tasks-list",
+    "allow-task-show",
+    "allow-task-set-status",
+    "allow-task-reorder",
+    "allow-task-update",
+    "allow-task-comment",
+    "allow-task-archive",
+    "allow-task-delete",
+    "allow-diagnostics-log",
+    "allow-tasks-window-listen",
+    "allow-tasks-window-options-set",
+    "allow-tasks-window-close",
+    "allow-tasks-window-open-task",
+    "allow-appearance-listen"
+  ]
+}

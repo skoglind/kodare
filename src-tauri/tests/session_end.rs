@@ -4,7 +4,8 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use kodare_lib::session_end::{inhibit_args, signal_name, watch_signals, SIGNALS};
+use kodare_lib::platform::shutdown::inhibit_args;
+use kodare_lib::session_end::{signal_name, watch_signals, SIGNALS};
 
 #[test]
 fn a_signal_is_handed_to_the_close_path_and_the_process_lives_on() {

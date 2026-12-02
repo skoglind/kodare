@@ -17,6 +17,11 @@
 //! - The frontend gets a [`DecisionsUpdate`] over the channel of `decisions_listen` whenever anything derived changed
 //!   (its [`DecisionsSummary::revision`] then grows), the summary from `decisions_list`, one decision in full from
 //!   `decision_show`. Untrusted file content travels as plain strings; nothing is rendered here (REQ-DEC-17).
+//! - The archive (T-INV-50, decision protocol §6a): after a derivation the project's [`Archiver`] (the app's:
+//!   [`app_archiver`], Kodare's write gate and `decisions.archiveAfterDays`) moves the settled decisions that are
+//!   due into `decisions/archive/` ([`kodare_core::decisions::archive::archive`]) and the folder is derived again;
+//!   the worker wakes again when the next one is due by age (at most [`ARCHIVE_RECHECK`] later). History reads the
+//!   archive on request ([`DecisionsCore::archived`], `decisions_archived`); `decision_show` falls back to it.
 //! - [`Unavailable`] when the AI workspace cannot be read, `decisions/` is missing (the widget offers "Initialize
 //!   structure", T-M7-02) or cannot be listed.
 
@@ -26,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use kodare_core::decisions::archive::{self, ArchiveReport};
 use kodare_core::decisions::model::{is_decision_id, AnsweredBy, Category, Priority};
 use kodare_core::decisions::seen;
 use kodare_core::decisions::status::{
@@ -52,6 +58,72 @@ pub const DEBOUNCE: Duration = Duration::from_millis(300);
 pub const MAX_DELAY: Duration = Duration::from_secs(1);
 /// Added to `recheckAfterMs`, so the file is no longer young when it is read again.
 const RECHECK_MARGIN: Duration = Duration::from_millis(50);
+/// The longest wait before the worker looks again for decisions due for the archive by age (a changed setting, a
+/// day passing).
+pub const ARCHIVE_RECHECK: Duration = Duration::from_secs(6 * 3600);
+
+/// One archive pass for a project after a derivation (T-INV-50): given the folder's state and the time, it moves
+/// what is due (or does nothing) and says what it did and when the next decision is due by age.
+pub type Archiver = Arc<dyn Fn(&Inbox, SystemTime) -> ArchivePass + Send + Sync>;
+
+/// What an [`Archiver`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchivePass {
+    /// What was moved, finished or not moved; `None` when no pass ran (nothing due, archiving off, the gate refused).
+    pub report: Option<ArchiveReport>,
+    /// When the next decision is due by age.
+    pub next_due: Option<Duration>,
+}
+
+/// The app's archiver for project `root` (canonical) with `project_id`: `decisions.archiveAfterDays` from the
+/// global settings, and the pass through Kodare's write gate ([`kodare_core::decisions::gate::gate`]) only when
+/// something is due or an interrupted move is left. A refused gate (another project's lock, a folder that is not
+/// writable) moves nothing.
+pub fn app_archiver(root: PathBuf, project_id: uuid::Uuid) -> Archiver {
+    Arc::new(move |inbox: &Inbox, now: SystemTime| {
+        let config = crate::paths::config_dir();
+        let days = config
+            .as_deref()
+            .map_or(kodare_core::settings::ARCHIVE_DAYS_DEFAULT, |dir| {
+                let mut notices = Vec::new();
+                kodare_core::settings::load_global(
+                    &kodare_core::settings::global_settings_path(dir),
+                    &mut notices,
+                )
+                .decisions
+                .archive_after_days
+            });
+        let next_due = archive::next_due(inbox, now, days);
+        let leftovers = inbox
+            .files
+            .iter()
+            .any(|f| f.reasons.contains(&status::FileReason::Archived));
+        if archive::candidates(inbox, now, days).is_empty() && !leftovers {
+            return ArchivePass {
+                report: None,
+                next_due,
+            };
+        }
+        let home = crate::aiws::resolve::home();
+        let status =
+            crate::aiws::resolve_at(&root, &project_id, config.as_deref(), home.as_deref());
+        let report = kodare_core::decisions::gate::gate(&status, &project_id, &root)
+            .ok()
+            .and_then(|w| match archive::archive(&w, now, days) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    crate::diag_warn!("decisions", "kodare: archiving decisions failed: {e}");
+                    None
+                }
+            });
+        if let Some(r) = &report {
+            for (id, why) in &r.failed {
+                crate::diag_warn!("decisions", "kodare: {id} was not archived: {why}");
+            }
+        }
+        ArchivePass { report, next_due }
+    })
+}
 
 // ---- Where a project's decisions are ----------------------------------------------------------------------------
 
@@ -138,6 +210,8 @@ pub struct DecisionCounts {
     pub invalid: u32,
     /// Files being written (younger than 2 s and not valid yet): not reported invalid (AC-M6-10).
     pub incomplete: u32,
+    /// Decisions in `decisions/archive/` (T-INV-50): listed by `decisions_archived`, not in `entries`.
+    pub archived: u32,
 }
 
 /// One decision in the list: no question bodies (those come with `decision_show`).
@@ -173,6 +247,10 @@ pub struct DecisionEntry {
     pub warnings: u32,
     /// Answer versions saved in Kodare for this decision file that are missing or changed ([`RecordedAnswer`]).
     pub recorded_answers_lost: u32,
+    /// Claude marked it used on its active answer (`kodare-decision used`, T-INV-50).
+    pub used: bool,
+    /// In `decisions/archive/` (T-INV-50): read-only, from `decisions_archived`.
+    pub archived: bool,
 }
 
 /// A project's decisions as a list.
@@ -294,7 +372,10 @@ fn derive(place: Place, activity: &Activity, now: SystemTime) -> Derived {
     };
     if cache.record(&inbox, now) {
         if let Err(e) = seen::save(&root, &cache) {
-            eprintln!("kodare: the decisions first-seen cache was not saved: {e}");
+            crate::diag_warn!(
+                "decisions",
+                "kodare: the decisions first-seen cache was not saved: {e}"
+            );
         }
         // Decisions seen for the first time now show it at once (a later derivation reads it from the cache).
         for d in inbox.pending.iter_mut().chain(inbox.history.iter_mut()) {
@@ -304,55 +385,74 @@ fn derive(place: Place, activity: &Activity, now: SystemTime) -> Derived {
         }
     }
 
-    let records = activity.answer_records(&root);
-    let mut provenance = HashMap::new();
-    let mut missing = HashMap::new();
-    let mut lost = HashMap::new();
-    for d in inbox.decisions() {
-        let gone = lost_answers(d, &records);
-        if !gone.is_empty() {
-            lost.insert(d.id.clone(), gone);
-        }
-        if !d.answers.is_empty() {
-            let versions = d
-                .answers
-                .iter()
-                .map(|a| {
-                    let sha = a.sha256.as_deref().unwrap_or_default();
-                    let record = records.get(&sha.to_ascii_lowercase());
-                    AnswerProvenance {
-                        version: a.version,
-                        provenance: if sha.is_empty() {
-                            Provenance::External
-                        } else {
-                            activity::provenance(&records, sha)
-                        },
-                        recorded_at: record.map(|r| rfc3339_ms(r.ts)),
-                    }
-                })
-                .collect();
-            provenance.insert(d.id.clone(), versions);
-        }
-        if let Some(decision) = &d.decision {
-            let mut paths: Vec<String> = decision
-                .context
-                .files
-                .iter()
-                .filter(|f| guard::resolve_in_root(&root, Path::new(&f.path)).is_err())
-                .map(|f| f.path.clone())
-                .collect();
-            paths.dedup();
-            if !paths.is_empty() {
-                missing.insert(d.id.clone(), paths);
+    Derived::of(inbox, &root, activity)
+}
+
+/// The folder and its archive together (History, T-INV-50): an archived decision is marked `archived`.
+fn derive_archive(place: Place, activity: &Activity, now: SystemTime) -> AppResult<Derived> {
+    let (aiws, root) = match place {
+        Place::Ready { aiws, project_root } => (aiws, project_root),
+        Place::Unavailable(u) => return Err(AppError::Unavailable(unavailable_sentence(Some(&u)))),
+    };
+    let cache = seen::load(&root);
+    let inbox = archive::derive_all(&aiws, Path::new(DECISIONS_DIR), now, Some(&cache))
+        .map_err(|e| AppError::Unavailable(format!("decisions/ cannot be read: {e}")))?;
+    Ok(Derived::of(inbox, &root, activity))
+}
+
+impl Derived {
+    /// The app's joins over `inbox` for the project at `root`: provenance, missing `context.files`, lost answers.
+    fn of(inbox: Inbox, root: &Path, activity: &Activity) -> Derived {
+        let records = activity.answer_records(root);
+        let mut provenance = HashMap::new();
+        let mut missing = HashMap::new();
+        let mut lost = HashMap::new();
+        for d in inbox.decisions() {
+            let gone = lost_answers(d, &records);
+            if !gone.is_empty() {
+                lost.insert(d.id.clone(), gone);
+            }
+            if !d.answers.is_empty() {
+                let versions = d
+                    .answers
+                    .iter()
+                    .map(|a| {
+                        let sha = a.sha256.as_deref().unwrap_or_default();
+                        let record = records.get(&sha.to_ascii_lowercase());
+                        AnswerProvenance {
+                            version: a.version,
+                            provenance: if sha.is_empty() {
+                                Provenance::External
+                            } else {
+                                activity::provenance(&records, sha)
+                            },
+                            recorded_at: record.map(|r| rfc3339_ms(r.ts)),
+                        }
+                    })
+                    .collect();
+                provenance.insert(d.id.clone(), versions);
+            }
+            if let Some(decision) = &d.decision {
+                let mut paths: Vec<String> = decision
+                    .context
+                    .files
+                    .iter()
+                    .filter(|f| guard::resolve_in_root(root, Path::new(&f.path)).is_err())
+                    .map(|f| f.path.clone())
+                    .collect();
+                paths.dedup();
+                if !paths.is_empty() {
+                    missing.insert(d.id.clone(), paths);
+                }
             }
         }
-    }
-    Derived {
-        unavailable: None,
-        inbox: Some(inbox),
-        provenance,
-        missing,
-        lost,
+        Derived {
+            unavailable: None,
+            inbox: Some(inbox),
+            provenance,
+            missing,
+            lost,
+        }
     }
 }
 
@@ -424,6 +524,7 @@ fn summary_of(derived: &Derived, revision: u64) -> DecisionsSummary {
                 Status::Pending => counts.pending += 1,
             }
         }
+        counts.archived = count(inbox.archived.len());
         counts.incomplete = count(
             inbox
                 .files
@@ -477,6 +578,8 @@ fn entry_of(d: &DecisionState, derived: &Derived) -> DecisionEntry {
         reasons: d.reasons.iter().map(|r| r.code).collect(),
         warnings: count(d.warnings.len() + missing),
         recorded_answers_lost: count(derived.lost.get(&d.id).map_or(0, Vec::len)),
+        used: d.used.as_ref().is_some_and(|u| u.current),
+        archived: d.archived,
     }
 }
 
@@ -510,6 +613,11 @@ struct Project {
     /// frontend can have shown it, so the earliest its countdown can have started (F-M6-01, §7.3). Only open
     /// proposals of the latest derivation are kept.
     proposals: Mutex<HashMap<(String, String), Instant>>,
+    /// The archive pass after each derivation (T-INV-50); none: nothing is archived (tests, a project without it).
+    archiver: Mutex<Option<Archiver>>,
+    /// The AI workspace folder of the latest derivation that had an inbox: decisions created or closed are recorded in
+    /// the Activity only between two derivations of the same folder (T-INV-54; a first one is the baseline).
+    observed: Mutex<Option<PathBuf>>,
 }
 
 impl Project {
@@ -605,15 +713,47 @@ impl Shared {
     fn run(&self, project: &Project) -> (DecisionsSummary, Option<Duration>) {
         let _one = lock(&project.deriving);
         let locate = Arc::clone(&lock(&project.locate));
-        let derived = derive(locate(), &self.activity, SystemTime::now());
+        let place = locate();
+        let at = match &place {
+            Place::Ready { aiws, project_root } => Some((aiws.clone(), project_root.clone())),
+            Place::Unavailable(_) => None,
+        };
+        let mut derived = derive(place, &self.activity, SystemTime::now());
+        // The archive pass (T-INV-50): what it moved leaves the folder before the update is sent.
+        let mut archive_due = None;
+        let archiver = lock(&project.archiver).clone();
+        if let (Some(archiver), Some(inbox)) = (archiver, derived.inbox.as_ref()) {
+            let pass = archiver(inbox, SystemTime::now());
+            archive_due = pass.next_due.map(|d| d.min(ARCHIVE_RECHECK));
+            if pass.report.is_some_and(|r| r.changed()) {
+                derived = derive(locate(), &self.activity, SystemTime::now());
+            }
+        }
         note_proposals(project, &derived, Instant::now());
         let recheck = derived
             .inbox
             .as_ref()
             .and_then(|i| i.recheck_after_ms)
             .map(Duration::from_millis);
+        let recheck = match (recheck, archive_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let (summary, changed) = {
             let mut latest = lock(&project.latest);
+            // Decisions created or closed since the previous derivation of the same folder (T-INV-54), recorded before
+            // the update is sent, so the Activity the update makes the frontend read has them.
+            let mut observed = lock(&project.observed);
+            let prev = latest.as_ref().and_then(|l| l.derived.inbox.as_ref());
+            if let (Some((aiws, root)), Some(prev), Some(now)) = (&at, prev, &derived.inbox) {
+                if observed.as_ref() == Some(aiws) {
+                    for event in activity::decision_events(prev, now) {
+                        self.activity.record(root, &event);
+                    }
+                }
+            }
+            *observed = at.filter(|_| derived.inbox.is_some()).map(|(aiws, _)| aiws);
+            drop(observed);
             match latest.as_ref() {
                 Some(l) if l.derived == derived => (l.summary.clone(), false),
                 previous => {
@@ -681,6 +821,8 @@ impl DecisionsCore {
                     latest: Mutex::new(None),
                     deriving: Mutex::new(()),
                     proposals: Mutex::new(HashMap::new()),
+                    archiver: Mutex::new(None),
+                    observed: Mutex::new(None),
                 });
                 let (shared, worker) = (Arc::clone(&self.shared), Arc::clone(&p));
                 let spawned = std::thread::Builder::new()
@@ -688,7 +830,10 @@ impl DecisionsCore {
                     .spawn(move || shared.work(&worker));
                 if let Err(e) = spawned {
                     // Without a worker the state is derived on request only (`decisions_list`, `refresh_now`).
-                    eprintln!("kodare: the decisions worker did not start: {e}");
+                    crate::diag_warn!(
+                        "decisions",
+                        "kodare: the decisions worker did not start: {e}"
+                    );
                 }
                 projects.insert(id.to_owned(), Arc::clone(&p));
                 p
@@ -703,6 +848,14 @@ impl DecisionsCore {
                 p.poke();
             }
         })
+    }
+
+    /// Gives open project `id` its archive pass (T-INV-50) and derives again. Nothing when it is not open.
+    pub fn set_archiver(&self, id: &str, archiver: Archiver) {
+        if let Some(p) = self.project(id) {
+            *lock(&p.archiver) = Some(archiver);
+            p.schedule_at(Instant::now());
+        }
     }
 
     /// Stops keeping project `id`'s state; its worker ends.
@@ -773,43 +926,47 @@ impl DecisionsCore {
         }
         self.summary(id)?;
         let project = self.project(id).ok_or(AppError::UnknownProject)?;
-        let latest = lock(&project.latest);
-        let Some(l) = latest.as_ref() else {
-            return Err(AppError::UnknownProject);
+        let (revision, archived) = {
+            let latest = lock(&project.latest);
+            let Some(l) = latest.as_ref() else {
+                return Err(AppError::UnknownProject);
+            };
+            let Some(inbox) = &l.derived.inbox else {
+                let u = l.derived.unavailable.clone();
+                return Err(AppError::Unavailable(unavailable_sentence(u.as_ref())));
+            };
+            if inbox.decision(decision_id).is_some() {
+                return detail_of(&l.derived, l.summary.revision, decision_id);
+            }
+            (
+                l.summary.revision,
+                inbox.archived.iter().any(|a| a == decision_id),
+            )
         };
-        let Some(inbox) = &l.derived.inbox else {
-            let u = l.derived.unavailable.clone();
-            return Err(AppError::Unavailable(unavailable_sentence(u.as_ref())));
-        };
-        let state = inbox
-            .decision(decision_id)
-            .ok_or_else(|| AppError::NotFound(decision_id.to_owned()))?
-            .clone();
-        let mut provenance = l
-            .derived
-            .provenance
-            .get(decision_id)
-            .cloned()
-            .unwrap_or_default();
-        provenance.truncate(state.answers.len());
-        Ok(DecisionDetail {
-            revision: l.summary.revision,
-            provenance,
-            missing_files: l
-                .derived
-                .missing
-                .get(decision_id)
-                .cloned()
-                .unwrap_or_default(),
-            recorded_answers_lost: l.derived.lost.get(decision_id).cloned().unwrap_or_default(),
-            files: inbox
-                .files
-                .iter()
-                .filter(|f| f.decision_id.as_deref() == Some(decision_id))
-                .cloned()
-                .collect(),
-            state,
-        })
+        if !archived {
+            return Err(AppError::NotFound(decision_id.to_owned()));
+        }
+        // An archived decision (T-INV-50): read from the archive now.
+        let all = self.derive_with_archive(&project)?;
+        detail_of(&all, revision, decision_id)
+    }
+
+    /// The folder and its archive derived now, with the app's joins.
+    fn derive_with_archive(&self, project: &Project) -> AppResult<Derived> {
+        let locate = Arc::clone(&lock(&project.locate));
+        derive_archive(locate(), &self.shared.activity, SystemTime::now())
+    }
+
+    /// Project `id`'s archived decisions (T-INV-50, History's "Show archived"): derived now from the folder and its
+    /// archive together, so each keeps its status, versions and references; newest event first. Blocks: call it off
+    /// the async runtime.
+    pub fn archived(&self, id: &str) -> AppResult<DecisionsSummary> {
+        let project = self.project(id).ok_or(AppError::UnknownProject)?;
+        let revision = self.summary(id)?.revision;
+        let all = self.derive_with_archive(&project)?;
+        let mut summary = summary_of(&all, revision);
+        summary.entries.retain(|e| e.archived);
+        Ok(summary)
     }
 }
 
@@ -819,6 +976,41 @@ impl Drop for DecisionsCore {
             p.close();
         }
     }
+}
+
+/// Decision `decision_id` of `derived` in full.
+fn detail_of(derived: &Derived, revision: u64, decision_id: &str) -> AppResult<DecisionDetail> {
+    let Some(inbox) = &derived.inbox else {
+        let u = derived.unavailable.clone();
+        return Err(AppError::Unavailable(unavailable_sentence(u.as_ref())));
+    };
+    let state = inbox
+        .decision(decision_id)
+        .ok_or_else(|| AppError::NotFound(decision_id.to_owned()))?
+        .clone();
+    let mut provenance = derived
+        .provenance
+        .get(decision_id)
+        .cloned()
+        .unwrap_or_default();
+    provenance.truncate(state.answers.len());
+    Ok(DecisionDetail {
+        revision,
+        provenance,
+        missing_files: derived
+            .missing
+            .get(decision_id)
+            .cloned()
+            .unwrap_or_default(),
+        recorded_answers_lost: derived.lost.get(decision_id).cloned().unwrap_or_default(),
+        files: inbox
+            .files
+            .iter()
+            .filter(|f| f.decision_id.as_deref() == Some(decision_id))
+            .cloned()
+            .collect(),
+        state,
+    })
 }
 
 fn unavailable_sentence(u: Option<&Unavailable>) -> String {
@@ -915,7 +1107,8 @@ impl Decisions {
         let (Ok(root), Ok(project_id)) = (registry.root(id), registry.project_id(id)) else {
             return;
         };
-        let hook = self.core.open(id, app_locator(root, project_id));
+        let hook = self.core.open(id, app_locator(root.clone(), project_id));
+        self.core.set_archiver(id, app_archiver(root, project_id));
         watches.on_decisions(id, hook);
     }
 
@@ -950,16 +1143,41 @@ pub fn decisions_listen<R: tauri::Runtime>(
     decisions.listeners.listen(webview.label(), on_change);
 }
 
-/// Project `id`'s decisions summary: counts and entries (initial load, re-sync after a missed update).
+/// Project `id`'s decisions summary: counts and entries (initial load, re-sync after a missed update). `fresh`: the
+/// user's Refresh — the folder is derived now instead of returning the latest derivation (T-INV-07, WB-18: a folder
+/// fixed by hand, or a watch that could not be placed, shows only then).
 #[tauri::command]
 pub async fn decisions_list(
     registry: tauri::State<'_, Registry>,
     watches: tauri::State<'_, Watches>,
     decisions: tauri::State<'_, Decisions>,
     id: String,
+    fresh: Option<bool>,
 ) -> AppResult<DecisionsSummary> {
     let core = decisions.ensure(&registry, &watches, &id)?;
-    tauri::async_runtime::spawn_blocking(move || core.summary(&id))
+    tauri::async_runtime::spawn_blocking(move || {
+        if fresh == Some(true) {
+            core.refresh_now(&id)
+        } else {
+            core.summary(&id)
+        }
+    })
+    .await
+    .map_err(|e| AppError::Io(format!("decisions: {e}")))?
+}
+
+/// Project `id`'s archived decisions (T-INV-50): the entries History shows behind "Show archived", read from
+/// `decisions/archive/` now (with the folder, so statuses and references hold). `Unavailable` when the folder cannot
+/// be read.
+#[tauri::command]
+pub async fn decisions_archived(
+    registry: tauri::State<'_, Registry>,
+    watches: tauri::State<'_, Watches>,
+    decisions: tauri::State<'_, Decisions>,
+    id: String,
+) -> AppResult<DecisionsSummary> {
+    let core = decisions.ensure(&registry, &watches, &id)?;
+    tauri::async_runtime::spawn_blocking(move || core.archived(&id))
         .await
         .map_err(|e| AppError::Io(format!("decisions: {e}")))?
 }

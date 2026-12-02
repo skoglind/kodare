@@ -9,7 +9,8 @@
 //!
 //! The hook (`kodare-statusline hook`, else `kodare hook`) reads the event JSON Claude Code pipes to stdin and writes
 //! `<id>.state.json` (atomic rename, 0600, private folder): the state the event implies, the event's name, a short
-//! detail (notification type, start source, end reason), the session id, the number of background tasks a turn left running, and the time. Nothing else is kept — no
+//! detail (notification type, start source, end reason), the session id, the number of background tasks a turn left running, the process id of the
+//! Claude Code that ran it (`CLAUDE_PID`, T-INV-31), and the time. Nothing else is kept — no
 //! prompt text, no tool input, no environment (it carries `CLAUDE_CODE_MESSAGING_TOKEN`). It prints nothing (stdout
 //! would go into Claude's context on SessionStart and UserPromptSubmit), always exits 0 and is quick: Claude Code
 //! waits for UserPromptSubmit, PreToolUse and Stop hooks. It writes only while Kodare's terminal is live, that is
@@ -28,6 +29,8 @@ use crate::statusline::{read_private, write_private, MAX_INPUT, SNAPSHOT_DIR};
 
 /// The environment variable that names Kodare's terminal to the hook and the statusline.
 pub const PTY_ID_ENV: &str = "KODARE_PTY_ID";
+/// The process id of the Claude Code running a hook, which Claude Code sets in the hook's environment.
+pub const CLAUDE_PID_ENV: &str = "CLAUDE_PID";
 /// The folder of the per-terminal files, inside `$XDG_RUNTIME_DIR/kodare`.
 pub const PTY_DIR: &str = "pty";
 /// The per-terminal files: `<id>.<kind>.json`.
@@ -43,7 +46,9 @@ pub const BACKGROUND: &str = "background";
 const MAX_STATE: u64 = 4096;
 
 /// The events Kodare registers. Not `MessageDisplay` (one call per streamed chunk), not `SubagentStop` (the
-/// prompt-suggestion helper ends after `Stop` and is not the user's work), not `SubagentStart`.
+/// prompt-suggestion helper ends after `Stop` and is not the user's work), not `SubagentStart`, not `PreCompact` /
+/// `PostCompact` (a manual `/compact` fires `PostCompact` after its `SessionStart`, T-INV-31). `ElicitationResult`
+/// (the user answered an MCP server's form, and its tool goes on) since T-INV-31.
 pub const EVENTS: &[&str] = &[
     "SessionStart",
     "UserPromptSubmit",
@@ -54,6 +59,7 @@ pub const EVENTS: &[&str] = &[
     "PostToolUseFailure",
     "Notification",
     "Elicitation",
+    "ElicitationResult",
     "Stop",
     "StopFailure",
     "SessionEnd",
@@ -103,15 +109,21 @@ pub enum HookState {
 }
 
 /// The state an event implies; None when it changes nothing (`Notification idle_prompt`, `SubagentStop`, the
-/// `SessionEnd` of `/clear` that a `SessionStart` follows, unknown events).
+/// `SessionEnd` of `/clear` that a `SessionStart` follows, the `SessionStart` of a compaction, unknown events).
+///
+/// A compaction's `SessionStart` (`compact`) is not idle (T-INV-31): an automatic compaction can run in the middle of
+/// a turn, which goes on after it; a manual `/compact` at the prompt leaves the state as it was (idle since `Stop`).
 pub fn state_for(event: &str, detail: Option<&str>) -> Option<HookState> {
     match event {
+        "SessionStart" if detail == Some("compact") => None,
         "SessionStart" | "Stop" | "StopFailure" => Some(HookState::Idle),
         "UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PostToolUseFailure"
-        | "PermissionDenied" => Some(HookState::Busy),
+        | "PermissionDenied" | "ElicitationResult" => Some(HookState::Busy),
         "PermissionRequest" | "Elicitation" => Some(HookState::Asking),
         "Notification" => match detail {
-            Some("permission_prompt" | "elicitation_dialog") => Some(HookState::Asking),
+            Some("permission_prompt" | "elicitation_dialog" | "elicitation_url_dialog") => {
+                Some(HookState::Asking)
+            }
             _ => None,
         },
         "SessionEnd" if detail == Some("clear") => None,
@@ -132,6 +144,10 @@ pub struct StateRecord {
     pub background_tasks: Option<u32>,
     /// Milliseconds since the epoch.
     pub at: i64,
+    /// The process id of the Claude Code that ran the hook (its `CLAUDE_PID`); None when unknown (a hook binary from
+    /// before T-INV-31). Kodare compares it with the terminal's foreground program: a `claude` started by hand after
+    /// Kodare's ended has no hooks, and this record is not about it (DEC-000013 `hand_claude`).
+    pub claude_pid: Option<u32>,
 }
 
 /// A short identifier from the payload: ASCII letters, digits, `_`, `-` and `.`, at most `max` bytes; else None.
@@ -185,6 +201,7 @@ pub fn record_of(input: &[u8], now_ms: i64) -> Option<StateRecord> {
         session_id: word(root.get("session_id"), 100),
         background_tasks,
         at: now_ms,
+        claude_pid: None,
     })
 }
 
@@ -201,6 +218,7 @@ pub fn record_json(r: &StateRecord) -> Value {
     m.insert("sessionId".into(), r.session_id.clone().into());
     m.insert("backgroundTasks".into(), r.background_tasks.into());
     m.insert("at".into(), r.at.into());
+    m.insert("claudePid".into(), r.claude_pid.into());
     m.into()
 }
 
@@ -220,14 +238,35 @@ pub fn read_state(path: &Path) -> Option<StateRecord> {
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok()),
         at: v.get("at").and_then(Value::as_i64)?,
+        claude_pid: v
+            .get("claudePid")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 1),
     })
 }
 
 /// The hook over explicit inputs (tests). Always 0; writes nothing to stdout.
 pub fn hook_run(
+    stdin: impl Read,
+    runtime_dir: Option<&Path>,
+    pty_id: Option<&str>,
+    now_ms: i64,
+) -> i32 {
+    hook_run_from(stdin, runtime_dir, pty_id, None, now_ms)
+}
+
+/// `CLAUDE_PID` as Claude Code sets it for its hooks: a process id above 1; else None.
+pub fn claude_pid(value: Option<&str>) -> Option<u32> {
+    value.and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 1)
+}
+
+/// [`hook_run`] with the process id of the Claude Code that runs the hook, recorded with the state.
+pub fn hook_run_from(
     mut stdin: impl Read,
     runtime_dir: Option<&Path>,
     pty_id: Option<&str>,
+    claude_pid: Option<u32>,
     now_ms: i64,
 ) -> i32 {
     let mut input = Vec::new();
@@ -239,22 +278,79 @@ pub fn hook_run(
     let Some(path) = pty_id.and_then(|id| live_file(runtime_dir, id, STATE)) else {
         return 0;
     };
-    if let Some(record) = record_of(&input, now_ms) {
-        if let Ok(bytes) = serde_json::to_vec(&record_json(&record)) {
-            let _ = write_private(&path, &bytes);
-        }
+    if let Some(mut record) = record_of(&input, now_ms) {
+        record.claude_pid = claude_pid;
+        let _ = write_newest(&path, &record);
     }
     0
 }
 
+/// How much a state holds the user back, for two records stamped the same millisecond: the busier one stays.
+fn weight(state: HookState) -> u8 {
+    match state {
+        HookState::Ended => 0,
+        HookState::Idle => 1,
+        HookState::Busy => 2,
+        HookState::Asking => 3,
+    }
+}
+
+/// Whether `new` may replace `current` (BUG-03): each hook event runs its own process and Claude Code does not wait
+/// for every one (SessionStart is not waited for), so a slow process can finish after a later event's. A record is
+/// stamped with its process's start, so the older one never replaces a newer one; on a tie the busier state stays.
+pub fn replaces(current: Option<&StateRecord>, new: &StateRecord) -> bool {
+    match current {
+        None => true,
+        Some(cur) if new.at != cur.at => new.at > cur.at,
+        Some(cur) => weight(new.state) >= weight(cur.state),
+    }
+}
+
+/// The lock file beside a state file (`.<name>.lock`), removed with it when the terminal goes.
+pub fn lock_file(state: &Path) -> Option<PathBuf> {
+    let name = state.file_name()?.to_string_lossy();
+    Some(state.with_file_name(format!(".{name}.lock")))
+}
+
+/// Writes `record` to `path` unless the file already holds a newer one ([`replaces`]); read and write under an
+/// exclusive `flock` on a lock file beside it, so two hook processes cannot interleave the check and the rename.
+fn write_newest(path: &Path, record: &StateRecord) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no folder"))?;
+    crate::statusline::private_dir(dir)?;
+    let lock_path = lock_file(path).ok_or_else(|| std::io::Error::other("no file name"))?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(lock_path)?;
+    // SAFETY: flock on a descriptor this function owns; released when `lock` is dropped (closed).
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if !replaces(read_state(path).as_ref(), record) {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec(&record_json(record)).map_err(std::io::Error::other)?;
+    write_private(path, &bytes)
+}
+
 /// `kodare-statusline hook` / `kodare hook`: the process entry.
 pub fn hook_main() -> i32 {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let runtime = crate::platform::runtime_dir();
     let pty = std::env::var(PTY_ID_ENV).ok();
-    hook_run(
+    let pid = claude_pid(std::env::var(CLAUDE_PID_ENV).ok().as_deref());
+    hook_run_from(
         std::io::stdin(),
         runtime.as_deref(),
         pty.as_deref(),
+        pid,
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64),
@@ -281,7 +377,8 @@ pub enum ClaudeState {
     Asking,
     Ended,
     /// No hook event yet, or the user sent Esc / Ctrl+C while a turn ran or a question was open (an interrupt and a
-    /// cancelled dialog fire no hook), until the next event.
+    /// cancelled dialog fire no hook), until the next event; or the Claude Code in the foreground is not the one the
+    /// hooks came from (a `claude` started by hand, DEC-000013).
     Unknown,
 }
 

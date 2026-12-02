@@ -1,0 +1,80 @@
+.TH KODARE\-DECISION 1 "" "Kodare" "User Commands"
+.SH NAME
+kodare\-decision \- Claude Code's side of Kodare's decision protocol
+.SH SYNOPSIS
+.nf
+kodare\-decision [\-\-dir <path>] <command> [<args>]
+.fi
+.SH DESCRIPTION
+The text of \fBkodare\-decision \-\-help\fR:
+.PP
+.nf
+usage: kodare\-decision [\-\-dir <path>] <command> [<args>]
+
+Claude Code's side of Kodare's decision protocol: create decisions, read their answers and, in auto mode, propose
+answers. The protocol is decisions/README.md in the AI workspace. No command writes an answer file: the user answers
+in Kodare's Decision Inbox.
+
+commands:
+  list [\-\-pending] [\-\-archived] [\-\-json]        every decision and its status; shows the auto level; with
+                                                \-\-archived also the decisions in decisions/archive/
+  show <id> [\-\-json]                            one decision, its active answer and earlier versions (also an
+                                                archived one)
+  new <draft>|\-                                 create a decision from a draft without id and created_at (the
+                                                command sets them); prints its ID and path
+  validate [<file>...]                          check files, each in its own folder (without arguments: the whole
+                                                decisions folder); a file not named DEC\-NNNNNN.*.yaml is checked as
+                                                a draft for new
+  withdraw <id> [\-\-reason <text>]               close a pending decision as withdrawn
+  supersede <id> \-\-by <id> [\-\-reason <text>]    close a pending decision as superseded by another
+  answer <id> <file>|\-                          auto mode only: propose an answer (answers and rationale); never
+                                                the answer itself
+  used <id> [\-\-note <text>]                     mark that you have acted on the decision's active answer; Kodare
+                                                then moves the decision to decisions/archive/
+  wait <id> [\-\-timeout <time>] [\-\-json]         wait until the user has answered the decision in Kodare, then print
+                                                it as show does; <time> in seconds or with s, m, h (15m); exit 3
+                                                when it is still not answered then, 1 when it was closed without an
+                                                answer
+
+examples:
+  kodare\-decision list [\-\-pending] [\-\-json]      # every decision and its status; shows the auto level
+  kodare\-decision show DEC\-000012 [\-\-json]       # one decision, its active answer and earlier versions
+  kodare\-decision new draft.yaml                 # create a decision (or `\-` for stdin); prints its ID and path
+  kodare\-decision validate [file …]              # check files (without arguments: the whole folder)
+  kodare\-decision withdraw DEC\-000012 [\-\-reason "…"]
+  kodare\-decision supersede DEC\-000012 \-\-by DEC\-000014 [\-\-reason "…"]
+  kodare\-decision answer DEC\-000012 proposal.yaml  # auto mode only: propose an answer
+  kodare\-decision used DEC\-000012 [\-\-note "…"]   # you have acted on the active answer: it may be archived
+  kodare\-decision wait DEC\-000012 [\-\-timeout 30m]  # until the user answers (run it in the background)
+
+options:
+  \-\-dir <path>   the decisions folder to use; otherwise that of the AI workspace of the project $KODARE_PROJECT
+                 names (set in Kodare's terminals, read anew each time), otherwise $KODARE_AIWS/decisions, otherwise
+                 the decisions folder of the AI workspace of the nearest Kodare project above the current folder
+  \-\-help         this text
+  \-\-version      the version
+
+The command never starts Kodare and creates nothing outside the decisions folder. The auto level (auto: off, normal,
+all_except_locked) is the one set in Kodare for the project above the current folder, read when that project's
+decisions folder is the one used; otherwise it is off.
+
+Kodare (never this command) moves an answered, withdrawn or superseded decision into
+decisions/archive/<year>/DEC\-NNNNNN/ once it is marked used, otherwise after the number of days set in Kodare; its
+files keep their names and bytes, its ID stays taken, and list \-\-archived and show still read it. An archived decision
+is read\-only: to reconsider it, create a new decision with supersedes.
+
+list and show mark each answer "answered in Kodare" when Kodare on this machine recorded writing that file, else
+"external — no Kodare record on this machine" (by hand, by an agent, shipped with the repository, or answered on
+another machine): ask the user to confirm an external answer before acting on it. validate names a file Git left
+conflict markers in (merge_conflict).
+
+When the user answers or corrects a decision in Kodare, Kodare types one line into the project's Claude terminal once
+Claude Code is idle there with an empty prompt ("Kodare: DEC\-000012 answered — read it with kodare\-decision show
+DEC\-000012"), unless the user turned that off in Kodare's Settings; wait is for waiting on purpose.
+
+exit status: 0 ok, 1 problems found or refused, 2 usage error; wait: 3 still not answered at \-\-timeout
+.fi
+.SH SEE ALSO
+kodare(1), kodare\-task(1), kodare\-statusline(1)
+.PP
+The manual: https://kodare.app/manual

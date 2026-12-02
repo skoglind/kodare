@@ -32,15 +32,21 @@ function file(root: string, rel: string, content: string | Buffer = "") {
   writeFileSync(path, content);
 }
 
-/** A one-page PDF with the given line of text (Helvetica), with a correct cross-reference table. */
-function pdf(text: string): Buffer {
-  const stream = `BT /F1 24 Tf 72 720 Td (${text}) Tj ET`;
+/** A PDF with one page per text, each with that line of text (Helvetica), with a correct cross-reference table. */
+function pdf(...texts: string[]): Buffer {
+  // Objects: 1 catalog, 2 pages, 3 font, then per page its page object and its content stream.
+  const kids = texts.map((_, i) => `${4 + 2 * i} 0 R`).join(" ");
   const objects = [
     "<< /Type /Catalog /Pages 2 0 R >>",
-    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
-    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+    `<< /Type /Pages /Kids [${kids}] /Count ${texts.length} >>`,
     "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ...texts.flatMap((text, i) => {
+      const stream = `BT /F1 24 Tf 72 720 Td (${text}) Tj ET`;
+      return [
+        `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents ${5 + 2 * i} 0 R /Resources << /Font << /F1 3 0 R >> >> >>`,
+        `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+      ];
+    }),
   ];
   let out = "%PDF-1.4\n";
   const offsets: number[] = [];
@@ -120,7 +126,8 @@ describe("M4 views, backups and the worklog", () => {
     file(BETA, "views/doc.pdf", pdf("Hello from Kodare"));
     await open("views/doc.pdf");
     const bar = $(`${B} [role='toolbar'][aria-label='PDF']`);
-    await expect(bar.$("[role='status']")).toHaveText("Page 1 of 1", { wait: 15_000 });
+    await expect(bar.$(".documents__pdf-page-field")).toHaveValue("1", { wait: 15_000 });
+    await expect(bar.$(".documents__pdf-page")).toHaveText(expect.stringContaining("of 1"));
     await expect($(`${B} .documents__modes`)).not.toExist(); // no mode bar, no Edit
     const pages = $(`${B} [aria-label='Pages of doc.pdf']`);
     // Pages (and their text) are drawn when they come into view: a locked screen paints nothing (D-048).
@@ -157,6 +164,67 @@ describe("M4 views, backups and the worklog", () => {
     await expect(modes.$("button=Edit")).toExist();
     await open("views/dot.png");
     await expect($(`${B} .documents__modes`)).not.toExist();
+  });
+
+  it("a ;-separated CSV is split by ;, images zoom and name their size, a PDF goes to a page and zooms by keys (T-INV-67)", async () => {
+    // CSV: the separator is found in the file (DOC-22).
+    file(BETA, "views/excel.csv", "namn;pris\r\nÄpple;12,50\r\nPäron;9\r\n");
+    await open("views/excel.csv");
+    const table = $(`${B} [role='region'][aria-label='Table of excel.csv']`);
+    await table.waitForExist({ timeout: 5_000 });
+    await expect(table.$$("th")).toBeElementsArrayOfSize(2);
+    await expect($(`${B} [role='group'][aria-label='Table'] select`)).toHaveValue(";");
+    // Image: size, zoom by the bar and by keys on the focused area (DOC-24).
+    await open("views/dot.png");
+    const image = $(`${B} [role='group'][aria-label='Image']`);
+    await expect(image.$(".documents__image-size")).toHaveText("1 × 1 px · 1 KB", { wait: 10_000 });
+    const imageZoom = image.$(".documents__image-zoom");
+    await expect(imageZoom).toHaveText("100%");
+    await image.$("button[aria-label='Zoom in']").click();
+    await expect(imageZoom).toHaveText("125%");
+    await browser.execute(() =>
+      (document.querySelector("[aria-label='Image of dot.png']") as HTMLElement).focus(),
+    );
+    await browser.keys(["+"]);
+    await expect(imageZoom).toHaveText("156%");
+    await browser.keys(["0"]);
+    await expect(imageZoom).toHaveText("100%");
+    await expect(image.$("button=Fit")).toHaveAttribute("aria-pressed", "true");
+    // PDF: go to a page; + zooms while the pages have the focus (DOC-25).
+    file(
+      BETA,
+      "views/five.pdf",
+      pdf("Page one", "Page two", "Page three", "Page four", "Page five"),
+    );
+    await open("views/five.pdf");
+    const bar = $(`${B} [role='toolbar'][aria-label='PDF']`);
+    const field = bar.$(".documents__pdf-page-field");
+    await expect(bar.$(".documents__pdf-page")).toHaveText(expect.stringContaining("of 5"), {
+      wait: 15_000,
+    });
+    // Replace the page number (a click alone puts the caret after "1": "13" would clamp to 5).
+    await field.click();
+    await browser.keys(["Control", "a"]);
+    await browser.keys(["3", "Enter"]);
+    await expect(field).toHaveValue("3");
+    const pages = $(`${B} [aria-label='Pages of five.pdf']`);
+    await browser.waitUntil(async () => Number(await pages.getProperty("scrollTop")) > 0, {
+      timeout: 5_000,
+      timeoutMsg: "going to page 3 did not scroll",
+    });
+    const zoom = bar.$(".documents__pdf-zoom");
+    const before = await zoom.getText();
+    await browser.execute(() =>
+      (document.querySelector("[aria-label='Pages of five.pdf']") as HTMLElement).focus(),
+    );
+    await browser.keys(["+"]);
+    await browser.waitUntil(async () => (await zoom.getText()) !== before, {
+      timeout: 5_000,
+      timeoutMsg: "+ on the pages did not zoom",
+    });
+    await expect(field).toHaveValue("3"); // the place is kept across the zoom
+    await browser.keys(["0"]);
+    await expect(bar.$("button=Fit width")).toHaveAttribute("aria-pressed", "true");
   });
 
   it("every save backs up the previous version; Restore backup… loads one as unsaved changes (AC-M4-24)", async () => {

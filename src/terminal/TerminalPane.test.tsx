@@ -5,8 +5,13 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PtyHandlers } from "../ipc/commands";
-import type { SessionStatus, SpawnResult } from "../ipc/types";
+import type { AiToolStatus, SessionStatus, SpawnResult } from "../ipc/types";
 import type { ClaudeWorklog } from "./claudeWorklog";
+import { createTerminalGate } from "../state/terminalGate";
+import { asksTrust, createProjectTrust } from "../state/projectTrust";
+import { applyTheme, DEFAULT_LOOK, lookStore, themeStore } from "../ui/appearance";
+import { setShortcutOverrides } from "../ui/shortcuts";
+import { setHomeFolders } from "../state/homeFolder";
 
 interface FakeTerm {
   cols: number;
@@ -26,9 +31,17 @@ interface FakeTerm {
   focused: number;
   modes: { mouseTrackingMode: string; bracketedPasteMode: boolean };
   buffer: { active: { type: "normal" | "alternate" } };
+  linkProviders: { provideLinks(y: number, cb: (links: unknown[] | undefined) => void): void }[];
 }
 const terms: FakeTerm[] = [];
 const webgls: { disposed: boolean; lose?: () => void }[] = [];
+interface FakeSearch {
+  findNext: ReturnType<typeof vi.fn>;
+  findPrevious: ReturnType<typeof vi.fn>;
+  clearDecorations: ReturnType<typeof vi.fn>;
+  results?: (e: { resultIndex: number; resultCount: number }) => void;
+}
+const searches: FakeSearch[] = [];
 
 vi.mock("@xterm/xterm", () => ({
   Terminal: class implements FakeTerm {
@@ -48,6 +61,11 @@ vi.mock("@xterm/xterm", () => ({
     cleared = 0;
     modes = { mouseTrackingMode: "none", bracketedPasteMode: false };
     buffer: { active: { type: "normal" | "alternate" } } = { active: { type: "normal" } };
+    linkProviders: FakeTerm["linkProviders"] = [];
+    registerLinkProvider(p: FakeTerm["linkProviders"][number]) {
+      this.linkProviders.push(p);
+      return { dispose: () => this.linkProviders.splice(this.linkProviders.indexOf(p), 1) };
+    }
     attachCustomKeyEventHandler(h: (e: KeyboardEvent) => boolean) {
       this.keyHandler = h;
     }
@@ -112,7 +130,9 @@ vi.mock("@xterm/addon-fit", () => ({
     fit() {
       const t = this.term!;
       t.fits++;
-      const cell = Number(t.options.fontSize ?? 13) / 13;
+      // A font named "Wide" has cells twice as wide and high (T-INV-73).
+      const cell =
+        (Number(t.options.fontSize ?? 13) / 13) * (t.options.fontFamily === "Wide" ? 2 : 1);
       const cols = Math.floor(size.width / (10 * cell));
       const rows = Math.floor(size.height / (20 * cell));
       if (cols !== t.cols || rows !== t.rows) {
@@ -120,6 +140,21 @@ vi.mock("@xterm/addon-fit", () => ({
         t.rows = rows;
         t.resize?.({ cols, rows });
       }
+    }
+  },
+}));
+vi.mock("@xterm/addon-search", () => ({
+  SearchAddon: class implements FakeSearch {
+    findNext = vi.fn(() => true);
+    findPrevious = vi.fn(() => true);
+    clearDecorations = vi.fn();
+    results?: (e: { resultIndex: number; resultCount: number }) => void;
+    constructor() {
+      searches.push(this);
+    }
+    onDidChangeResults(cb: (e: { resultIndex: number; resultCount: number }) => void) {
+      this.results = cb;
+      return { dispose: () => (this.results = undefined) };
     }
   },
 }));
@@ -157,8 +192,16 @@ const {
   visibleText,
 } = await import("./TerminalPane");
 const { STOPPED_TEXT } = await import("./restartGuard");
-const { nextFontSize, createFontSizeControl, createTerminalSettings, createTerminalHost } =
-  await import("./liveTerminals");
+type TerminalLinks = import("./TerminalPane").TerminalLinks;
+const {
+  nextFontSize,
+  createFontSizeControl,
+  createTerminalSettings,
+  createTerminalHost,
+  scrollbackFor,
+  BACKGROUND_SCROLLBACK,
+  BACKGROUND_TRIM_MS,
+} = await import("./liveTerminals");
 const { createActivityStore } = await import("../state/activity");
 const { createStatusPoller } = await import("./statusPoller");
 
@@ -168,6 +211,7 @@ let observe: (() => void) | null = null;
 beforeEach(() => {
   terms.length = 0;
   webgls.length = 0;
+  searches.length = 0;
   size = { width: 800, height: 400 };
   observe = null;
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
@@ -208,6 +252,7 @@ function setup(
     strict?: boolean;
     role?: "claude" | "personal";
     worklog?: ClaudeWorklog;
+    links?: TerminalLinks;
   } = {},
 ) {
   /** What the fake backend reports for every session on the next status tick. */
@@ -270,6 +315,7 @@ function setup(
     onCwd,
     onOutput,
     onBusy,
+    links: over.links,
   };
   const view = render(
     over.strict ? (
@@ -294,7 +340,9 @@ function setup(
     term: () => terms[0]!,
     handlers: () => handlers!,
     resolve: async (r: Partial<SpawnResult> = {}) => {
-      await act(async () => spawn.resolve({ sessionId: "s1", cwd: "src", notice: null, ...r }));
+      await act(async () =>
+        spawn.resolve({ sessionId: "s1", cwd: "src", notice: null, resumeWithheld: null, ...r }),
+      );
     },
     fail: async () => {
       await act(async () => spawnFail.reject({ kind: "Io", message: "no shell" }));
@@ -459,6 +507,87 @@ describe("TerminalPane", () => {
     await settleResize();
     expect(ipc.ptyResize).toHaveBeenCalledWith("s1", 40, 10);
   });
+
+  it("follows the light/dark theme live: palette with 16 ANSI colours and the contrast floor (T-THEME-d)", async () => {
+    const root = document.documentElement;
+    const style = document.createElement("style");
+    style.textContent =
+      ":root { --panel-2: #000001; --ansi-red: #000002; --ansi-bright-white: #000003; }" +
+      ':root[data-theme="light"] { --panel-2: #fffff1; --ansi-red: #fffff2; --ansi-bright-white: #fffff3; }';
+    document.head.append(style);
+    try {
+      const { term, resolve } = setup();
+      await resolve();
+      expect(term().options.theme).toMatchObject({
+        background: "#000001",
+        red: "#000002",
+        brightWhite: "#000003",
+      });
+      expect(term().options.minimumContrastRatio).toBe(1);
+      act(() => applyTheme("light", root, themeStore));
+      expect(term().options.theme).toMatchObject({
+        background: "#fffff1",
+        red: "#fffff2",
+        brightWhite: "#fffff3",
+      });
+      expect(term().options.minimumContrastRatio).toBe(4.5);
+      act(() => applyTheme("dark", root, themeStore));
+      expect(term().options.theme).toMatchObject({ background: "#000001" });
+      expect(term().options.minimumContrastRatio).toBe(1);
+    } finally {
+      style.remove();
+      act(() => applyTheme("dark", root, themeStore));
+    }
+  });
+
+  it("follows the font family and cursor of the settings live and refits the PTY (T-INV-73)", async () => {
+    try {
+      lookStore.setState({
+        look: {
+          ...DEFAULT_LOOK,
+          terminal: { fontFamily: "", cursorStyle: "underline", cursorBlink: false },
+        },
+      });
+      const { ipc, term, resolve } = setup();
+      await resolve();
+      expect(term().options).toMatchObject({
+        fontFamily: "monospace",
+        cursorStyle: "underline",
+        cursorBlink: false,
+      });
+      ipc.ptyResize.mockClear();
+      act(() =>
+        lookStore.setState({
+          look: {
+            ...DEFAULT_LOOK,
+            terminal: { fontFamily: "Wide", cursorStyle: "bar", cursorBlink: true },
+          },
+        }),
+      );
+      expect(term().options).toMatchObject({
+        fontFamily: "Wide",
+        cursorStyle: "bar",
+        cursorBlink: true,
+      });
+      await settleResize();
+      expect(ipc.ptyResize).toHaveBeenCalledWith("s1", 40, 10);
+      // Only the cursor changed: no new grid.
+      ipc.ptyResize.mockClear();
+      act(() =>
+        lookStore.setState({
+          look: {
+            ...DEFAULT_LOOK,
+            terminal: { fontFamily: "Wide", cursorStyle: "block", cursorBlink: true },
+          },
+        }),
+      );
+      await settleResize();
+      expect(term().options.cursorStyle).toBe("block");
+      expect(ipc.ptyResize).not.toHaveBeenCalled();
+    } finally {
+      lookStore.setState({ look: DEFAULT_LOOK });
+    }
+  });
 });
 
 describe("TerminalPane input and menu (T-M2-05)", () => {
@@ -493,7 +622,14 @@ describe("TerminalPane input and menu (T-M2-05)", () => {
         save: vi.fn(),
         send: vi.fn(),
         hookStatus: vi.fn(() => null),
+        claudeRunning: vi.fn(() => false),
         unsent: vi.fn(() => false),
+        resume: vi.fn(),
+        tell: vi.fn(),
+        sendPrompt: vi.fn(),
+        upperState: vi.fn(() => "none" as const),
+        registerStarter: vi.fn(() => () => undefined),
+        startWithPrompt: vi.fn(),
       };
       const { ipc, term, resolve, setStatus, handlers, view } = setup({ worklog });
       await resolve();
@@ -503,14 +639,18 @@ describe("TerminalPane input and menu (T-M2-05)", () => {
         expect.any(Function),
         expect.any(Function),
         expect.any(Function),
+        expect.any(Function),
       );
-      const [, , write, , bracketed] = worklog.attach.mock.calls[0] as unknown as [
+      const [, , write, , bracketed, cwd] = worklog.attach.mock.calls[0] as unknown as [
         string,
         string,
         (d: string) => Promise<unknown>,
         () => string,
         () => boolean,
+        () => string | null,
       ];
+      // Where the shell started, for the folder a typed line names (STAB-17).
+      expect(cwd()).toBe("src");
       // Kodare's own lines go through the backend's Claude-only write (S-A2), not the keystroke path.
       void write("line");
       expect(ipc.ptyWriteClaude).toHaveBeenLastCalledWith("s1", "line");
@@ -537,7 +677,14 @@ describe("TerminalPane input and menu (T-M2-05)", () => {
         save: vi.fn(),
         send: vi.fn(),
         hookStatus: vi.fn(),
+        claudeRunning: vi.fn(() => false),
         unsent: vi.fn(),
+        resume: vi.fn(),
+        tell: vi.fn(),
+        sendPrompt: vi.fn(),
+        upperState: vi.fn(() => "none" as const),
+        registerStarter: vi.fn(() => () => undefined),
+        startWithPrompt: vi.fn(),
       };
       const p = setup({ role: "personal", worklog: other });
       await p.resolve();
@@ -545,6 +692,73 @@ describe("TerminalPane input and menu (T-M2-05)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe("a resume line withheld in an untrusted project (T-INV-30)", () => {
+    const LINE =
+      "Kodare: read ../workspace/worklog/README.md. Do not start any work until I say so.";
+    const fakeWorklog = (resume: ClaudeWorklog["resume"]) => ({
+      attach: vi.fn(() => ({
+        output: vi.fn(),
+        status: vi.fn(),
+        input: vi.fn(),
+        dispose: vi.fn(),
+      })),
+      save: vi.fn(),
+      send: vi.fn(),
+      hookStatus: vi.fn(() => null),
+      claudeRunning: vi.fn(() => false),
+      unsent: vi.fn(() => false),
+      resume: vi.fn(resume),
+      tell: vi.fn(),
+      sendPrompt: vi.fn(),
+      upperState: vi.fn(() => "none" as const),
+      registerStarter: vi.fn(() => () => undefined),
+      startWithPrompt: vi.fn(),
+    });
+
+    it("offers Resume anyway, which types the line into that session and then goes", async () => {
+      const worklog = fakeWorklog(() => Promise.resolve());
+      const { resolve } = setup({ worklog });
+      await resolve({ resumeWithheld: LINE });
+      const bar = screen.getByRole("group", { name: "Worklog resume" });
+      expect(bar.textContent).toContain("not trusted");
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Resume anyway" }));
+      });
+      expect(worklog.resume).toHaveBeenCalledWith("s1", LINE);
+      expect(screen.queryByRole("group", { name: "Worklog resume" })).toBeNull();
+    });
+
+    it("says why when it could not be typed, and stays", async () => {
+      const worklog = fakeWorklog(() =>
+        Promise.reject(new Error("Claude Code is asking a question; nothing was typed")),
+      );
+      const { resolve, notify } = setup({ worklog });
+      await resolve({ resumeWithheld: LINE });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Resume anyway" }));
+      });
+      expect(notify).toHaveBeenLastCalledWith(
+        "Could not resume from the worklog: Claude Code is asking a question; nothing was typed",
+      );
+      expect(screen.getByRole("button", { name: "Resume anyway" })).toBeTruthy();
+      // Dismiss removes it without typing.
+      fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+      expect(screen.queryByRole("group", { name: "Worklog resume" })).toBeNull();
+      expect(worklog.resume).toHaveBeenCalledTimes(1);
+    });
+
+    it("is not offered without a withheld line, nor in the personal terminal", async () => {
+      const a = setup({ worklog: fakeWorklog(() => Promise.resolve()) });
+      await a.resolve();
+      expect(screen.queryByRole("group", { name: "Worklog resume" })).toBeNull();
+      a.view.unmount();
+
+      const b = setup({ role: "personal", worklog: fakeWorklog(() => Promise.resolve()) });
+      await b.resolve({ resumeWithheld: LINE });
+      expect(screen.queryByRole("group", { name: "Worklog resume" })).toBeNull();
+    });
   });
 
   it("Ctrl+Shift+C copies the selection; Ctrl+C copies it too, then interrupts again (AC-M2-17, -19, F14-09)", async () => {
@@ -659,7 +873,7 @@ describe("TerminalPane input and menu (T-M2-05)", () => {
     expect(term().pasted).toEqual(["primary-text"]);
   });
 
-  it("the context menu offers Copy, Paste, Zoom, Restart shell and Clear (AC-M2-17, REQ-TERM-13)", async () => {
+  it("the context menu offers Copy, Paste, Find, Zoom, Restart shell and Clear (AC-M2-17, REQ-TERM-13)", async () => {
     const { ipc, term, view, resolve, toggleZoom } = setup();
     await resolve();
     const open = () =>
@@ -672,6 +886,7 @@ describe("TerminalPane input and menu (T-M2-05)", () => {
     expect(items.map((i) => i.textContent)).toEqual([
       "CopyCtrl+C",
       "PasteCtrl+Shift+V",
+      "Find…Ctrl+Shift+F",
       "ZoomCtrl+Shift+Enter",
       "Restart shell",
       "Clear",
@@ -691,6 +906,29 @@ describe("TerminalPane input and menu (T-M2-05)", () => {
     expect(ipc.ptyCwd).toHaveBeenCalledWith("p1", "s1");
     expect(ipc.ptySpawn).toHaveBeenCalledTimes(2);
     expect(ipc.ptySpawn.mock.calls[1]![2]).toBe("sub");
+  });
+
+  it("the menu's Zoom shows the keys in force: changed in Settings, or none when off (UX-06)", async () => {
+    const { view, resolve } = setup();
+    await resolve();
+    const zoomItem = () => {
+      fireEvent.contextMenu(view.container.querySelector(".terminal__xterm")!);
+      const item = screen.getByRole("menuitem", { name: /Zoom/ });
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+      return item;
+    };
+    try {
+      setShortcutOverrides({ zoomTerminal: "Ctrl+Alt+Z" });
+      const changed = zoomItem();
+      expect(changed).toHaveTextContent("ZoomCtrl+Alt+Z");
+      expect(changed).toHaveAttribute("aria-keyshortcuts", "Control+Alt+Z");
+      setShortcutOverrides({ zoomTerminal: "" });
+      const off = zoomItem();
+      expect(off).toHaveTextContent(/^Zoom$/);
+      expect(off).not.toHaveAttribute("aria-keyshortcuts");
+    } finally {
+      setShortcutOverrides({});
+    }
   });
 
   it("Escape closes the context menu and gives the focus back to the terminal (F-T-M2-05-03)", async () => {
@@ -1064,6 +1302,49 @@ describe("createTerminalHost wiring (F-T-M2-07-09)", () => {
       vi.useRealTimers();
     }
   });
+
+  it("a project long in the background keeps fewer scrollback lines (T-INV-71, STAB-19)", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const { ipc } = setup(); // only for its fake IPC
+      cleanup();
+      terms.length = 0;
+      const settings = createTerminalSettings();
+      settings.setState({ scrollback: 20_000 });
+      const host = createTerminalHost(ipc, settings, vi.fn());
+      const slot = (active: boolean) =>
+        host({
+          projectId: "p7",
+          role: "personal",
+          title: "Personal",
+          active,
+          cwd: null,
+          root: "/r",
+          zoomed: false,
+          toggleZoom: () => undefined,
+        });
+      const view = render(<>{slot(false)}</>);
+      await flush();
+      expect(terms[0]!.options.scrollback).toBe(20_000);
+      // A look elsewhere shorter than the delay changes nothing.
+      await act(async () => vi.advanceTimersByTime(BACKGROUND_TRIM_MS - 1000));
+      view.rerender(<>{slot(true)}</>);
+      view.rerender(<>{slot(false)}</>);
+      await act(async () => vi.advanceTimersByTime(BACKGROUND_TRIM_MS - 1000));
+      expect(terms[0]!.options.scrollback).toBe(20_000);
+      await act(async () => vi.advanceTimersByTime(1000));
+      expect(terms[0]!.options.scrollback).toBe(BACKGROUND_SCROLLBACK);
+      // Active again: the setting.
+      view.rerender(<>{slot(true)}</>);
+      expect(terms[0]!.options.scrollback).toBe(20_000);
+      expect(terms).toHaveLength(1);
+      // A setting below the background cap is never raised.
+      expect(scrollbackFor(1_000, true)).toBe(1_000);
+      expect(scrollbackFor(50_000, false)).toBe(50_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("createFontSizeControl (F-T-M2-06-05)", () => {
@@ -1198,17 +1479,359 @@ describe("visibleText (F-M4-Q-01)", () => {
 });
 
 describe("header (F14-09, F14-19)", () => {
+  afterEach(() => setHomeFolders([]));
+
   it("shows the name and the folder with ~ for home; no tooltip on the terminal", () => {
-    expect(headerDir("/home/u/proj", "src/a")).toBe("~/proj/src/a");
-    expect(headerDir("/home/u", ".")).toBe("~");
-    expect(headerDir("/srv/p", null)).toBe("/srv/p");
-    expect(headerDir("/srv/p\x1b", ".")).toBe("/srv/p?");
+    const home = ["/home/u"];
+    expect(headerDir("/home/u/proj", "src/a", home)).toBe("~/proj/src/a");
+    expect(headerDir("/home/u", ".", home)).toBe("~");
+    expect(headerDir("/srv/p", null, home)).toBe("/srv/p");
+    expect(headerDir("/srv/p\x1b", ".", home)).toBe("/srv/p?");
     // Direction overrides and invisible characters (F-M13-S-09).
-    expect(headerDir("/srv/p", "a\u202Etxt.exe\u200B")).toBe("/srv/p/a\uFFFDtxt.exe\uFFFD");
+    expect(headerDir("/srv/p", "a\u202Etxt.exe\u200B", home)).toBe("/srv/p/a\uFFFDtxt.exe\uFFFD");
+    setHomeFolders(home);
     const { view } = setup();
     expect(view.container.querySelector(".terminal__xterm")).not.toHaveAttribute("title");
     expect(view.container.querySelector(".terminal__header")).toHaveTextContent(
       /Claude Code\s*~\/beta/,
     );
+  });
+
+  it("shortens only the user's own home folder, as the backend names it (T-INV-57, UX-07)", () => {
+    // Another user's home, or any /home/<name> before the backend has named one, stays as it is.
+    expect(headerDir("/home/other/p", ".", ["/home/u"])).toBe("/home/other/p");
+    expect(headerDir("/home/u/p", ".", [])).toBe("/home/u/p");
+    expect(headerDir("/Users/u/p", ".", ["/home/u"])).toBe("/Users/u/p");
+    // Fedora Atomic (canonical /var/home), root's home, a prefix that is not a whole folder.
+    expect(headerDir("/var/home/u/p", ".", ["/home/u", "/var/home/u"])).toBe("~/p");
+    expect(headerDir("/root/p", "src", ["/root"])).toBe("~/p/src");
+    expect(headerDir("/home/user2/p", ".", ["/home/user"])).toBe("/home/user2/p");
+  });
+});
+
+describe("terminal gate and AI tool (T-INV-11, SEC-07, D-023 amended)", () => {
+  /** A live host with the gate (`allowed` from the backend) and the AI-tool check, and the fake IPC. */
+  function gated(over: {
+    allowed?: boolean;
+    role?: "claude" | "personal";
+    ai?: AiToolStatus | Error;
+  }) {
+    const { ipc } = setup(); // only for its fake IPC
+    cleanup();
+    terms.length = 0;
+    ipc.ptySpawn.mockClear();
+    const start = vi.fn(async () => ({ allowed: true, trusted: false }));
+    const gate = createTerminalGate({
+      status: async () => ({ allowed: over.allowed ?? false, trusted: false }),
+      start,
+    });
+    const trustSet = vi.fn(async (_id: string, t: boolean) => ({ trusted: t, root: "/r" }));
+    const trust = createProjectTrust({
+      status: async () => ({ trusted: false, root: "/r" }),
+      set: trustSet,
+    });
+    const aiTools = vi.fn(async () => {
+      if (over.ai instanceof Error) throw over.ai;
+      return over.ai ?? { state: "ready" as const, tools: [] };
+    });
+    const host = createTerminalHost(
+      ipc,
+      createTerminalSettings(),
+      vi.fn(),
+      {},
+      undefined,
+      undefined,
+      { gate, trust, aiTools },
+    );
+    gate.getState().load("p7");
+    trust.getState().load("p7");
+    const slot = (role: "claude" | "personal") =>
+      host({
+        projectId: "p7",
+        role,
+        title: role === "claude" ? "Claude Code" : "Personal",
+        active: true,
+        cwd: null,
+        root: "/r",
+        zoomed: false,
+        toggleZoom: () => undefined,
+      });
+    const view = render(<>{slot(over.role ?? "personal")}</>);
+    return { ipc, gate, trust, trustSet, start, aiTools, view };
+  }
+
+  const missing = (canInstall: boolean): AiToolStatus => ({
+    state: "missing",
+    tools: [
+      {
+        id: "claude",
+        name: "Claude Code",
+        installed: false,
+        canInstall,
+        installCommand: "curl -fsSL https://claude.ai/install.sh | bash",
+      },
+    ],
+  });
+
+  it("an unknown folder starts no shell until asked; Not now, then Start terminals starts it", async () => {
+    const { ipc, trust, start } = gated({});
+    await flush();
+    await flush();
+    expect(ipc.ptySpawn).not.toHaveBeenCalled();
+    expect(screen.getByText("Start the terminals in this folder?")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+    expect(ipc.ptySpawn).not.toHaveBeenCalled();
+    // The same question in Documents is not asked again in this session.
+    expect(asksTrust(trust.getState(), "p7")).toBe(false);
+    expect(screen.getByText("The terminals have not been started")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Start terminals" }));
+    await flush();
+    await flush();
+    expect(start).toHaveBeenCalledWith("p7");
+    expect(ipc.ptySpawn).toHaveBeenCalledTimes(1);
+  });
+
+  it("Trust and start trusts the project and starts the terminal", async () => {
+    const { ipc, trustSet } = gated({});
+    await flush();
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Trust and start" }));
+    await flush();
+    await flush();
+    expect(trustSet).toHaveBeenCalledWith("p7", true);
+    expect(ipc.ptySpawn).toHaveBeenCalledTimes(1);
+  });
+
+  it("a known or trusted folder starts at once, without a question", async () => {
+    const { ipc } = gated({ allowed: true });
+    await flush();
+    await flush();
+    expect(screen.queryByText("Start the terminals in this folder?")).toBeNull();
+    expect(ipc.ptySpawn).toHaveBeenCalledTimes(1);
+  });
+
+  it("without Claude Code the upper pane shows the logo and Choose AI tool; only the click installs", async () => {
+    const { ipc, view } = gated({ allowed: true, role: "claude", ai: missing(true) });
+    await flush();
+    await flush();
+    expect(ipc.ptySpawn).not.toHaveBeenCalled();
+    expect(view.container.querySelector(".ai-tool__logo")).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Choose AI tool" }));
+    expect(screen.getByText(/official installer/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Install and start" }));
+    await flush();
+    expect(ipc.ptySpawn).toHaveBeenCalledTimes(1);
+    expect(ipc.ptySpawn.mock.calls[0]![1]).toBe("claude");
+    expect((ipc.ptySpawn.mock.calls[0] as unknown[])[6]).toBe(true); // install
+  });
+
+  it("with Kodare's installer off it shows the command; Check again starts it once it is there", async () => {
+    const { ipc, aiTools } = gated({ allowed: true, role: "claude", ai: missing(false) });
+    await flush();
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Choose AI tool" }));
+    expect(screen.queryByRole("button", { name: "Install and start" })).toBeNull();
+    expect(screen.getByText("curl -fsSL https://claude.ai/install.sh | bash")).toBeInTheDocument();
+    aiTools.mockResolvedValueOnce({ state: "ready", tools: [] });
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    await flush();
+    await flush();
+    expect(ipc.ptySpawn).toHaveBeenCalledTimes(1);
+    expect(ipc.ptySpawn.mock.calls[0]).toHaveLength(6); // no install
+  });
+
+  it("a found tool, or a failed check, starts the upper terminal at once without installing", async () => {
+    const { ipc } = gated({ allowed: true, role: "claude" });
+    await flush();
+    await flush();
+    expect(ipc.ptySpawn).toHaveBeenCalledTimes(1);
+    expect(ipc.ptySpawn.mock.calls[0]).toHaveLength(6);
+    cleanup();
+    const failed = gated({ allowed: true, role: "claude", ai: new Error("no") });
+    await flush();
+    await flush();
+    expect(failed.ipc.ptySpawn).toHaveBeenCalledTimes(1);
+    expect(failed.ipc.ptySpawn.mock.calls[0]).toHaveLength(6);
+  });
+});
+
+describe("terminal find bar (T-INV-58, UX-09)", () => {
+  const keyEvent = (key: string, mods: { ctrl?: boolean; shift?: boolean } = {}) =>
+    new KeyboardEvent("keydown", { key, ctrlKey: !!mods.ctrl, shiftKey: !!mods.shift });
+
+  it("Ctrl+Shift+F opens it with the selection, searches upwards, Escape closes it back to the terminal", async () => {
+    const { term, resolve, ipc } = setup();
+    await resolve();
+    // Ctrl+F stays the shell's (readline's forward-char).
+    expect(term().keyHandler!(keyEvent("f", { ctrl: true }))).toBe(true);
+    term().selection = "error";
+    act(() => {
+      expect(term().keyHandler!(keyEvent("F", { ctrl: true, shift: true }))).toBe(false);
+    });
+    const field = screen.getByRole("textbox", { name: "Find in terminal" });
+    expect(field).toHaveValue("error");
+    expect(document.activeElement).toBe(field);
+    const search = searches[0]!;
+    expect(search.findPrevious).toHaveBeenLastCalledWith(
+      "error",
+      expect.objectContaining({ caseSensitive: false, regex: false }),
+    );
+    // Enter: the match above; Shift+Enter: the one below.
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(search.findPrevious).toHaveBeenCalledTimes(2);
+    fireEvent.keyDown(field, { key: "Enter", shiftKey: true });
+    expect(search.findNext).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(field, { key: "F3" });
+    expect(search.findPrevious).toHaveBeenCalledTimes(3);
+    // The count comes from the addon's result events.
+    act(() => search.results?.({ resultIndex: 1, resultCount: 4 }));
+    expect(screen.getByRole("status")).toHaveTextContent("2 of 4");
+    // Matches the bar selects do not become the primary selection.
+    vi.useFakeTimers();
+    try {
+      term().selectionChanged?.();
+      vi.advanceTimersByTime(200);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(ipc.clipboardWrite).not.toHaveBeenCalledWith("primary", expect.anything());
+    const focused = term().focused;
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(screen.queryByRole("search")).toBeNull();
+    expect(search.clearDecorations).toHaveBeenCalled();
+    expect(term().focused).toBe(focused + 1);
+  });
+
+  it("the buttons keep the focus in the field; the toggles search again with their option", async () => {
+    const { term, resolve, view } = setup();
+    await resolve();
+    fireEvent.contextMenu(view.container.querySelector(".terminal__xterm")!);
+    fireEvent.click(screen.getByRole("menuitem", { name: /Find/ }));
+    const field = screen.getByRole("textbox", { name: "Find in terminal" });
+    expect(document.activeElement).toBe(field);
+    fireEvent.change(field, { target: { value: "x+" } });
+    const search = searches[0]!;
+    const caseButton = screen.getByRole("button", { name: "Match case" });
+    // A mouse press on a button does not move the focus (its default is prevented).
+    expect(fireEvent.mouseDown(caseButton)).toBe(false);
+    fireEvent.click(caseButton);
+    expect(caseButton).toHaveAttribute("aria-pressed", "true");
+    expect(search.findPrevious).toHaveBeenLastCalledWith(
+      "x+",
+      expect.objectContaining({ caseSensitive: true }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Regular expression" }));
+    expect(search.findPrevious).toHaveBeenLastCalledWith(
+      "x+",
+      expect.objectContaining({ regex: true }),
+    );
+    search.findPrevious.mockImplementationOnce(() => {
+      throw new SyntaxError("bad");
+    });
+    fireEvent.change(field, { target: { value: "(" } });
+    expect(screen.getByRole("status")).toHaveTextContent("Invalid regular expression");
+    fireEvent.click(screen.getByRole("button", { name: /Match below/ }));
+    expect(search.findNext).toHaveBeenLastCalledWith("(", expect.anything());
+    // Ctrl+Shift+F again keeps the bar and its text, and selects the field again.
+    act(() => {
+      term().keyHandler!(keyEvent("F", { ctrl: true, shift: true }));
+    });
+    expect(screen.getAllByRole("search")).toHaveLength(1);
+    expect(field).toHaveValue("(");
+    fireEvent.click(screen.getByRole("button", { name: /Close find/ }));
+    expect(screen.queryByRole("search")).toBeNull();
+  });
+});
+
+describe("terminal links (T-INV-58, D-198)", () => {
+  /** A fake buffer line of `text`, one cell per character. */
+  const line = (text: string, wrapped = false) => ({
+    isWrapped: wrapped,
+    length: 80,
+    translateToString: () => text,
+    getCell: (x: number) => ({
+      getChars: () => text[x] ?? "",
+      getWidth: () => 1,
+    }),
+  });
+
+  type FakeLink = { text: string; activate(e: Partial<MouseEvent>, t: string): void };
+
+  function withLinks() {
+    const links: TerminalLinks = {
+      isFile: vi.fn((_p: string, path: string) => Promise.resolve(path === "src/main.ts")),
+      open: vi.fn(),
+    };
+    const s = setup({ links });
+    const rows = [line("see https://example.com/a and src/main.ts:12:3 or nope.ts:1")];
+    (s.term().buffer.active as unknown as { getLine(y: number): unknown }).getLine = (y: number) =>
+      rows[y];
+    const provide = () =>
+      new Promise<FakeLink[]>((done) =>
+        s.term().linkProviders[0]!.provideLinks(1, (l) => done((l ?? []) as FakeLink[])),
+      );
+    return { ...s, links, provide };
+  }
+
+  it("Ctrl+click opens a web address and a project file at its line; a plain click opens nothing", async () => {
+    const { links, provide, resolve } = withLinks();
+    // The shell's directory is the root: `src/main.ts` resolves inside the project.
+    await resolve({ cwd: "." });
+    const found = await provide();
+    expect(found.map((l) => l.text)).toEqual(["https://example.com/a", "src/main.ts:12:3"]);
+    expect(links.isFile).toHaveBeenCalledWith("p1", "src/main.ts");
+    expect(links.isFile).toHaveBeenCalledWith("p1", "nope.ts");
+    found[0]!.activate({ ctrlKey: false, metaKey: false, button: 0 }, found[0]!.text);
+    expect(links.open).not.toHaveBeenCalled();
+    found[0]!.activate({ ctrlKey: true, metaKey: false, button: 0 }, found[0]!.text);
+    expect(links.open).toHaveBeenLastCalledWith("p1", {
+      kind: "url",
+      url: "https://example.com/a",
+    });
+    found[1]!.activate({ ctrlKey: true, metaKey: false, button: 0 }, found[1]!.text);
+    expect(links.open).toHaveBeenLastCalledWith("p1", {
+      kind: "file",
+      path: "src/main.ts",
+      line: 12,
+      column: 3,
+    });
+  });
+
+  it("OSC 8 hyperlinks take the same gate: other schemes are refused with a notice", async () => {
+    const { links, term, notify } = withLinks();
+    const handler = term().options.linkHandler as {
+      activate(e: Partial<MouseEvent>, uri: string): void;
+    };
+    handler.activate({ ctrlKey: true, button: 0 }, "javascript:alert(1)");
+    expect(links.open).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenLastCalledWith(
+      "Could not follow the link: only http, https and mailto links open outside Kodare",
+    );
+    handler.activate({ ctrlKey: true, button: 0 }, "file:///etc/passwd");
+    expect(notify).toHaveBeenLastCalledWith(
+      "Could not follow the link: it points outside the project",
+    );
+    handler.activate({ ctrlKey: true, button: 0 }, "https://example.com/");
+    expect(links.open).toHaveBeenLastCalledWith("p1", { kind: "url", url: "https://example.com/" });
+    handler.activate({ ctrlKey: true, button: 0 }, "file:///home/u/beta/src/main.ts");
+    await act(async () => undefined);
+    expect(links.open).toHaveBeenLastCalledWith("p1", {
+      kind: "file",
+      path: "src/main.ts",
+      line: null,
+      column: null,
+    });
+  });
+
+  it("without the app's link handling no links are registered, and OSC 8 links open nothing", () => {
+    const { term } = setup();
+    expect(term().linkProviders).toHaveLength(0);
+    const handler = term().options.linkHandler as {
+      activate(e: Partial<MouseEvent>, uri: string): void;
+    };
+    // Not xterm's default (a confirm() and window.open).
+    const open = vi.spyOn(window, "open");
+    handler.activate({ ctrlKey: true, button: 0 }, "https://example.com/");
+    expect(open).not.toHaveBeenCalled();
   });
 });

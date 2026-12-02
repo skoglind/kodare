@@ -309,3 +309,24 @@ fn a_session_end_without_a_frontend_closes_at_once() {
     c.listen(Channel::new(|_| Err(tauri::Error::WindowNotFound)));
     assert_eq!(c.on_session_end(), SessionEndStep::FinishNow);
 }
+
+// T-INV-57 (UX-17): the main window's title names the active project.
+#[test]
+fn main_title_names_the_active_project() {
+    use kodare_lib::inbox::InboxProject;
+    use kodare_lib::window::{main_title, MAIN_TITLE};
+    let p = |id: &str, name: &str| InboxProject {
+        id: id.into(),
+        name: name.into(),
+        root: format!("/srv/{name}"),
+    };
+    let projects = [p("s1", "alpha"), p("s2", "beta\u{1b}[31m")];
+    assert_eq!(main_title(&projects, Some("s1")), "alpha — Kodare");
+    // Control characters never reach the title bar.
+    assert!(!main_title(&projects, Some("s2")).contains('\u{1b}'));
+    assert!(main_title(&projects, Some("s2")).ends_with(" — Kodare"));
+    // No project, or an id that is not open: Kodare alone.
+    assert_eq!(main_title(&projects, None), MAIN_TITLE);
+    assert_eq!(main_title(&projects, Some("gone")), "Kodare");
+    assert_eq!(main_title(&[], None), "Kodare");
+}

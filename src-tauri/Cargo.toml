@@ -16,11 +16,19 @@ default-run = "kodare"
 # `kodare-decision` binary shares with the app, without Tauri, GTK or WebKit. Test, lint and format with `--workspace`
 # / `--all`.
 [workspace]
-members = [".", "crates/kodare-core", "crates/kodare-decision"]
+members = [".", "crates/kodare-core", "crates/kodare-decision", "crates/kodare-task"]
 
 [lib]
 name = "kodare_lib"
 crate-type = ["rlib"]
+
+# Test-only code (T-INV-47, SEC-15, D-263): the local-server clients of the integration tests
+# (`jira::Client::local_for_tests`, `update_check::Fetcher::local_for_tests`) and the E2E build's switches (`test_support`:
+# a local fake Jira, a credential store in memory). Off by default, so no release build has any of it; `cargo test`
+# turns it on through the dev-dependency on this package below, the E2E build with `--features test-support`
+# (e2e/wdio.conf.ts).
+[features]
+test-support = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -36,22 +44,38 @@ libc = "0.2"
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 portable-pty = "0.9"
-gtk = "0.18"
 globset = "0.4"
 ignore = "0.4"
 sha2 = "0.10"
 regex = "1"
-zbus = "5"
 # Already in the tree through zbus (async-signal); the SIGTERM handler of S-B5.
 signal-hook-registry = "1"
 notify = { version = "8", default-features = false }
-keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 zeroize = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 tokio = { version = "1", default-features = false, features = ["time", "rt-multi-thread"] }
 
+# The Linux side of the platform seam (`src/platform/`, T-INV-84, D-297): GTK (clipboard, GIO launches, the
+# WebKitWebView's signals), D-Bus (the portal, logind, FileManager1, the single-instance hand-over, notifications), the
+# native dialog before Tauri and the Secret Service. Another target needs its own (and stops at the platform module's
+# `compile_error!` until it has one, D-298).
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+# The activation token's setters on GDK's Wayland and X11 displays (TASK-000056); already in the tree through Tao.
+gdkwayland-sys = "0.18"
+gdkx11-sys = "0.18"
+zbus = "5"
+# Already in the tree through tauri-plugin-dialog: the "Kodare is not responding" dialog of a second start, shown
+# before Tauri runs (STAB-22).
+rfd = { version = "0.17", default-features = false, features = ["gtk3"] }
+# Linux's Secret Service only: on another target without a native store feature the crate falls back to a mock store
+# that keeps nothing (PLAT-01).
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+
 [dev-dependencies]
 tempfile = "3"
+# This package with its test-only code, for the integration tests (D-263); a release build never has it.
+kodare = { path = ".", features = ["test-support"] }
 
 [profile.release]
 codegen-units = 1

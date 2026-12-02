@@ -10,6 +10,7 @@
 //   acted on once per `seq`: the window shows that project. A root waits until that project is open in the main
 //   window (the same command line opens it there).
 // - Only open projects: when the shown project closes, the window shows the active one (and follows again), or none.
+//   (The follow rule is shared with the Tasks window: follow.ts.)
 // - The selection is kept per project, so switching back returns to the same decision.
 // - **Unsent answers** (T-M7-07): the page reports them (`drafts`); closing the window with any makes the backend
 //   ask the page first (`closeAsked` grows): the window asks the user, and "Discard and close" reports none and
@@ -17,17 +18,18 @@
 import { createStore, type StoreApi } from "zustand/vanilla";
 import { toIpcError } from "../ipc/errors";
 import type { InboxDraft, InboxProject, InboxSnapshot } from "../ipc/types";
+import { followProject, newFollowMemory } from "./follow";
 
 export interface InboxServices {
   listen(onChange: (snapshot: InboxSnapshot) => void): Promise<void>;
-  /** The project shown now (the window title names it). */
-  showing(projectId: string | null): Promise<void>;
   setOptions(alwaysOnTop: boolean, reopenAtStart: boolean): Promise<void>;
   close(): Promise<void>;
   /** The decisions holding an unsent answer now (whole list). */
   drafts(drafts: InboxDraft[]): Promise<void>;
   /** A project file named in a decision, opened in the main window's Documents. */
   openFile(projectId: string, path: string, line: number | null): Promise<void>;
+  /** Settings › Project › Decisions (auto mode) in the main window (T-INV-48, WB-24); absent: the chip is a label. */
+  openSettings?(projectId: string): Promise<void>;
 }
 
 export type InboxLink =
@@ -54,7 +56,7 @@ export interface InboxState {
   optionsError: string | null;
   /** Closing the window waits for the user: unsent answers would be lost. */
   closeAsked: boolean;
-  /** Why the last file link could not be opened. */
+  /** Why the last file link (or the auto mode setting, T-INV-48) could not be opened. */
   fileError: string | null;
   /** Subscribes to the backend's channel (once). */
   start(): Promise<void>;
@@ -74,31 +76,22 @@ export interface InboxState {
   closeDiscarding(): Promise<void>;
   /** Opens a project file in the main window's Documents; a failure is kept in `fileError`. */
   openFile(projectId: string, path: string, line: number | null): Promise<void>;
+  /** Whether the main window can open the auto mode setting (`openSettings` given). */
+  canOpenSettings: boolean;
+  /** Opens Settings › Project › Decisions in the main window; a failure is kept in `fileError`. */
+  openSettings(projectId: string): Promise<void>;
 }
 
 export type InboxStore = StoreApi<InboxState>;
 
 export function createInboxState(services: InboxServices): InboxStore {
   let started: Promise<void> | null = null;
-  /** The last request acted on. */
-  let seq = 0;
-  /** A command-line root not open yet. */
-  let waitingRoot: string | null = null;
-  /** The title last reported. */
-  let titled: string | null | undefined;
+  /** The last request acted on and a command-line root not open yet. */
+  const follow = newFollowMemory();
   /** The last close question acted on. */
   let closeSeq = 0;
 
   const store = createStore<InboxState>()((set, get) => {
-    const report = () => {
-      const current = get().current;
-      if (current === titled) return;
-      titled = current;
-      Promise.resolve()
-        .then(() => services.showing(current))
-        .catch(() => undefined);
-    };
-
     return {
       link: { kind: "connecting" },
       projects: [],
@@ -121,40 +114,17 @@ export function createInboxState(services: InboxServices): InboxStore {
         return started;
       },
       apply(snapshot) {
-        const { projects, active } = snapshot;
-        const open = (id: string | null | undefined): id is string =>
-          !!id && projects.some((p) => p.id === id);
-        let { current, pinned } = get();
+        const { projects } = snapshot;
+        const open = (id: string) => projects.some((p) => p.id === id);
+        const { active, current, pinned, requested } = followProject(snapshot, get(), follow);
         let selected = get().selected;
-        const request = snapshot.request;
-        if (request && request.seq > seq) {
-          seq = request.seq;
-          waitingRoot = null;
-          if (open(request.projectId)) {
-            current = request.projectId;
-            // Asked for by name: it stays even when another tab is active.
-            if (current !== active) pinned = true;
-            if (request.decisionId) selected = { ...selected, [current]: request.decisionId };
-          } else if (request.root !== null) waitingRoot = request.root;
-        }
+        const decisionId = snapshot.request?.decisionId;
+        if (requested !== null && decisionId) selected = { ...selected, [requested]: decisionId };
         const asked = (snapshot.closeAsked ?? 0) > closeSeq;
         if (asked) closeSeq = snapshot.closeAsked;
-        if (waitingRoot !== null) {
-          const match = projects.find((p) => p.root === waitingRoot);
-          if (match) {
-            current = match.id;
-            waitingRoot = null;
-            // The command line asked for this one: it stays even when another tab is active.
-            pinned = match.id !== active;
-          }
-        }
-        if (!open(current) || (!pinned && open(active))) {
-          if (!open(current)) pinned = false;
-          current = open(active) ? active : (projects[0]?.id ?? null);
-        }
         set({
           projects,
-          active: open(active) ? active : null,
+          active,
           current,
           pinned,
           alwaysOnTop: snapshot.alwaysOnTop,
@@ -163,19 +133,16 @@ export function createInboxState(services: InboxServices): InboxStore {
           selected: Object.fromEntries(Object.entries(selected).filter(([id]) => open(id))),
           ...(asked ? { closeAsked: true } : {}),
         });
-        report();
       },
       choose(projectId) {
         const s = get();
         if (!s.projects.some((p) => p.id === projectId)) return;
         set({ current: projectId, pinned: s.pinned || projectId !== s.active });
-        report();
       },
       setPinned(pinned) {
         const s = get();
         if (pinned) set({ pinned: true });
         else set({ pinned: false, current: s.active ?? s.current });
-        report();
       },
       select(decisionId) {
         const { current, selected } = get();
@@ -221,6 +188,15 @@ export function createInboxState(services: InboxServices): InboxStore {
           await services.openFile(projectId, path, line);
         } catch (e) {
           set({ fileError: `Could not open ${path} in Kodare: ${toIpcError(e).message}` });
+        }
+      },
+      canOpenSettings: services.openSettings !== undefined,
+      async openSettings(projectId) {
+        set({ fileError: null });
+        try {
+          await services.openSettings?.(projectId);
+        } catch (e) {
+          set({ fileError: `Could not open Settings in Kodare: ${toIpcError(e).message}` });
         }
       },
     };

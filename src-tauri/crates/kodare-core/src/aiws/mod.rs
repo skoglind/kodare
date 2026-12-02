@@ -12,6 +12,7 @@
 //! it (or nobody does yet) and holds its lock while it is open.
 
 pub mod context;
+pub mod init_status;
 pub mod location;
 pub mod lock;
 pub mod marker;

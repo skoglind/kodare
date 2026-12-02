@@ -68,4 +68,41 @@ describe("isInboxPage", () => {
     expect(isInboxPage("")).toBe(false);
     expect(isInboxPage("?mode=main")).toBe(false);
   });
+
+  it("with `ready`, sends nothing before the start-up projects are open (T-INV-07, WB-41)", async () => {
+    const store = createStore<{ projects: OpenProject[]; activeId: string | null }>(() => ({
+      projects: [],
+      activeId: null,
+    }));
+    const send = vi.fn(async () => undefined);
+    let open = () => {};
+    const ready = new Promise<void>((r) => (open = r));
+    syncInboxProjects(store, send, ready);
+    await Promise.resolve();
+    // A reloaded main page starts empty: that list must never reach the Inbox window.
+    expect(send).not.toHaveBeenCalled();
+    store.setState({ projects: [project("s1", "/home/u/a")], activeId: "s1" });
+    await Promise.resolve();
+    expect(send).not.toHaveBeenCalled();
+    open();
+    await ready;
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenLastCalledWith([{ id: "s1", name: "a", root: "/home/u/a" }], "s1");
+  });
+
+  it("stopped before `ready`, it never sends", async () => {
+    const store = createStore<{ projects: OpenProject[]; activeId: string | null }>(() => ({
+      projects: [project("s1", "/home/u/a")],
+      activeId: "s1",
+    }));
+    const send = vi.fn(async () => undefined);
+    const stop = syncInboxProjects(store, send, Promise.resolve());
+    stop();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(send).not.toHaveBeenCalled();
+  });
 });

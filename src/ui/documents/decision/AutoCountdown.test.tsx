@@ -84,6 +84,7 @@ describe("auto mode in the decision view", () => {
     const { auto } = showAuto(withProposal(), {
       commit: async () => ({
         kind: "notEligible",
+        reason: "editedAfterSeen",
         message: "DEC-000012 was changed after Kodare first showed it",
       }),
     });

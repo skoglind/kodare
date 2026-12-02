@@ -20,6 +20,19 @@ fn wires(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| (*s).to_owned()).collect()
 }
 
+/// A new core; an inotify refusal is retried for up to 2 s (the desktop may use most of the per-user instances, and
+/// tests running in parallel each hold one while another test's dropped cores are being closed).
+fn new_core(sink: impl Fn(WatchBatch) + Send + Sync + Clone + 'static) -> WatchCore {
+    let started = Instant::now();
+    loop {
+        match WatchCore::new(sink.clone()) {
+            Ok(core) => return core,
+            Err(e) if started.elapsed() > Duration::from_secs(2) => panic!("no watcher: {e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
 fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("p");
@@ -29,7 +42,7 @@ fn fixture() -> Fixture {
     std::fs::write(root.join("src/a.txt"), "a\n").unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
-    let core = WatchCore::new(move |b| sink.lock().unwrap().push(b)).unwrap();
+    let core = new_core(move |b| sink.lock().unwrap().push(b));
     core.set(
         "p1",
         &root,
@@ -191,6 +204,18 @@ fn kodare_own_files_are_ignored_but_project_settings_are_reported() {
     assert!(!all_paths(&f, "p1")
         .iter()
         .any(|p| p == ".kodare/project.json"));
+    // The Kodare layout's folders (TASK-000078) are reported; Kodare's own records are not.
+    settle(&f);
+    std::fs::write(f.root.join(".kodare/lock"), "").unwrap();
+    std::fs::write(f.root.join(".kodare/activity.jsonl"), "").unwrap();
+    std::fs::create_dir(f.root.join(".kodare/tasks")).unwrap();
+    assert!(reported(&f, ".kodare/tasks"));
+    let all = all_paths(&f, "p1");
+    assert!(
+        !all.iter()
+            .any(|p| p == ".kodare/lock" || p == ".kodare/activity.jsonl"),
+        "{all:?}"
+    );
 }
 
 #[test]
@@ -335,6 +360,41 @@ fn git_state_files_are_reported_and_the_rest_of_git_is_not() {
     );
 }
 
+#[test]
+fn worktree_records_are_reported_when_added_removed_or_locked() {
+    // T-UX-02: `git worktree add/remove/lock` change `.git/worktrees`; the Files tab's group follows.
+    let f = fixture();
+    std::fs::create_dir_all(f.root.join(".git/refs/heads")).unwrap();
+    std::fs::write(f.root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    f.core.set(
+        "p1",
+        &f.root,
+        resolve_watch_set(&f.root, &wires(&["", "src"]), &[]),
+    );
+    settle(&f);
+    // The records' folder appears in the git directory (the first `git worktree add`).
+    std::fs::create_dir(f.root.join(".git/worktrees")).unwrap();
+    assert!(reported(&f, ".git/worktrees"));
+    // Sent again (as the frontend does on that path): the folder and each record are watched.
+    std::fs::create_dir(f.root.join(".git/worktrees/one")).unwrap();
+    f.core.set(
+        "p1",
+        &f.root,
+        resolve_watch_set(&f.root, &wires(&["", "src"]), &[]),
+    );
+    settle(&f);
+    std::fs::create_dir(f.root.join(".git/worktrees/two")).unwrap();
+    assert!(reported(&f, ".git/worktrees/two"));
+    std::fs::write(f.root.join(".git/worktrees/one/locked"), "busy").unwrap();
+    assert!(reported(&f, ".git/worktrees/one/locked"));
+    settle(&f);
+    // The rest of a record (its index, logs) is noise.
+    std::fs::write(f.root.join(".git/worktrees/one/index"), "x").unwrap();
+    assert!(quiet_git(&f), "{:?}", all_paths(&f, "p1"));
+    std::fs::remove_dir_all(f.root.join(".git/worktrees/two")).unwrap();
+    assert!(reported(&f, ".git/worktrees/two"));
+}
+
 fn quiet_git(f: &Fixture) -> bool {
     std::thread::sleep(Duration::from_millis(400));
     !all_paths(f, "p1").iter().any(|p| p.starts_with(".git"))
@@ -414,6 +474,11 @@ fn git_dirs_are_found_above_the_root_for_worktrees_and_nested_refs() {
         found.contains(&wt_git) && found.contains(&repo.join(".git")),
         "{found:?}"
     );
+    // The worktree records (T-UX-02): the folder and each record, from the main repository.
+    let wires: Vec<String> = git_watch_dirs(&repo).into_iter().map(|(_, w)| w).collect();
+    for w in [".git/worktrees", ".git/worktrees/wt"] {
+        assert!(wires.contains(&w.to_owned()), "{w}: {wires:?}");
+    }
 }
 
 #[test]
@@ -431,4 +496,14 @@ fn a_commit_on_a_nested_branch_in_a_parent_repository_is_reported() {
     settle(&f);
     std::fs::write(repo.join(".git/refs/heads/feature/x"), "abc\n").unwrap();
     assert!(reported(&f, ".git/refs/heads/feature/x"));
+}
+
+#[test]
+fn a_dropped_core_releases_its_inotify_instance() {
+    // T-INV-87: the collector thread held the watcher strongly, so every WatchCore kept its inotify instance for the
+    // life of the process; a few hundred cores exceed the per-user limit (128 by default) unless each is released
+    // (a refusal is retried for 2 s by `new_core`: a leak never recovers).
+    for _ in 0..300 {
+        drop(new_core(|_| {}));
+    }
 }

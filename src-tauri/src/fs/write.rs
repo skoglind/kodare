@@ -97,13 +97,8 @@ pub fn write_file_backed_up(
             if let Some(store) = backups {
                 let source = open_existing(root, &path).map_err(|e| beneath_error(rel, e))?;
                 store
-                    .backup_open(&super::backup::project_scope(root), rel, source, &path)
-                    .map_err(|e| {
-                        AppError::BackupFailed(format!(
-                            "Kodare could not make a backup of {} before saving, so nothing was saved: {e}",
-                            shown(rel)
-                        ))
-                    })?;
+                    .backup_open(&super::backup::project_scope(root), rel, source)
+                    .map_err(|e| backup_failed(rel, &e))?;
             }
             save(root, &path, content.as_bytes(), false)
         }
@@ -210,7 +205,16 @@ fn save(
     result
 }
 
-fn save_error(rel: &Path, e: std::io::Error) -> AppError {
+/// No backup of `rel` could be made (J15): `e` (from [`super::backup`]) names the backup folder when that is the
+/// cause, never `rel` again (F-T-M4-07-02).
+pub(crate) fn backup_failed(rel: &Path, e: &AppError) -> AppError {
+    AppError::BackupFailed(format!(
+        "Kodare could not make a backup of {} before saving, so nothing was saved: {e}",
+        shown(rel)
+    ))
+}
+
+pub(crate) fn save_error(rel: &Path, e: std::io::Error) -> AppError {
     match e.kind() {
         _ if beneath::is_escape(&e) => AppError::OutsideRoot(shown(rel)),
         std::io::ErrorKind::PermissionDenied => AppError::NotWritable(format!(

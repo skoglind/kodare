@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 
 use super::beneath::{self, Parent};
 use super::guard::{
-    beneath_error, refuse_kodare_dir, resolve_entry, resolve_in_root, resolve_new, shown,
-    validate_name, Entry,
+    beneath_error, refuse_kodare_dir, refuse_kodare_target, resolve_entry, resolve_in_root,
+    resolve_new, shown, validate_name, Entry,
 };
 use super::relpath;
 use crate::error::{AppError, AppResult};
@@ -90,6 +90,7 @@ pub fn move_entry(root: &Path, rel: &Path, to_dir: &Path) -> AppResult<String> {
     let entry = resolve_entry(root, rel)?;
     refuse_kodare_dir(root, &entry)?;
     let dest_dir = target_dir(root, to_dir)?;
+    refuse_kodare_target(root, &dest_dir)?;
     refuse_own_subtree(&entry, &dest_dir, "move")?;
     let new_rel = to_dir.join(&entry.name);
     if dest_dir == entry.parent {
@@ -117,6 +118,8 @@ pub fn move_entry(root: &Path, rel: &Path, to_dir: &Path) -> AppResult<String> {
 pub fn copy(root: &Path, rel: &Path, to_dir: &Path) -> AppResult<String> {
     let entry = resolve_entry(root, rel)?;
     let dest_dir = target_dir(root, to_dir)?;
+    // Copied out of `.kodare/` freely, into it only where a move may go (TASK-000084).
+    refuse_kodare_target(root, &dest_dir)?;
     refuse_own_subtree(&entry, &dest_dir, "copy")?;
     let t = entry.meta.file_type();
     if !(t.is_dir() || t.is_file() || t.is_symlink()) {
@@ -129,11 +132,7 @@ pub fn copy(root: &Path, rel: &Path, to_dir: &Path) -> AppResult<String> {
     // A link to a directory is named like a directory (it is shown as one) (F-T-M3-02-12).
     let is_dir = std::fs::metadata(&entry.path).is_ok_and(|m| m.is_dir());
     let fail = |new_rel: &Path, e: CopyError| match e {
-        CopyError::Partial(e) => AppError::Io(format!(
-            "{}: {e}; an incomplete copy was left at {}",
-            shown(rel),
-            shown(new_rel)
-        )),
+        CopyError::Partial(e) => partial_copy(rel, new_rel, e),
         CopyError::Io(e) if e.kind() == ErrorKind::NotFound => gone(rel, to_dir),
         e => op_error(new_rel, e),
     };
@@ -485,8 +484,21 @@ fn copy_level(
     Ok(())
 }
 
+// The messages below name each path once, first: "<path>: <reason>" for an I/O reason, "<path> <predicate>" for the
+// kinds that word their path (`AppError`); a notice that names the entry itself drops that leading path
+// (`reasonAbout` in `src/ipc/errors.ts`, F-T-M4-07-02).
+
+/// A copy of `rel` failed after it began: the source is named first, then where the incomplete copy is.
+pub(crate) fn partial_copy(rel: &Path, new_rel: &Path, e: std::io::Error) -> AppError {
+    AppError::Io(format!(
+        "{}: {e}; an incomplete copy was left at {}",
+        shown(rel),
+        shown(new_rel)
+    ))
+}
+
 /// The entry or the target folder went away meanwhile: both named, not the new path (T-M4-07, F-T-M4-07-01).
-fn gone(rel: &Path, to_dir: &Path) -> AppError {
+pub(crate) fn gone(rel: &Path, to_dir: &Path) -> AppError {
     AppError::NotFound(format!("{} or {}", shown(rel), folder_name(to_dir)))
 }
 
@@ -500,7 +512,7 @@ fn folder_name(dir: &Path) -> String {
 }
 
 /// Creating in `dir` failed: a missing folder is named as such (F-T-M4-07-01).
-fn create_error(dir: &Path, name: &str, e: std::io::Error) -> AppError {
+pub(crate) fn create_error(dir: &Path, name: &str, e: std::io::Error) -> AppError {
     if beneath::is_escape(&e) {
         AppError::OutsideRoot(shown(&dir.join(name)))
     } else if e.kind() == ErrorKind::NotFound {
@@ -510,7 +522,7 @@ fn create_error(dir: &Path, name: &str, e: std::io::Error) -> AppError {
     }
 }
 
-fn op_error(rel: &Path, e: impl Into<OpError>) -> AppError {
+pub(crate) fn op_error(rel: &Path, e: impl Into<OpError>) -> AppError {
     match e.into() {
         OpError(None) => AppError::AlreadyExists(shown(rel)),
         OpError(Some(e)) => match e.kind() {
@@ -528,7 +540,7 @@ fn op_error(rel: &Path, e: impl Into<OpError>) -> AppError {
 }
 
 /// An I/O error, or `None` for "the target exists".
-struct OpError(Option<std::io::Error>);
+pub(crate) struct OpError(Option<std::io::Error>);
 
 impl From<std::io::Error> for OpError {
     fn from(e: std::io::Error) -> Self {
