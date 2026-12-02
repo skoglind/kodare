@@ -4,10 +4,11 @@
 //! the login shell sources the profile once (so `PATH` from npm/nvm/mise setups is in effect), runs the fixed POSIX
 //! [`LAUNCHER`] script, and then continues as a normal interactive shell in the same directory (`exec` keeps the pid,
 //! so cwd tracking and kill semantics are unchanged). The launcher starts `claude` (`claude.path`, else `PATH`, else
-//! `~/.local/bin/claude`), or — when it is missing and `claude.autoInstall` is on — runs Anthropic's official
-//! installer under a lock (one install even when many projects start at once), downloaded completely to a temporary
-//! file first, and then starts it. Ctrl+C cancels the installation and leaves the shell. Kodare only starts the CLI;
-//! there is no API integration (REQ-AGT-01).
+//! `~/.local/bin/claude`), or — when it is missing, the user clicked "Choose AI tool" › Claude Code in the upper pane
+//! and `claude.autoInstall` is on (T-INV-11, D-023 amended: never without that click; the caller turns
+//! `auto_install` off otherwise) — runs Anthropic's official installer under a lock (one install even when many
+//! projects start at once), downloaded completely to a temporary file first, and then starts it. Ctrl+C cancels the
+//! installation and leaves the shell. Kodare only starts the CLI; there is no API integration (REQ-AGT-01).
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -167,14 +168,24 @@ pub fn launch_with_hooks(
 }
 
 /// Makes a login-shell spec run `command` first and then continue as an interactive shell. The second shell is not a
-/// login shell, so the profile runs once (F-T-M2-09-11).
+/// login shell, so the profile runs once (F-T-M2-09-11). fish runs a `-c` command in its own process group, so the
+/// terminal's foreground would stay the shell while Claude Code runs and Kodare would not see Claude Code there
+/// (TASK-000066, found with fish 4.9 by tests/login_shells.rs): `status job-control full` first gives the command a
+/// foreground process group of its own, as bash and zsh do with `-i`; the `exec`ed interactive fish starts with its
+/// default again.
 pub fn with_first_command(mut spec: SpawnSpec, command: &str) -> SpawnSpec {
     let shell = quote(&spec.program.to_string_lossy());
+    let fish = spec.program.file_name().and_then(OsStr::to_str) == Some("fish");
+    let jobs = if fish {
+        "status job-control full; "
+    } else {
+        ""
+    };
     spec.args = vec![
         "-l".into(),
         "-i".into(),
         "-c".into(),
-        format!("{command}; exec {shell} -i").into(),
+        format!("{jobs}{command}; exec {shell} -i").into(),
     ];
     spec
 }
@@ -252,7 +263,7 @@ pub fn session_spec_with_hooks(
 /// or an interpreter runs a `claude` script (`node …/claude`). Read from `/proc/<pid>/cmdline`.
 pub fn runs_claude(pid: i32) -> bool {
     use std::os::unix::ffi::OsStrExt;
-    let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+    let Some(cmdline) = crate::platform::process::cmdline(pid) else {
         return false;
     };
     let base = |arg: &[u8]| -> Option<String> {

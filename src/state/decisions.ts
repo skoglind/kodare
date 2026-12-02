@@ -15,6 +15,10 @@
 //   project tracked so far again, as updates may have been missed before the channel was in place.
 // - `forget()` with the project session (teardown, F-M3-A-08): late answers and updates for it are ignored.
 //
+// - Archived decisions (T-INV-50) are not in the summary: `loadArchived()` lists them (`decisions_archived`) for
+//   History's "Archived", and a shown decision that left the summary for the archive stays shown (read-only),
+//   loaded from the archive. The list is loaded again when the summary's archived count changes while it is held.
+//
 // Nothing here depends on the main window's layout: the Decision Inbox window (T-M7-06) uses the same store.
 import { createStore, type StoreApi } from "zustand/vanilla";
 import { toIpcError } from "../ipc/errors";
@@ -29,8 +33,11 @@ import type { Source, SourceState } from "./sources";
 
 export interface DecisionsServices {
   listen(onUpdate: (update: DecisionsUpdate) => void): Promise<void>;
-  list(projectId: string): Promise<DecisionsSummary>;
+  /** `fresh`: read the folder now instead of the latest derivation (the user's Refresh, T-INV-07 / WB-18). */
+  list(projectId: string, fresh?: boolean): Promise<DecisionsSummary>;
   show(projectId: string, decisionId: string): Promise<DecisionDetail>;
+  /** The archived decisions (T-INV-50); without it, none are listed. */
+  archived?(projectId: string): Promise<DecisionsSummary>;
   /** The clock (tests). */
   now?(): number;
 }
@@ -58,6 +65,12 @@ export type DetailState =
   | { kind: "missing" }
   | { kind: "error"; message: string };
 
+/** A project's archived decisions (T-INV-50), once asked for. */
+export type ArchivedDecisions =
+  | { kind: "loading" }
+  | { kind: "error"; message: string }
+  | { kind: "ready"; entries: DecisionEntry[]; refreshing: boolean };
+
 /** Whether the channel is in place: before `start()`, live, or it could not be set up (the summaries still load,
  * but do not follow changes). */
 export type Live = { kind: "idle" } | { kind: "live" } | { kind: "failed"; message: string };
@@ -66,6 +79,8 @@ export interface DecisionsState {
   byProject: Readonly<Record<string, ProjectDecisions>>;
   /** Keyed by `detailKey(projectId, decisionId)`; only decisions something shows. */
   details: Readonly<Record<string, DetailState>>;
+  /** Each project's archived decisions, once `loadArchived` asked for them (T-INV-50). */
+  archived: Readonly<Record<string, ArchivedDecisions>>;
   live: Live;
   /** Subscribes to the backend's channel (once per page) and lists every tracked project again. */
   start(): Promise<void>;
@@ -77,6 +92,8 @@ export interface DecisionsState {
   watchDetail(projectId: string, decisionId: string): () => void;
   /** Loads a shown decision again now (a "Retry"). */
   reloadDetail(projectId: string, decisionId: string): void;
+  /** Lists the project's archived decisions (again): History's "Archived" (T-INV-50). */
+  loadArchived(projectId: string): void;
   /** One decision in full, once, without following it (History's full-text search, T-M7-03). */
   fetchDetail(projectId: string, decisionId: string): Promise<DecisionDetail>;
   /** The project closed: its summary, details and source go; late answers for it are ignored. */
@@ -100,13 +117,30 @@ export const summaryOf = (s: DecisionsState, projectId: string): DecisionsSummar
   return p?.kind === "ready" ? p.summary : null;
 };
 
-/** The summary's entry for a decision, when the summary lists it. */
+/** Whether the project's AI workspace has a `decisions/` folder Kodare knows of: the Decisions tab shows only then
+ * (TASK-000052, as `tasksAvailable` for the Tasks tab). An unreadable folder or a failed list still counts: the tab
+ * says what is wrong. */
+export const decisionsAvailable = (s: DecisionsState, projectId: string): boolean => {
+  const p = s.byProject[projectId];
+  if (!p || p.kind === "loading") return false;
+  if (p.kind === "error") return true;
+  const why = p.summary.unavailable?.reason;
+  return why === undefined || why === "unreadable";
+};
+
+/** The archived entries of a project, when they are loaded (T-INV-50). */
+export const archivedOf = (a: ArchivedDecisions | undefined): DecisionEntry[] =>
+  a?.kind === "ready" ? a.entries : [];
+
+/** The summary's entry for a decision, when the summary (or the loaded archive) lists it. */
 export const entryOf = (
   s: DecisionsState,
   projectId: string,
   decisionId: string,
 ): DecisionEntry | null =>
-  summaryOf(s, projectId)?.entries.find((e) => e.id === decisionId) ?? null;
+  summaryOf(s, projectId)?.entries.find((e) => e.id === decisionId) ??
+  archivedOf(s.archived[projectId]).find((e) => e.id === decisionId) ??
+  null;
 
 /** What a decision's tab or view shows (T-M7-01 placeholder, T-M7-03's view). */
 export type DecisionView =
@@ -129,18 +163,27 @@ export const decisionView = (
   projectId: string,
   decisionId: string,
 ): DecisionView =>
-  viewFrom(s.byProject[projectId], s.details[detailKey(projectId, decisionId)], decisionId);
+  viewFrom(
+    s.byProject[projectId],
+    s.details[detailKey(projectId, decisionId)],
+    decisionId,
+    s.archived[projectId],
+  );
 
-/** `decisionView` from the project's summary and the decision's detail (for selectors that keep references). */
+/** `decisionView` from the project's summary and the decision's detail (for selectors that keep references); an
+ * archived decision's entry comes from the loaded archive (T-INV-50). */
 export function viewFrom(
   p: ProjectDecisions | undefined,
   d: DetailState | undefined,
   decisionId: string,
+  archived?: ArchivedDecisions,
 ): DecisionView {
   if (!p || p.kind === "loading") return { kind: "loading" };
   if (p.kind === "error") return { kind: "error", message: p.message };
   if (p.summary.unavailable) return { kind: "unavailable", unavailable: p.summary.unavailable };
-  const entry = p.summary.entries.find((e) => e.id === decisionId);
+  const entry =
+    p.summary.entries.find((e) => e.id === decisionId) ??
+    archivedOf(archived).find((e) => e.id === decisionId);
   if (!entry || d?.kind === "missing") return { kind: "missing" };
   if (d?.kind === "error") return { kind: "error", message: d.message };
   return d?.kind === "loaded"
@@ -210,10 +253,48 @@ export function createDecisionsStore(services: DecisionsServices): DecisionsStor
         return { details };
       });
 
+    const putArchived = (projectId: string, a: ArchivedDecisions) =>
+      set((s) => ({ archived: { ...s.archived, [projectId]: a } }));
+    const archivedLists = new Map<string, number>();
+    const listArchived = (projectId: string) => {
+      if (forgotten.has(projectId) || !services.archived) return;
+      const n = (archivedLists.get(projectId) ?? 0) + 1;
+      archivedLists.set(projectId, n);
+      const held = get().archived[projectId];
+      putArchived(
+        projectId,
+        held?.kind === "ready" ? { ...held, refreshing: true } : { kind: "loading" },
+      );
+      Promise.resolve()
+        .then(() => services.archived!(projectId))
+        .then(
+          (summary) => {
+            if (archivedLists.get(projectId) !== n || forgotten.has(projectId)) return;
+            putArchived(projectId, {
+              kind: "ready",
+              entries: summary.entries.filter((e) => e.archived),
+              refreshing: false,
+            });
+          },
+          (e: unknown) => {
+            if (archivedLists.get(projectId) !== n || forgotten.has(projectId)) return;
+            putArchived(projectId, { kind: "error", message: toIpcError(e).message });
+          },
+        );
+    };
+    /** Whether `decisionId` is among the project's loaded archived decisions. */
+    const isArchived = (projectId: string, decisionId: string) =>
+      archivedOf(get().archived[projectId]).some((e) => e.id === decisionId);
+
     /** Takes `summary` for the project when it is newer than the one held; then shown decisions follow it. */
     const accept = (projectId: string, summary: DecisionsSummary) => {
       if (forgotten.has(projectId)) return;
       const held = get().byProject[projectId];
+      // The archive grew (or shrank) while its list is held: list it again (T-INV-50).
+      const archived = get().archived[projectId];
+      const before = held?.kind === "ready" ? held.summary.counts.archived : undefined;
+      if (archived && archived.kind !== "loading" && before !== summary.counts.archived)
+        listArchived(projectId);
       if (held?.kind === "ready" && held.summary.revision >= summary.revision) {
         if (held.refreshing || held.error) putProject(projectId, { ...held, refreshing: false });
         return;
@@ -236,7 +317,11 @@ export function createDecisionsStore(services: DecisionsServices): DecisionsStor
     const follow = (projectId: string, decisionId: string, summary: DecisionsSummary) => {
       const key = detailKey(projectId, decisionId);
       if (summary.unavailable) return;
-      if (!summary.entries.some((e) => e.id === decisionId)) {
+      // A decision moved to the archive (T-INV-50) stays shown, read from there.
+      const archived =
+        summary.counts.archived > 0 && !summary.entries.some((e) => e.id === decisionId);
+      if (archived && !isArchived(projectId, decisionId)) listArchived(projectId);
+      if (!summary.entries.some((e) => e.id === decisionId) && !archived) {
         const t = tracks.get(key);
         if (t) {
           t.gen += 1;
@@ -293,7 +378,7 @@ export function createDecisionsStore(services: DecisionsServices): DecisionsStor
         });
     };
 
-    const list = (projectId: string) => {
+    const list = (projectId: string, fresh = false) => {
       if (forgotten.has(projectId)) return;
       const n = (lists.get(projectId) ?? 0) + 1;
       lists.set(projectId, n);
@@ -302,7 +387,7 @@ export function createDecisionsStore(services: DecisionsServices): DecisionsStor
       else if (held.kind === "ready") putProject(projectId, { ...held, refreshing: true });
       // A synchronous failure is an answer too: it never breaks the caller (a project open).
       Promise.resolve()
-        .then(() => services.list(projectId))
+        .then(() => (fresh ? services.list(projectId, true) : services.list(projectId)))
         .then(
           (summary) => {
             if (lists.get(projectId) === n) accept(projectId, summary);
@@ -324,6 +409,7 @@ export function createDecisionsStore(services: DecisionsServices): DecisionsStor
     return {
       byProject: {},
       details: {},
+      archived: {},
       live: { kind: "idle" },
       start() {
         started ??= Promise.resolve()
@@ -344,7 +430,8 @@ export function createDecisionsStore(services: DecisionsServices): DecisionsStor
         list(projectId);
       },
       refresh(projectId) {
-        if (tracked.has(projectId)) list(projectId);
+        // The user asked: read the folder again, not the latest derivation (WB-18).
+        if (tracked.has(projectId)) list(projectId, true);
       },
       watchDetail(projectId, decisionId) {
         const key = detailKey(projectId, decisionId);
@@ -376,6 +463,9 @@ export function createDecisionsStore(services: DecisionsServices): DecisionsStor
       reloadDetail(projectId, decisionId) {
         load(projectId, decisionId);
       },
+      loadArchived(projectId) {
+        listArchived(projectId);
+      },
       fetchDetail(projectId, decisionId) {
         return Promise.resolve().then(() => services.show(projectId, decisionId));
       },
@@ -383,6 +473,7 @@ export function createDecisionsStore(services: DecisionsServices): DecisionsStor
         forgotten.add(projectId);
         tracked.delete(projectId);
         lists.delete(projectId);
+        archivedLists.delete(projectId);
         for (const [key, t] of tracks) {
           if (splitKey(key)[0] !== projectId) continue;
           t.gen += 1;
@@ -396,7 +487,9 @@ export function createDecisionsStore(services: DecisionsServices): DecisionsStor
           const details = Object.fromEntries(
             Object.entries(s.details).filter(([k]) => splitKey(k)[0] !== projectId),
           );
-          return { byProject, details };
+          const archived = { ...s.archived };
+          delete archived[projectId];
+          return { byProject, details, archived };
         });
       },
       sourceOf(projectId) {
@@ -443,6 +536,10 @@ function summarySource(decisions: DecisionsStore, projectId: string): Source<Dec
     store,
     show: () => () => undefined,
     trigger: () => {
+      if (!disposed) decisions.getState().refresh(projectId);
+    },
+    // Pushed by the backend: no fetch of its own to abandon.
+    restart: () => {
       if (!disposed) decisions.getState().refresh(projectId);
     },
     setFocused: () => undefined,

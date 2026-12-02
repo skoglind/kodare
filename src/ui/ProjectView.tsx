@@ -1,22 +1,38 @@
 // One project's workspace: Explorer | terminals | Documents (REQ-LAY-01). Terminals, the Explorer and Documents come
 // from their host contexts (placeholders without one, as in shell tests). All projects stay mounted; inactive ones
 // are hidden (terminals must survive tab switches).
-import { memo, useContext, useRef, useSyncExternalStore, type CSSProperties } from "react";
+import { SetupDialog } from "./setup/SetupDialog";
+import { InStrip } from "./NoticeStrip";
+import { TrustNotice } from "./documents/TrustNotice";
+import { DraftRecovery } from "./documents/DraftRecovery";
+import {
+  lazy,
+  memo,
+  Suspense,
+  useContext,
+  useRef,
+  useSyncExternalStore,
+  type CSSProperties,
+} from "react";
 import type { GlobalSettingsStore } from "../state/settingsStore";
 import { TerminalHost } from "../terminal/TerminalHost";
 import { leftTabOf, type ExplorerState, type LeftTab, type OpenProject } from "../state/projects";
 import { WorkspaceHost, type WorkspaceServices } from "../widgets/WorkspaceHost";
 import { WorkspacePanel } from "../widgets/WorkspacePanel";
 import { DecisionBadge } from "../widgets/decisions/DecisionBadge";
+import { TasksBadge } from "../widgets/tasks/TasksBadge";
+import { NO_TASKS, tasksAvailable } from "../state/tasks";
+import { decisionsAvailable } from "../state/decisions";
 import { WidgetFrame } from "../widgets/WidgetFrame";
-import { shownWidgets, TAB_WIDGETS, type WidgetDefinition } from "../widgets/registry";
+import { widgetMenuActions } from "../widgets/headerMenu";
+import type { WidgetId, WidgetSetting } from "../ipc/types";
+import { shownWidgets, TAB_WIDGETS, tabShown, type WidgetDefinition } from "../widgets/registry";
 import { DEFAULT_WIDGETS } from "../state/settingsStore";
-import type { WidgetSetting } from "../ipc/types";
 import { DocumentsHost } from "./documents/DocumentsHost";
-import { DocumentsPanel } from "./documents/DocumentsPanel";
 import { ExplorerHost } from "./explorer/ExplorerHost";
 import { ExplorerPanel } from "./explorer/ExplorerPanel";
 import {
+  DEFAULT_LAYOUT,
   dragDocuments,
   dragExplorer,
   dragTerminalSplit,
@@ -26,8 +42,16 @@ import {
   type Layout,
   type TerminalRole,
 } from "../state/layout";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { Splitter } from "./Splitter";
 import { useElementSize } from "./useElementSize";
+import { forwardPaneFocus } from "./focusReturn";
+
+/** The Documents panel with its editors (CodeMirror, ProseMirror, the grammars, Markdown): its own chunk, loaded after
+ * the first paint of the terminals and the Explorer (T-INV-71, STAB-21). */
+const DocumentsPanel = lazy(() =>
+  import("./documents/DocumentsPanel").then((m) => ({ default: m.DocumentsPanel })),
+);
 
 export interface ProjectViewProps {
   project: OpenProject;
@@ -77,6 +101,42 @@ function useWidgetSettings(
   return own ?? global;
 }
 
+/** Whether the project shows the Tasks tab: the tab is on in the settings (its own choice since TASK-000051, not
+ * the widget's) and the AI workspace has a `tasks/` folder (T-TASK-d; D-200: "default on when `tasks/` exists"). */
+function useTasksTab(
+  services: WorkspaceServices | null,
+  projectId: string,
+  settings: readonly WidgetSetting[],
+): boolean {
+  const available = useSyncExternalStore((services?.tasks?.store ?? NO_TASKS).subscribe, () =>
+    services?.tasks ? tasksAvailable(services.tasks.store.getState(), projectId) : false,
+  );
+  return (
+    available &&
+    services !== null &&
+    services.widgets.some((w) => w.id === "tasks") &&
+    tabShown(settings, "tasksTab")
+  );
+}
+
+/** Whether the project shows the Decisions tab (TASK-000052): the tab is on in the settings (TASK-000051) and the AI
+ * workspace has a `decisions/` folder, as for the Tasks tab. */
+function useDecisionsTab(
+  services: WorkspaceServices | null,
+  projectId: string,
+  settings: readonly WidgetSetting[],
+): boolean {
+  const available = useSyncExternalStore(services?.decisions?.subscribe ?? NO_SUBSCRIBE, () =>
+    services?.decisions ? decisionsAvailable(services.decisions.getState(), projectId) : false,
+  );
+  return (
+    available &&
+    services?.decisionsTab !== undefined &&
+    services.widgets.some((w) => w.id === "decisions") &&
+    tabShown(settings, "decisionsTab")
+  );
+}
+
 export const ProjectView = memo(function ProjectView({
   project,
   active,
@@ -95,14 +155,37 @@ export const ProjectView = memo(function ProjectView({
         TAB_WIDGETS.includes(w.id),
       )
     : [];
+  // Tasks in a tab of its own right after Workspace (T-TASK-d), beside its widget in the Workspace tab.
+  const tasksTab = useTasksTab(workspaceServices, project.id, widgetSettings);
+  // Decisions in a tab of its own after Tasks (TASK-000052), beside its widget in the Workspace tab.
+  const decisionsTab = useDecisionsTab(workspaceServices, project.id, widgetSettings);
   const tabs: [LeftTab, string][] = [
     ["files", "Files"],
     ["workspace", "Workspace"],
+    ...(tasksTab ? [["tasks", "Tasks"] as [LeftTab, string]] : []),
+    ...(decisionsTab ? [["decisions", "Decisions"] as [LeftTab, string]] : []),
     ...tabWidgets.map((w) => [w.id as LeftTab, w.title] as [LeftTab, string]),
   ];
+  // A tab's header menu (T-INV-52): Settings for this widget and Hide (no Move: the tabs keep their order).
+  const tabMenu = (id: WidgetId, settingId: WidgetId = id) =>
+    workspaceServices
+      ? widgetMenuActions({
+          projectId: project.id,
+          id,
+          settingId,
+          configured: widgetSettings,
+          openView: workspaceServices.openView
+            ? (view) => workspaceServices.openView!(project.id, view)
+            : undefined,
+          writeWidgets: workspaceServices.writeWidgets
+            ? (next) => void workspaceServices.writeWidgets!(project.id, next)
+            : undefined,
+        })
+      : undefined;
   const saved = leftTabOf(project.state);
   const leftTab: LeftTab = tabs.some(([t]) => t === saved) ? saved : "files";
   const documentsHost = useContext(DocumentsHost);
+  const drafts = documentsHost?.drafts?.(project.id);
   const layout = project.state.layout;
   const [rootRef, size] = useElementSize<HTMLDivElement>(active);
   const [centreRef, centre] = useElementSize<HTMLDivElement>(active);
@@ -148,6 +231,25 @@ export const ProjectView = memo(function ProjectView({
     updateLayout(project.id, (cur) => ({ ...cur, terminalSplit: r.terminalSplit }));
   };
 
+  // Enter or a double click on a splitter (T-INV-46, UX-12): its boundary at the default place, a collapsed panel
+  // shown again.
+  const resetExplorer = () =>
+    updateLayout(project.id, (cur) => ({
+      ...cur,
+      explorerWidth: DEFAULT_LAYOUT.explorerWidth,
+      explorerVisible: true,
+    }));
+  const resetDocuments = () =>
+    updateLayout(project.id, (cur) => ({
+      ...cur,
+      documentsWidth: DEFAULT_LAYOUT.documentsWidth,
+      documentsVisible: true,
+    }));
+  const resetSplit = () =>
+    updateLayout(project.id, (cur) => ({ ...cur, terminalSplit: DEFAULT_LAYOUT.terminalSplit }));
+  /** A width as the share of the window, for the splitter's aria-valuenow. */
+  const share = (px: number) => (size.width > 0 ? (px / size.width) * 100 : 0);
+
   const renderTerminal = useContext(TerminalHost);
   const measured = centre.height > 0;
   // A zoomed pane fills the area; the other is hidden but keeps its split size (never resized to 0).
@@ -165,6 +267,8 @@ export const ProjectView = memo(function ProjectView({
         data-terminal-role={role}
         tabIndex={0}
         aria-label={title}
+        // A click on the pane's header (or Tab) focuses the pane: the focus moves on into the terminal (T-UX-01).
+        onFocus={forwardPaneFocus}
       >
         {renderTerminal ? (
           renderTerminal({
@@ -195,10 +299,36 @@ export const ProjectView = memo(function ProjectView({
       aria-label={project.name}
       data-project-id={project.id}
     >
+      {/* The shown project's questions in the notice strip at the top (TASK-000085, DEC-000038): set it up
+          (TASK-000065), trust it (D-135), drafts from an earlier session (J12) — whether its panels show or not. */}
+      {active && (
+        <InStrip>
+          {workspaceServices?.setup && (
+            <SetupDialog
+              projectId={project.id}
+              name={project.name}
+              services={workspaceServices.setup}
+            />
+          )}
+          {documentsHost?.trust && (
+            <TrustNotice projectId={project.id} trust={documentsHost.trust} />
+          )}
+          {drafts && (
+            <DraftRecovery
+              drafts={drafts}
+              onRestore={() =>
+                updateLayout(project.id, (l) =>
+                  l.documentsVisible ? l : { ...l, documentsVisible: true },
+                )
+              }
+            />
+          )}
+        </InStrip>
+      )}
       {layout.explorerVisible && (
         <aside className="panel panel--explorer" style={{ width: widths.explorer }}>
           {/* Files | Workspace (REQ-WS-01): both stay mounted, so each keeps its state (AC-M9-04). */}
-          <header className="panel__header panel__tabs" role="tablist" aria-label="Left panel">
+          <header className="panel__header panel__tabs" role="tablist" aria-label="Explorer">
             {tabs.map(([tab, label], index) => (
               <button
                 key={tab}
@@ -220,9 +350,16 @@ export const ProjectView = memo(function ProjectView({
                 }}
               >
                 {label}
-                {tab === "workspace" && workspaceServices?.decisions && (
+                {(tab === "workspace" || tab === "decisions") && workspaceServices?.decisions && (
                   <DecisionBadge
                     decisions={workspaceServices.decisions}
+                    projectId={project.id}
+                    className="panel__tab-badge"
+                  />
+                )}
+                {tab === "tasks" && workspaceServices?.tasks && (
+                  <TasksBadge
+                    tasks={workspaceServices.tasks.store}
                     projectId={project.id}
                     className="panel__tab-badge"
                   />
@@ -230,73 +367,98 @@ export const ProjectView = memo(function ProjectView({
               </button>
             ))}
           </header>
-          <div
-            className="panel__tabpanel"
-            role="tabpanel"
-            id={`left-panel-${project.id}-files`}
-            aria-labelledby={`left-tab-${project.id}-files`}
-            hidden={leftTab !== "files"}
-          >
-            {explorerServices && updateExplorer ? (
-              <ExplorerPanel
-                projectId={project.id}
-                root={project.root}
-                active={active}
-                explorer={
-                  showExcluded === null
-                    ? project.state.explorer
-                    : { ...project.state.explorer, showExcluded }
-                }
-                updateExplorer={updateExplorer}
-                services={explorerServices}
-              />
-            ) : (
-              <div className="panel__placeholder">File tree</div>
-            )}
-          </div>
-          <div
-            className="panel__tabpanel"
-            role="tabpanel"
-            id={`left-panel-${project.id}-workspace`}
-            aria-labelledby={`left-tab-${project.id}-workspace`}
-            hidden={leftTab !== "workspace"}
-          >
-            {workspaceServices ? (
-              <WorkspacePanel
-                projectId={project.id}
-                services={workspaceServices}
-                collapsed={project.state.workspace?.collapsed ?? []}
-                shown={active && leftTab === "workspace"}
-                exclude={TAB_WIDGETS}
-                onCollapse={(widget, c) => setWidgetCollapsed?.(project.id, widget, c)}
-              />
-            ) : (
-              <div className="panel__placeholder">Widgets</div>
-            )}
-          </div>
-          {workspaceServices &&
-            tabWidgets.map((w) => (
+          {/* The tab panels share one box: a hidden one is laid out in it under the shown one, so its scroll
+              positions are kept exactly (AC-M9-04, F-M9-R-06). */}
+          <div className="panel__tabpanels">
+            <div
+              className="panel__tabpanel"
+              role="tabpanel"
+              id={`left-panel-${project.id}-files`}
+              aria-labelledby={`left-tab-${project.id}-files`}
+              hidden={leftTab !== "files"}
+            >
+              {explorerServices && updateExplorer ? (
+                // Each panel has its own error boundary: one that throws leaves the terminals running (T-INV-08).
+                <ErrorBoundary area="The Explorer">
+                  <ExplorerPanel
+                    projectId={project.id}
+                    root={project.root}
+                    active={active}
+                    explorer={
+                      showExcluded === null
+                        ? project.state.explorer
+                        : { ...project.state.explorer, showExcluded }
+                    }
+                    updateExplorer={updateExplorer}
+                    services={explorerServices}
+                  />
+                </ErrorBoundary>
+              ) : (
+                <div className="panel__placeholder">File tree</div>
+              )}
+            </div>
+            <div
+              className="panel__tabpanel"
+              role="tabpanel"
+              id={`left-panel-${project.id}-workspace`}
+              aria-labelledby={`left-tab-${project.id}-workspace`}
+              hidden={leftTab !== "workspace"}
+            >
+              {workspaceServices ? (
+                <ErrorBoundary area="The Workspace panel">
+                  <WorkspacePanel
+                    projectId={project.id}
+                    services={workspaceServices}
+                    collapsed={project.state.workspace?.collapsed ?? []}
+                    shown={active && leftTab === "workspace"}
+                    exclude={TAB_WIDGETS}
+                    onCollapse={(widget, c) => setWidgetCollapsed?.(project.id, widget, c)}
+                  />
+                </ErrorBoundary>
+              ) : (
+                <div className="panel__placeholder">Widgets</div>
+              )}
+            </div>
+            {tasksTab && workspaceServices?.tasks && (
               <div
-                key={w.id}
                 className="panel__tabpanel panel__tabpanel--widget"
                 role="tabpanel"
-                id={`left-panel-${project.id}-${w.id}`}
-                aria-labelledby={`left-tab-${project.id}-${w.id}`}
-                hidden={leftTab !== w.id}
+                id={`left-panel-${project.id}-tasks`}
+                aria-labelledby={`left-tab-${project.id}-tasks`}
+                hidden={leftTab !== "tasks"}
               >
                 <WidgetFrame
                   projectId={project.id}
-                  definition={w}
+                  definition={workspaceServices.tasks.tab}
+                  domKey="tasks-tab"
                   collapsed={false}
                   standalone
-                  shown={active && leftTab === w.id}
+                  menu={tabMenu("tasks", "tasksTab")}
+                  shown={active && leftTab === "tasks"}
                   onCollapse={() => undefined}
                   openFile={(path) => workspaceServices.openFile(project.id, path)}
-                  openDiff={
-                    workspaceServices.openDiff
-                      ? (path) => workspaceServices.openDiff!(project.id, path)
-                      : undefined
-                  }
+                />
+              </div>
+            )}
+            {decisionsTab && workspaceServices?.decisionsTab && (
+              <div
+                className="panel__tabpanel panel__tabpanel--widget"
+                role="tabpanel"
+                id={`left-panel-${project.id}-decisions`}
+                aria-labelledby={`left-tab-${project.id}-decisions`}
+                hidden={leftTab !== "decisions"}
+              >
+                <WidgetFrame
+                  projectId={project.id}
+                  definition={workspaceServices.decisionsTab}
+                  domKey="decisions-tab"
+                  collapsed={false}
+                  standalone
+                  menu={tabMenu("decisions", "decisionsTab")}
+                  shown={active && leftTab === "decisions"}
+                  onCollapse={() => undefined}
+                  openFile={(path) => workspaceServices.openFile(project.id, path)}
+                  // A row opens its decision as a Documents tab; the auto mode chip opens the setting.
                   openView={
                     workspaceServices.openView
                       ? (view) => workspaceServices.openView!(project.id, view)
@@ -304,7 +466,40 @@ export const ProjectView = memo(function ProjectView({
                   }
                 />
               </div>
-            ))}
+            )}
+            {workspaceServices &&
+              tabWidgets.map((w) => (
+                <div
+                  key={w.id}
+                  className="panel__tabpanel panel__tabpanel--widget"
+                  role="tabpanel"
+                  id={`left-panel-${project.id}-${w.id}`}
+                  aria-labelledby={`left-tab-${project.id}-${w.id}`}
+                  hidden={leftTab !== w.id}
+                >
+                  <WidgetFrame
+                    projectId={project.id}
+                    definition={w}
+                    collapsed={false}
+                    standalone
+                    menu={tabMenu(w.id)}
+                    shown={active && leftTab === w.id}
+                    onCollapse={() => undefined}
+                    openFile={(path) => workspaceServices.openFile(project.id, path)}
+                    openDiff={
+                      workspaceServices.openDiff
+                        ? (path, options) => workspaceServices.openDiff!(project.id, path, options)
+                        : undefined
+                    }
+                    openView={
+                      workspaceServices.openView
+                        ? (view) => workspaceServices.openView!(project.id, view)
+                        : undefined
+                    }
+                  />
+                </div>
+              ))}
+          </div>
         </aside>
       )}
       <Splitter
@@ -314,6 +509,8 @@ export const ProjectView = memo(function ProjectView({
         className={layout.explorerVisible ? undefined : "splitter--edge splitter--edge-left"}
         onDragStart={begin}
         onDrag={onExplorerDrag}
+        onReset={resetExplorer}
+        valueNow={share(layout.explorerVisible ? widths.explorer : 0)}
       />
 
       <main ref={centreRef} className="centre">
@@ -325,6 +522,8 @@ export const ProjectView = memo(function ProjectView({
             label="Resize terminals"
             onDragStart={begin}
             onDrag={onSplitDrag}
+            onReset={resetSplit}
+            valueNow={layout.terminalSplit * 100}
           />
         )}
         {pane(1)}
@@ -337,17 +536,23 @@ export const ProjectView = memo(function ProjectView({
         className={layout.documentsVisible ? undefined : "splitter--edge splitter--edge-right"}
         onDragStart={begin}
         onDrag={onDocumentsDrag}
+        onReset={resetDocuments}
+        valueNow={share(layout.documentsVisible ? widths.documents : 0)}
       />
       {layout.documentsVisible && (
         <aside className="panel panel--documents" style={{ width: widths.documents }}>
           {/* With a host the panel draws its own header: the "Documents | Settings" tabs (D-095). */}
           {!documentsHost && <header className="panel__header">Documents</header>}
           {documentsHost ? (
-            <DocumentsPanel
-              projectId={project.id}
-              store={documentsHost.storeFor(project.id)}
-              services={documentsHost}
-            />
+            <ErrorBoundary area="Documents">
+              <Suspense fallback={<div className="panel__placeholder">Loading…</div>}>
+                <DocumentsPanel
+                  projectId={project.id}
+                  store={documentsHost.storeFor(project.id)}
+                  services={documentsHost}
+                />
+              </Suspense>
+            </ErrorBoundary>
           ) : (
             <div className="panel__placeholder">Previews and editor</div>
           )}

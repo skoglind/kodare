@@ -4,12 +4,14 @@
 pub mod backup;
 pub mod commands;
 pub mod drop;
+pub mod editorconfig;
 pub mod gitignore;
 pub mod list;
+#[cfg(test)]
+mod message_tests;
 pub mod ops;
 pub mod read;
 pub mod reveal;
-pub mod trash;
 pub mod walk;
 pub mod watch;
 pub mod write;

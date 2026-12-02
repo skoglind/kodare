@@ -66,7 +66,7 @@ fn percent_decode(s: &str) -> String {
 #[tauri::command]
 pub async fn open_url(url: String) -> AppResult<()> {
     let url = checked_url(&url)?.to_owned();
-    crate::desktop::launch_uri(url, std::time::Duration::from_secs(10))
+    crate::platform::desktop::launch_uri(url, std::time::Duration::from_secs(10))
         .await
         .map_err(|e| AppError::Unavailable(format!("the link could not be opened: {e}")))
 }

@@ -7,6 +7,8 @@
 //! - [`validate_answer`]: an answer version against its decision and the decision file's hash (§5.1–§5.3).
 //! - [`validate_proposal`] / [`validate_closure`]: a proposal (§7.2) or a closure file (§6) against the decision's
 //!   hash (and, for a proposal, the decision).
+//! - [`validate_used`]: Claude's used mark (§6a, T-INV-50) against the decision's hash; whether it names the active
+//!   answer is the folder's question (`status`).
 //! - [`check_auto_answer`]: an `answered_by: claude_auto` answer against the proposal it claims to accept (§7.3).
 //! - [`answer_chain`]: which answer version is active, replaced or invalid (§5.4, D-158).
 //!
@@ -22,7 +24,7 @@ use sha2::{Digest, Sha256};
 use super::model::{
     is_decision_id, Answer, AnsweredBy, Category, Closure, ClosureStatus, Context, Decision,
     FileKind, FileLink, FileName, Preview, PreviewKind, Priority, Proposal, Question,
-    QuestionAnswer, QuestionKind, QuestionOption, Recommendation, SCHEMA_VERSION,
+    QuestionAnswer, QuestionKind, QuestionOption, Recommendation, UsedMark, SCHEMA_VERSION,
 };
 use super::yaml::{self, Entry, Node, Pos, Value, YamlErrorCode};
 
@@ -40,6 +42,9 @@ pub enum Code {
     YamlDepth,
     YamlDuplicateKey,
     YamlMultipleDocuments,
+    /// Git conflict markers (`<<<<<<<`, `=======`, `>>>>>>>` at the start of a line): two versions of the file were
+    /// merged into one, usually answers given on two machines (T-INV-49, WB-23).
+    MergeConflict,
     // The file name.
     /// The name is not the protocol name of this kind of file.
     BadFileName,
@@ -141,6 +146,7 @@ impl Code {
             Code::YamlDepth => "yaml_depth",
             Code::YamlDuplicateKey => "yaml_duplicate_key",
             Code::YamlMultipleDocuments => "yaml_multiple_documents",
+            Code::MergeConflict => "merge_conflict",
             Code::BadFileName => "bad_file_name",
             Code::MissingField => "missing_field",
             Code::WrongType => "wrong_type",
@@ -209,6 +215,7 @@ pub const ALL: &[Code] = &[
     Code::YamlDepth,
     Code::YamlDuplicateKey,
     Code::YamlMultipleDocuments,
+    Code::MergeConflict,
     Code::BadFileName,
     Code::MissingField,
     Code::WrongType,
@@ -373,7 +380,7 @@ pub const COUNTDOWN_SECONDS: (i64, i64) = (3, 120);
 pub const MAX_ANSWER_VERSION: i64 = 9999;
 
 #[derive(Clone, Copy)]
-enum Limit {
+pub(crate) enum Limit {
     Chars(usize),
     Bytes(usize),
 }
@@ -472,19 +479,28 @@ fn is_project_path(s: &str) -> bool {
         && s.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
-fn control_char(s: &str) -> bool {
-    s.chars().any(|c| c < ' ' && c != '\t' && c != '\n')
+/// A C0 control other than tab and newline, DEL, or a C1 control (U+0080–U+009F: 8-bit CSI, OSC, … which terminals
+/// may act on; SEC-17).
+pub(crate) fn control_char(s: &str) -> bool {
+    s.chars()
+        .any(|c| (c < ' ' && c != '\t' && c != '\n') || ('\u{7f}'..='\u{9f}').contains(&c))
 }
 
 // ---- The walker -----------------------------------------------------------------------------------------------------
 
 #[derive(Default)]
-struct Cx {
-    problems: Vec<Problem>,
+pub(crate) struct Cx {
+    pub(crate) problems: Vec<Problem>,
 }
 
 impl Cx {
-    fn push(&mut self, code: Code, path: &str, pos: Option<Pos>, message: impl Into<String>) {
+    pub(crate) fn push(
+        &mut self,
+        code: Code,
+        path: &str,
+        pos: Option<Pos>,
+        message: impl Into<String>,
+    ) {
         self.problems.push(Problem {
             code,
             path: path.to_owned(),
@@ -494,11 +510,11 @@ impl Cx {
         });
     }
 
-    fn at(&mut self, code: Code, path: &str, node: &Node, message: impl Into<String>) {
+    pub(crate) fn at(&mut self, code: Code, path: &str, node: &Node, message: impl Into<String>) {
         self.push(code, path, Some(node.pos), message);
     }
 
-    fn finish<T>(self, value: Option<T>) -> Result<T, Vec<Problem>> {
+    pub(crate) fn finish<T>(self, value: Option<T>) -> Result<T, Vec<Problem>> {
         match value {
             Some(v) if self.problems.is_empty() => Ok(v),
             _ => {
@@ -519,7 +535,7 @@ impl Cx {
     }
 }
 
-fn join(path: &str, key: &str) -> String {
+pub(crate) fn join(path: &str, key: &str) -> String {
     if path.is_empty() {
         key.to_owned()
     } else {
@@ -527,7 +543,7 @@ fn join(path: &str, key: &str) -> String {
     }
 }
 
-fn index(path: &str, i: usize) -> String {
+pub(crate) fn index(path: &str, i: usize) -> String {
     format!("{path}[{i}]")
 }
 
@@ -543,7 +559,7 @@ fn type_name(v: &Value) -> &'static str {
     }
 }
 
-fn wrong_type(cx: &mut Cx, path: &str, node: &Node, want: &str) {
+pub(crate) fn wrong_type(cx: &mut Cx, path: &str, node: &Node, want: &str) {
     cx.at(
         Code::WrongType,
         path,
@@ -553,14 +569,14 @@ fn wrong_type(cx: &mut Cx, path: &str, node: &Node, want: &str) {
 }
 
 /// A mapping being read: its fields by name, with unknown non-`x_` keys reported.
-struct Obj<'a> {
+pub(crate) struct Obj<'a> {
     path: String,
     pos: Pos,
-    entries: &'a [Entry],
+    pub(crate) entries: &'a [Entry],
 }
 
 impl<'a> Obj<'a> {
-    fn new(cx: &mut Cx, node: &'a Node, path: &str, known: &[&str]) -> Option<Obj<'a>> {
+    pub(crate) fn new(cx: &mut Cx, node: &'a Node, path: &str, known: &[&str]) -> Option<Obj<'a>> {
         let o = Obj::map(cx, node, path)?;
         o.unknown(cx, known);
         Some(o)
@@ -568,7 +584,11 @@ impl<'a> Obj<'a> {
 
     /// A whole file's mapping: its `schema_version` first, then the unknown fields — none are reported for a file
     /// written for a newer Kodare. `Err(())` for such a file (nothing else is checked then).
-    fn file(cx: &mut Cx, node: &'a Node, known: &[&str]) -> Result<(Obj<'a>, Option<u32>), ()> {
+    pub(crate) fn file(
+        cx: &mut Cx,
+        node: &'a Node,
+        known: &[&str],
+    ) -> Result<(Obj<'a>, Option<u32>), ()> {
         let o = Obj::map(cx, node, "").ok_or(())?;
         let version = o.schema_version(cx)?;
         o.unknown(cx, known);
@@ -603,11 +623,11 @@ impl<'a> Obj<'a> {
         }
     }
 
-    fn path(&self, key: &str) -> String {
+    pub(crate) fn path(&self, key: &str) -> String {
         join(&self.path, key)
     }
 
-    fn get(&self, key: &str) -> Option<&'a Node> {
+    pub(crate) fn get(&self, key: &str) -> Option<&'a Node> {
         self.entries.iter().find(|e| e.key == key).map(|e| &e.value)
     }
 
@@ -615,7 +635,7 @@ impl<'a> Obj<'a> {
         self.get(key).is_some()
     }
 
-    fn req(&self, cx: &mut Cx, key: &str) -> Option<&'a Node> {
+    pub(crate) fn req(&self, cx: &mut Cx, key: &str) -> Option<&'a Node> {
         let node = self.get(key);
         if node.is_none() {
             self.missing(cx, key, "");
@@ -623,7 +643,7 @@ impl<'a> Obj<'a> {
         node
     }
 
-    fn missing(&self, cx: &mut Cx, key: &str, why: &str) {
+    pub(crate) fn missing(&self, cx: &mut Cx, key: &str, why: &str) {
         cx.push(
             Code::MissingField,
             &self.path(key),
@@ -632,7 +652,7 @@ impl<'a> Obj<'a> {
         );
     }
 
-    fn not_allowed(&self, cx: &mut Cx, key: &str, why: &str) {
+    pub(crate) fn not_allowed(&self, cx: &mut Cx, key: &str, why: &str) {
         if let Some(e) = self.entries.iter().find(|e| e.key == key) {
             cx.push(
                 Code::FieldNotAllowed,
@@ -645,7 +665,7 @@ impl<'a> Obj<'a> {
 
     // Typed fields: `req_*` report a missing field, `opt_*` accept its absence.
 
-    fn req_text(&self, cx: &mut Cx, key: &str, limit: Limit) -> Option<String> {
+    pub(crate) fn req_text(&self, cx: &mut Cx, key: &str, limit: Limit) -> Option<String> {
         self.req(cx, key)
             .and_then(|n| text(cx, n, &self.path(key), limit))
     }
@@ -655,7 +675,7 @@ impl<'a> Obj<'a> {
             .and_then(|n| text(cx, n, &self.path(key), limit))
     }
 
-    fn req_fmt(&self, cx: &mut Cx, key: &str, f: Format) -> Option<String> {
+    pub(crate) fn req_fmt(&self, cx: &mut Cx, key: &str, f: Format) -> Option<String> {
         self.req(cx, key)
             .and_then(|n| formatted(cx, n, &self.path(key), f))
     }
@@ -686,7 +706,12 @@ impl<'a> Obj<'a> {
         }
     }
 
-    fn req_enum<T: Copy>(&self, cx: &mut Cx, key: &str, values: &[(&str, T)]) -> Option<T> {
+    pub(crate) fn req_enum<T: Copy>(
+        &self,
+        cx: &mut Cx,
+        key: &str,
+        values: &[(&str, T)],
+    ) -> Option<T> {
         let node = self.req(cx, key)?;
         let path = self.path(key);
         let Value::Str(s) = &node.value else {
@@ -727,7 +752,7 @@ impl<'a> Obj<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum Format {
+pub(crate) enum Format {
     DecisionId,
     Identifier,
     TaskId,
@@ -737,7 +762,7 @@ enum Format {
     Language,
 }
 
-fn formatted(cx: &mut Cx, node: &Node, path: &str, f: Format) -> Option<String> {
+pub(crate) fn formatted(cx: &mut Cx, node: &Node, path: &str, f: Format) -> Option<String> {
     let Value::Str(s) = &node.value else {
         wrong_type(cx, path, node, "a text");
         return None;
@@ -786,7 +811,7 @@ fn formatted(cx: &mut Cx, node: &Node, path: &str, f: Format) -> Option<String> 
     Some(s.clone())
 }
 
-fn shorten(s: &str) -> String {
+pub(crate) fn shorten(s: &str) -> String {
     let mut out: String = s.chars().take(80).collect();
     if out.len() < s.len() {
         out.push('…');
@@ -794,7 +819,7 @@ fn shorten(s: &str) -> String {
     out.escape_debug().to_string()
 }
 
-fn text(cx: &mut Cx, node: &Node, path: &str, limit: Limit) -> Option<String> {
+pub(crate) fn text(cx: &mut Cx, node: &Node, path: &str, limit: Limit) -> Option<String> {
     let Value::Str(s) = &node.value else {
         wrong_type(cx, path, node, "a text");
         return None;
@@ -854,7 +879,7 @@ fn to_u32(n: i64) -> u32 {
 }
 
 /// A list with `min..=max` entries (reported, then read anyway).
-fn list<'a>(
+pub(crate) fn list<'a>(
     cx: &mut Cx,
     node: &'a Node,
     path: &str,
@@ -930,9 +955,24 @@ fn duplicate_ids(cx: &mut Cx, ids: &[(String, &Node, String)], what: &str) {
 
 /// Parses `bytes`; a parser error becomes the only problem.
 /// Parses a protocol file's bytes with the safe parser ([`yaml::parse_node`]), its failure as the problem the
-/// validator reports (the `kodare-decision` CLI reads drafts with it before adding their missing fields).
+/// validator reports (the `kodare-decision` CLI reads drafts with it before adding their missing fields). A file that
+/// does not parse because Git left conflict markers in it is reported as [`Code::MergeConflict`] at the first marker
+/// (WB-23): the markers never parse as YAML at the start of a line, so a valid file is never taken for one.
 pub fn parse(bytes: &[u8]) -> Result<Node, Vec<Problem>> {
     yaml::parse_node(bytes).map_err(|e| {
+        if !matches!(e.code, YamlErrorCode::TooLarge | YamlErrorCode::NotUtf8) {
+            if let Some(line) = conflict_marker(bytes) {
+                return vec![Problem {
+                    code: Code::MergeConflict,
+                    path: String::new(),
+                    message: "Git conflict markers: two versions of this file were merged into one (answers \
+                              given on two machines?); keep one version, see the README's \"Two machines\""
+                        .into(),
+                    line: Some(line),
+                    column: Some(1),
+                }];
+            }
+        }
         let code = match e.code {
             YamlErrorCode::TooLarge => Code::TooLarge,
             YamlErrorCode::NotUtf8 => Code::NotUtf8,
@@ -953,6 +993,28 @@ pub fn parse(bytes: &[u8]) -> Result<Node, Vec<Problem>> {
             column: e.column,
         }]
     })
+}
+
+/// The 1-based line of the first Git conflict marker in `bytes`, when it has a `<<<<<<<` line and a `>>>>>>>` line
+/// (with `=======` or diff3's `|||||||` between them or not).
+pub fn conflict_marker(bytes: &[u8]) -> Option<u32> {
+    fn marker(line: &[u8], c: u8) -> bool {
+        line.len() >= 7
+            && line[..7].iter().all(|&b| b == c)
+            && matches!(line.get(7), None | Some(b' ' | b'\r' | b'\t'))
+    }
+    let mut first = None;
+    let (mut open, mut close) = (false, false);
+    for (i, line) in bytes.split(|&b| b == b'\n').enumerate() {
+        let (o, c) = (marker(line, b'<'), marker(line, b'>'));
+        let other = marker(line, b'=') || marker(line, b'|');
+        if o || c || other {
+            first.get_or_insert(u32::try_from(i + 1).unwrap_or(u32::MAX));
+        }
+        open |= o;
+        close |= c;
+    }
+    first.filter(|_| open && close)
 }
 
 /// The decision ID in `name` when it names a file of `want`; else a `bad_file_name` problem.
@@ -2197,6 +2259,59 @@ pub fn validate_closure(
     cx.finish(closure)
 }
 
+/// Validates the used mark `name` (`DEC-NNNNNN.used.yaml`) against the decision and its file's hash (§6a,
+/// T-INV-50). Which answer version `answer_sha256` names — the active one or an earlier one — is derived with the
+/// folder (`status`), not a property of the file.
+pub fn validate_used(
+    name: &str,
+    bytes: &[u8],
+    decision: &Decision,
+    decision_sha256: &str,
+) -> Result<UsedMark, Vec<Problem>> {
+    let root = parse(bytes)?;
+    let mut cx = Cx::default();
+    let named = name_id(
+        &mut cx,
+        name,
+        |k| *k == FileKind::Used,
+        "a used mark (DEC-NNNNNN.used.yaml)",
+    );
+    let used = (|| {
+        let (o, schema_version) = Obj::file(
+            &mut cx,
+            &root,
+            &[
+                "schema_version",
+                "decision_id",
+                "decision_sha256",
+                "answer_sha256",
+                "used_at",
+                "note",
+            ],
+        )
+        .ok()?;
+        let (decision_id, sha) = header(
+            &mut cx,
+            &o,
+            named.as_ref().map(|(id, _)| id.as_str()),
+            decision,
+            decision_sha256,
+        );
+        let answer_sha256 = o.req_fmt(&mut cx, "answer_sha256", Format::Hash);
+        let used_at = o.req_fmt(&mut cx, "used_at", Format::Time);
+        let note = o.opt_text(&mut cx, "note", TEXT);
+        Some(UsedMark {
+            schema_version: schema_version?,
+            decision_id: decision_id?,
+            decision_sha256: sha?,
+            answer_sha256: answer_sha256?,
+            used_at: used_at?,
+            note,
+        })
+    })();
+    cx.finish(used)
+}
+
 // ---- The answer chain (§5.4, D-158) ---------------------------------------------------------------------------------
 
 /// One answer file of a decision, for [`answer_chain`].
@@ -2305,6 +2420,36 @@ mod tests {
         ] {
             assert!(!is_time(bad), "{bad}");
         }
+    }
+
+    // WB-23: an answer given on two machines and merged by Git.
+    #[test]
+    fn merge_conflicts_are_named() {
+        let merged =
+            "schema_version: 1\n<<<<<<< HEAD\nanswered_at: 2026-11-28T10:00:00Z\n=======\n\
+                      answered_at: 2026-11-28T11:00:00Z\n>>>>>>> origin/main\nanswer_version: 1\n";
+        assert_eq!(conflict_marker(merged.as_bytes()), Some(2));
+        let problems = parse(merged.as_bytes()).unwrap_err();
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].code, Code::MergeConflict);
+        assert_eq!(problems[0].line, Some(2));
+        // diff3 style, CRLF.
+        let diff3 = "a: 1\r\n<<<<<<< ours\r\nb: 1\r\n||||||| base\r\nb: 0\r\n=======\r\nb: 2\r\n>>>>>>>\r\n";
+        assert_eq!(conflict_marker(diff3.as_bytes()), Some(2));
+        // Not markers: indented, longer runs, a lone `=======` (a Markdown heading rule in a block scalar), an
+        // opening marker without a closing one.
+        for not in [
+            "a: |\n  <<<<<<< x\n  >>>>>>> y\n",
+            "<<<<<<<< x\n>>>>>>>> y\n",
+            "a: |\n  Title\n  =======\n",
+            "=======\n",
+            "<<<<<<< x\nb: 1\n",
+        ] {
+            assert_eq!(conflict_marker(not.as_bytes()), None, "{not:?}");
+        }
+        // A file that parses is never a conflict, and a syntax error without markers stays one.
+        assert!(parse(b"a: 1\n").is_ok());
+        assert_eq!(parse(b"a: [\n").unwrap_err()[0].code, Code::YamlSyntax);
     }
 
     #[test]

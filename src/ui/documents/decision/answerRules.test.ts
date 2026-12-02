@@ -9,14 +9,23 @@ import {
   checkForm,
   checkNote,
   checkQuestion,
+  choiceEmpty,
   EMPTY_VALUE,
+  idRecord,
   MAX_TEXT_BYTES,
+  own,
   pick,
+  recommendable,
+  recommendedValue,
   setOther,
   toAnswers,
   toggle,
+  usesRecommendation,
+  valueOf,
   valuesFrom,
+  withRecommendations,
   type QuestionValue,
+  type Recommendation,
 } from "./answerRules";
 
 const f = decisionFile();
@@ -99,6 +108,8 @@ describe("checkQuestion: answered-ness per type (§5.3)", () => {
       "One line only",
     ],
     ["text: control characters", q("naming"), { text: "a\u0007b" }, false, "control characters"],
+    ["text: C1 controls (SEC-17)", q("naming"), { text: "a\u009bb" }, false, "control characters"],
+    ["text: DEL (SEC-17)", q("naming"), { text: "a\u007fb" }, false, "control characters"],
     ["text: several lines allowed", multiline, { text: "a\nb" }, true, null],
     [
       "text: max length counts characters, not bytes",
@@ -199,5 +210,112 @@ describe("toAnswers and valuesFrom", () => {
   it("checks a correction's reason", () => {
     expect(checkNote("")).toBeNull();
     expect(checkNote("x".repeat(MAX_TEXT_BYTES + 1))).toContain("too long");
+  });
+});
+
+describe("question ids that are Object.prototype's names (the constructor render error, 2026-11-30)", () => {
+  // A valid protocol id (`[a-z][a-z0-9_]*`). Kodare freezes Object.prototype, so a plain {} cannot take such a key,
+  // and reading it from one returns the prototype's function.
+  const named = (id: string): DecisionQuestion => ({
+    id,
+    header: id,
+    prompt: "Pick",
+    type: "single",
+    required: true,
+    allow_other: false,
+    options: [
+      { id: "a", label: "A" },
+      { id: "b", label: "B" },
+    ],
+  });
+  const g = {
+    ...f,
+    questions: [named("constructor"), named("tostring"), named("valueOf")],
+    recommendation: [{ question_id: "constructor", option_ids: ["b"], rationale: "B." }],
+  };
+
+  it("fills, reads and answers such questions like any other", () => {
+    const empty = valuesFrom(g, null);
+    expect(Object.getPrototypeOf(empty)).toBeNull();
+    expect(valueOf(empty, g.questions[0]!)).toEqual(EMPTY_VALUE);
+    const filled = valuesFrom(g, [{ question_id: "constructor", option_ids: ["a"] }]);
+    expect(valueOf(filled, g.questions[0]!).options).toEqual(["a"]);
+    // Not even a key: nothing from the prototype.
+    expect(valueOf(idRecord(), named("constructor"))).toEqual(EMPTY_VALUE);
+    expect(valueOf({} as Record<string, QuestionValue>, named("constructor"))).toEqual(EMPTY_VALUE);
+    const withRec = withRecommendations(g, empty);
+    expect(Object.getPrototypeOf(withRec)).toBeNull();
+    expect(valueOf(withRec, g.questions[0]!).options).toEqual(["b"]);
+    expect(toAnswers(g, filled)).toEqual([{ question_id: "constructor", option_ids: ["a"] }]);
+  });
+
+  it("idRecord and own: no prototype, only own entries", () => {
+    const r = idRecord({ x: 1 });
+    expect(Object.getPrototypeOf(r)).toBeNull();
+    expect(own(r, "x")).toBe(1);
+    expect(own(r, "constructor")).toBeUndefined();
+    expect(own({} as Record<string, number>, "toString")).toBeUndefined();
+    expect(own(undefined, "x")).toBeUndefined();
+    // Assigning a prototype name works on it even with a frozen prototype chain (it has none).
+    Object.freeze(r);
+    const fresh = idRecord<number>();
+    const key: string = "constructor";
+    fresh[key] = 3;
+    expect(own(fresh, key)).toBe(3);
+  });
+});
+
+describe("Claude's recommendation as the user's choice (T-INV-48, WB-43)", () => {
+  const rec = (question_id: string, extra: Partial<Recommendation>): Recommendation => ({
+    question_id,
+    rationale: "why",
+    ...extra,
+  });
+
+  it("takes the recommended option(s) or text, keeps the comment, drops Other", () => {
+    const withOther = v({ other: true, otherText: "YAML", comment: "c" });
+    expect(
+      recommendedValue(q("format"), rec("format", { option_ids: ["json"] }), withOther),
+    ).toEqual(v({ options: ["json"], comment: "c" }));
+    expect(
+      recommendedValue(multi, rec("m", { option_ids: ["a", "c"] }), v({ options: ["b"] })),
+    ).toEqual(v({ options: ["a", "c"] }));
+    expect(recommendedValue(q("naming"), rec("naming", { text: "r-{date}" }), v({}))).toEqual(
+      v({ text: "r-{date}" }),
+    );
+  });
+
+  it("is nothing when the recommendation does not fit", () => {
+    expect(recommendedValue(q("format"), null, v({}))).toBeNull();
+    expect(
+      recommendedValue(q("format"), rec("format", { option_ids: ["nope"] }), v({})),
+    ).toBeNull();
+    expect(
+      recommendedValue(q("format"), rec("format", { option_ids: ["json", "csv"] }), v({})),
+    ).toBeNull();
+    expect(recommendedValue(q("naming"), rec("naming", { text: "  " }), v({}))).toBeNull();
+    expect(recommendedValue(q("naming"), rec("naming", { option_ids: ["x"] }), v({}))).toBeNull();
+  });
+
+  it("knows when the choice already is the recommendation", () => {
+    const r = rec("m", { option_ids: ["a", "c"] });
+    expect(usesRecommendation(multi, r, v({ options: ["c", "a"] }))).toBe(true);
+    expect(usesRecommendation(multi, r, v({ options: ["a"] }))).toBe(false);
+    expect(usesRecommendation(multi, r, v({ options: ["a", "c"], other: true }))).toBe(false);
+  });
+
+  it("fills only the questions with nothing chosen yet; a comment alone counts as nothing", () => {
+    const values = {
+      format: v({ comment: "just a note" }),
+      targets: v({ options: ["clipboard"] }),
+    };
+    expect(choiceEmpty(values.format)).toBe(true);
+    expect(recommendable(f, values).map((x) => x.id)).toEqual(["format"]);
+    const out = withRecommendations(f, values);
+    expect(out.format).toEqual(v({ options: ["json"], comment: "just a note" }));
+    expect(out.targets).toBe(values.targets);
+    expect(out.compress).toBeUndefined();
+    // Nothing is filled before it is asked for: the fresh values hold no recommendation (REQ-DEC-05).
+    expect(Object.values(valuesFrom(f, null)).every(choiceEmpty)).toBe(true);
   });
 });

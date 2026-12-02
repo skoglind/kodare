@@ -2,9 +2,9 @@
 // statusbar showing what the real `kodare statusline` wrote (AC-M13-01, -04).
 //
 // The app starts with alpha and beta (wdio.conf.ts), on a fresh temporary folder per spec: HOME is e2e/.tmp/home,
-// XDG_RUNTIME_DIR e2e/.tmp/run (0700).
+// XDG_RUNTIME_DIR a short folder that e2e/.tmp/run links to (0700, D-302).
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { E2E_APPLICATION, E2E_TMP } from "../paths";
 
@@ -56,7 +56,13 @@ describe("M13 Claude usage", () => {
     });
     const res = spawnSync(E2E_APPLICATION, ["statusline"], {
       input,
-      env: { ...process.env, XDG_RUNTIME_DIR: join(E2E_TMP, "run"), HOME: join(E2E_TMP, "home") },
+      // The app's runtime folder itself: `e2e/.tmp/run` is a link to it (D-302), and `kodare statusline` takes no
+      // link for its folder.
+      env: {
+        ...process.env,
+        XDG_RUNTIME_DIR: realpathSync(join(E2E_TMP, "run")),
+        HOME: join(E2E_TMP, "home"),
+      },
       timeout: 10_000,
     });
     expect(res.status).toBe(0);

@@ -75,6 +75,12 @@ fn io(what: &Path, e: std::io::Error) -> AppError {
     AppError::Io(format!("backup {}: {e}", what.display()))
 }
 
+/// The open file to back up could not be read. Not named here: the caller's message names it, so it is named once
+/// (F-T-M4-07-02).
+pub(crate) fn source_error(e: std::io::Error) -> AppError {
+    AppError::Io(format!("the file could not be read ({e})"))
+}
+
 /// Creates `dir` (0700) if missing and checks it: a real folder owned by this user, not reachable by others.
 fn private_dir(dir: &Path) -> AppResult<()> {
     match DirBuilder::new().mode(0o700).create(dir) {
@@ -105,12 +111,10 @@ fn check_private(dir: &Path) -> AppResult<()> {
 }
 
 impl Store {
-    /// `$XDG_RUNTIME_DIR/kodare-backups` when that is an absolute path, else `/tmp/kodare-backups-<uid>`.
+    /// `$XDG_RUNTIME_DIR/kodare-backups` when that is an absolute path ([`crate::platform::runtime_dir`]), else
+    /// `/tmp/kodare-backups-<uid>`: this store's own fallback, since a save cannot go on without a backup.
     pub fn system() -> Self {
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute());
-        let base = match runtime {
+        let base = match crate::platform::runtime_dir() {
             Some(dir) => dir.join("kodare-backups"),
             None => {
                 // SAFETY: getuid has no preconditions.
@@ -156,23 +160,17 @@ impl Store {
             .custom_flags(libc::O_NONBLOCK)
             .open(file)
             .map_err(|e| io(file, e))?;
-        self.backup_open(scope, rel, source, file)
+        self.backup_open(scope, rel, source)
     }
 
-    /// [`Store::backup`] of a file already open (a project file is opened beneath its root, J16); `file` names it in
-    /// messages.
-    pub fn backup_open(
-        &self,
-        scope: &str,
-        rel: &Path,
-        source: std::fs::File,
-        file: &Path,
-    ) -> AppResult<()> {
+    /// [`Store::backup`] of a file already open (a project file is opened beneath its root, J16). An error reading it
+    /// does not name it ([`source_error`]): the caller's message does.
+    pub fn backup_open(&self, scope: &str, rel: &Path, source: std::fs::File) -> AppResult<()> {
         let dir = self.file_dir(scope, rel);
         private_dir(&self.base)?;
         private_dir(&self.base.join(scope))?;
         private_dir(&dir)?;
-        let size = source.metadata().map_err(|e| io(file, e))?.len();
+        let size = source.metadata().map_err(source_error)?.len();
         if size > MAX_ONE {
             return Ok(());
         }
@@ -180,7 +178,7 @@ impl Store {
         source
             .take(MAX_ONE + 1)
             .read_to_end(&mut bytes)
-            .map_err(|e| io(file, e))?;
+            .map_err(source_error)?;
         if bytes.len() as u64 > MAX_ONE {
             return Ok(());
         }
@@ -234,6 +232,62 @@ impl Store {
         self.prune_file(&dir);
         self.prune_total(&made);
         Ok(())
+    }
+
+    /// After `from` (a file or a folder, relative to the scope's root) was renamed or moved to `to`, its backups — and
+    /// those of every file under a folder — follow (BL-12, F-M4-R-06): each file's backup folder is renamed to the new
+    /// path's and its `path` file rewritten. A file whose new path already has backups keeps both sets apart (the old
+    /// ones stay under the old name). Best effort: a failure leaves the backups under the old path; it never fails the
+    /// rename. Returns how many files' backups moved.
+    pub fn follow_rename(&self, scope: &str, from: &Path, to: &Path) -> usize {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let scope_dir = self.base.join(scope);
+        if fs::symlink_metadata(&scope_dir).is_err() || check_private(&scope_dir).is_err() {
+            return 0;
+        }
+        let Ok(entries) = fs::read_dir(&scope_dir) else {
+            return 0;
+        };
+        let mut moved = 0;
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if check_private(&dir).is_err() {
+                continue;
+            }
+            // The `path` file: a few hundred bytes at most (a relative path).
+            let Ok(bytes) = fs::read(dir.join(PATH_FILE)) else {
+                continue;
+            };
+            if bytes.len() > 4096 {
+                continue;
+            }
+            let old = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+            let Ok(rest) = old.strip_prefix(from) else {
+                continue;
+            };
+            let new = if rest.as_os_str().is_empty() {
+                to.to_path_buf()
+            } else {
+                to.join(rest)
+            };
+            let target = self.file_dir(scope, &new);
+            if fs::symlink_metadata(&target).is_ok() || fs::rename(&dir, &target).is_err() {
+                continue;
+            }
+            // The new path, written next to the old file and renamed over it.
+            let tmp = target.join(format!(".{PATH_FILE}.new"));
+            let _ = fs::remove_file(&tmp);
+            if write_new(&tmp, new.as_os_str().as_bytes()).is_ok()
+                && fs::rename(&tmp, target.join(PATH_FILE)).is_ok()
+            {
+                moved += 1;
+            } else {
+                let _ = fs::remove_file(&tmp);
+                // The folder is under the new path's name but still says the old path: put it back.
+                let _ = fs::rename(&target, &dir);
+            }
+        }
+        moved
     }
 
     /// The backups of `rel` in `scope`, newest first.

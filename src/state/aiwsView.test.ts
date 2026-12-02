@@ -17,6 +17,7 @@ const status = (patch: Partial<AiwsStatus> = {}): AiwsStatus => ({
   source: "project",
   path: "/ai/p",
   wirePath: null,
+  homePath: null,
   insideRoot: false,
   state: "ok",
   needsConfirmation: true,

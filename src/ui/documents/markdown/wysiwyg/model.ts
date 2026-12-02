@@ -20,6 +20,7 @@ import {
   defaultMarkdownSerializer,
   schema as baseSchema,
 } from "prosemirror-markdown";
+import { footnotes, frontMatter } from "../extensions";
 
 /** What the paste rules read of a DOM element (no DOM types here: the module is also used outside a page). */
 type Attrs = { getAttribute(name: string): string | null };
@@ -68,6 +69,8 @@ export const schema = new Schema({
     }),
     heading: withBid({
       ...nodes.heading!,
+      // Inline HTML and footnote references too (T-INV-66); no line breaks.
+      content: "(text | image | html_inline | footnote_ref)*",
       // `markup`: "#" (ATX) or the setext underline as written ("===", "---").
       attrs: { level: { default: 1 }, markup: { default: "#" } },
     }),
@@ -101,7 +104,58 @@ export const schema = new Schema({
       toDOM: () => ["div", { class: "md-raw" }],
       parseDOM: [],
     },
+    // GFM tables (T-INV-66): cells hold inline content. `format` is how the table was written ("padded", "spaced",
+    // "tight") and `delim` its delimiter row, so an edited table is written the way it was (`tableText`). Pasted HTML
+    // tables are not read as tables (no parse rules): their rows could differ in length.
+    table: withBid({
+      group: "block",
+      content: "table_row+",
+      isolating: true,
+      attrs: { format: { default: "padded" }, delim: { default: "" } },
+      toDOM: () => ["table", ["tbody", 0]],
+    }),
+    table_row: { content: "(table_header | table_cell)+", toDOM: () => ["tr", 0] },
+    table_header: {
+      content: "inline*",
+      isolating: true,
+      attrs: { align: { default: null } },
+      toDOM: (n) => ["th", n.attrs.align ? { align: n.attrs.align } : {}, 0],
+    },
+    table_cell: {
+      content: "inline*",
+      isolating: true,
+      attrs: { align: { default: null } },
+      toDOM: (n) => ["td", n.attrs.align ? { align: n.attrs.align } : {}, 0],
+    },
     text: nodes.text!,
+    /** A raw HTML tag inside a paragraph (`<kbd>`, `<br>`, …): shown and kept as written; the preview renders it. */
+    html_inline: {
+      inline: true,
+      group: "inline",
+      atom: true,
+      selectable: true,
+      attrs: { source: { default: "" } },
+      leafText: (n) => String(n.attrs.source),
+      toDOM: (n) => [
+        "code",
+        { class: "md-html-tag", title: "HTML as written" },
+        String(n.attrs.source),
+      ],
+    },
+    /** A footnote reference (`[^label]`), shown by its label. */
+    footnote_ref: {
+      inline: true,
+      group: "inline",
+      atom: true,
+      selectable: true,
+      attrs: { label: { default: "" } },
+      leafText: (n) => `[^${String(n.attrs.label)}]`,
+      toDOM: (n) => [
+        "sup",
+        { class: "footnote-ref", title: `Footnote ${String(n.attrs.label)}` },
+        String(n.attrs.label),
+      ],
+    },
     image: {
       ...nodes.image!,
       parseDOM: [
@@ -149,24 +203,36 @@ export const schema = new Schema({
         },
       ],
     },
-    code: marks.code!,
     strike: {
       parseDOM: [{ tag: "s" }, { tag: "del" }],
       toDOM: () => ["s", 0],
     },
+    // Last: the serializer writes the innermost mark last, and a code span cannot hold other marks
+    // (`~~a `b` c~~`, T-INV-66).
+    code: marks.code!,
   },
 });
 
-// The parser: markdown-it as the preview uses it (no raw HTML), without linkify (an edited block keeps bare URLs as
-// text, as written). `mdHtml` reads the source as other Markdown tools do (raw HTML on): a written block must not
-// turn into HTML there either.
-const md = new MarkdownIt({ html: false, linkify: false, typographer: false });
-const mdHtml = new MarkdownIt({ html: true, linkify: false, typographer: false });
+// The parser: markdown-it as the preview reads a document (raw HTML, front matter, footnotes: extensions.ts), without
+// linkify (an edited block keeps bare URLs as text, as written). Raw HTML is read as HTML, as other Markdown tools
+// do, so a written block that would turn into HTML does not mean the same and is escaped (`means`).
+const md = new MarkdownIt({ html: true, linkify: false, typographer: false });
+frontMatter(md);
+footnotes(md, "model");
+
+/** The footnote labels of a document, as markdown-it's `env.footnotes` (a fresh copy per parse: parsing fills it). */
+const noteEnv = (labels: readonly string[]) => ({
+  refs: Object.fromEntries(labels.map((l) => [`:${l}`, -1])),
+});
 
 const listIsTight = (tokens: Token[], i: number) => {
   while (++i < tokens.length) if (tokens[i]!.type !== "list_item_open") return tokens[i]!.hidden;
   return false;
 };
+
+/** A table cell's alignment from markdown-it's `style="text-align:…"`. */
+const alignOf = (tok: Token): string | null =>
+  /text-align:(left|center|right)/.exec(tok.attrGet("style") ?? "")?.[1] ?? null;
 
 const blockParser = new MarkdownParser(schema, md, {
   blockquote: { block: "blockquote" },
@@ -216,6 +282,17 @@ const blockParser = new MarkdownParser(schema, md, {
     getAttrs: (tok) => ({ href: tok.attrGet("href"), title: tok.attrGet("title") || null }),
   },
   code_inline: { mark: "code", noCloseToken: true },
+  html_inline: { node: "html_inline", getAttrs: (tok) => ({ source: tok.content }) },
+  footnote_ref: {
+    node: "footnote_ref",
+    getAttrs: (tok) => ({ label: String((tok.meta as { label: string }).label) }),
+  },
+  table: { block: "table" },
+  thead: { ignore: true },
+  tbody: { ignore: true },
+  tr: { block: "table_row" },
+  th: { block: "table_header", getAttrs: (tok) => ({ align: alignOf(tok) }) },
+  td: { block: "table_cell", getAttrs: (tok) => ({ align: alignOf(tok) }) },
 });
 
 const TASK = /^\[([ xX])\]\s/;
@@ -255,11 +332,113 @@ interface Style {
 const htmlSafe = (text: string) =>
   text.replace(/&(?=#?[a-zA-Z0-9]+;)/g, "&amp;").replace(/<(?=[a-zA-Z/!?])/g, "&lt;");
 
+type Align = string | null;
+
+/** The alignments a delimiter row (`|:--|:-:|`) gives its columns. */
+function delimAligns(delim: string): Align[] {
+  return delim
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((c) => {
+      const t = c.trim();
+      return t.startsWith(":") && t.endsWith(":") && t.length > 1
+        ? "center"
+        : t.startsWith(":")
+          ? "left"
+          : t.endsWith(":")
+            ? "right"
+            : null;
+    });
+}
+
+/** How a table's source is written: columns padded to one width, cells set off by spaces, or neither. */
+export function tableFormat(own: string): { format: string; delim: string } {
+  const lines = own.trimEnd().split(/\r?\n/);
+  const delim = (lines[1] ?? "").trim();
+  const widths = new Set(lines.map((l) => l.trimEnd().length));
+  const format =
+    widths.size === 1 && / /.test(delim)
+      ? "padded"
+      : /\| \S|\S \|/.test(lines[0]!)
+        ? "spaced"
+        : "tight";
+  return { format, delim };
+}
+
+/** A table as Markdown (GFM): cells as `cell` writes them, `|` escaped; the delimiter row as written while the columns
+ * and their alignment are unchanged. */
+function tableText(node: PMNode, keep: boolean, cell: (c: PMNode) => string): string {
+  const rows: string[][] = [];
+  const aligns: Align[] = [];
+  node.forEach((row, _o, r) => {
+    const cells: string[] = [];
+    row.forEach((c, _p, i) => {
+      cells.push(cell(c).replace(/\|/g, "\\|"));
+      if (r === 0) aligns[i] = (c.attrs.align as Align) ?? null;
+    });
+    rows.push(cells);
+  });
+  const columns = Math.max(...rows.map((r) => r.length));
+  for (const r of rows) while (r.length < columns) r.push("");
+  while (aligns.length < columns) aligns.push(null);
+  const format = keep ? String(node.attrs.format) : "padded";
+  const written = String(node.attrs.delim);
+  const same =
+    keep &&
+    written !== "" &&
+    JSON.stringify(delimAligns(written)) === JSON.stringify(aligns.slice(0, columns));
+  // A delimiter row kept as written sets the narrowest a padded column can be.
+  const kept = same ? written.trim().replace(/^\|/, "").replace(/\|$/, "").split("|") : [];
+  const widths = aligns.map((_a, i) =>
+    format === "padded"
+      ? Math.max(3, kept[i]?.trim().length ?? 0, ...rows.map((r) => r[i]!.length))
+      : 3,
+  );
+  const marker = (a: Align, w: number) =>
+    a === "center"
+      ? `:${"-".repeat(Math.max(1, w - 2))}:`
+      : a === "left"
+        ? `:${"-".repeat(Math.max(2, w - 1))}`
+        : a === "right"
+          ? `${"-".repeat(Math.max(2, w - 1))}:`
+          : "-".repeat(w);
+  const pad = (text: string, i: number) => {
+    if (format !== "padded") return text;
+    const room = widths[i]! - text.length;
+    if (aligns[i] === "right") return " ".repeat(room) + text;
+    if (aligns[i] === "center")
+      return " ".repeat(Math.floor(room / 2)) + text + " ".repeat(Math.ceil(room / 2));
+    return text + " ".repeat(room);
+  };
+  const line = (cells: string[]) =>
+    format === "tight" ? `|${cells.join("|")}|` : `| ${cells.map(pad).join(" | ")} |`;
+  const delim = same ? written : line(aligns.map((a, i) => marker(a, widths[i]!)));
+  return [line(rows[0]!), delim, ...rows.slice(1).map(line)].join("\n");
+}
+
 function makeSerializer(style: Style): MarkdownSerializer {
   const d = defaultMarkdownSerializer;
-  return new MarkdownSerializer(
+  /** A table cell's inline content as Markdown, on one line. */
+  const cellText = (cell: PMNode): string =>
+    serializer
+      .serialize(schema.nodes.doc.create(null, [schema.nodes.paragraph.create(null, cell.content)]))
+      .replace(/\\?\r?\n/g, " ")
+      .trim();
+  const serializer: MarkdownSerializer = new MarkdownSerializer(
     {
       ...d.nodes,
+      table(state, node) {
+        state.text(tableText(node, style.keep, cellText), false);
+        state.closeBlock(node);
+      },
+      html_inline(state, node) {
+        state.write(String(node.attrs.source));
+      },
+      footnote_ref(state, node) {
+        state.write(`[^${String(node.attrs.label)}]`);
+      },
       raw(state, node) {
         state.write(String(node.attrs.source).replace(/(\r?\n)+$/, ""));
         state.closeBlock(node);
@@ -316,7 +495,9 @@ function makeSerializer(style: Style): MarkdownSerializer {
       },
       text(state, node) {
         const autolink = (state as unknown as { inAutolink?: boolean }).inAutolink;
-        state.text(style.safe && !autolink ? htmlSafe(node.text!) : node.text!, !autolink);
+        // Code spans are literal: an escape there would show.
+        const code = node.marks.some((m) => m.type === schema.marks.code);
+        state.text(style.safe && !autolink && !code ? htmlSafe(node.text!) : node.text!, !autolink);
       },
     },
     {
@@ -336,6 +517,7 @@ function makeSerializer(style: Style): MarkdownSerializer {
       strike: { open: "~~", close: "~~", mixable: true, expelEnclosingWhitespace: true },
     },
   );
+  return serializer;
 }
 
 const ASWRITTEN = makeSerializer({ soft: "\n", safe: false, keep: true });
@@ -356,6 +538,7 @@ const MODELLED = new Set([
   "hr",
   "code_block",
   "fence",
+  "table_open",
 ]);
 
 interface Original {
@@ -374,6 +557,8 @@ export interface Parsed {
   eol: string;
   /** The document's link reference definitions (markdown-it's `env.references`). */
   references: Record<string, unknown>;
+  /** The document's footnote labels: a block parsed alone still reads `[^label]` as a reference. */
+  notes: string[];
 }
 
 /** Line start offsets of `src` (index n: where line n starts; one past the end for the line after the last). */
@@ -396,9 +581,10 @@ function linkCount(tokens: Token[]): number {
 
 /** The Markdown source as an editor document. */
 export function parseSource(src: string): Parsed {
-  const env: { references?: Record<string, unknown> } = {};
+  const env: { references?: Record<string, unknown>; footnotes?: { refs?: object } } = {};
   const tokens = md.parse(src, env);
   const references = env.references ?? {};
+  const notes = Object.keys(env.footnotes?.refs ?? {}).map((k) => k.slice(1));
   const starts = lineStarts(src);
   const lines = starts.length - 1;
   const at = (line: number) => starts[Math.min(line, starts.length - 1)]!;
@@ -451,13 +637,15 @@ export function parseSource(src: string): Parsed {
       if (usesReferences) refs = definitions;
       else
         try {
-          const parsed = withTasks(blockParser.parse(own));
+          const parsed = withTasks(blockParser.parse(own, { footnotes: noteEnv(notes) }));
           if (parsed.childCount === 1) {
             const only = parsed.firstChild!;
             const attrs: Record<string, unknown> = { ...only.attrs, bid, line: b.from };
             // A setext heading keeps its underline as written.
             if (only.type === schema.nodes.heading && only.attrs.markup !== "#")
               attrs.markup = own.trimEnd().split("\n").pop()!.trim();
+            // A table keeps how it was written (`tableText`).
+            if (only.type === schema.nodes.table) Object.assign(attrs, tableFormat(own));
             node = only.type.create(attrs, only.content, only.marks);
           }
         } catch {
@@ -470,7 +658,14 @@ export function parseSource(src: string): Parsed {
   });
   if (content.length === 0) content.push(schema.nodes.paragraph.create());
   const prefix = blocks.length > 0 ? src.slice(0, at(blocks[0]!.from)) : src;
-  return { doc: schema.nodes.doc.create(null, content), prefix, originals, eol, references };
+  return {
+    doc: schema.nodes.doc.create(null, content),
+    prefix,
+    originals,
+    eol,
+    references,
+    notes,
+  };
 }
 
 /** The node as a top-level block of its own, without its place in the source or its setext underline's length (for
@@ -482,33 +677,37 @@ const unplaced = (n: PMNode) =>
       bid: null,
       line: null,
       ...(n.type === schema.nodes.heading ? { markup: String(n.attrs.markup)[0] } : {}),
+      ...(n.type === schema.nodes.table ? { format: "padded", delim: "" } : {}),
     },
     n.content,
     n.marks,
   );
 
-/** Whether `text`, parsed again in the document, is `node` — and is not read as HTML by Markdown tools that allow it
- * (unless the block's source already was). */
-function means(text: string, node: PMNode, parsed: Parsed, htmlBefore: boolean): boolean {
+/** Whether `text`, parsed again in the document, is `node`. Raw HTML is read as such (T-INV-66), so text that would
+ * turn into HTML (`<b>` typed as text) does not mean the node and is written escaped. */
+function means(text: string, node: PMNode, parsed: Parsed): boolean {
   try {
-    const again = withTasks(blockParser.parse(text, { references: { ...parsed.references } }));
-    if (again.childCount !== 1 || !unplaced(again.firstChild!).eq(unplaced(node))) return false;
+    const again = withTasks(
+      blockParser.parse(text, {
+        references: { ...parsed.references },
+        footnotes: noteEnv(parsed.notes),
+      }),
+    );
+    return again.childCount === 1 && unplaced(again.firstChild!).eq(unplaced(node));
   } catch {
     return false;
   }
-  return htmlBefore || mdHtml.render(text) === md.render(text);
 }
 
 /** An edited or new block as Markdown: the first candidate (closest to how blocks are written) that means the same as
  * the node; the plainest form otherwise. */
-function writeBlock(node: PMNode, parsed: Parsed, own: string | null): string {
+function writeBlock(node: PMNode, parsed: Parsed): string {
   const one = schema.nodes.doc.create(null, [node]);
   if (node.type === schema.nodes.raw) return ASWRITTEN.serialize(one).replace(/\n+$/, "");
-  const htmlBefore = own !== null && mdHtml.render(own) !== md.render(own);
   for (const s of [ASWRITTEN, ASWRITTEN_SAFE, PLAIN_SAFE]) {
     const full = s.serialize(one).replace(/\n+$/, "");
     for (const candidate of [unescape(full), full])
-      if (means(candidate, node, parsed, htmlBefore)) return candidate;
+      if (means(candidate, node, parsed)) return candidate;
   }
   return JOINED_SAFE.serialize(one).replace(/\n+$/, "");
 }
@@ -537,7 +736,7 @@ export function serializeDoc(doc: PMNode, parsed: Parsed): string {
     if (original && node.eq(original.node)) {
       parts.push({ text: original.own + original.gap, kept: bid });
     } else {
-      const written = writeBlock(node, parsed, original?.own ?? null).replace(/\r?\n/g, eol);
+      const written = writeBlock(node, parsed).replace(/\r?\n/g, eol);
       parts.push({
         // The line break and blank lines that followed the original block (markdown-it may count blank lines as the
         // block's own), and the blank lines before the next block.

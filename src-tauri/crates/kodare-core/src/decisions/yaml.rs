@@ -25,7 +25,8 @@ use saphyr_parser::{Event, Parser, ScalarStyle, ScanError, Span};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-pub use emit::{emit_answer, emit_closure};
+pub use emit::{emit_answer, emit_closure, emit_used};
+pub(crate) use emit::{flow_scalar, scalar};
 
 /// The largest file the parser reads (decision protocol §2, AC-M6-02): 256 KiB.
 pub const MAX_BYTES: usize = 256 * 1024;

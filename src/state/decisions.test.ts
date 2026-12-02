@@ -12,6 +12,7 @@ import {
   createDecisionsStore,
   decisionTitle,
   decisionView,
+  entryOf,
   markerOf,
   validDecisionId,
   type DecisionsServices,
@@ -42,6 +43,8 @@ const entry = (id: string, extra: Partial<DecisionEntry> = {}): DecisionEntry =>
   reasons: [],
   warnings: 0,
   recordedAnswersLost: 0,
+  used: false,
+  archived: false,
   ...extra,
 });
 
@@ -60,6 +63,7 @@ const summary = (
     withdrawn: 0,
     invalid: entries.filter((e) => e.status === "invalid").length,
     incomplete: 0,
+    archived: 0,
   },
   entries,
 });
@@ -115,6 +119,19 @@ describe("decisions store", () => {
     // An older revision (a late list answer, a reordered update) does not take back the newer one.
     d.push("b", summary(1, []));
     expect(store.getState().byProject.b).toBe(b);
+  });
+
+  it("the user's Refresh asks for a fresh read of the folder; loading does not (T-INV-07, WB-18)", async () => {
+    const d = double();
+    d.lists.a = summary(1, []);
+    const store = createDecisionsStore(d.services);
+    await store.getState().start();
+    store.getState().track("a");
+    await flush();
+    expect(d.services.list).toHaveBeenLastCalledWith("a");
+    store.getState().refresh("a");
+    await flush();
+    expect(d.services.list).toHaveBeenLastCalledWith("a", true);
   });
 
   it("a list answer that comes after a newer pushed update is not taken", async () => {
@@ -217,6 +234,47 @@ describe("decisions store", () => {
     d.push("a", summary(3, [entry("DEC-000001")]));
     await flush();
     expect(decisionView(store.getState(), "a", "DEC-000001").kind).toBe("ready");
+  });
+
+  it("archived decisions are listed on request and a shown one moved to the archive stays shown (T-INV-50)", async () => {
+    const d = double();
+    const archivedEntry = entry("DEC-000001", { status: "answered", archived: true, used: true });
+    const withArchive = (revision: number, entries: DecisionEntry[], archived: number) => {
+      const s = summary(revision, entries);
+      return { ...s, counts: { ...s.counts, archived } };
+    };
+    const archivedList = vi.fn(async () => withArchive(2, [archivedEntry], 1));
+    const store = createDecisionsStore({ ...d.services, archived: archivedList });
+    d.lists.a = summary(1, [entry("DEC-000001", { status: "answered" })]);
+    d.details["a/DEC-000001"] = detail("DEC-000001", 1, { status: "answered" });
+    await store.getState().start();
+    store.getState().track("a");
+    await flush();
+    store.getState().watchDetail("a", "DEC-000001");
+    await flush();
+    expect(store.getState().archived.a).toBeUndefined();
+
+    // Kodare archives it: the summary no longer lists it, the archive does; the tab keeps showing it.
+    d.details["a/DEC-000001"] = detail("DEC-000001", 2, { status: "answered", archived: true });
+    d.push("a", withArchive(2, [], 1));
+    await flush();
+    expect(archivedList).toHaveBeenCalledTimes(1);
+    expect(store.getState().archived.a).toEqual({
+      kind: "ready",
+      entries: [archivedEntry],
+      refreshing: false,
+    });
+    const v = decisionView(store.getState(), "a", "DEC-000001");
+    expect(v.kind === "ready" && v.entry.archived && v.detail?.archived).toBe(true);
+    expect(entryOf(store.getState(), "a", "DEC-000001")).toEqual(archivedEntry);
+
+    // A held list follows the archived count.
+    d.push("a", withArchive(3, [], 2));
+    await flush();
+    expect(archivedList).toHaveBeenCalledTimes(2);
+    store.getState().loadArchived("a");
+    await flush();
+    expect(archivedList).toHaveBeenCalledTimes(3);
   });
 
   it("unavailable states: no decisions folder, AI workspace, unreadable; a failed first list", async () => {

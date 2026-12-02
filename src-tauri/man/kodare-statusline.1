@@ -1,0 +1,31 @@
+.TH KODARE\-STATUSLINE 1 "" "Kodare" "User Commands"
+.SH NAME
+kodare\-statusline \- Kodare's statusline and hook helper for Claude Code
+.SH SYNOPSIS
+.nf
+kodare\-statusline [hook]
+.fi
+.SH DESCRIPTION
+The text of \fBkodare\-statusline \-\-help\fR:
+.PP
+.nf
+usage: kodare\-statusline [hook]
+
+Kodare's helper for Claude Code; Claude Code runs it, you do not.
+
+Without arguments it is Claude Code's statusline command: it reads the status Claude Code pipes to it, keeps the
+usage and limits for Kodare's statusbar, and runs the statusline command you had before with the same input (its
+output is the statusline; without one it prints nothing). Kodare puts it into Claude Code's settings when you choose
+Install under Claude usage in Kodare's Settings, and takes it out again with Remove.
+
+kodare\-statusline hook is the command hook Kodare registers for the Claude Code sessions it starts: it tells Kodare
+what Claude Code is doing (working, waiting for you, done).
+
+options:
+  \-h, \-\-help     this text
+  \-V, \-\-version  the version
+.fi
+.SH SEE ALSO
+kodare(1), kodare\-decision(1), kodare\-task(1)
+.PP
+The manual: https://kodare.app/manual

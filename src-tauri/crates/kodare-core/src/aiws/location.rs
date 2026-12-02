@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use super::resolve::{status_for, State, ValueSource};
 use super::AiwsStatus;
 use crate::error::{AppError, AppResult};
-use crate::persist::{load_app_state, save_versioned, Source, Versioned};
+use crate::persist::{load_app_state, save_versioned_private, Source, Versioned};
 
 pub const LOCATIONS_FILE: &str = "aiws-locations.json";
 pub const LOCATIONS_VERSION: u32 = 1;
@@ -200,9 +200,9 @@ pub fn observe(
     };
     let record = match updated {
         Some(new) => {
-            if loaded.writable && std::fs::create_dir_all(dir).is_ok() {
+            if loaded.writable && crate::paths::create_private_dir(dir).is_ok() {
                 locations.projects.insert(*project_id, new.clone());
-                let _ = save_versioned(&file, &locations);
+                let _ = save_versioned_private(&file, &locations);
             }
             new
         }
@@ -232,5 +232,5 @@ pub fn dismiss(config_dir: &Path, project_id: &uuid::Uuid, path: &str) -> AppRes
         })));
     }
     record.previous = None;
-    save_versioned(&file, &locations)
+    save_versioned_private(&file, &locations)
 }

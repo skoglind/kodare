@@ -1,41 +1,58 @@
 // Text documents in CodeMirror 6 (ADR-0001; REQ-DOC-08, -12, -16, -17; AC-M3-18, -19 edit/raw, -23, -44): syntax
 // highlighting by file type, line numbers, read-only View / Raw and editable Edit, the file's own line separator,
-// the scroll position and undo history per tab, "go to line" with a selected range.
+// the scroll position and undo history per tab, "go to line" with a selected range; find, replace and go to line
+// inside the editor (findPanel.ts, T-INV-18).
 //
 // Line breaks (F-T-M3-08-01): CodeMirror splits on \r\n, \r and \n as usual, so pasted text of any style becomes
-// proper lines; the text handed to the store is joined with the file's separator (CRLF files stay CRLF).
-import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
-import { javascript } from "@codemirror/lang-javascript";
-import { json } from "@codemirror/lang-json";
-import { markdown } from "@codemirror/lang-markdown";
-import { python } from "@codemirror/lang-python";
-import { rust } from "@codemirror/lang-rust";
-import { sql } from "@codemirror/lang-sql";
-import { yaml } from "@codemirror/lang-yaml";
-import { HighlightStyle, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
-import { shell } from "@codemirror/legacy-modes/mode/shell";
-import { toml } from "@codemirror/legacy-modes/mode/toml";
+// proper lines; the text handed to the store keeps every untouched line's own break and gives new lines the file's
+// dominant one (lineBreaks.ts; T-INV-15, BUG-01: mixed and CR-only files are not rewritten).
+//
+// Editing basics (T-INV-61; DOC-02, -04, -05, SEC-16; D-197): Tab / Shift+Tab indent and outdent in Edit (Escape then
+// Tab leaves the editor, CodeMirror's keyboard escape hatch; read-only views keep Tab for moving the focus), with the
+// file's own indentation (indentation.ts) and re-indenting as a closing bracket is typed; a Wrap switch (`wrap`);
+// bracket matching, several cursors (Ctrl+click, Ctrl+Alt+Up / Down, Ctrl+D, Alt+drag for a column), folding (markers
+// beside the line numbers, Ctrl+Shift+[ / ]) and hidden characters marked (specialChars.ts) in every text view.
+import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+import {
+  bracketMatching,
+  codeFolding,
+  foldGutter,
+  foldKeymap,
+  HighlightStyle,
+  indentOnInput,
+  syntaxHighlighting,
+} from "@codemirror/language";
+import { selectNextOccurrence, selectSelectionMatches } from "@codemirror/search";
 import {
   Annotation,
   Compartment,
   EditorState,
-  Text,
   Transaction,
   type Extension,
 } from "@codemirror/state";
 import {
+  crosshairCursor,
   drawSelection,
   EditorView,
   highlightActiveLine,
   keymap,
   lineNumbers,
+  rectangularSelection,
 } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
 import { useEffect, useLayoutEffect, useRef } from "react";
+import { useStore } from "zustand";
+import type { Theme } from "../../ipc/types";
+import { lookStore, themeStore } from "../appearance";
 import type { GoTo } from "../../state/documents";
-import { languageOf, lineSeparatorOf, positionOf, type LanguageKey } from "./languages";
+import { languageOf, positionOf } from "./languages";
+import { grammarNow, loadGrammar } from "./grammars";
+import { docOf, keptLineBreaks, setBase, writtenText } from "./lineBreaks";
 import { inlineBlame, setBlame, type BlameData } from "./blame";
 import { scrollReporter } from "./scrollReporter";
+import { findInDocument } from "./findPanel";
+import { indentationExtensions, type Indentation } from "./indentation";
+import { specialCharsExtension } from "./specialChars";
 
 export interface CodeViewProps {
   /** Identifies the document (the editor state is kept per document while its tab is open). */
@@ -60,114 +77,137 @@ export interface CodeViewProps {
   onFlusher?(flush: (() => void) | null): void;
   /** Git blame of the file, shown on the caret's line (D-097); null or absent shows none. */
   blame?: BlameData | null;
+  /** Opens a commit (a click on the blame, Ctrl+Alt+B; T-INV-35, WA-08). */
+  onOpenCommit?(hash: string): void;
+  /** Long lines wrap at the panel's edge (DOC-04); absent: they scroll sideways. */
+  wrap?: boolean;
+  /** How Tab, Enter and re-indenting indent (indentation.ts); absent: CodeMirror's 2 spaces. */
+  indentation?: Indentation;
+  /** `documents.tabWidth`: how wide a tab is shown in a file indented with spaces (default 4). */
+  tabWidth?: number;
+  /** Receives what the view can do to the text as the user would (null when unmounted): the Format button (T-INV-77). */
+  onEditor?(editor: EditorCommands | null): void;
+}
+
+/** Changes made to the editor's text as if typed: one undo step. */
+export interface EditorCommands {
+  /**
+   * Replaces the text (line breaks included) by `change` of it — the editor's latest text, pending changes included —
+   * in one undoable change of the part that differs (T-INV-77: Format); false when nothing changed. Line breaks that
+   * only change their kind (`end_of_line`) are not part of the undo step: undo restores the text, and the breaks stay
+   * as Format made them.
+   */
+  transform(change: (text: string) => string): boolean;
 }
 
 /** What an editor's listeners share across mounts: the latest props, the text last handed to the store, a pending
- * delayed change, the file's line separator and the compartments for mode switches. */
+ * delayed change and the compartments for mode switches. */
 interface Holder {
   props: CodeViewProps;
   synced: string;
   timer: ReturnType<typeof setTimeout> | undefined;
-  sep: "\r\n" | "\n";
   readOnly: Compartment;
   gutter: Compartment;
   /** Language and accessible name follow the file name (a rename keeps the editor state, F-M3-A-04). */
   name: Compartment;
   /** The name the state's language and label were made for. */
   madeFor: string;
+  /** The language was configured before its grammar had loaded (grammars.ts): it is configured when it arrives. */
+  grammarMissing: boolean;
+  /** Light or dark for CodeMirror's own parts (panels, tooltips), following the window's theme (T-THEME-d). */
+  dark: Compartment;
+  /** Line wrapping (DOC-04). */
+  wrap: Compartment;
+  /** Indent unit and tab size (DOC-02). */
+  indent: Compartment;
 }
 
 /** One kept editor per document: its state and its holder. */
 export type EditorCache = Map<string, { state: EditorState; holder: Holder }>;
 
-const TOML = StreamLanguage.define(toml);
-const SHELL = StreamLanguage.define(shell);
-
-/** One language extension per key, built once: a new instance would reset the parse tree on every reconfigure
- * (F-T-M4-01-03). */
-const languages = new Map<LanguageKey | null, Extension>();
-function language(key: LanguageKey | null): Extension {
-  let ext = languages.get(key);
-  if (!ext) languages.set(key, (ext = buildLanguage(key)));
-  return ext;
-}
-
-function buildLanguage(key: LanguageKey | null): Extension {
-  switch (key) {
-    case "json":
-      return json();
-    case "jsonc":
-      // JSON with comments: the JavaScript grammar reads comments; the strict JSON one marks them as errors.
-      return javascript();
-    case "yaml":
-      return yaml();
-    case "toml":
-      return TOML;
-    case "sql":
-      return sql();
-    case "javascript":
-      return javascript();
-    case "jsx":
-      return javascript({ jsx: true });
-    case "typescript":
-      return javascript({ typescript: true });
-    case "tsx":
-      return javascript({ typescript: true, jsx: true });
-    case "rust":
-      return rust();
-    case "python":
-      return python();
-    case "markdown":
-      return markdown();
-    case "shell":
-      return SHELL;
-    case null:
-      return [];
-  }
-}
-
+// Colours are theme tokens (T-THEME-a, TH-01): CodeMirror puts them into CSS classes, so `var()` works.
 const highlight = HighlightStyle.define([
   {
     tag: [tags.keyword, tags.modifier, tags.controlKeyword, tags.operatorKeyword],
-    color: "#c792ea",
+    color: "var(--syn-keyword)",
   },
-  { tag: [tags.string, tags.special(tags.string), tags.regexp], color: "#c3e88d" },
-  { tag: [tags.number, tags.bool, tags.null, tags.atom], color: "#f78c6c" },
+  { tag: [tags.string, tags.special(tags.string), tags.regexp], color: "var(--syn-string)" },
+  { tag: [tags.number, tags.bool, tags.null, tags.atom], color: "var(--syn-number)" },
   // ≥ 4.5:1 on the panel background (F-T-M3-08-08).
   {
     tag: [tags.comment, tags.lineComment, tags.blockComment],
-    color: "#8b98ad",
+    color: "var(--syn-comment)",
     fontStyle: "italic",
   },
-  { tag: [tags.function(tags.variableName), tags.function(tags.propertyName)], color: "#82aaff" },
-  { tag: [tags.typeName, tags.className, tags.namespace], color: "#ffcb6b" },
-  { tag: [tags.propertyName, tags.attributeName], color: "#89ddff" },
-  { tag: [tags.heading], color: "#82aaff", fontWeight: "bold" },
-  { tag: [tags.link, tags.url], color: "#89ddff", textDecoration: "underline" },
+  {
+    tag: [tags.function(tags.variableName), tags.function(tags.propertyName)],
+    color: "var(--syn-function)",
+  },
+  { tag: [tags.typeName, tags.className, tags.namespace], color: "var(--syn-type)" },
+  { tag: [tags.propertyName, tags.attributeName], color: "var(--syn-property)" },
+  { tag: [tags.heading], color: "var(--syn-function)", fontWeight: "bold" },
+  { tag: [tags.link, tags.url], color: "var(--syn-property)", textDecoration: "underline" },
   { tag: [tags.emphasis], fontStyle: "italic" },
   { tag: [tags.strong], fontWeight: "bold" },
-  { tag: [tags.meta, tags.processingInstruction], color: "#9aa5b4" },
+  { tag: [tags.meta, tags.processingInstruction], color: "var(--syn-meta)" },
+  // Markup, built-ins and patches (T-INV-62): HTML / XML tags, Go's `len`, diff lines.
+  { tag: [tags.tagName], color: "var(--syn-keyword)" },
+  { tag: [tags.attributeValue], color: "var(--syn-string)" },
+  { tag: [tags.standard(tags.variableName)], color: "var(--syn-function)" },
+  { tag: [tags.inserted], color: "var(--syn-string)" },
+  { tag: [tags.deleted], color: "var(--syn-number)" },
+  { tag: [tags.changed], color: "var(--syn-type)" },
 ]);
 
-const theme = EditorView.theme(
-  {
-    "&": { height: "100%", color: "var(--text)", backgroundColor: "var(--panel)" },
-    ".cm-scroller": { fontFamily: "var(--font-mono)", fontSize: "13px", lineHeight: "18px" },
-    ".cm-content": { caretColor: "var(--text)" },
-    ".cm-gutters": {
-      backgroundColor: "var(--panel)",
-      color: "var(--muted)",
-      borderRight: "1px solid var(--border)",
-    },
-    ".cm-activeLine": { backgroundColor: "rgb(255 255 255 / 0.03)" },
-    ".cm-activeLineGutter": { backgroundColor: "transparent", color: "var(--text)" },
-    "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection": {
-      backgroundColor: "color-mix(in srgb, var(--accent) 35%, transparent)",
-    },
-    "&.cm-focused": { outline: "1px solid var(--accent)", outlineOffset: "-1px" },
+const theme = EditorView.theme({
+  "&": { height: "100%", color: "var(--text)", backgroundColor: "var(--panel)" },
+  // The editor font of the settings (T-INV-73, DOC-06): CSS variables on <html> (ui/appearance.ts), Kodare's monospace
+  // font at 13 px without them; lines 18/13 of the text size, as before.
+  ".cm-scroller": {
+    fontFamily: "var(--font-editor, var(--font-mono))",
+    fontSize: "var(--font-editor-size, 13px)",
+    lineHeight: "1.385",
   },
-  { dark: true },
-);
+  ".cm-content": { caretColor: "var(--text)" },
+  ".cm-gutters": {
+    backgroundColor: "var(--panel)",
+    color: "var(--muted)",
+    borderRight: "1px solid var(--border)",
+  },
+  ".cm-activeLine": { backgroundColor: "var(--hover)" },
+  ".cm-activeLineGutter": { backgroundColor: "transparent", color: "var(--text)" },
+  "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection": {
+    backgroundColor: "color-mix(in srgb, var(--accent) 35%, transparent)",
+  },
+  "&.cm-focused": { outline: "1px solid var(--accent)", outlineOffset: "-1px" },
+  // T-INV-61: the bracket matching the caret's, a bracket without a partner, hidden characters (SEC-16), folding.
+  "&.cm-focused .cm-matchingBracket": {
+    backgroundColor: "color-mix(in srgb, var(--accent) 25%, transparent)",
+    outline: "1px solid color-mix(in srgb, var(--accent) 60%, transparent)",
+  },
+  "&.cm-focused .cm-nonmatchingBracket": {
+    backgroundColor: "transparent",
+    color: "var(--danger)",
+    textDecoration: "underline wavy var(--danger)",
+  },
+  ".cm-specialChar": { color: "var(--danger)", fontWeight: "bold" },
+  ".cm-foldGutter .cm-gutterElement": {
+    color: "var(--muted)",
+    cursor: "pointer",
+    padding: "0 4px",
+  },
+  ".cm-foldGutter .cm-gutterElement:hover": { color: "var(--text)" },
+  ".cm-foldPlaceholder": {
+    backgroundColor: "var(--panel-2)",
+    border: "1px solid var(--border)",
+    color: "var(--muted)",
+    padding: "0 4px",
+  },
+});
+
+/** CodeMirror's light/dark flag for `theme` (T-THEME-d, TH-04): its own panels and tooltips pick their base colours
+ * by it; the colours above are tokens and switch by themselves. */
+export const darkFlagOf = (theme: Theme) => EditorView.darkTheme.of(theme === "dark");
 
 /** Texts above this size reach the store with a short delay instead of on every keystroke (F-T-M3-08-06). */
 const LARGE = 256 * 1024;
@@ -176,15 +216,56 @@ const CHANGE_DELAY_MS = 150;
 /** Marks a change that came from the store (text replaced from outside): it is not handed back (F-T-M3-10-02). */
 const fromStore = Annotation.define<boolean>();
 
-const readOnlyOf = (editable: boolean) => EditorState.readOnly.of(!editable);
-const nameExtensions = (name: string, text: string): Extension => [
-  language(languageOf(name, text)),
-  EditorView.contentAttributes.of({ "aria-label": `Contents of ${name}` }),
+/** Read-only, or editable with Tab indenting and re-indenting as a line's closing bracket is typed (D-197). */
+const readOnlyOf = (editable: boolean): Extension => [
+  EditorState.readOnly.of(!editable),
+  editable ? [keymap.of([indentWithTab]), indentOnInput()] : [],
 ];
-const gutterOf = (shown: boolean) => (shown ? lineNumbers() : []);
+const wrapOf = (wrap: boolean | undefined): Extension => (wrap ? EditorView.lineWrapping : []);
+const indentOf = (p: CodeViewProps): Extension =>
+  p.indentation ? indentationExtensions(p.indentation, p.tabWidth) : [];
+/** What `indentOf` depends on, to tell a change. */
+const indentKey = (p: CodeViewProps): string =>
+  p.indentation ? `${p.indentation.kind}:${p.indentation.width}:${p.tabWidth ?? ""}` : "";
+/** Text over this many characters is shown without highlighting (T-INV-71, STAB-20): files over 5 MiB, read-only. */
+const PLAIN_CHARS = 5 * 1024 * 1024;
+/** A line over this many characters (minified code) is shown without highlighting: it is drawn whole, and a grammar
+ * parses about a megabyte a second (measured: workspace/quality/memory-startup-2026-11-30.md). */
+const PLAIN_LINE = 200_000;
 
-/** The text as the file writes it. */
-const written = (state: EditorState, sep: string) => state.doc.sliceString(0, undefined, sep);
+/** Whether `text` is too large, or has too long a line, for syntax highlighting (T-INV-71, STAB-20). */
+export function plainText(text: string): boolean {
+  if (text.length > PLAIN_CHARS) return true;
+  if (text.length <= PLAIN_LINE) return false;
+  for (let start = 0; ;) {
+    const end = text.indexOf("\n", start);
+    if ((end === -1 ? text.length : end) - start > PLAIN_LINE) return true;
+    if (end === -1) return false;
+    start = end + 1;
+  }
+}
+
+/** The language and accessible name for the holder's file; a grammar still loading is noted (`grammarMissing`). A
+ * text too large for highlighting gets none (`plainText`). */
+function nameExtensions(holder: Holder): Extension {
+  const { name, text } = holder.props;
+  const key = plainText(text) ? null : languageOf(name, text);
+  const grammar = key ? grammarNow(key) : undefined;
+  holder.grammarMissing = key !== null && !grammar;
+  return [grammar ?? [], EditorView.contentAttributes.of({ "aria-label": `Contents of ${name}` })];
+}
+/** Line numbers with the fold markers beside them (Edit, Raw; View has no gutter, D-060). */
+const gutterOf = (shown: boolean): Extension =>
+  shown ? [lineNumbers(), foldGutter({ markerDOM: foldMarker })] : [];
+
+/** A fold marker, its meaning and keys as tooltip (the keys fold where the caret is: Ctrl+Shift+[ / ]). */
+function foldMarker(open: boolean): HTMLElement {
+  const span = document.createElement("span");
+  span.textContent = open ? "⌄" : "›";
+  span.title = open ? "Fold (Ctrl+Shift+[)" : "Unfold (Ctrl+Shift+])";
+  span.setAttribute("aria-hidden", "true");
+  return span;
+}
 
 /**
  * The single change that turns `a` into `b` (their common start and end kept), or null when they are equal. Both use
@@ -211,7 +292,7 @@ export function changeBetween(
 function flush(holder: Holder, state: EditorState) {
   clearTimeout(holder.timer);
   holder.timer = undefined;
-  holder.synced = written(state, holder.sep);
+  holder.synced = writtenText(state);
   holder.props.onChange(holder.synced);
 }
 
@@ -219,33 +300,51 @@ function createState(holder: Holder): EditorState {
   const p = holder.props;
   // A restored scroll position also places the caret there: focusing the editor scrolls to the caret, which would
   // otherwise jump back to the top (AC-M3-27).
-  const doc = Text.of(p.text.split(/\r\n|\r|\n/));
+  const doc = docOf(p.text);
   const caret = doc.line(Math.min(Math.max(0, p.scrollTop), doc.lines - 1) + 1).from;
   return EditorState.create({
     doc,
     selection: { anchor: caret },
     extensions: [
       holder.gutter.of(gutterOf(p.lineNumbers)),
+      codeFolding(),
       history(),
+      keptLineBreaks(p.text),
       drawSelection(),
+      // Several cursors: Ctrl+click adds one, Alt+drag selects a column (a crosshair while Alt is held).
+      EditorState.allowMultipleSelections.of(true),
+      rectangularSelection(),
+      crosshairCursor(),
       highlightActiveLine(),
-      inlineBlame(),
+      bracketMatching(),
+      specialCharsExtension(),
+      // A click on the blame, or Ctrl+Alt+B, opens the line's commit (T-INV-35, WA-08).
+      inlineBlame(Date.now, (hash) => holder.props.onOpenCommit?.(hash)),
+      // Ctrl+F / Ctrl+H / Ctrl+G / F3 (T-INV-18): before the default keymap, so Escape closes the panel first.
+      findInDocument(),
       // Ctrl+S: hand over pending text first, then let the panel save (`false` passes the key on). Nothing is
       // pending in a read-only view, so nothing is handed over (F-T-M3-10-01).
       keymap.of([
         { key: "Mod-s", run: (v) => (holder.timer && flush(holder, v.state), false) },
         ...defaultKeymap,
         ...historyKeymap,
+        ...foldKeymap,
+        // The next occurrence of the selection (or the word at the caret) as one more cursor; all of them.
+        { key: "Mod-d", run: selectNextOccurrence, preventDefault: true },
+        { key: "Mod-Shift-l", run: selectSelectionMatches, preventDefault: true },
       ]),
-      holder.name.of(nameExtensions(p.name, p.text)),
+      holder.name.of(nameExtensions(holder)),
       syntaxHighlighting(highlight),
       theme,
+      holder.dark.of(darkFlagOf(themeStore.getState().theme)),
+      holder.wrap.of(wrapOf(p.wrap)),
+      holder.indent.of(indentOf(p)),
       // Read-only stays focusable and selectable (F-T-M3-08-03): only the readOnly facet, never editable=false.
       holder.readOnly.of(readOnlyOf(p.editable)),
       EditorView.updateListener.of((u) => {
         if (!u.docChanged) return;
         if (u.transactions.every((t) => t.annotation(fromStore))) {
-          holder.synced = written(u.state, holder.sep);
+          holder.synced = writtenText(u.state);
           return;
         }
         if (u.state.doc.length > LARGE) {
@@ -271,17 +370,20 @@ export function CodeView(props: CodeViewProps) {
     const cached = props.cache.get(props.docId);
     let holder = cached?.holder;
     let state = cached?.state;
-    // A kept state is reused only while it still shows what the store has.
-    if (!holder || !state || written(state, holder.sep) !== props.text) {
+    // A kept state is reused only while it still shows what the store has (line breaks included, T-INV-15).
+    if (!holder || !state || writtenText(state) !== props.text) {
       holder = {
         props,
         synced: props.text,
         timer: undefined,
-        sep: lineSeparatorOf(props.text),
         readOnly: new Compartment(),
         gutter: new Compartment(),
         name: new Compartment(),
         madeFor: props.name,
+        grammarMissing: false,
+        dark: new Compartment(),
+        wrap: new Compartment(),
+        indent: new Compartment(),
       };
       state = createState(holder);
     }
@@ -297,17 +399,36 @@ export function CodeView(props: CodeViewProps) {
       scrollTo: EditorView.scrollIntoView(state.doc.line(line + 1).from, { y: "start" }),
     });
     view.current = v;
-    // The current mode on a kept state; language and label only after a rename (a reconfigure re-parses).
+    // The current mode on a kept state; language and label only after a rename or when the grammar was still loading
+    // (a reconfigure re-parses).
     const renamed = h.madeFor !== props.name;
     h.madeFor = props.name;
     v.dispatch({
       effects: [
         h.readOnly.reconfigure(readOnlyOf(props.editable)),
         h.gutter.reconfigure(gutterOf(props.lineNumbers)),
-        ...(renamed ? [h.name.reconfigure(nameExtensions(props.name, props.text))] : []),
+        ...(renamed || h.grammarMissing ? [h.name.reconfigure(nameExtensions(h))] : []),
+        // A kept state may have been made in the other theme.
+        h.dark.reconfigure(darkFlagOf(themeStore.getState().theme)),
+        h.wrap.reconfigure(wrapOf(props.wrap)),
+        h.indent.reconfigure(indentOf(props)),
         setBlame.of(props.blame ?? null),
       ],
     });
+
+    // A grammar loaded on first use (T-INV-62): the text is plain until it arrives, then highlighted in place.
+    let mounted = true;
+    const missing = h.grammarMissing ? languageOf(props.name, props.text) : null;
+    if (missing) {
+      const name = props.name;
+      loadGrammar(missing).then(
+        () => {
+          if (mounted && h.madeFor === name && h.grammarMissing)
+            v.dispatch({ effects: h.name.reconfigure(nameExtensions(h)) });
+        },
+        () => undefined, // its chunk did not load: the text stays plain
+      );
+    }
 
     // The first visible line, reported a moment after scrolling stops (scrollReporter.ts).
     const reporter = scrollReporter(
@@ -323,8 +444,27 @@ export function CodeView(props: CodeViewProps) {
     registered?.(() => {
       if (h.timer) flush(h, v.state);
     });
+    const editor = props.onEditor;
+    editor?.({
+      transform(changeOf) {
+        if (h.timer) flush(h, v.state);
+        const before = writtenText(v.state);
+        const text = changeOf(before);
+        if (text === before) return false;
+        const change = changeBetween(v.state.doc.toString(), text.replace(/\r\n?/g, "\n"));
+        if (change) v.dispatch({ changes: change, userEvent: "input.format" });
+        // Breaks that differ only in kind: the text becomes the base whose breaks are kept, then the store has it.
+        if (writtenText(v.state) !== text) {
+          v.dispatch({ effects: setBase.of(text) });
+          flush(h, v.state);
+        }
+        return true;
+      },
+    });
     return () => {
+      mounted = false;
       registered?.(null);
+      editor?.(null);
       if (h.timer) flush(h, v.state);
       reporter.dispose();
       v.scrollDOM.removeEventListener("scroll", onScroll);
@@ -354,6 +494,41 @@ export function CodeView(props: CodeViewProps) {
     });
   }, [props.editable, props.lineNumbers]);
 
+  // The Wrap switch (DOC-04); the indentation (found again after an edit, `documents.tabWidth` changed; DOC-02).
+  const indentNow = indentKey(props);
+  const shown = useRef({ wrap: props.wrap, indent: indentNow });
+  useEffect(() => {
+    const v = view.current;
+    const h = holderRef.current;
+    const before = shown.current;
+    if (!v || !h || (before.wrap === props.wrap && before.indent === indentNow)) return;
+    shown.current = { wrap: props.wrap, indent: indentNow };
+    v.dispatch({
+      effects: [
+        ...(before.wrap !== props.wrap ? [h.wrap.reconfigure(wrapOf(props.wrap))] : []),
+        ...(before.indent !== indentNow ? [h.indent.reconfigure(indentOf(h.props))] : []),
+      ],
+    });
+  }, [props.wrap, indentNow]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // The window's theme switched (T-THEME-d): CodeMirror's light/dark flag follows without a new editor.
+  const theme = useStore(themeStore, (s) => s.theme);
+  useEffect(() => {
+    const v = view.current;
+    const h = holderRef.current;
+    if (v && h) v.dispatch({ effects: h.dark.reconfigure(darkFlagOf(theme)) });
+  }, [theme]);
+
+  // The editor font changed (T-INV-73): the CSS variables have it already; CodeMirror measures its lines again.
+  const font = useStore(lookStore, (s) => s.look.editor);
+  const fontShown = useRef(font);
+  useEffect(() => {
+    const shown = fontShown.current;
+    if (shown.fontFamily === font.fontFamily && shown.fontSize === font.fontSize) return;
+    fontShown.current = font;
+    view.current?.requestMeasure();
+  }, [font]);
+
   // A new blame (D-097); the editor moves it along with later edits.
   const blameShown = useRef(props.blame);
   useEffect(() => {
@@ -368,15 +543,16 @@ export function CodeView(props: CodeViewProps) {
     const h = holderRef.current;
     if (!v || !h || props.text === h.synced) return;
     h.synced = props.text;
-    // The file may have changed its line separator too (F-T-M4-04-10).
-    h.sep = lineSeparatorOf(props.text);
+    // The text becomes the base whose line breaks are kept; the file may have changed only its breaks (F-T-M4-04-10).
     const change = changeBetween(v.state.doc.toString(), props.text.replace(/\r\n?/g, "\n"));
-    if (change) {
+    if (!change) v.dispatch({ effects: setBase.of(props.text) });
+    else {
       // Reloaded from disk (AC-M4-03): only the part that differs is replaced, so the caret, the scroll position and
       // the undo history elsewhere stay where they belong (F-T-M4-04-02); the reload itself is not an undo step.
       const top = v.scrollDOM.scrollTop;
       v.dispatch({
         changes: change,
+        effects: setBase.of(props.text),
         annotations: [fromStore.of(true), Transaction.addToHistory.of(false)],
       });
       v.scrollDOM.scrollTop = top;

@@ -34,15 +34,37 @@ const bytes = (s: string): number => new TextEncoder().encode(s).length;
 /** Characters as the backend counts them (Unicode scalar values). */
 export const charCount = (s: string): number => [...s].length;
 const blank = (s: string): boolean => s.trim() === "";
+// DEL and the C1 controls as well, as the backend (SEC-17).
 // eslint-disable-next-line no-control-regex
-const CONTROL = /[\u0000-\u0008\u000b-\u001f]/;
+const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/;
+
+/**
+ * A record keyed by ids from a decision file (question ids): no prototype, so an id such as `constructor` or
+ * `toString` — valid in the protocol (`[a-z][a-z0-9_]*`) — is an ordinary key. Kodare freezes `Object.prototype`
+ * (Tauri's `freezePrototype`), so assigning such a key on a plain `{}` throws "Attempted to assign to readonly
+ * property", and reading it returns the prototype's function (the render error of a decision with a question named
+ * `constructor`, 2026-11-30).
+ */
+export function idRecord<T>(entries?: Readonly<Record<string, T>>): Record<string, T> {
+  const out = Object.create(null) as Record<string, T>;
+  if (entries) for (const k of Object.keys(entries)) out[k] = entries[k]!;
+  return out;
+}
+
+/** `record[key]` when it is the record's own entry (never something from `Object.prototype`). */
+export function own<T>(
+  record: Readonly<Record<string, T>> | null | undefined,
+  key: string,
+): T | undefined {
+  return record && Object.hasOwn(record, key) ? record[key] : undefined;
+}
 
 /** The values for a fresh form: empty, or `answers` (a correction's active answer, a paused proposal) filled in. */
 export function valuesFrom(
   decision: DecisionFile,
   answers: DecisionQuestionAnswer[] | null | undefined,
 ): FormValues {
-  const out: FormValues = {};
+  const out: FormValues = idRecord();
   for (const q of decision.questions) {
     const a = answers?.find((x) => x.question_id === q.id);
     const known = new Set(optionsOf(q).map((o) => o.id));
@@ -59,7 +81,7 @@ export function valuesFrom(
 }
 
 export const valueOf = (values: FormValues, q: DecisionQuestion): QuestionValue =>
-  values[q.id] ?? EMPTY_VALUE;
+  own(values, q.id) ?? EMPTY_VALUE;
 
 /** Selecting option `id` of a single-choice or yes/no question: it alone, "Other" off. */
 export function pick(v: QuestionValue, id: string): QuestionValue {
@@ -77,6 +99,76 @@ export function toggle(v: QuestionValue, id: string, max: number): QuestionValue
 export function setOther(v: QuestionValue, on: boolean, multiple: boolean): QuestionValue {
   if (!on) return { ...v, other: false };
   return multiple ? { ...v, other: true } : { ...v, options: [], other: true };
+}
+
+/** Claude's recommendation for a question (decision protocol §4.5). */
+export type Recommendation = DecisionFile["recommendation"][number];
+
+/**
+ * The question's value with Claude's recommendation taken as the user's own choice (WB-43, DEC-000014 `use_rec`):
+ * the recommended option(s) (a single choice: it alone, "Other" off; multiple: exactly those) or the recommended text;
+ * the comment is kept. Only ever called on the user's click — a recommendation is never pre-selected (REQ-DEC-05) —
+ * and the answer still goes through Review and the confirmation. Null when the recommendation does not fit the
+ * question (an unknown option, no text for a text question): nothing to take.
+ */
+export function recommendedValue(
+  q: DecisionQuestion,
+  rec: Recommendation | null,
+  v: QuestionValue,
+): QuestionValue | null {
+  if (!rec) return null;
+  if (q.type === "text") {
+    if (rec.text === undefined || blank(rec.text)) return null;
+    return { ...v, text: rec.text };
+  }
+  const known = new Set(optionsOf(q).map((o) => o.id));
+  const ids = (rec.option_ids ?? []).filter((id) => known.has(id));
+  if (ids.length === 0 || ids.length !== (rec.option_ids ?? []).length) return null;
+  if (q.type !== "multiple" && ids.length !== 1) return null;
+  return { ...v, options: [...ids], other: false, otherText: "" };
+}
+
+/** Whether the question's choice is already exactly Claude's recommendation (its "Use this" then has nothing to do). */
+export function usesRecommendation(
+  q: DecisionQuestion,
+  rec: Recommendation | null,
+  v: QuestionValue,
+): boolean {
+  const r = recommendedValue(q, rec, v);
+  if (!r) return false;
+  if (q.type === "text") return v.text === r.text;
+  return (
+    !v.other &&
+    v.options.length === r.options.length &&
+    r.options.every((id) => v.options.includes(id))
+  );
+}
+
+/** Nothing chosen or written for the question yet (a comment alone does not count): "Use Claude's recommendations"
+ * fills only these. */
+export function choiceEmpty(v: QuestionValue): boolean {
+  return v.options.length === 0 && !v.other && blank(v.text);
+}
+
+/** The questions "Use Claude's recommendations for the unanswered questions" would fill: those with nothing chosen
+ * yet whose recommendation fits. */
+export function recommendable(decision: DecisionFile, values: FormValues): DecisionQuestion[] {
+  return decision.questions.filter((q) => {
+    const v = valueOf(values, q);
+    const rec = decision.recommendation.find((r) => r.question_id === q.id) ?? null;
+    return choiceEmpty(v) && recommendedValue(q, rec, v) !== null;
+  });
+}
+
+/** `values` with Claude's recommendation taken for every question in `recommendable` — nothing else changes. */
+export function withRecommendations(decision: DecisionFile, values: FormValues): FormValues {
+  const out: FormValues = idRecord(values);
+  for (const q of recommendable(decision, values)) {
+    const rec = decision.recommendation.find((r) => r.question_id === q.id) ?? null;
+    const next = recommendedValue(q, rec, valueOf(values, q));
+    if (next) out[q.id] = next;
+  }
+  return out;
 }
 
 /** One question's state: answered (§5.3), and the message to show — an error the user must fix, or a hint of what

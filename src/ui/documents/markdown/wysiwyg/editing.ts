@@ -1,10 +1,20 @@
 // Editing rules of the editable Markdown preview (T-CHG-10, D-087): its keys, and raw blocks kept read-only.
-import { toggleMark } from "prosemirror-commands";
+// Creating structure (input rules, tables, heading keys): structure.ts (T-INV-66).
+import { chainCommands, toggleMark } from "prosemirror-commands";
 import { redo, undo } from "prosemirror-history";
+import { undoInputRule } from "prosemirror-inputrules";
 import type { Node as PMNode, ResolvedPos } from "prosemirror-model";
 import { liftListItem, sinkListItem, splitListItem } from "prosemirror-schema-list";
 import { NodeSelection, Plugin, type Command, type EditorState } from "prosemirror-state";
 import { schema } from "./model";
+import {
+  cellEnter,
+  fenceOnEnter,
+  goCell,
+  noBreakInCell,
+  tableOnEnter,
+  toggleHeading,
+} from "./structure";
 
 const isRaw = (n: PMNode | null | undefined) => n?.type === schema.nodes.raw;
 
@@ -57,9 +67,9 @@ const selectRaw =
     return true;
   };
 
-/** The editor's keys before ProseMirror's base keymap (AC-CHG10-02). */
+/** The editor's keys before ProseMirror's base keymap (AC-CHG10-02; structure: structure.ts, T-INV-66). */
 export const KEYS: Record<string, Command> = {
-  Backspace: selectRaw(-1),
+  Backspace: chainCommands(undoInputRule, selectRaw(-1)),
   Delete: selectRaw(1),
   "Mod-z": undo,
   "Mod-y": redo,
@@ -67,7 +77,15 @@ export const KEYS: Record<string, Command> = {
   "Mod-b": toggleMark(schema.marks.strong),
   "Mod-i": toggleMark(schema.marks.em),
   "Mod-e": toggleMark(schema.marks.code),
-  Enter: splitListItem(schema.nodes.list_item),
-  Tab: sinkListItem(schema.nodes.list_item),
-  "Shift-Tab": liftListItem(schema.nodes.list_item),
+  Enter: chainCommands(
+    cellEnter,
+    tableOnEnter,
+    fenceOnEnter,
+    splitListItem(schema.nodes.list_item),
+  ),
+  "Shift-Enter": noBreakInCell,
+  "Mod-Enter": noBreakInCell,
+  Tab: chainCommands(goCell(1), sinkListItem(schema.nodes.list_item)),
+  "Shift-Tab": chainCommands(goCell(-1), liftListItem(schema.nodes.list_item)),
+  ...Object.fromEntries([1, 2, 3, 4, 5, 6].map((n) => [`Mod-Alt-${n}`, toggleHeading(n)])),
 };

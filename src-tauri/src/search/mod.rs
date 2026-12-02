@@ -2,8 +2,9 @@
 //!
 //! The query is literal text except `*` (any run of characters within a line) and `?` (one character); matching is
 //! case-insensitive (Unicode) and per line. Files come from the breadth-first walk ([`crate::fs::walk`]) under the
-//! Explorer filter and Git's ignore rules ([`crate::fs::walk::Filter`]); binary files (NUL in the first 8 KiB or invalid UTF-8) and files over 5 MiB are skipped. One hit
-//! per matching line, at most [`MAX_HITS`]. Results are handed out in batches; a search stops when its cancel flag is
+//! Explorer filter and Git's ignore rules ([`crate::fs::walk::Filter`]); binary files (as Documents judges them,
+//! [`crate::fs::read::bounded_text`]) and files over 5 MiB are skipped; text in another encoding is searched as
+//! Documents shows it, decoded (T-INV-63). One hit per matching line, at most [`MAX_HITS`]. Results are handed out in batches; a search stops when its cancel flag is
 //! set (a new search in the same project, or `search_cancel`).
 
 pub mod commands;
@@ -266,7 +267,7 @@ fn searchable_text(dir: BorrowedFd, name: &OsStr) -> Option<String> {
         return None;
     }
     match bounded_text(&mut file, MAX_FILE_BYTES).ok()? {
-        Bounded::Text(text) => Some(text),
+        Bounded::Text(text) | Bounded::Decoded { text, .. } => Some(text),
         Bounded::Binary | Bounded::TooLarge => None,
     }
 }

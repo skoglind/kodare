@@ -94,18 +94,23 @@ pub const PAGE_CSP: &str =
 /// window, which opens http(s) ones in the system browser.
 pub const LINK_SCRIPT: &str = r##"<script>(()=>{const send=(u)=>{try{parent.postMessage({kodarePage:"open",url:String(new URL(u,location.href))},"*")}catch(e){}};document.addEventListener("click",(e)=>{if(e.defaultPrevented||e.button!==0)return;const t=e.target;const a=t&&t.closest?t.closest("a[href]"):null;if(!a)return;const h=a.getAttribute("href")||"";if(h.startsWith("#"))return;const u=new URL(a.href,location.href);if(u.protocol==="kodare-page:")return;e.preventDefault();send(u.href)},true);window.open=(u)=>{if(u)send(u);return null}})()</script>"##;
 
-/// The window's background while Kodare's page loads (`backgroundColor` in tauri.conf.json: no white flash).
+/// The window's background while Kodare's page loads in the dark theme (`backgroundColor` in tauri.conf.json: no
+/// white flash). The light theme's is [`crate::appearance::Theme::canvas`] (T-THEME-c).
 pub const LOADING_CANVAS: tauri::window::Color = tauri::window::Color(0x0b, 0x10, 0x17, 0xff);
 /// The canvas a page without a background of its own is drawn on, as in a browser.
 pub const PAGE_CANVAS: tauri::window::Color = tauri::window::Color(0xff, 0xff, 0xff, 0xff);
 
 /// The webview's background for a load event of Kodare's page. WebKitGTK paints the webview's background colour
 /// under every frame, the HTML view's too, above the frame element's own CSS background: with the dark loading colour,
-/// a page without a background showed black text on near-black, which looked empty. So: dark while Kodare's page
-/// loads, white once it has (Kodare's own CSS paints its background, so only the frame's pages see it).
-pub fn canvas_for(event: tauri::webview::PageLoadEvent) -> tauri::window::Color {
+/// a page without a background showed black text on near-black, which looked empty. So: the theme's `--bg` while
+/// Kodare's page loads (T-THEME-c), white once it has (Kodare's own CSS paints its background, so only the frame's
+/// pages see it).
+pub fn canvas_for(
+    event: tauri::webview::PageLoadEvent,
+    theme: crate::appearance::Theme,
+) -> tauri::window::Color {
     match event {
-        tauri::webview::PageLoadEvent::Started => LOADING_CANVAS,
+        tauri::webview::PageLoadEvent::Started => theme.canvas(),
         tauri::webview::PageLoadEvent::Finished => PAGE_CANVAS,
     }
 }
@@ -440,14 +445,23 @@ mod tests {
             conf.contains(&format!("\"backgroundColor\": \"#{r:02x}{g:02x}{b:02x}\"")),
             "LOADING_CANVAS differs from backgroundColor in tauri.conf.json"
         );
+        use crate::appearance::Theme;
+        assert_eq!(Theme::Dark.canvas(), LOADING_CANVAS);
         assert_eq!(
-            canvas_for(tauri::webview::PageLoadEvent::Started),
+            canvas_for(tauri::webview::PageLoadEvent::Started, Theme::Dark),
             LOADING_CANVAS
         );
+        // T-THEME-c: the light palette's --bg (#f3f5f8, src/styles/theme.css) while the page loads in light.
         assert_eq!(
-            canvas_for(tauri::webview::PageLoadEvent::Finished),
-            PAGE_CANVAS
+            canvas_for(tauri::webview::PageLoadEvent::Started, Theme::Light),
+            tauri::window::Color(0xf3, 0xf5, 0xf8, 0xff)
         );
+        for theme in [Theme::Dark, Theme::Light] {
+            assert_eq!(
+                canvas_for(tauri::webview::PageLoadEvent::Finished, theme),
+                PAGE_CANVAS
+            );
+        }
     }
 
     #[test]
@@ -514,7 +528,7 @@ pub async fn page_open_external(
             "only HTML and PDF files open in the browser".into(),
         ));
     }
-    crate::desktop::launch_uri(
+    crate::platform::desktop::launch_uri(
         crate::fs::reveal::file_uri(&file),
         std::time::Duration::from_secs(10),
     )

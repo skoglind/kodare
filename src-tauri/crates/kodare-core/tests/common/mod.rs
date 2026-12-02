@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 
 use kodare_core::decisions::model::Decision;
 use kodare_core::decisions::validate::{
-    sha256_hex, validate_answer, validate_closure, validate_decision, validate_proposal, Problem,
+    sha256_hex, validate_answer, validate_closure, validate_decision, validate_proposal,
+    validate_used, Problem,
 };
 
 pub fn root() -> PathBuf {
@@ -51,6 +52,7 @@ pub enum Kind {
     Answer,
     Closed,
     Proposed,
+    Used,
 }
 
 pub fn kind(name: &str) -> Kind {
@@ -62,6 +64,8 @@ pub fn kind(name: &str) -> Kind {
         Kind::Closed
     } else if name.ends_with(".proposed.yaml") {
         Kind::Proposed
+    } else if name.ends_with(".used.yaml") {
+        Kind::Used
     } else {
         panic!("{name}: not a fixture name")
     }
@@ -86,6 +90,7 @@ pub fn check(name: &str, bytes: &[u8]) -> Result<(), Vec<Problem>> {
         Kind::Answer => validate_answer(name, bytes, &d, &sha).map(drop),
         Kind::Closed => validate_closure(name, bytes, &d, &sha).map(drop),
         Kind::Proposed => validate_proposal(name, bytes, &d, &sha).map(drop),
+        Kind::Used => validate_used(name, bytes, &d, &sha).map(drop),
         Kind::Decision => unreachable!(),
     }
 }

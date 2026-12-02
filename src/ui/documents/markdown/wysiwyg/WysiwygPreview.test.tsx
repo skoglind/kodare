@@ -52,8 +52,11 @@ describe("the editable preview", () => {
     expect(editor).toHaveAttribute("contenteditable", "true");
     expect(editor.querySelector("h1")?.textContent).toBe("Notes");
     expect(editor.querySelector("em")?.textContent).toBe("text");
+    // Tables are modelled (T-INV-66): their cells are editable; an HTML block is shown read-only.
+    expect(editor.querySelector("table th")?.textContent).toBe("a");
+    expect(editor.querySelector(".md-raw table")).toBeNull();
     const raw = editor.querySelector(".md-raw")!;
-    expect(raw.querySelector("table")).not.toBeNull();
+    expect(raw.textContent).toContain("<script>");
     expect(raw).toHaveAttribute("contenteditable", "false");
   });
 
@@ -110,10 +113,11 @@ describe("the editable preview", () => {
   });
 
   it("WebKit's menu is suppressed on links in raw blocks too (F-M13-S-03)", () => {
-    const { editor } = show("| a | b |\n|---|---|\n| [l](https://e.com) | 2 |\n");
+    // A block that uses a reference link stays raw.
+    const { editor } = show("See [l][x] here.\n\n[x]: https://e.com\n");
     const a = editor.querySelector(".md-raw a")!;
     expect(fireEvent.contextMenu(a)).toBe(false);
-    expect(fireEvent.contextMenu(editor.querySelector(".md-raw td:last-child")!)).toBe(true);
+    expect(fireEvent.contextMenu(editor.querySelector(".md-raw p")!)).toBe(true);
   });
 
   it("numbers each raw block's diagrams across the document, one block after another (F-M13-S-01)", async () => {
@@ -155,6 +159,74 @@ describe("the editable preview", () => {
     expect(revoke).toHaveBeenCalledWith("blob:x");
     create.mockRestore();
     revoke.mockRestore();
+  });
+
+  it("project images in raw blocks are shown, read through the backend (DOC-19, T-INV-66)", async () => {
+    const create = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:raw");
+    const { editor, props } = show('<p align="center">\n<img src="img/logo.png" alt="L">\n</p>\n');
+    await waitFor(() =>
+      expect(editor.querySelector(".md-raw p[align='center'] img")).toHaveAttribute(
+        "src",
+        "blob:raw",
+      ),
+    );
+    expect(props.readImage).toHaveBeenCalledWith("p1", "img/logo.png");
+    create.mockRestore();
+  });
+
+  it("inline HTML shows as written and is kept; an alert quote is marked; front matter is read-only", () => {
+    const src = "---\na: b\n---\n\nPress <kbd>K</kbd> now.\n\n> [!WARNING]\n> Careful.\n";
+    const { editor } = show(src);
+    expect(editor.querySelector(".md-raw .md-front-matter")).not.toBeNull();
+    expect(editor.querySelector("code.md-html-tag")?.textContent).toBe("<kbd>");
+    expect(editor.querySelector("kbd")).toBeNull();
+    expect(editor.querySelector("blockquote")).toHaveClass("md-alert", "md-alert-warning");
+  });
+
+  it("the outline is nested by level, controls its list and puts the caret at a heading (DOC-21)", () => {
+    const { editor } = show("# A\n\n## B\n\n### C\n\n## D\n\n# E\n");
+    const toggle = screen.getByRole("button", { name: "Outline" });
+    fireEvent.click(toggle);
+    const nav = screen.getByRole("navigation", { name: "Outline" });
+    expect(toggle).toHaveAttribute("aria-controls", nav.id);
+    const nested = (li: Element): unknown[] =>
+      [...li.querySelectorAll(":scope > ul > li")].map((c) => [
+        c.querySelector(":scope > button")!.textContent,
+        ...nested(c),
+      ]);
+    expect(nested(nav)).toEqual([["A", ["B", ["C"]], ["D"]], ["E"]]);
+    const h3 = editor.querySelector("h3")!;
+    const scroll = vi.fn();
+    h3.scrollIntoView = scroll;
+    fireEvent.click(screen.getByRole("button", { name: "C" }));
+    expect(scroll).toHaveBeenCalled();
+    expect(window.getSelection()?.anchorNode?.textContent).toBe("C");
+  });
+
+  it("Ctrl+click on a link to another file's heading passes the heading on (DOC-19)", () => {
+    const { editor, props } = show("See [x](docs/other.md#usage).\n");
+    fireEvent.click(editor.querySelector("a")!, { ctrlKey: true });
+    expect(props.openDocument).toHaveBeenCalledWith("docs/other.md", "usage");
+  });
+
+  it("an anchor asked for on opening scrolls to its heading and is reported", () => {
+    const onAnchorDone = vi.fn();
+    const scroll = vi.fn();
+    // jsdom has no scrollIntoView.
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      value: scroll,
+      configurable: true,
+    });
+    try {
+      const { rerender, props } = show("# Top\n\n## Usage notes\n");
+      rerender(<WysiwygPreview {...props} anchor="usage-notes" onAnchorDone={onAnchorDone} />);
+      expect(onAnchorDone).toHaveBeenCalledWith(true);
+      expect(scroll).toHaveBeenCalled();
+      rerender(<WysiwygPreview {...props} anchor="missing" onAnchorDone={onAnchorDone} />);
+      expect(onAnchorDone).toHaveBeenLastCalledWith(false);
+    } finally {
+      delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    }
   });
 
   it("link reference definitions show as written; raw blocks bring no ids into the page", () => {

@@ -34,3 +34,16 @@ fn a_panic_is_logged_once_without_secrets_or_home_paths() {
     );
     assert!(!e.contains(&canary) && !e.contains(&home));
 }
+
+#[test]
+fn backend_warnings_are_rate_limited_per_hour() {
+    // STAB-04: a repeating failure cannot fill the log; a new hour starts the count again.
+    use kodare_lib::diagnostics::{warning_allowed, WARNINGS_PER_HOUR};
+    let mut state = (0, 0);
+    let hour = 1_800_000_000 / 3600 * 3600;
+    for _ in 0..WARNINGS_PER_HOUR {
+        assert!(warning_allowed(&mut state, hour + 5));
+    }
+    assert!(!warning_allowed(&mut state, hour + 3599));
+    assert!(warning_allowed(&mut state, hour + 3600));
+}

@@ -4,17 +4,16 @@
 import { createStore, type StoreApi } from "zustand/vanilla";
 import type { Ipc } from "../ipc/commands";
 import type { ProjectState } from "../ipc/types";
-import { toIpcError } from "../ipc/errors";
+import { reasonAbout, toIpcError } from "../ipc/errors";
 import type { Layout, TerminalRole } from "./layout";
 import * as P from "./projects";
+import { addNotice, type Notice, type NoticeLevel } from "./notices";
 
-export interface Notice {
-  id: number;
-  text: string;
-}
+export type { Notice, NoticeLevel } from "./notices";
 
 export interface ProjectStore extends P.ProjectsModel {
-  notices: Notice[];
+  /** The text notices, oldest first (bounded, T-INV-59). */
+  notices: readonly Notice[];
   /**
    * Opens `path` (absolute) or activates it if already open. Resolves to the project's id, or null when it could
    * not be opened (the reason is shown as a notice).
@@ -22,6 +21,13 @@ export interface ProjectStore extends P.ProjectsModel {
   open(path: string): Promise<string | null>;
   activate(id: string): void;
   switchRelative(delta: -1 | 1): void;
+  /** Moves a tab one place left or right (the tab menu, T-INV-57). */
+  move(id: string, delta: -1 | 1): void;
+  /** Recently opened roots, newest first (saved to app.json by ./persistence; T-INV-57 shows them). */
+  recent: readonly string[];
+  setRecent(recent: readonly string[]): void;
+  /** Drops a root from the recent list ("Remove from list" on the start screen). */
+  forgetRecent(root: string): void;
   /** Removes the tab immediately, then (queued: `beforeRelease`, then release) releases it in the backend. */
   close(id: string): Promise<void>;
   updateLayout(id: string, fn: (l: Layout) => Layout): void;
@@ -33,10 +39,15 @@ export interface ProjectStore extends P.ProjectsModel {
   /** The left panel's tab and collapsed widgets, saved to project.json (AC-M9-04, REQ-WS-02). */
   setLeftTab(id: string, tab: P.LeftTab): void;
   setWidgetCollapsed(id: string, widget: string, collapsed: boolean): void;
+  /** The Activity widget's source choice, saved to project.json (null: all; T-INV-54). */
+  setActivityShown(id: string, shown: string | null): void;
   /** Records a terminal's working directory (saved to project.json, used by the next session). */
   setTerminalCwd(id: string, role: TerminalRole, cwd: string): void;
-  notify(text: string): void;
+  /** Shows a text notice (level `warning` unless given; T-INV-59). */
+  notify(text: string, level?: NoticeLevel): void;
   dismissNotice(id: number): void;
+  /** Dismisses every text notice (the notice area's "Dismiss all"). */
+  dismissAllNotices(): void;
 }
 
 export type ProjectStoreApi = StoreApi<ProjectStore>;
@@ -76,13 +87,13 @@ export function createProjectStore(
         set({ projects: m.projects, activeId: m.activeId });
       }
     };
-    // A notice already on screen is not added again (e.g. one per terminal of many restored projects).
-    const notify = (text: string) =>
-      set((s) =>
-        s.notices.some((n) => n.text === text)
-          ? s
-          : { notices: [...s.notices, { id: nextNoticeId++, text }] },
-      );
+    // A notice already on screen is not added again (e.g. one per terminal of many restored projects); the list is
+    // bounded (`addNotice`, T-INV-59).
+    const notify = (text: string, level: NoticeLevel = "warning") =>
+      set((s) => {
+        const notices = addNotice(s.notices, { id: nextNoticeId++, text, level });
+        return notices === s.notices ? s : { notices };
+      });
     const known = (id: string) => get().projects.some((p) => p.id === id);
 
     /** Releases a project in the backend; a project that is already gone counts as released. */
@@ -102,7 +113,7 @@ export function createProjectStore(
         await release(result.id);
         result = await ipc.projectOpen(path);
       }
-      result.notices.forEach(notify);
+      result.notices.forEach((n) => notify(n));
       if (result.alreadyOpen && !known(result.id)) {
         notify(`Could not open ${path}: the backend still holds it; try again.`);
         return null;
@@ -118,13 +129,24 @@ export function createProjectStore(
       open: (path) =>
         enqueue(() =>
           openNow(path).catch((e) => {
-            notify(`Could not open ${path}: ${toIpcError(e).message}`);
+            // A folder named by the notice is not named again by the reason (F-T-M4-07-02).
+            notify(`Could not open ${path}: ${reasonAbout(toIpcError(e).message, path)}`);
             return null;
           }),
         ),
 
       activate: (id) => apply(P.activate(model(), id)),
       switchRelative: (delta) => apply(P.switchRelative(model(), delta)),
+      move: (id, delta) => apply(P.move(model(), id, delta)),
+      recent: [],
+      setRecent: (recent) =>
+        set((s) =>
+          s.recent.length === recent.length && s.recent.every((r, i) => r === recent[i])
+            ? s
+            : { recent },
+        ),
+      forgetRecent: (root) =>
+        set((s) => (s.recent.includes(root) ? { recent: s.recent.filter((r) => r !== root) } : s)),
 
       async close(id) {
         const project = get().projects.find((p) => p.id === id);
@@ -137,7 +159,10 @@ export function createProjectStore(
             try {
               await options.beforeRelease(project);
             } catch (e) {
-              notify(`Could not save ${project.root} before closing: ${toIpcError(e).message}`);
+              notify(
+                `Could not save ${project.root} before closing: ${toIpcError(e).message}`,
+                "error",
+              );
             }
           }
           await release(id).catch((e) =>
@@ -153,9 +178,11 @@ export function createProjectStore(
       setLeftTab: (id, tab) => apply(P.setLeftTab(model(), id, tab)),
       setWidgetCollapsed: (id, widget, collapsed) =>
         apply(P.setWidgetCollapsed(model(), id, widget, collapsed)),
+      setActivityShown: (id, shown) => apply(P.setActivityShown(model(), id, shown)),
       setTerminalCwd: (id, role, cwd) => apply(P.setTerminalCwd(model(), id, role, cwd)),
       notify,
       dismissNotice: (id) => set((s) => ({ notices: s.notices.filter((n) => n.id !== id) })),
+      dismissAllNotices: () => set((s) => (s.notices.length === 0 ? s : { notices: [] })),
     };
   });
 }

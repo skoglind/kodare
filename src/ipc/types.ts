@@ -25,8 +25,9 @@ export interface ProjectState {
   terminals: Record<TerminalRole, { cwd: string | null }>;
   /** Ctrl+P: recently opened files, most recent first (≤ 50 relative paths; AC-M3-27). */
   quickOpen: { recents: string[] };
-  /** The left panel's selected tab and the collapsed widgets (REQ-WS-01, -02). Untrusted: the tab may be anything. */
-  workspace: { tab: string; collapsed: string[] };
+  /** The left panel's selected tab and the collapsed widgets (REQ-WS-01, -02); `activityShown`: the Activity widget's
+   * source choice, absent for all (T-INV-54). Untrusted: the tab and the choice may be anything. */
+  workspace: { tab: string; collapsed: string[]; activityShown?: string };
 }
 
 export interface DocumentTab {
@@ -49,7 +50,9 @@ export interface DocumentTab {
  * the project (`aiwsStatus().insideRoot` false; one inside is a folder of the project, addressed as `project`). The
  * fs commands and `watchSet` take it as an optional last argument; absent means `project`.
  */
-export type RootKind = "project" | "aiWorkspace";
+/** `prompts`: Kodare's own prompts folder in its config folder (TASK-000076), for the user's copy of the
+ * initialization prompt. */
+export type RootKind = "project" | "aiWorkspace" | "prompts";
 
 /** A file addressed with its root, for callers that reach files of an outside AI workspace (T-M5-02). */
 export interface FileRef {
@@ -89,6 +92,12 @@ export interface AppState {
   recent: string[];
   /** The Decision Inbox window (T-M7-06), tracked by the backend. */
   inbox: InboxWindowState;
+  /** The Tasks window (T-TASK-e): the same kind of state as the Inbox window's. */
+  tasksWindow: InboxWindowState;
+  /** The Documents window (TASK-000090): the same kind of state. */
+  documentsWindow: InboxWindowState;
+  /** The setup guide was finished or skipped (TASK-000087); true in a file of an earlier Kodare. */
+  guideSeen: boolean;
 }
 
 /** The Decision Inbox window's geometry and options in app.json (T-M7-06, D-164). */
@@ -119,18 +128,40 @@ export interface AppSession {
 export interface AppStateLoaded {
   state: AppState;
   notices: string[];
+  /**
+   * The home folder as `HOME` names it and, when different, its canonical path: the terminal header shows these as
+   * `~` (T-INV-57, UX-07). Empty without a usable `HOME`.
+   */
+  homes: string[];
+}
+
+/** A recently opened folder and whether it still exists (`recent_projects`, T-INV-57, UX-03). */
+export interface RecentProject {
+  root: string;
+  exists: boolean;
 }
 
 export interface EffectiveSettings {
   /** `prompt`: what new shells show (`PS1`); empty: the shell's own (D-106). */
-  terminal: { fontSize: number; scrollback: number; shell: string | null; prompt: string };
-  /** `showExcluded`: global only (F14-10). */
-  explorer: { exclude: string[]; showExcluded: boolean };
+  terminal: {
+    fontSize: number;
+    scrollback: number;
+    shell: string | null;
+    prompt: string;
+    /** T-UX-01: clicks outside text fields give the typing focus back to the terminal (default true). */
+    focusReturn: boolean;
+    /** T-INV-73 (SET-08, D-198): a CSS font-family list; "" is Kodare's monospace font. */
+    fontFamily: string;
+    cursorStyle: CursorStyle;
+    cursorBlink: boolean;
+  };
+  /** `showExcluded`: global only (F14-10). `showKodareFolder`: global only; off: the project's `.kodare/` is left out
+   * like an excluded folder (TASK-000078). */
+  explorer: { exclude: string[]; showExcluded: boolean; showKodareFolder: boolean };
   /** Search and Ctrl+P (H9, D-137): Git-ignored files included; per project (its `.kodare/settings.json`), off by
    * default and without a project. */
   search: { includeIgnored: boolean };
   aiWorkspace: { defaultDirectory: string; projectDirectory: string | null };
-  integration: { autoInstall: boolean };
   /** Claude Code in the upper terminal (REQ-TERM-17/-18); applied by the backend when a session starts. */
   claude: {
     autoStart: boolean;
@@ -140,6 +171,16 @@ export interface EffectiveSettings {
     /** The Agents source's interval while shown: focused / not focused (AC-M10-04). */
     pollSeconds: number;
     pollUnfocusedSeconds: number;
+    /** T-INV-19: a desktop notification when Claude Code asks or waits for you while Kodare is not focused (default
+     * false). */
+    notifyWaiting: boolean;
+    /** T-THEME-d (DEC-000017 `claude_theme`): Kodare sets Claude Code's own theme to match on a switch, while it is
+     * plain dark/light (default true). */
+    followTheme: boolean;
+    /** T-INV-79 (WB-07, D-288): the Claude widget's model / effort dropdowns, typed after `/model ` / `/effort `
+     * (defaults: Claude Code 2.1.332's aliases and `/effort` levels). */
+    models: string[];
+    efforts: string[];
   };
   /** The Workspace panel's widgets: every known one once, in the configured order (REQ-WS-04, AC-M9-01). */
   workspace: {
@@ -147,8 +188,10 @@ export interface EffectiveSettings {
     /** The Agents widget: at most `max` sessions listed; finished ones only with `showCompleted` (F14-07, -14). */
     agents: { max: number; showCompleted: boolean };
     /** The GitHub widget (D-102): notifications listed; repositories named with their owner ("octo/hello"). Per
-     * project (D-103): from the project's `.kodare/settings.json`, the defaults without a project. */
-    github: { notifications: boolean; showOwner: boolean };
+     * project (D-103): from the project's `.kodare/settings.json`, the defaults without a project. `repos`
+     * (TASK-000031): the github.com repositories ticked among those found under the project (at most 5); null: the
+     * project root's own. */
+    github: { notifications: boolean; showOwner: boolean; repos: string[] | null };
   };
   /** Jira Cloud (REQ-SET-02): global only; the token is never in settings. */
   jira: {
@@ -159,15 +202,83 @@ export interface EffectiveSettings {
     /** Project keys (none: all). */
     projects: string[];
     refreshMinutes: number;
+    /** A project's own JQL instead of "assigned to me" (`jira.jql`, project only, TASK-000004); null: the built query. */
+    jql?: string | null;
   };
   /** The keyboard shortcuts the user changed (D-108): action → keys; "" turns one off. */
   keyboard: { shortcuts: Record<string, string> };
   /** Drafts of unsaved documents for crash recovery (J12, D-144): opt-in, global only. */
-  documents: { keepDrafts: boolean };
+  documents: {
+    keepDrafts: boolean;
+    /** T-INV-73 (DOC-06, D-197): the editor's font ("" is Kodare's monospace font) and size in pixels. */
+    fontFamily: string;
+    fontSize: number;
+    /** The mode a new tab of a plain text or code file opens in (default "view", REQ-DOC-08). */
+    defaultMode: TextMode;
+    /** T-INV-61 (DOC-02, D-197): columns per tab in the editor (1–16, default 4). */
+    tabWidth: number;
+    /** T-INV-35 (WA-08): who last changed the caret's line, shown in the editor (D-097; default true). */
+    inlineBlame: boolean;
+    /** TASK-000090 (DEC-000042): where files, diffs and histories open (default the panel). Optional here only so
+     * settings fixtures written before it stay valid; the backend always sends it. */
+    openIn?: OpenIn;
+  };
+  /** T-THEME-c (D-198): the chosen theme, global only; the backend resolves `system` and pushes the effective one
+   * (`appearanceListen`). `zoom` (T-INV-73, UX-15): every window's zoom in percent (50–300, default 100). */
+  appearance: { theme: ThemePreference; zoom: number };
+  /** T-INV-27 (DEC-000016 `update_notice`): the automatic check for a new version, opt-in, global only. */
+  updates: { check: boolean };
+  /** `integration.autoInstall` (REQ-INT-07, SET-02, TASK-000071): global only; off by default. */
+  integration: { autoInstall: boolean };
+  /** T-INV-72 (STAB-11, D-279): start with WebKit's GPU buffer sharing off (`WEBKIT_DISABLE_DMABUF_RENDERER=1`), for a
+   * blank window on some drivers; global only, read at start (a change applies at the next start). */
+  rendering: { safe: boolean };
+  /** T-INV-50 (DEC-000014 `archive`): days after which a settled decision Claude did not mark used is archived
+   * (0–3650, default 30; 0: never), global only. `tellClaude` (T-DEC-07, DEC-000014 `tell_claude`, default on): after
+   * an answer is saved in Kodare, one line is typed into the project's idle Claude Code (`state/decisionTell.ts`). */
+  decisions: { archiveAfterDays: number; tellClaude: boolean };
+  /** TASK-000050: done tasks move to `tasks/archive/` this many days after their newest change (0: never). */
+  tasks: { archiveAfterDays: number };
+}
+
+/** `appearance.theme` (T-THEME-c): `system` follows the desktop (dark when it states no preference). */
+export type ThemePreference = "dark" | "light" | "system";
+/** The theme the windows show: `<html data-theme>` (src/styles/theme.css). */
+export type Theme = "dark" | "light";
+/** `terminal.cursorStyle` (T-INV-73): xterm.js's cursor. */
+export type CursorStyle = "block" | "bar" | "underline";
+/** `documents.defaultMode` (T-INV-73, DOC-06): the mode text and code files open in. */
+export type TextMode = "view" | "edit";
+/** `documents.openIn` (TASK-000090): the Documents panel of the main window, or the Documents window. */
+export type OpenIn = "panel" | "window";
+
+/**
+ * What every window shows (T-INV-73): the effective theme, the zoom (applied by the backend as the webview's zoom) and
+ * the terminal's and editor's fonts. `appearanceListen` answers it and pushes it on every change.
+ */
+export interface Look {
+  theme: Theme;
+  /** `appearance.zoom`, percent. */
+  zoom: number;
+  /** `terminal.fontFamily` ("" is Kodare's monospace font), `.cursorStyle`, `.cursorBlink`. */
+  terminal: { fontFamily: string; cursorStyle: CursorStyle; cursorBlink: boolean };
+  /** `documents.fontFamily` ("" is Kodare's monospace font), `documents.fontSize` (pixels). */
+  editor: { fontFamily: string; fontSize: number };
 }
 
 export type WidgetId =
-  "decisions" | "jira" | "github" | "git" | "agents" | "claude" | "activity" | "changelog";
+  | "decisions"
+  | "tasks"
+  | "jira"
+  | "github"
+  | "git"
+  | "agents"
+  | "claude"
+  | "activity"
+  | "changelog"
+  /** The Tasks and Decisions tabs beside Workspace, shown on their own (TASK-000051). */
+  | "tasksTab"
+  | "decisionsTab";
 export interface WidgetSetting {
   id: WidgetId;
   visible: boolean;
@@ -194,6 +305,19 @@ export interface RepoStatus {
   more: number;
   lastCommit: Commit | null;
   operation: "merge" | "rebase" | "am" | "cherry-pick" | "revert" | "bisect" | null;
+  /** The commits of HEAD its upstream does not have, newest first, at most 50 (read while `ahead` is above 0;
+   * `ahead` is their full count) (T-INV-36). */
+  unpushed: Commit[];
+  /** The stash entries, `stash@{0}` first, at most 50; each subject is the entry's own ("WIP on main: …") (T-INV-36). */
+  stashes: Commit[];
+  /** More stash entries than listed. */
+  moreStashes: boolean;
+  /** `git status` took longer than 5 s, or ran out of time listing untracked files: the source refreshes it less
+   * often (T-INV-71, STAB-12, WA-06). */
+  slow: boolean;
+  /** Untracked files were not looked for (`untracked` is 0): listing them took longer than 30 s in this repository;
+   * tried again after 10 minutes. */
+  untrackedSkipped: boolean;
 }
 
 export interface Commit {
@@ -217,7 +341,7 @@ export interface ActivityEvent {
   /** Milliseconds since the epoch; for a session observation, when Kodare observed it. */
   ts: number;
   source: "kodare" | "session";
-  /** `document.saved`, `jira.transition`, `session.appeared`, `session.changed`, `session.disappeared`, … */
+  /** `document.saved`, `decision.created`, `github.replied`, `file.renamed`, `session.changed`, … (stream.ts). */
   kind: string;
   data: Record<string, unknown>;
 }
@@ -253,11 +377,27 @@ export interface UsageSnapshot {
   contextUsed: number | null;
 }
 
+/**
+ * Which part of a file's change `git_diff` shows (T-INV-34): the working tree against HEAD (`all`, the default), the
+ * index against HEAD (`staged`), the working tree against the index (`unstaged`).
+ */
+export type DiffScope = "all" | "staged" | "unstaged";
+
 /** One file's uncommitted change (`git_diff`, F14-12): working tree against HEAD; an untracked file as added. */
 export type FileDiff =
   | { kind: "notRepository" }
   | { kind: "gitMissing" }
-  | { kind: "diff"; text: string; untracked: boolean; truncated: boolean };
+  | {
+      kind: "diff";
+      /** The unified diff of the asked scope (an untracked file: whole, whatever the scope). */
+      text: string;
+      untracked: boolean;
+      truncated: boolean;
+      /** The file has a staged change (index against HEAD), as `git status` says (T-INV-34). */
+      staged: boolean;
+      /** The file has an unstaged change (working tree against the index), as `git status` says (T-INV-34). */
+      unstaged: boolean;
+    };
 
 /** A commit a blamed line comes from (`git_blame`, D-097). */
 export interface BlameCommit {
@@ -277,6 +417,36 @@ export type FileBlame =
   | { kind: "unavailable" }
   | { kind: "blame"; commits: BlameCommit[]; lines: number[] };
 
+/** One Git worktree of the project's repository (`git_worktrees`, T-UX-02, D-195). */
+export interface Worktree {
+  /** Absolute, as Git names it; the key of the outside-worktree commands. */
+  path: string;
+  /** The branch's short name; null when detached or bare. */
+  branch: string | null;
+  /** The commit checked out (full hash). */
+  head: string | null;
+  detached: boolean;
+  bare: boolean;
+  /** The main worktree (Git lists it first); every other one is linked. */
+  main: boolean;
+  /** Locked, with the reason ("" without one). */
+  locked: string | null;
+  /** Prunable (its folder is gone), with Git's reason. */
+  prunable: string | null;
+  /** The worktree the project is in. */
+  current: boolean;
+  /** The wire path inside the project ("" for the project folder itself); null outside it. */
+  inside: string | null;
+  /** An existing folder that is this worktree by its own `.git`, not bare: it can be browsed. */
+  browsable: boolean;
+}
+
+/** The project repository's worktrees (`git_worktrees`). */
+export type WorktreeList =
+  | { kind: "notRepository" }
+  | { kind: "gitMissing" }
+  | { kind: "worktrees"; worktrees: Worktree[]; limited: boolean };
+
 /** A pull request or issue in the GitHub widget's lists (`github_inbox`, T-CHG-13, T-P10-04). */
 export interface PrItem {
   /** `owner/name`. */
@@ -290,10 +460,24 @@ export interface PrItem {
   updatedAt: string;
   /** A pull request (opens its document); else an issue (opens on github.com). */
   pullRequest: boolean;
+  /** It has an unread notification, which is not listed again under the notifications (T-INV-37, WA-22). */
+  unread: boolean;
+  /** Those notifications' threads, which "Mark as read" marks (T-INV-39); one without a usable id is not here. */
+  unreadThreads: UnreadThread[];
+}
+
+/** A notification thread an item is unread by (T-INV-39). */
+export interface UnreadThread {
+  /** GitHub's thread id (digits). */
+  threadId: string;
+  /** When the notification was last updated (GitHub's ISO 8601). */
+  updatedAt: string;
 }
 
 /** An unread GitHub notification. */
 export interface GithubNotification {
+  /** GitHub's thread id (digits), which "Mark as read" marks (T-INV-39); null when GitHub gave no usable one. */
+  threadId: string | null;
   repo: string;
   title: string;
   /** "PullRequest", "Issue", "Release", … */
@@ -321,15 +505,52 @@ export type GithubInbox =
       totalMentions: number;
       mine: PrItem[];
       totalMine: number;
-      /** Review requests first, then mentions, then the rest. */
+      /** Review requests first, then mentions, then the rest; one about an item listed above is left out (that item
+       * is `unread`, WA-22). */
       notifications: GithubNotification[];
       /** GitHub may have more unread notifications than were fetched. */
       moreNotifications: boolean;
     }
   /** The project has no remote on github.com: nothing is shown. */
   | { kind: "noRepository" }
+  /** The project's settings tick repositories (`workspace.github.repos`), but none, or none still found under the
+   * project folder (TASK-000031): nothing is asked. */
+  | { kind: "noneChosen" }
+  /** No `git` executable, so the project's remotes cannot be read (WA-19). */
+  | { kind: "gitMissing" }
+  /** The project folder is not in a Git repository (WA-19). */
+  | { kind: "notRepository" }
+  /** Git could not read the remotes: too old, a timeout, another failure (WA-19). */
+  | { kind: "gitFailed"; message: string }
   | { kind: "ghMissing" }
-  | { kind: "notLoggedIn" };
+  /** `gh` has no login, or GitHub no longer accepts it (an expired or revoked token). */
+  | { kind: "notLoggedIn" }
+  /** GitHub's rate limit is reached; `resetAt` (seconds since the epoch) is when it ends, if GitHub says. */
+  | { kind: "rateLimited"; resetAt: number | null };
+
+/** A github.com repository found under a project (`github_repositories`, TASK-000031), with the folders whose
+ * remotes name it. */
+export interface GithubRepoChoice {
+  /** `owner/name`. */
+  repo: string;
+  /** Relative to the project, "" for the project folder (at most 5 listed). */
+  folders: string[];
+  /** A remote of the project folder's own repository: what the widget asks for when nothing is ticked yet. */
+  root: boolean;
+}
+
+/** The github.com repositories of the Git repositories under a project, for its settings (TASK-000031). */
+export type GithubRepos =
+  | {
+      kind: "found";
+      /** The project folder's own first (`origin` first), then in the order found. */
+      repos: GithubRepoChoice[];
+      /** The search stopped at its bounds (depth, folders, repositories): one further down may be missing. */
+      truncated: boolean;
+      /** Repositories whose remotes Git could not read. */
+      unreadable: number;
+    }
+  | { kind: "gitMissing" };
 
 export interface PrComment {
   author: string;
@@ -385,9 +606,70 @@ export interface PullRequest {
   totalReviews: number;
   totalComments: number;
   totalThreads: number;
+  /** GitHub's node id of the pull request: a conversation comment's subject (T-INV-40); "" when unusable. */
+  id: string;
+  /** The head commit's full hash; "" when unusable. */
+  headOid: string;
+  /** "APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"; null: no review is required. */
+  reviewDecision: string | null;
+  /** "MERGEABLE", "CONFLICTING", "UNKNOWN". */
+  mergeable: string;
+  /** The head commit's checks; null: it has none. */
+  checks: PrChecks | null;
+  /** The commits, oldest first (the first 100). */
+  commits: PrCommit[];
+  totalCommits: number;
+  /** The changed files (the first 100); empty when `filesError` says why. */
+  files: PrFile[];
+  totalFiles: number;
+  additions: number;
+  deletions: number;
+  /** The changed files could not be read (the rest could). */
+  filesError: string | null;
 }
 
-/** What a reply or a (un)resolve came to (`github_reply`, `github_resolve`, T-SAFE-04). */
+/** The checks of a pull request's head commit (T-INV-40, WA-17). */
+export interface PrChecks {
+  /** GitHub's summary: "SUCCESS", "FAILURE", "PENDING", "ERROR", "EXPECTED". */
+  rollup: string;
+  checks: PrCheck[];
+  total: number;
+}
+
+export type PrCheckState = "passed" | "failed" | "running" | "skipped" | "unknown";
+
+export interface PrCheck {
+  name: string;
+  state: PrCheckState;
+  /** GitHub's own word ("TIMED_OUT", "IN_PROGRESS", …). */
+  outcome: string;
+  /** Its page on github.com, if there. */
+  url: string | null;
+}
+
+export interface PrCommit {
+  oid: string;
+  headline: string;
+  author: string;
+  committedAt: string;
+}
+
+/** A file a pull request changes, with GitHub's patch. */
+export interface PrFile {
+  path: string;
+  previousPath: string | null;
+  /** "added", "removed", "modified", "renamed", "copied", "changed", "unchanged". */
+  status: string;
+  additions: number;
+  deletions: number;
+  /** null: binary or too large. */
+  patch: string | null;
+  /** The patch was cut at 65 536 characters. */
+  patchCut: boolean;
+}
+
+/** What a reply, a (un)resolve or a conversation comment came to (`github_reply`, `github_resolve`,
+ * `github_comment`, T-SAFE-04). */
 export type GithubWrite =
   | { kind: "done" }
   /** `gh` ended without a clear answer, but the thread shows it done: not to be sent again. */
@@ -396,6 +678,33 @@ export type GithubWrite =
   | { kind: "unknown"; message: string }
   /** Refused or not sent. */
   | { kind: "failed"; message: string };
+
+/** The document a GitHub write was made from (`WriteOn` in github.rs): a write that reached GitHub is recorded in this
+ * project's Activity as done on this pull request (T-INV-54). */
+export interface GithubWriteOn {
+  project: string;
+  repo: string;
+  number: number;
+}
+
+/** What marking GitHub notifications as read came to (`github_mark_read`, `github_mark_all_read`, T-INV-39). */
+export type GithubMarkRead =
+  | { kind: "done" }
+  | { kind: "ghMissing" }
+  | { kind: "notLoggedIn" }
+  /** Refused for GitHub's rate limit: nothing (more) was marked; `resetAt` (seconds since the epoch) if GitHub says. */
+  | { kind: "rateLimited"; resetAt: number | null }
+  /** `gh` ended without a clear answer: it may have been marked. Not sent again. */
+  | { kind: "unknown"; message: string }
+  /** Refused or not sent: nothing (more) was marked. */
+  | { kind: "failed"; message: string };
+
+/** "Mark all as read" for one of the project's repositories: its notifications updated at `lastReadAt` or before
+ * (GitHub's `YYYY-MM-DDTHH:MM:SSZ`; the newest one shown). */
+export interface GithubRepoRead {
+  repo: string;
+  lastReadAt: string;
+}
 
 /** A pull request's document data (`github_pr`). */
 export type PullRequestResult =
@@ -437,16 +746,141 @@ export interface StatuslineStatus {
   problem: string | null;
 }
 
-/** What the Changelog widget shows (`changelog_read`, T-M12-03). */
-export interface ChangelogView {
-  /** `<aiws>/changelog/changelog.md` with its root (authored text, T-M5-06); null: there is none. */
-  changelog: FileRef | null;
-  /** The AI workspace folder: its path in the project, else its absolute path (named in the hint). */
-  aiws: string;
-  /** Commits since the most recent tag reachable from HEAD (all, at most 200, without a tag). */
-  git: GitLog | null;
-  gitError: string | null;
+/**
+ * The workspace-initialization prompt's source (`init_prompt_status`, TASK-000072, AC-M8-10): the bundled prompt, or
+ * the user's own copy in Kodare's config folder, which wins while it exists and is never replaced.
+ */
+export interface InitPromptStatus {
+  /** The version bundled with this Kodare. */
+  bundledVersion: number;
+  /** Where the user's copy is (or would be); null without a config folder. */
+  copyPath: string | null;
+  /** The copy exists: it is the source (or, with `problem`, rendering refuses). */
+  customized: boolean;
+  /** The bundled version the copy was made from (its first line); null without a copy or when that line is gone. */
+  copyVersion: number | null;
+  /** A newer version is bundled than the one the copy was made from. */
+  newerBundled: boolean;
+  /** Why the copy cannot be used. */
+  problem: string | null;
 }
+
+/** Where a rendered prompt came from. */
+export type InitPromptSource = "bundled" | "copy";
+
+/** The initialization status file (`<records>/init-status.json`, schema v1, REQ-INIT-06, TASK-000073). */
+export interface InitStatusFile {
+  version: number;
+  state: "running" | "waiting" | "completed" | "failed";
+  updatedAt: string;
+  by: "kodare" | "cli";
+  note?: string;
+}
+
+/** The project's initialization status (`init_status`): the file as read (untrusted) and whether the AI workspace
+ * can be initialized now. The frontend derives `interrupted`. */
+export interface InitStatus {
+  available: boolean;
+  file:
+    | { kind: "none" }
+    | { kind: "valid"; file: InitStatusFile }
+    | { kind: "unknown"; reason: string };
+}
+
+/** The rebuild prompt rendered into the project (`rebuild_prompt_render`, TASK-000083): shown before anything is
+ * sent. */
+export interface RebuildPrompt {
+  /** `.kodare/prompts/workspace-rebuild.md`. */
+  path: string;
+  text: string;
+  unknown: string[];
+}
+
+/** The prompt rendered into the project (`init_prompt_render`, AC-M8-12). */
+export interface RenderedPrompt {
+  /** The rendered file's path relative to the project root (`.kodare/prompts/workspace-init.md`). */
+  path: string;
+  source: InitPromptSource;
+  /** The bundled version, or the one the copy was made from (null: unknown). */
+  version: number | null;
+  /** `{{name}}` placeholders in the source that Kodare does not fill (left as written). */
+  unknown: string[];
+}
+
+/** A tag the Changelog's release picker offers (T-INV-44). */
+export interface Tag {
+  name: string;
+  /** When it was made (an annotated tag's own date, else its commit's), seconds since the epoch. */
+  time: number;
+}
+
+/** What the Changelog widget shows (`changelog_read`, T-M12-03, T-INV-44). A Git failure is the command's error. */
+export interface ChangelogView {
+  /** The unreleased commits (since the most recent tag reachable from HEAD; all, at most 200, without one), or those
+   * of `release` since the tag before it (`tag`). */
+  git: GitLog;
+  /** The release tag whose commits are listed; null: the unreleased ones. */
+  release: string | null;
+  /** The tags reachable from HEAD, newest first, at most 50. */
+  tags: Tag[];
+  /** The project's github.com repository (`owner/name`), for links; null: none. */
+  github: string | null;
+}
+
+/** A file a commit changed (`git_commit`, T-INV-44). */
+export interface CommitFile {
+  /** Git's letter: A, M, D, R (renamed), C (copied), T (type changed). */
+  code: string;
+  /** Relative to the repository's top level, as shown. */
+  display: string;
+  /** The project's wire path; null when the file is outside the project root. */
+  path: string | null;
+  /** A rename's or copy's origin, as shown. */
+  from: string | null;
+  /** Relative to the repository's top level as a wire path (exact): what `gitCommitDiff` takes (T-INV-36). */
+  repoPath: string;
+  /** A rename's or copy's origin as a wire path relative to the top level. */
+  repoFrom: string | null;
+}
+
+/** What a commit says and changed (`git_commit`, T-INV-44, T-INV-36). */
+export interface CommitInfo {
+  /** The full hash. */
+  hash: string;
+  /** The message, subject included (cut at 10 000 characters). */
+  message: string;
+  /** The author's name and e-mail address. */
+  author: string;
+  email: string;
+  /** The author time, seconds since the epoch. */
+  time: number;
+  /** "name <address>" of the committer when not the author; null otherwise. */
+  committer: string | null;
+  /** The commit time, seconds since the epoch. */
+  commitTime: number;
+  /** The parents' full hashes (none: a root commit; two or more: a merge). The files are against the first. */
+  parents: string[];
+  /** The files against its first parent (against nothing for a root commit), at most 500. */
+  files: CommitFile[];
+  /** More files than listed. */
+  more: boolean;
+  /** The project's github.com repository (`owner/name`), for links; null: none. */
+  github: string | null;
+}
+
+/** One commit (`git_commit`, T-INV-44, T-INV-36). */
+export type CommitDetail =
+  | ({ kind: "commit" } & CommitInfo)
+  | { kind: "notFound" }
+  | { kind: "notRepository" }
+  | { kind: "gitMissing" };
+
+/** One file's change in one commit, against the commit's first parent (`git_commit_diff`, T-INV-36). */
+export type CommitDiff =
+  | { kind: "diff"; text: string; truncated: boolean }
+  | { kind: "notFound" }
+  | { kind: "notRepository" }
+  | { kind: "gitMissing" };
 
 export interface ChangedPath {
   /** Relative to the repository's top level, as shown. */
@@ -475,6 +909,9 @@ export interface AgentSession {
   waitingFor: string | null;
   /** Open projects whose root contains `cwd`. */
   projects: string[];
+  /** `cwd` as matched to the projects: canonical (links resolved), or as reported when it cannot be resolved; null
+   * when `cwd` is unknown or not absolute (F-M10-A-04). */
+  canonicalCwd: string | null;
 }
 
 export type AgentsList = { kind: "sessions"; sessions: AgentSession[] } | { kind: "cliMissing" };
@@ -486,6 +923,36 @@ export interface JiraIssue {
   status: string;
   /** "new" | "indeterminate" | "done" (the colour), or "". */
   category: string;
+  /** The issue type's name ("Bug", "Story", …; "" when not reported; T-INV-41). */
+  issueType: string;
+  /** The priority's name ("" when not reported). */
+  priority: string;
+  /** ISO 8601 as Jira gives it ("" when not reported). */
+  updated: string;
+  /** The issue in the browser ("" for a key that is not one). */
+  url: string;
+}
+
+/** Another issue an issue names (parent, subtask, link): a row that opens its document (T-INV-41). */
+export interface JiraIssueRef {
+  key: string;
+  summary: string;
+  status: string;
+  category: string;
+}
+
+/** A link to another issue: the relation from this issue's side ("blocks", "is blocked by", …). */
+export interface JiraIssueLink {
+  relation: string;
+  issue: JiraIssueRef;
+}
+
+/** An attachment's name and size; never fetched by Kodare. */
+export interface JiraAttachment {
+  name: string;
+  size: number;
+  /** On the Jira site, opened in the browser; "" when Jira named another site. */
+  url: string;
 }
 
 /** How a Jira request failed (REQ-JIRA-06): each kind is its own state. */
@@ -499,9 +966,24 @@ export type JiraError =
   | { kind: "badAnswer" }
   | { kind: "tooLarge"; limitMib: number };
 
+/** A Jira setting the settings reader refused, nothing else in effect (F-M11-R-08): named as refused, not missing. */
+export interface JiraRefused {
+  /** "jira.url" or "jira.email". */
+  key: string;
+  /** The reader's notice: the file, the key and why. */
+  reason: string;
+}
+
+/** Jira is not set up: what is missing ("jira.url", "jira.email", "the API token …") and what was refused. */
+export interface JiraNotConfigured {
+  kind: "notConfigured";
+  missing: string[];
+  refused: JiraRefused[];
+}
+
 export type JiraSearch =
   | { kind: "issues"; issues: JiraIssue[]; truncated: boolean }
-  | { kind: "notConfigured"; missing: string[] }
+  | JiraNotConfigured
   /** The site only this project's file names, waiting for the user's confirmation (J4): nothing was sent. */
   | { kind: "unconfirmed"; host: string }
   | { kind: "failed"; error: JiraError; message: string };
@@ -515,14 +997,49 @@ export interface JiraIssueDetail {
   description: string;
   /** The issue in the browser. */
   url: string;
-  /** The newest comments, oldest first (T-CHG-14). */
+  issueType: string;
+  priority: string;
+  /** Display names; "" when nobody. */
+  assignee: string;
+  reporter: string;
+  labels: string[];
+  parent: JiraIssueRef | null;
+  subtasks: JiraIssueRef[];
+  links: JiraIssueLink[];
+  attachments: JiraAttachment[];
+  /** `YYYY-MM-DD` ("" when none). */
+  due: string;
+  /** ISO 8601 ("" when not reported). */
+  created: string;
+  updated: string;
+  /** The newest comments, oldest first (T-CHG-14; read newest first, WA-40). */
   comments: JiraComment[];
   /** The issue has more comments than are shown. */
   moreComments: boolean;
+  /** How many comments the issue has. */
+  commentsTotal: number;
+  /** The comments could not be read (the issue could): why. */
+  commentsFailed: string | null;
 }
+
+/** A page of an issue's comments counted from the newest, oldest first within the page (T-INV-41). */
+export interface JiraCommentsPage {
+  comments: JiraComment[];
+  total: number;
+  /** Older comments follow. */
+  more: boolean;
+}
+
+export type JiraCommentsResult =
+  | { kind: "comments"; page: JiraCommentsPage }
+  | JiraNotConfigured
+  | { kind: "unconfirmed"; host: string }
+  | { kind: "failed"; error: JiraError; message: string };
 
 /** A comment on a Jira issue (T-CHG-14). */
 export interface JiraComment {
+  /** Jira's id ("" when not reported): older pages are joined without repeats. */
+  id: string;
   author: string;
   /** ISO 8601. */
   created: string;
@@ -532,7 +1049,7 @@ export interface JiraComment {
 
 export type JiraIssueResult =
   | { kind: "issue"; issue: JiraIssueDetail }
-  | { kind: "notConfigured"; missing: string[] }
+  | JiraNotConfigured
   /** The site only this project's file names, waiting for the user's confirmation (J4): nothing was sent. */
   | { kind: "unconfirmed"; host: string }
   | { kind: "failed"; error: JiraError; message: string };
@@ -549,9 +1066,16 @@ export interface JiraTransition {
 export type JiraTransitions =
   | { kind: "transitions"; transitions: JiraTransition[] }
   | { kind: "done" }
-  | { kind: "notConfigured"; missing: string[] }
+  /** The request failed after it left, but the issue shows the target status now: moved, not sent again (WA-26). */
+  | { kind: "movedAfterFailure"; message: string }
+  /** The request failed after it left and the issue still shows `status`: not moved (WA-26). */
+  | { kind: "notMoved"; message: string; status: string }
+  /** The request failed after it left and the issue could not be read again: it may or may not have moved. */
+  | { kind: "unknown"; message: string }
+  | JiraNotConfigured
   /** The site only this project's file names, waiting for the user's confirmation (J4): nothing was sent. */
   | { kind: "unconfirmed"; host: string }
+  /** Refused or not sent (a 401, a rate limit, Jira's refusal): the issue did not move. */
   | { kind: "failed"; error: JiraError; message: string };
 
 /** What posting a comment came to (`jira_comment`, T-SAFE-04). */
@@ -561,7 +1085,7 @@ export type JiraCommentResult =
   | { kind: "foundAfterFailure"; message: string }
   /** The POST failed after it left and the comment was not found: check the issue before posting again. */
   | { kind: "unknown"; message: string }
-  | { kind: "notConfigured"; missing: string[] }
+  | JiraNotConfigured
   /** The site only this project's file names, waiting for the user's confirmation (J4): nothing was sent. */
   | { kind: "unconfirmed"; host: string }
   /** Refused or not sent: nothing was posted. */
@@ -569,7 +1093,7 @@ export type JiraCommentResult =
 
 export type JiraTest =
   | { kind: "ok"; displayName: string }
-  | { kind: "notConfigured"; missing: string[] }
+  | JiraNotConfigured
   /** The site only this project's file names, waiting for the user's confirmation (J4): nothing was sent. */
   | { kind: "unconfirmed"; host: string }
   | { kind: "failed"; error: JiraError; message: string };
@@ -589,6 +1113,30 @@ export type TokenStatus =
 export interface ProjectTrust {
   trusted: boolean;
   root: string;
+}
+
+/** The terminal gate (T-INV-11, SEC-07): the terminals start when the project is trusted, its folder is known (open
+ * or recent before T-INV-11) or the user started them in this session. */
+export interface GateStatus {
+  allowed: boolean;
+  trusted: boolean;
+}
+
+/** One AI tool the upper pane offers (T-INV-11; today Claude Code only). */
+export interface AiTool {
+  id: string;
+  name: string;
+  installed: boolean;
+  /** Kodare may run its official installer on the user's click (`claude.autoInstall`). */
+  canInstall: boolean;
+  installCommand: string;
+}
+
+/** The upper pane's AI tool (T-INV-11, D-023 amended): `missing` shows the logo and "Choose AI tool"; `off` is a plain
+ * shell (auto-start off). */
+export interface AiToolStatus {
+  state: "ready" | "missing" | "off";
+  tools: AiTool[];
 }
 
 /** Where `claude` is and its version (REQ-AGT-02, AC-M10-01). */
@@ -618,12 +1166,30 @@ export interface SettingsLoaded {
   shared: SharedConfig | null;
 }
 
+/** A settings file as Settings › Settings files shows it (SET-05): where, and whether it exists yet. */
+export interface SettingsFile {
+  path: string;
+  exists: boolean;
+}
+
+/** The global settings file and, with a project, that project's two files (`settings_files`, SET-05). */
+export interface SettingsFiles {
+  global: SettingsFile | null;
+  project: SettingsFile | null;
+  shared: SettingsFile | null;
+}
+
+/** Which settings file `settings_reveal` shows (SET-05). */
+export type SettingsFileKind = "global" | "project" | "shared";
+
 /** The keys `.kodare/config.json` may hold (D-137); mirrors `settings::SHAREABLE`. */
 export const SHAREABLE_SETTINGS = [
   "jira.url",
   "jira.projects",
+  "jira.jql",
   "workspace.widgets",
   "aiWorkspace.directory",
+  "explorer.exclude",
 ] as const;
 export type ShareableSetting = (typeof SHAREABLE_SETTINGS)[number];
 
@@ -641,21 +1207,51 @@ export interface SharedConfig {
   sources: Partial<Record<ShareableSetting, ProjectSource>>;
   /** Shareable keys set in the local file with a value `config.json` may hold (offered to move). */
   movable: ShareableSetting[];
+  /** The project's own `explorer.exclude` patterns (SET-07), from the file `sources` names; they extend the global list. */
+  exclude: string[];
   gitignore: GitignoreStatus;
+  /** In the Kodare layout (the AI workspace is `.kodare/`, TASK-000078): what of `.kodare/` is shared in Git, per
+   * folder (DEC-000025); `config.json` follows it and `gitignore` does not apply. `null` otherwise. */
+  layout: LayoutShareStatus | null;
+}
+
+/** One item of `.kodare/` that can be shared in Git (TASK-000078). */
+export interface LayoutShareItem {
+  name: string;
+  folder: boolean;
+  shared: boolean;
+}
+
+/** What of `.kodare/` is shared in Git: `.kodare/.gitignore` is the record (TASK-000078). */
+export interface LayoutShareStatus {
+  items: LayoutShareItem[];
+  /** The `.gitignore` as it is (null: none): the baseline passed back with a change. */
+  current: string | null;
+  /** Why Kodare cannot change it (rules it did not write, a link …); null when it can. */
+  problem: string | null;
 }
 
 /** Global keys the Settings view may write (the backend refuses others, D-077); `null` removes a key. */
 export type WritableSetting =
   | "terminal.fontSize"
+  | "terminal.fontFamily"
+  | "terminal.cursorStyle"
+  | "terminal.cursorBlink"
   | "terminal.scrollback"
   | "terminal.prompt"
+  | "terminal.focusReturn"
   | "explorer.exclude"
   | "explorer.showExcluded"
+  | "explorer.showKodareFolder"
   | "aiWorkspace.defaultDirectory"
   | "claude.autoStart"
   | "claude.resumeFromWorklog"
   | "claude.pollSeconds"
   | "claude.pollUnfocusedSeconds"
+  | "claude.notifyWaiting"
+  | "claude.followTheme"
+  | "claude.models"
+  | "claude.efforts"
   | "workspace.widgets"
   | "workspace.agents.max"
   | "workspace.agents.showCompleted"
@@ -665,7 +1261,21 @@ export type WritableSetting =
   | "jira.projects"
   | "jira.refreshMinutes"
   | "keyboard.shortcuts"
-  | "documents.keepDrafts";
+  | "documents.keepDrafts"
+  | "documents.fontFamily"
+  | "documents.fontSize"
+  | "documents.defaultMode"
+  | "documents.tabWidth"
+  | "documents.inlineBlame"
+  | "documents.openIn"
+  | "appearance.theme"
+  | "appearance.zoom"
+  | "updates.check"
+  | "integration.autoInstall"
+  | "rendering.safe"
+  | "decisions.archiveAfterDays"
+  | "decisions.tellClaude"
+  | "tasks.archiveAfterDays";
 export interface SettingPatch {
   key: WritableSetting;
   value: unknown;
@@ -675,8 +1285,10 @@ export interface SettingPatch {
 /** Keys a project's file may set (D-103, D-109): the widgets' choices. */
 export type ProjectWritableSetting =
   | "aiWorkspace.directory"
+  | "explorer.exclude"
   | "workspace.github.notifications"
   | "workspace.github.showOwner"
+  | "workspace.github.repos"
   | "search.includeIgnored"
   | "workspace.widgets"
   | "workspace.agents.max"
@@ -685,7 +1297,8 @@ export type ProjectWritableSetting =
   | "jira.email"
   | "jira.statusCategories"
   | "jira.projects"
-  | "jira.refreshMinutes";
+  | "jira.refreshMinutes"
+  | "jira.jql";
 export interface ProjectSettingPatch {
   key: ProjectWritableSetting;
   value: unknown;
@@ -708,6 +1321,11 @@ export interface SpawnResult {
   cwd: string;
   /** Set when the recorded directory could not be used (AC-M2-25). */
   notice: string | null;
+  /**
+   * The worklog resume line Claude Code was not started with because the project is not trusted (T-INV-30,
+   * DEC-000013 `resume_trusted`): the Claude pane offers "Resume anyway", which types it. Claude terminals only.
+   */
+  resumeWithheld: string | null;
 }
 
 /** What runs in the foreground of a terminal (`pty_status`). */
@@ -741,6 +1359,17 @@ export interface ClaudeStatus {
   at: number | null;
   /** This terminal's own statusline snapshot (model, effort, context; never account limits), H7. */
   usage: UsageSnapshot | null;
+  /**
+   * The Claude Code in the terminal's foreground is not the one the hooks came from: a `claude` started by hand gets
+   * no hooks (DEC-000013 `hand_claude`). `state` is then `unknown` and the event fields are null (T-INV-31). The
+   * backend always sends it; optional for older test data.
+   */
+  unhooked?: boolean;
+  /**
+   * When the Claude Code in the terminal's foreground started (ms since the epoch, to the second); null when none runs
+   * there. No event since it started, for a while: its hooks may not work (T-INV-31b). Optional for older test data.
+   */
+  startedAt?: number | null;
 }
 
 /** One terminal's status from `pty_status` (the frontend's single poller). */
@@ -806,6 +1435,10 @@ export interface Baseline {
   sha256: string;
 }
 
+/** A text encoding other than UTF-8 that a file was decoded from (T-INV-63): UTF-16 by its byte-order mark, UTF-8
+ * with invalid bytes (shown as U+FFFD), or the single-byte fallback Windows-1252. */
+export type TextEncoding = "utf-16le" | "utf-16be" | "utf-8-invalid" | "windows-1252";
+
 export type FileContent =
   | {
       kind: "text";
@@ -815,10 +1448,37 @@ export type FileContent =
       /** Set for a decision protocol file in the AI workspace's `decisions/` (its decision ID): read-only, opened
        * in its decision view (T-M6-08, F-M6-03). */
       decision?: string;
+      /** The user may not write the file (mode bits): the tab asks once before the first change (T-INV-04). */
+      readOnly?: boolean;
+      /** Set when the file is not UTF-8: the encoding its text was decoded from. Then `editable` is false: shown
+       * read-only with the encoding named, never saved (T-INV-63, DOC-08, DEC-000015 `encodings`). */
+      encoding?: TextEncoding;
+      /** Set when the file is over 50 MiB and only its first 5 MiB are shown, cut after a whole line: the file's size.
+       * Then `editable` is false and the baseline is of the shown head (T-INV-71, STAB-20). */
+      truncated?: number;
     }
   | { kind: "image"; mime: string; size: number }
   | { kind: "tooLarge"; size: number }
   | { kind: "binary"; size: number };
+
+/**
+ * What the project's `.editorconfig` files say about one document (T-INV-77, DOC-07, D-285): only the properties
+ * Kodare supports; an absent field is not set. `charset` is a check only (Kodare saves UTF-8). `files`: the
+ * `.editorconfig` files that set something (wire paths, the farthest first); `problems`: what the size limits skipped.
+ */
+export interface EditorConfig {
+  indentStyle?: "tab" | "space";
+  /** Columns per indentation level (1–16). */
+  indentSize?: number;
+  /** Columns a tab is shown as (1–16). */
+  tabWidth?: number;
+  endOfLine?: "lf" | "crlf" | "cr";
+  insertFinalNewline?: boolean;
+  trimTrailingWhitespace?: boolean;
+  charset?: string;
+  files: string[];
+  problems?: string[];
+}
 
 /** Result of a save: written (with the new baseline), or the file changed on disk meanwhile (nothing written;
  * `current` is null when it was deleted) (ADR-0004). */
@@ -908,6 +1568,52 @@ export interface Draft {
   savedMs: number;
 }
 
+/**
+ * How Kodare's previous run ended (T-INV-16, STAB-03), from its running marker: `unclean` — it never reached its exit
+ * (a crash, a kill, a power loss); `sessionEnd` — a logout or shutdown closed it with `lostUnsaved` unsaved documents
+ * that were not kept as drafts.
+ */
+export interface PreviousRun {
+  end: "unclean" | "sessionEnd";
+  /** When it started, milliseconds since the epoch (0: not known). */
+  startedMs: number;
+  /** Its version ("" when not known). */
+  version: string;
+  lostUnsaved: number;
+}
+
+/** The main window's page stopped (its web process ended) and was reloaded in this run (T-INV-16). */
+export interface PageEnd {
+  /** WebKit's reason: "crashed", "exceeded-memory-limit", "terminated-by-api" or "unknown". */
+  reason: string;
+  atMs: number;
+}
+
+/** `run_status`: told once per run (T-INV-16). `draftsOffered`: drafts were offered before (DEC-000015: once). */
+export interface RunStatus {
+  previous: PreviousRun | null;
+  pageEnd: PageEnd | null;
+  draftsOffered: boolean;
+}
+
+/** How this Kodare was installed (T-INV-27), which decides what the update notice says. */
+export type InstallKind = "appImage" | "dnfRepository" | "rpm" | "deb" | "other";
+
+/** `update_check` (T-INV-27): the latest release against this Kodare. */
+export interface UpdateCheck {
+  /** This Kodare's version (display form; the placeholder in a development build). */
+  current: string;
+  /** The latest release, display form ("26.4.0380"). */
+  latest: string;
+  /** The latest release is newer than this one (never in a development build). */
+  available: boolean;
+  /** A development build: not compared. */
+  development: boolean;
+  /** The latest release's page (built by the backend from the version). */
+  url: string;
+  install: InstallKind;
+}
+
 /** One backup of a file (REQ-DOC-25), newest first in a listing. */
 export interface BackupInfo {
   /** Its name, used to read it. */
@@ -952,6 +1658,8 @@ export interface AiwsStatus {
   path: string;
   /** Wire path relative to the root when the folder is inside it. */
   wirePath: string | null;
+  /** `path` as `~/…` when it is beneath the home folder (DEC-000015 `aiws_path`); null otherwise. */
+  homePath: string | null;
   insideRoot: boolean;
   state: AiwsState;
   /** The user must confirm this path before it is used (D-112); `state` is `unconfirmed` until then. */
@@ -1075,10 +1783,11 @@ export type DecisionReasonCode =
   | "no_decision"
   | "invalid_answer"
   | "orphan_versions"
-  | "decision_edited";
+  | "decision_edited"
+  | "archived";
 export type DecisionWarningCode =
   "unknown_supersedes" | "unknown_related" | "unknown_superseded_by";
-export type DecisionFileKind = "decision" | "answer" | "closed" | "proposed";
+export type DecisionFileKind = "decision" | "answer" | "closed" | "proposed" | "used";
 export type DecisionFileStatus =
   | "valid"
   | "active"
@@ -1097,7 +1806,8 @@ export type DecisionFileReason =
   | "no_decision"
   | "decision_invalid"
   | "decision_incomplete"
-  | "duplicate_id";
+  | "duplicate_id"
+  | "archived";
 
 /** A validation problem (one of 51 stable snake_case codes, D-172). */
 export interface DecisionProblem {
@@ -1238,6 +1948,24 @@ export interface DecisionClosure {
   } | null;
 }
 
+/** Claude's used mark (`kodare-decision used`, T-INV-50): current when it names the active answer version. */
+export interface DecisionUsed {
+  file: string;
+  sha256: string | null;
+  current: boolean;
+  answerVersion: number | null;
+  problems: DecisionProblem[];
+  reasons: DecisionFileReason[];
+  used: {
+    schema_version: number;
+    decision_id: string;
+    decision_sha256: string;
+    answer_sha256: string;
+    used_at: string;
+    note?: string;
+  } | null;
+}
+
 /** One entry of the decisions folder. */
 export interface DecisionFileState {
   name: string;
@@ -1269,6 +1997,8 @@ export interface DecisionCounts {
   invalid: number;
   /** Files being written (younger than 2 s): not reported invalid. */
   incomplete: number;
+  /** Decisions in `decisions/archive/` (T-INV-50): listed by `decisions_archived`, not in `entries`. */
+  archived: number;
 }
 
 /** One decision in the list (no question bodies). */
@@ -1298,6 +2028,10 @@ export interface DecisionEntry {
   warnings: number;
   /** Answer versions saved in Kodare for this decision file that are missing or changed (T-M6-08, F-M6-04). */
   recordedAnswersLost: number;
+  /** Claude marked it used on its active answer (T-INV-50). */
+  used: boolean;
+  /** In `decisions/archive/` (T-INV-50): read-only. */
+  archived: boolean;
 }
 
 /** A project's decisions (`decisions_list`, and each update). */
@@ -1335,6 +2069,10 @@ export interface DecisionDetail {
   answers: AnswerVersion[];
   proposal: DecisionProposal | null;
   closure: DecisionClosure | null;
+  /** Claude's used mark (T-INV-50). */
+  used: DecisionUsed | null;
+  /** In `decisions/archive/` (T-INV-50): read-only, no correction. */
+  archived: boolean;
   supersededBy: string[];
   supersedes: string[];
   related: string[];
@@ -1355,6 +2093,141 @@ export interface DecisionDetail {
   /** The folder's files of this decision. */
   files: DecisionFileState[];
 }
+
+// ---- Tasks (T-TASK-c, D-200): `<aiws>/tasks/`, a visualisation of Claude Code's work ----------------------------------
+
+/** A task's status (five, fixed). */
+export type TaskStatus = "todo" | "in_progress" | "in_review" | "blocked" | "done";
+/** Who works on a task. */
+export type TaskAssignee = "claude" | "user" | "none";
+/** Who created a task. */
+export type TaskActor = "user" | "claude";
+
+/** One line of a task's log: `- 2026-11-29 15:40 claude: started.` (`at`/`by` null for a line in another shape). */
+export interface TaskLogEntry {
+  /** Local time, `YYYY-MM-DD HH:MM`. */
+  at: string | null;
+  /** `claude`, `user` (or what a hand-written line names). */
+  by: string | null;
+  text: string;
+}
+
+/** A `##` section of a task's body other than Description, Done when and Log (kept as it is). */
+export interface TaskSection {
+  heading: string | null;
+  text: string;
+}
+
+/** Counts for badges (the Tasks tab's badge: `inProgress`). */
+export interface TaskCounts {
+  todo: number;
+  inProgress: number;
+  inReview: number;
+  blocked: number;
+  done: number;
+  /** Task files with a problem. */
+  invalid: number;
+  /** Task files being written (younger than 2 s): not reported invalid. */
+  incomplete: number;
+  /** Tasks in `tasks/archive/` (TASK-000050): listed by `tasks_archived`, not in `entries`. */
+  archived: number;
+}
+
+/** One task in the list (no description, done-when list or log: those come with `task_show`). */
+export interface TaskEntry {
+  id: string;
+  title: string;
+  status: TaskStatus;
+  assignee: TaskAssignee;
+  labels: string[];
+  blockedReason: string | null;
+  refs: string[];
+  createdBy: TaskActor;
+  createdAt: string;
+  updatedAt: string;
+  /** The last log line (the board's cards show it). */
+  lastLog: TaskLogEntry | null;
+  /** The place in the backlog's order (0 = top) of an open task; null for a done one. */
+  rank: number | null;
+  /** The task file's SHA-256: pass it to `task_update` as the version the edit started from. */
+  sha256: string;
+}
+
+/** A task file that is not a valid task. */
+export interface TaskFileProblem {
+  name: string;
+  status: "invalid" | "incomplete" | "unreadable";
+  problems: DecisionProblem[];
+  /** Why it could not be read. */
+  detail: string | null;
+}
+
+/** A project's tasks (`tasks_list`, and each update). `unavailable.reason` `noFolder`: there is no `tasks/` yet (the
+ * first task, from `kodare-task new` or quick-add, creates it). */
+export interface TasksSummary {
+  /** Grows with every change of anything derived. */
+  revision: number;
+  unavailable: DecisionsUnavailable | null;
+  counts: TaskCounts;
+  /** The open tasks in the backlog's order (top first), then the done tasks newest first. */
+  entries: TaskEntry[];
+  files: TaskFileProblem[];
+  /** Problems of `backlog.yaml` (its usable entries still count). */
+  backlogProblems: DecisionProblem[];
+}
+
+/** What `tasks_listen`'s channel carries: project `id`'s (the session id) new summary. */
+export interface TasksUpdate {
+  id: string;
+  summary: TasksSummary;
+}
+
+/** One task in full (`task_show`, and the answer of every change). Task text is untrusted: render it as sanitised
+ * Markdown. */
+export interface TaskDetail {
+  revision: number;
+  /** In `tasks/archive/` (TASK-000050): read-only; `file` is then `archive/<year>/TASK-NNNNNN.md`. */
+  archived: boolean;
+  /** The file's path in `tasks/`. */
+  file: string;
+  /** Pass back with `task_update`. */
+  sha256: string;
+  schemaVersion: number;
+  id: string;
+  title: string;
+  status: TaskStatus;
+  createdAt: string;
+  updatedAt: string;
+  createdBy: TaskActor;
+  assignee: TaskAssignee;
+  labels: string[];
+  /** Set exactly while blocked. */
+  blockedReason: string | null;
+  /** The status `unblock` returns to (only while blocked). */
+  blockedFrom: TaskStatus | null;
+  refs: string[];
+  /** Markdown of `## Description`. */
+  description: string;
+  /** Markdown of `## Done when`. */
+  doneWhen: string;
+  sections: TaskSection[];
+  log: TaskLogEntry[];
+}
+
+/** The fields `task_update` changes; a missing one stays as it is. */
+export interface TaskFields {
+  title?: string;
+  assignee?: TaskAssignee;
+  labels?: string[];
+  refs?: string[];
+  /** Only for a blocked task. */
+  blockedReason?: string;
+  description?: string;
+  doneWhen?: string;
+}
+
+/** Where `task_reorder` moves an open task: the top, the bottom, or the n-th place of the Todo list. */
+export type TaskPosition = { to: "top" } | { to: "bottom" } | { to: "todo"; index: number };
 
 // ---- Decisions: answering (T-M6-04, decision protocol §5, §7) ----
 
@@ -1397,11 +2270,25 @@ export type DecisionAnswerOutcome =
   | { kind: "correctedMeanwhile"; message: string; activeVersion: number | null }
   /** Missing, invalid, withdrawn or superseded. */
   | { kind: "notAnswerable"; message: string; status: DecisionStatus | null }
-  /** Auto mode: the level does not allow committing this proposal. */
-  | { kind: "notEligible"; message: string }
+  /** Auto mode: the level does not allow committing this proposal, the user paused it, or not yet; match on
+   * `reason`, never on `message` (T-INV-49, WB-22). */
+  | { kind: "notEligible"; reason: DecisionIneligibleReason; message: string }
   /** The answer breaks the protocol's rules: every problem. */
   | { kind: "invalid"; problems: DecisionProblem[] }
   | { kind: "io"; message: string };
+
+/** Why a proposal may not be committed (`kodare_core::decisions::auto::IneligibleReason`, T-INV-49): the level is
+ * off, the decision is not pending, has a proposal already, requires a human, is blocking at level normal, was edited
+ * after Kodare first showed it, the user paused the proposal, or it has not been shown for the whole countdown yet. */
+export type DecisionIneligibleReason =
+  | "off"
+  | "notPending"
+  | "hasProposal"
+  | "requiresHuman"
+  | "blocking"
+  | "editedAfterSeen"
+  | "paused"
+  | "notYet";
 
 /** How far Claude Code may answer by proposal (§7.1, D-165); `off` by default. */
 export type DecisionAutoLevel = "off" | "normal" | "all_except_locked";
@@ -1467,7 +2354,70 @@ export interface InboxDraft {
 export type InboxMainEvent =
   | { kind: "drafts"; drafts: InboxDraft[] }
   | { kind: "openFile"; projectId: string; path: string; line: number | null }
-  | { kind: "openDecision"; projectId: string; decisionId: string };
+  | { kind: "openDecision"; projectId: string; decisionId: string }
+  /** The Inbox window's auto mode chip: Settings › Project › Decisions (T-INV-48). */
+  | { kind: "openSettings"; projectId: string }
+  /** A clicked notification that Claude Code asks or waits in the project (T-INV-19). */
+  | { kind: "showProject"; projectId: string }
+  /** A card of the Tasks window: open the task as its document (T-TASK-e). */
+  | { kind: "openTask"; projectId: string; taskId: string };
+
+// ---- The Tasks window (T-TASK-e) ----
+
+/** "Show this project" (the widget's button, `kodare --tasks [dir]`): acted on once per `seq`. */
+export interface TasksWindowRequest {
+  seq: number;
+  projectId: string | null;
+  /** A canonical root from the command line; matched once that project is open. */
+  root: string | null;
+}
+
+/** What the Tasks window's channel (`tasks_window_listen`) carries, whole, on every change. */
+export interface TasksWindowSnapshot {
+  /** The main window's open projects in tab order. */
+  projects: InboxProject[];
+  /** The main window's active project. */
+  active: string | null;
+  request: TasksWindowRequest | null;
+  alwaysOnTop: boolean;
+  reopenAtStart: boolean;
+}
+
+// ---- The Documents window (TASK-000090) ----
+
+/** One tab of the Documents window, as the main window needs it (`documents_window_tabs`). */
+export interface WindowTab {
+  id: string;
+  /** A file tab's wire path (null for an untitled document or a view). */
+  path: string | null;
+  root: RootKind;
+  unsaved: boolean;
+}
+
+/** What the Documents window's channel (`documents_window_listen`) carries. A message's body is checked by the page
+ * that takes it (src/documentsWindow/messages.ts). */
+export type DocumentsWindowEvent =
+  | {
+      kind: "state";
+      /** The main window's open projects in tab order. */
+      projects: InboxProject[];
+      /** The main window's active project. */
+      active: string | null;
+      /** The panel's tab ids per project. */
+      panelTabs: Record<string, string[]>;
+      alwaysOnTop: boolean;
+      reopenAtStart: boolean;
+      /** Grows each time the user asks to close the window while it holds unsaved documents. */
+      closeAsked: number;
+    }
+  | { kind: "message"; projectId: string; body: unknown }
+  /** Hand the unsaved documents of these projects back (`documentsWindowReturned` with `seq`). */
+  | { kind: "return"; seq: number; projectIds: string[] };
+
+/** What the main window's Documents-window channel (`documents_window_main_listen`) carries. */
+export type DocumentsMainEvent =
+  | { kind: "tabs"; projectId: string; tabs: WindowTab[] }
+  | { kind: "message"; projectId: string; body: unknown };
 
 /** A new pending decision for the desktop notification (`decision_desktop_notify`, D-187). */
 export interface DesktopNote {
@@ -1479,6 +2429,15 @@ export interface DesktopNote {
   project: string | null;
 }
 
+/** Claude Code started asking or waiting for the user (`claude_waiting_notify`, T-INV-19). */
+export interface ClaudeWaitingNote {
+  projectId: string;
+  /** The project's name. */
+  project: string;
+  /** A question or permission dialog (true), or a finished turn (false). */
+  asking: boolean;
+}
+
 /** Error raised by every IPC wrapper when a command fails. */
 export class IpcError extends Error {
   readonly kind: AppErrorKind | "Unknown";
@@ -1487,4 +2446,24 @@ export class IpcError extends Error {
     this.name = "IpcError";
     this.kind = kind;
   }
+}
+
+/** A managed block's state in a file (ADR-0008, AC-M8-01; `managed::block::BlockState`). */
+export type BlockState =
+  | { kind: "notInstalled" }
+  | { kind: "upToDate" }
+  | { kind: "updateAvailable"; installed: number }
+  | { kind: "userModified"; installed: number }
+  | { kind: "newer"; installed: number }
+  | { kind: "malformed"; reason: string }
+  | { kind: "duplicate" };
+
+/** Where a new managed block goes. */
+export type BlockPlacement = "top" | "bottom";
+
+/** `managed_block_plan`'s answer: the state, the text after the install, or why nothing would be written. */
+export interface BlockPlan {
+  state: BlockState;
+  next: string | null;
+  refused: string | null;
 }

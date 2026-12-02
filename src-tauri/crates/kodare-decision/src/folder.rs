@@ -4,12 +4,14 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use kodare_core::decisions::archive;
 use kodare_core::decisions::auto::{self, AutoSetting};
 use kodare_core::decisions::gate::{self, Writable};
 use kodare_core::decisions::seen;
 use kodare_core::decisions::status::{self, Inbox};
 
 use crate::locate::{self, Inputs, Location};
+use crate::provenance::Records;
 
 /// What every command gets: the folder found by [`locate`] and what it was found from.
 pub struct Ctx {
@@ -105,6 +107,33 @@ impl Ctx {
             .map_err(|why| format!("{why} ({})", self.location.source.describe()))
     }
 
+    /// The folder and its archive derived together (T-INV-50: `list --archived`, `show` of an archived decision).
+    pub fn derive_all(&self) -> Result<Inbox, String> {
+        let (root, rel) = split(self.decisions())
+            .map_err(|why| format!("{why} ({})", self.location.source.describe()))?;
+        let cache = self.location.project.as_ref().map(|p| seen::load(&p.root));
+        archive::derive_all(&root, &rel, SystemTime::now(), cache.as_ref()).map_err(|e| {
+            format!(
+                "the decisions folder {} cannot be read: {e} ({})",
+                self.decisions().display(),
+                self.location.source.describe()
+            )
+        })
+    }
+
+    /// The refusal for a decision `id` the folder does not hold: archived (read-only, T-INV-50) or missing.
+    pub fn no_decision(&self, inbox: &Inbox, id: &str) -> String {
+        if inbox.archived.iter().any(|a| a == id) {
+            format!(
+                "{id} is archived (in {}/archive/); an archived decision is read-only — to reconsider it, create \
+                 a new decision with `supersedes: [{id}]`",
+                self.decisions().display()
+            )
+        } else {
+            format!("no decision {id} in {}", self.decisions().display())
+        }
+    }
+
     /// The write gate: the AI workspace's lock taken shared (or Kodare holding it for this project) and the
     /// decisions folder opened. Keep the result alive until the last file is created.
     pub fn gate(&self) -> Result<Writable, String> {
@@ -137,10 +166,21 @@ impl Ctx {
         }
     }
 
+    /// This machine's answer records for the project the auto level was read for (the same project rule, §7.1):
+    /// the provenance of each answer version (T-INV-49, SEC-12). Read-only.
+    pub fn records(&self, auto: &Auto) -> Records {
+        Records::load(
+            auto.project.as_deref(),
+            auto.note.as_deref(),
+            self.config_dir.as_deref(),
+        )
+    }
+
     fn project_for_folder(&self) -> Result<(PathBuf, uuid::Uuid), String> {
         let inputs = Inputs {
             dir: None,
             env_aiws: None,
+            env_project: None,
             cwd: &self.cwd,
             config_dir: self.config_dir.as_deref(),
             home: self.home.as_deref(),

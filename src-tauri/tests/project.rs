@@ -16,12 +16,37 @@ fn project_json(root: &Path) -> serde_json::Value {
 
 #[test]
 fn opening_creates_kodare_dir_with_self_ignoring_gitignore() {
-    // AC-M1-13
+    // AC-M1-13: a project in the layout before TASK-000078 (it has a `workspace/` folder) shares config.json (D-147).
     let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("workspace")).unwrap();
     Registry::new().open(dir.path()).unwrap();
     assert_eq!(
         fs::read_to_string(dir.path().join(".kodare/.gitignore")).unwrap(),
         "*\n!config.json\n"
+    );
+    assert!(!dir.path().join(".kodare/settings.json").exists());
+}
+
+#[test]
+fn a_new_project_gets_the_kodare_layout() {
+    // TASK-000078 (D-321): no `.kodare/` and no `workspace/` yet — `.kodare/` is the AI workspace, all of it out of
+    // Git (config.json too) until the user shares something.
+    let dir = tempfile::tempdir().unwrap();
+    Registry::new().open(dir.path()).unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".kodare/.gitignore")).unwrap(),
+        "*\n"
+    );
+    let settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join(".kodare/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(settings["aiWorkspace"]["directory"], ".kodare");
+    // Opened again: nothing changes.
+    fs::write(dir.path().join(".kodare/settings.json"), "{}\n").unwrap();
+    Registry::new().open(dir.path()).unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".kodare/settings.json")).unwrap(),
+        "{}\n"
     );
 }
 
@@ -57,11 +82,21 @@ fn opening_a_git_repository_leaves_git_status_clean() {
         String::from_utf8(out.stdout).unwrap()
     };
     git(&["init", "-q"]);
+    // A new project (the Kodare layout, TASK-000078): Git sees nothing of `.kodare/`, config.json neither.
     let reg = Registry::new();
     let opened = reg.open(dir.path()).unwrap();
     reg.save(&opened.id, ProjectState::default()).unwrap();
+    fs::write(dir.path().join(".kodare/config.json"), "{}\n").unwrap();
     assert_eq!(git(&["status", "--porcelain", "--untracked-files=all"]), "");
-    // Q2 (D-132, D-147): once the shareable config.json exists, Git sees that file and no other in `.kodare/`.
+    reg.close(&opened.id).unwrap();
+    fs::remove_dir_all(dir.path().join(".kodare")).unwrap();
+
+    // The layout before (a `workspace/` folder). Q2 (D-132, D-147): once the shareable config.json exists, Git sees
+    // that file and no other in `.kodare/`.
+    fs::create_dir(dir.path().join("workspace")).unwrap();
+    let opened = reg.open(dir.path()).unwrap();
+    reg.save(&opened.id, ProjectState::default()).unwrap();
+    assert_eq!(git(&["status", "--porcelain", "--untracked-files=all"]), "");
     fs::write(dir.path().join(".kodare/config.json"), "{}\n").unwrap();
     fs::write(dir.path().join(".kodare/settings.json"), "{}\n").unwrap();
     assert_eq!(
@@ -184,10 +219,11 @@ fn every_persisted_field_round_trips_and_unknown_fields_are_ignored() {
 
 #[test]
 fn corrupt_or_unsupported_project_file_is_preserved_and_defaults_used() {
-    // AC-M1-16
+    // AC-M1-16. An older version without a migration; a newer one is kept in place (T-INV-21,
+    // tests/state_fixtures.rs).
     for content in [
         "{ broken",
-        r#"{"version": 99, "projectId": "6f9619ff-8b86-4d01-b42d-00cf4fc964ff"}"#,
+        r#"{"version": 0, "projectId": "6f9619ff-8b86-4d01-b42d-00cf4fc964ff"}"#,
     ] {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join(".kodare")).unwrap();
@@ -426,9 +462,16 @@ fn missing_fields_take_defaults_and_a_missing_project_id_is_generated_without_lo
 #[test]
 fn project_id_is_salvaged_from_a_rejected_file() {
     // Review F-T-M1-02-06 (ADR-0007): a newer-version or malformed file keeps its identity.
-    for content in [
-        r#"{"version":2,"projectId":"6f9619ff-8b86-4d01-b42d-00cf4fc964ff"}"#,
-        r#"{"version":1,"projectId":"6f9619ff-8b86-4d01-b42d-00cf4fc964ff","layout":"wide"}"#,
+    // The newer one stays on disk as it is (T-INV-21, D-199); the malformed one is moved aside and rewritten.
+    for (content, on_disk) in [
+        (
+            r#"{"version":2,"projectId":"6f9619ff-8b86-4d01-b42d-00cf4fc964ff"}"#,
+            2,
+        ),
+        (
+            r#"{"version":1,"projectId":"6f9619ff-8b86-4d01-b42d-00cf4fc964ff","layout":"wide"}"#,
+            1,
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join(".kodare")).unwrap();
@@ -440,7 +483,7 @@ fn project_id_is_salvaged_from_a_rejected_file() {
             "{content}"
         );
         assert_eq!(opened.state, Some(ProjectState::default()));
-        assert_eq!(project_json(dir.path())["version"], 1);
+        assert_eq!(project_json(dir.path())["version"], on_disk);
     }
 }
 

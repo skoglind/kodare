@@ -265,12 +265,14 @@ pub fn chain_within(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+    // Without the AppImage's additions (T-INV-12, PLAT-03): `'<appimage>' statusline` runs through AppRun again.
+    crate::child_env::apply(&mut cmd);
     // Its own process group, killed with us (F-M12-S-08): nothing is left running when Claude Code ends the hook.
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         cmd.pre_exec(|| {
             libc::setpgid(0, 0);
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            crate::platform::process::die_with_parent();
             Ok(())
         });
     }
@@ -394,7 +396,7 @@ pub fn run_in_pty(
 
 /// `kodare statusline`: the process entry (before Tauri starts).
 pub fn main() -> i32 {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let runtime = crate::platform::runtime_dir();
     let config = crate::xdg::config_dir();
     let mut out = std::io::stdout().lock();
     let pty = std::env::var("KODARE_PTY_ID").ok();

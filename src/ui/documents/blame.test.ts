@@ -122,3 +122,60 @@ describe("inlineBlame in an editor", () => {
     expect(shown()).toMatch(/^Bo,/);
   });
 });
+
+describe("the blame opens its commit (T-INV-35, WA-08)", () => {
+  let view: EditorView | null = null;
+  afterEach(() => view?.destroy());
+
+  const make = (open?: (hash: string) => void) => {
+    view = new EditorView({
+      parent: document.body,
+      state: EditorState.create({ doc: "one\ntwo", extensions: inlineBlame(() => NOW, open) }),
+    });
+    view.dispatch({
+      effects: setBlame.of({
+        commits: [commit(), commit({ uncommitted: true, hash: "" })],
+        lines: [0, 1],
+        text: "one\ntwo",
+      }),
+    });
+    return view;
+  };
+  const blame = () => view!.dom.querySelector<HTMLElement>(".cm-inline-blame")!;
+  const ctrlAltB = (v: EditorView) =>
+    v.contentDOM.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "b",
+        code: "KeyB",
+        keyCode: 66,
+        ctrlKey: true,
+        altKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+
+  it("a click on a committed line's blame, or Ctrl+Alt+B, opens the commit", () => {
+    const opened: string[] = [];
+    const v = make((hash) => opened.push(hash));
+    expect(blame()).toHaveClass("cm-inline-blame--link");
+    expect(blame().title).toContain("Click to open the commit");
+    blame().click();
+    expect(opened).toEqual(["abcdef12"]);
+    ctrlAltB(v);
+    expect(opened).toEqual(["abcdef12", "abcdef12"]);
+    // An uncommitted line has no commit: not a link, and the key does nothing.
+    v.dispatch({ selection: { anchor: 5 } });
+    expect(blame()).toHaveTextContent("Uncommitted change");
+    expect(blame()).not.toHaveClass("cm-inline-blame--link");
+    blame().click();
+    ctrlAltB(v);
+    expect(opened).toHaveLength(2);
+  });
+
+  it("without an opener the blame is text only", () => {
+    make();
+    expect(blame()).not.toHaveClass("cm-inline-blame--link");
+    expect(blame().title).not.toContain("Click");
+  });
+});

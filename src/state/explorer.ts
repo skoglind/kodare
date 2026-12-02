@@ -146,7 +146,7 @@ export function movePaths(paths: readonly string[], from: string, to: string): s
   return paths.map((p) => movedPath(p, from, to));
 }
 
-/** What a key does in the tree (AC-M3-10). */
+/** What a key does in the tree (AC-M3-10; PageUp / PageDown move by `page` rows, T-INV-60). */
 export type TreeAction =
   | { kind: "select"; path: string }
   | { kind: "expand"; path: string }
@@ -157,6 +157,7 @@ export function keyAction(
   rows: readonly Row[],
   selected: string | null,
   key: string,
+  page = 10,
 ): TreeAction | null {
   if (rows.length === 0) return null;
   const i = rows.findIndex((r) => r.entry.path === selected);
@@ -172,6 +173,10 @@ export function keyAction(
       return select(rows[0]);
     case "End":
       return select(rows[rows.length - 1]);
+    case "PageDown":
+      return select(row ? rows[Math.min(rows.length - 1, i + Math.max(1, page))] : rows[0]);
+    case "PageUp":
+      return select(row ? rows[Math.max(0, i - Math.max(1, page))] : rows[0]);
     case "ArrowRight":
       if (!row?.expandable) return null;
       if (!row.expanded) return { kind: "expand", path: row.entry.path };

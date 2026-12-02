@@ -11,8 +11,9 @@
 //   they survive a restart.
 // - A decision edited after Kodare first showed it (F-M6-05), a locked one (`requires_human`), one the level does not
 //   cover, or a level of Off: no countdown; the proposal is a suggestion.
-// - The backend's "not been shown for the whole countdown" is "not yet": one retry shortly after; any other refusal
-//   ends the countdown and says why (`stopped`).
+// - The backend's refusal `notYet` (not shown for the whole countdown) means not yet: one retry shortly after;
+//   `paused` (paused in another window) is a pause; any other refusal ends the countdown and says why (`stopped`).
+//   The refusal's `reason` code decides, never its text (T-INV-49, WB-22).
 //
 // One store per page; it only reads the decisions store. The widget reads it through `countdownOf` (widgets/decisions).
 import { createStore, type StoreApi } from "zustand/vanilla";
@@ -72,10 +73,6 @@ export interface DecisionAutoState {
 
 export type DecisionAutoStore = StoreApi<DecisionAutoState>;
 
-/** The backend's "not yet" (F-M6-01): the proposal has not been shown for the whole countdown. */
-const NOT_YET = "not been shown for the whole countdown";
-/** The backend's refusal of a proposal the user paused (in this window or another one). */
-const PAUSED_ELSEWHERE = "the user paused";
 /** How long after a "not yet" the one retry comes. */
 export const RETRY_MS = 1500;
 const TICK_MS = 500;
@@ -210,13 +207,14 @@ export function createDecisionAuto(
           }
           // Paused in the other window (the Inbox window, T-M7-06; both keep their own countdown): a pause, not a
           // failure.
-          if (o.kind === "notEligible" && o.message.includes(PAUSED_ELSEWHERE)) {
+          if (o.kind === "notEligible" && o.reason === "paused") {
             paused.add(pkey(projectId, decisionId, t.sha!));
             putState(key, { kind: "paused" });
             runTicker();
             return;
           }
-          if (o.kind === "notEligible" && o.message.includes(NOT_YET) && !t.retried) {
+          // "Not yet" (F-M6-01): the proposal has not been shown for the whole countdown.
+          if (o.kind === "notEligible" && o.reason === "notYet" && !t.retried) {
             t.retried = true;
             putState(key, {
               kind: "running",

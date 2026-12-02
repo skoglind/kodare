@@ -45,6 +45,11 @@ impl Writable {
         self.hold.as_ref().map(|h| h.access)
     }
 
+    /// The folder's descriptor (Kodare's archive move, [`super::archive`]).
+    pub(crate) fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.dir.as_fd()
+    }
+
     /// Creates `name` in the folder with exactly `bytes`, never replacing anything ([`create_exclusive`]).
     pub fn create(&self, name: &OsStr, bytes: &[u8]) -> Result<(), CreateError> {
         create_exclusive(self.dir.as_fd(), name, bytes)

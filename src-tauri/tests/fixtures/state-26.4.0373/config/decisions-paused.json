@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "projects": [
+    {
+      "projectId": "6f9619ff-8b86-4d01-b42d-00cf4fc964ff",
+      "root": "/home/user/code/my-project",
+      "paused": [
+        {
+          "decisionId": "DEC-000003",
+          "proposalSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          "pausedAt": "2026-11-28T17:30:00Z"
+        }
+      ]
+    }
+  ]
+}

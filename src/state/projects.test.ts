@@ -23,6 +23,38 @@ describe("opening (AC-M1-09)", () => {
   });
 });
 
+describe("tab order and names (T-INV-57, UX-16)", () => {
+  it("moves a tab one place left or right; never past either end", () => {
+    const m = three();
+    const names = (x: P.ProjectsModel) => x.projects.map((p) => p.name);
+    expect(names(P.move(m, "b", -1))).toEqual(["b", "a", "c"]);
+    expect(names(P.move(m, "b", 1))).toEqual(["a", "c", "b"]);
+    expect(P.move(m, "a", -1)).toBe(m);
+    expect(P.move(m, "c", 1)).toBe(m);
+    expect(P.move(m, "nope", 1)).toBe(m);
+    // The active tab stays active.
+    expect(P.move(m, "c", -1).activeId).toBe("c");
+  });
+
+  it("gives projects with the same folder name their parent folders, as few as tell them apart", () => {
+    const p = (id: string, root: string) => ({ id, root, name: root.split("/").pop()! });
+    const hints = P.nameHints([
+      p("1", "/home/u/work/app"),
+      p("2", "/home/u/play/app"),
+      p("3", "/home/u/web"),
+      p("4", "/a/x/lib"),
+      p("5", "/b/x/lib"),
+    ]);
+    expect(Object.fromEntries(hints)).toEqual({ "1": "work", "2": "play", "4": "a/x", "5": "b/x" });
+    // A project at the top level: its parent is `/`.
+    expect(Object.fromEntries(P.nameHints([p("1", "/app"), p("2", "/srv/app")]))).toEqual({
+      "1": "/",
+      "2": "srv",
+    });
+    expect(P.nameHints([p("1", "/x/a"), p("2", "/x/b")]).size).toBe(0);
+  });
+});
+
 describe("switching (AC-M1-11)", () => {
   it("previous/next wrap around", () => {
     const m = three(); // active c
@@ -119,6 +151,8 @@ describe("left panel tab and collapsed widgets (T-M9-02, AC-M9-04, REQ-WS-02)", 
     const next = P.setLeftTab(m, "p1", "workspace");
     expect(P.leftTabOf(next.projects[0]!.state)).toBe("workspace");
     expect(P.setLeftTab(next, "p1", "workspace")).toBe(next);
+    // The Decisions tab is kept across a restart like the Tasks tab (TASK-000052).
+    expect(P.leftTabOf(P.setLeftTab(m, "p1", "decisions").projects[0]!.state)).toBe("decisions");
     const odd = { ...m.projects[0]!.state, workspace: { tab: "bogus", collapsed: [] } };
     expect(P.leftTabOf(odd)).toBe("files");
   });
@@ -130,5 +164,18 @@ describe("left panel tab and collapsed widgets (T-M9-02, AC-M9-04, REQ-WS-02)", 
     const back = P.setWidgetCollapsed(m, "p1", "git", false);
     expect(back.projects[0]!.state.workspace.collapsed).toEqual([]);
     expect(P.setWidgetCollapsed(back, "nope", "git", true)).toBe(back);
+  });
+
+  it("keeps the Activity widget's source choice; all leaves the key out (T-INV-54)", () => {
+    const m = P.setActivityShown(P.setWidgetCollapsed(one(), "p1", "git", true), "p1", "git");
+    expect(m.projects[0]!.state.workspace).toMatchObject({
+      collapsed: ["git"],
+      activityShown: "git",
+    });
+    expect(P.setActivityShown(m, "p1", "git")).toBe(m);
+    const all = P.setActivityShown(m, "p1", null);
+    expect(all.projects[0]!.state.workspace).toEqual({ tab: "files", collapsed: ["git"] });
+    expect(P.setActivityShown(all, "p1", null)).toBe(all);
+    expect(P.setActivityShown(all, "nope", "git")).toBe(all);
   });
 });

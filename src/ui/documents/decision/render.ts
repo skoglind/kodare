@@ -218,6 +218,15 @@ export function sortEntries(entries: DecisionEntry[], sort: HistorySort): Decisi
   });
 }
 
+/** The decisions still waiting for an answer, blocking first then oldest ("Waiting first"), without `except` (the one
+ * just answered, which the summary may still list as pending): "Next waiting decision" (T-INV-48, WB-25). */
+export function waitingAfter(entries: DecisionEntry[], except: string | null): DecisionEntry[] {
+  return sortEntries(
+    entries.filter((e) => e.status === "pending" && e.id !== except),
+    "waiting",
+  );
+}
+
 /** The words an entry is found by without its full text: id, title, status, category, blocked tasks. */
 export function entryText(e: DecisionEntry): string {
   return [

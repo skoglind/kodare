@@ -171,12 +171,15 @@ fn search_rules() {
         [
             ("a.txt".to_owned(), 1, [4, 8]),
             ("a.txt".to_owned(), 3, [0, 4]),
+            // Text in another encoding is searched as Documents shows it, decoded (T-INV-63).
+            ("latin1.txt".to_owned(), 1, [0, 4]),
             ("sub/in.txt".to_owned(), 1, [0, 4]),
         ]
     );
     // The second match on line 3 is highlighted, the CR is not part of the line.
     assert_eq!(hits[1].highlights, vec![[0, 4], [5, 9]]);
     assert_eq!(hits[1].snippet, "TODO todo");
+    assert_eq!(hits[2].snippet, "TODO café");
     match done {
         SearchMessage::Done {
             limited, cancelled, ..

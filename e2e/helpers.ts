@@ -25,6 +25,30 @@ export async function doubleClick(el: ChainablePromiseElement) {
 }
 
 /**
+ * Opens the context menu of `el` (a focusable element whose menu Shift+F10 opens) with the keyboard, not a right
+ * click: after a right-button pointer action WebKitWebDriver drops Shift from every key it types for the rest of the
+ * session ("Added" arrives as "added", in any field — seen in T-TASK-g; neither `releaseActions` nor a left click
+ * restores it), so a later `setValue` with capitals would type the wrong text.
+ */
+export async function openContextMenu(el: ChainablePromiseElement) {
+  await browser.execute((target) => (target as unknown as HTMLElement).focus(), await el);
+  await browser.keys(["Shift", "F10"]);
+  await $("[role='menu']").waitForDisplayed({ timeout: 5_000 });
+}
+
+/**
+ * Presses keys that close the current window (Ctrl+W in a secondary window): the window can be gone before the key
+ * action ends, which WebKitWebDriver answers with "no such window" — that is the expected outcome here.
+ */
+export async function keysClosingWindow(keys: string[]) {
+  try {
+    await browser.keys(keys);
+  } catch (e) {
+    if (!/no such window/i.test(String(e))) throw e;
+  }
+}
+
+/**
  * Drags the element's centre by (dx, dy) CSS pixels with an explicit pointer sequence moved in steps
  * (`dragAndDrop` is unreliable with WebKitWebDriver).
  */
@@ -120,4 +144,55 @@ export async function refreshFiles(scope: string) {
   const tree = await $(`${scope} [role='tree'][aria-label='Files']`);
   await browser.execute((el) => (el as unknown as HTMLElement).focus(), tree);
   await browser.keys("F5");
+}
+
+/**
+ * Waits for a success notice with `text` in the toast at the bottom right ("Saved.", "KODARE.md created.";
+ * TASK-000085): Settings says a success there, a refusal as an alert next to the control (T-INV-55, D-229), so the
+ * wait fails on a refusal. Read by the page itself: the notice counts down and goes, and an element handle to it can
+ * go stale between WebDriver's find and its read.
+ */
+export async function expectSaved(text = "Saved.", timeout = 5_000) {
+  await browser.waitUntil(
+    () =>
+      browser.execute(
+        (t: string) =>
+          [...document.querySelectorAll(".notices .notice--success .notice__text")].some(
+            (e) => e.textContent === t,
+          ),
+        text,
+      ),
+    { timeout, timeoutMsg: `no success notice "${text}" within ${timeout} ms` },
+  );
+}
+
+/**
+ * The text of the first element matching `selector` with the text of every shadow root below it: Markdown previews
+ * (pull-request and Jira comments, descriptions) render into one, which WebDriver's element text leaves out. "" when
+ * nothing matches.
+ */
+export function deepText(selector: string): Promise<string> {
+  return browser.execute((sel: string) => {
+    const el = document.querySelector(sel);
+    if (!el) return "";
+    let text = el.textContent ?? "";
+    const walk = (node: Element | ShadowRoot) => {
+      for (const e of Array.from(node.querySelectorAll("*")))
+        if (e.shadowRoot) {
+          text += ` ${e.shadowRoot.textContent ?? ""}`;
+          walk(e.shadowRoot);
+        }
+    };
+    walk(el);
+    return text;
+  }, selector);
+}
+
+/**
+ * Clicks `el` itself (its `click()`), not the point where WebDriver measured it: the notice strip at the top pushes
+ * the panels down (TASK-000085), so an item appearing or going there just before a click moves its target.
+ */
+export async function clickElement(el: ChainablePromiseElement) {
+  await el.waitForExist({ timeout: 10_000 });
+  await browser.execute((e) => (e as unknown as HTMLElement).click(), await el);
 }

@@ -1,0 +1,7 @@
+# The Rust toolchain of CI and of the release build (T-INV-10, STAB-10): one exact stable version, so a new stable
+# release cannot turn CI red on its own (clippy runs with -D warnings) and a release build is reproducible. The
+# workflows read the version from here; Dependabot proposes the next one as a pull request (.github/dependabot.yml).
+# Only rustup reads this file: a distribution's Rust (Fedora's rust package, the Flatpak SDK extension) builds with
+# its own version.
+[toolchain]
+channel = "1.100.1"

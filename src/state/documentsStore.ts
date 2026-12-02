@@ -4,10 +4,12 @@
 // its own root (D-114, T-M5-02): the project's, or the AI workspace outside it.
 import { createStore, type StoreApi } from "zustand/vanilla";
 import type { Ipc } from "../ipc/commands";
-import { toIpcError } from "../ipc/errors";
-import type { Baseline, RootKind } from "../ipc/types";
+import { reasonAbout, toIpcError } from "../ipc/errors";
+import type { Baseline, EditorConfig, RootKind, TextMode } from "../ipc/types";
 import * as D from "./documents";
-import { isWithin } from "./wirePath";
+import { exactPath, isWithin } from "./wirePath";
+import { applyEditorConfig } from "./whitespace";
+import type { NoticeLevel } from "./notices";
 
 /** A close waiting for the user's answer: `queue` holds the tabs still to close, the first one is being asked about. */
 export interface PendingClose {
@@ -33,12 +35,69 @@ export interface BackupFailure {
   overwrites?: Baseline | null;
 }
 
+/**
+ * The tabs a disk check read (by uid): true when the file was read or found gone, false when it could not be read
+ * (the notice says why). A tab already being read is not in it (it is read again after that read).
+ */
+export type Checked = ReadonlyMap<number, boolean>;
+
 /** `failed`: why, shown in the save dialog (T-M4-07). */
 export type SaveAsResult = "saved" | "exists" | "openDirty" | { failed: string };
 
+/**
+ * A closed tab that "Reopen the last closed tab" can bring back (T-INV-64, DOC-11): a file with its mode, scroll line and
+ * tree state, or a view of Kodare's own (not Settings). Kept per project for this session, the newest last.
+ */
+export type ClosedTab =
+  | {
+      kind: "file";
+      path: string;
+      root: RootKind;
+      mode: D.DocMode;
+      scrollTop: number;
+      tree: D.TreeState | null;
+    }
+  | { kind: "view"; view: D.ViewId };
+
+/** The options of `open` that say how a file tab opens (what an open request carries to the other place). */
+export interface OpenOptions {
+  goto?: D.GoTo;
+  mode?: D.DocMode;
+  preview?: boolean;
+  root?: RootKind;
+  /** A heading for the Markdown preview to show (`other.md#usage`, T-INV-66). */
+  anchor?: string;
+}
+
+/**
+ * What an open asks for (TASK-000090): a file tab, or a view of Kodare's own. A store with `route` asks it before it
+ * opens a new tab: the Documents panel sends it to the Documents window (where the document is, or where the setting
+ * says files go), and the window to the panel where the document is open already.
+ */
+export type OpenTarget =
+  { kind: "file"; path: string; options: OpenOptions } | { kind: "view"; view: D.ViewId };
+
+/** The tab id an open target would have. */
+export const targetId = (t: OpenTarget): string =>
+  t.kind === "file" ? D.fileDocId(t.path, t.options.root) : D.viewTabId(t.view);
+
+/** How many closed tabs are remembered per project. */
+export const CLOSED_MAX = 20;
+
 export interface DocumentsStore extends D.DocumentsModel {
   pendingClose: PendingClose | null;
-  /** An untitled document waiting for the save dialog (Ctrl+S, or Save in the close question). */
+  /** The tabs closed in this session, the newest last (T-INV-64). */
+  closedTabs: readonly ClosedTab[];
+  /** Reopens the last closed tab that is not open again; false when there is none. */
+  reopenClosed(): boolean;
+  /** Moves tab `id` to place `to` of the tab row (T-INV-64, DOC-11). */
+  move(id: string, to: number): void;
+  /** Tab `id`'s view takes the keyboard focus (a keyboard tab switch, T-INV-64). */
+  requestFocus(id: string): void;
+  /**
+   * A document waiting for the save dialog: an untitled one (Ctrl+S, or Save in the close question), or a file tab's
+   * "Save as…" (T-INV-65, DOC-16).
+   */
   saveAs: string | null;
   /** A document whose view should take the keyboard focus (new document, after a dialog) (F-T-M3-07-09). */
   focusRequest: string | null;
@@ -56,19 +115,30 @@ export interface DocumentsStore extends D.DocumentsModel {
    */
   open(
     path: string,
-    options?: {
-      goto?: D.GoTo;
-      mode?: D.DocMode;
+    options?: OpenOptions & {
       defer?: boolean;
-      preview?: boolean;
-      root?: RootKind;
+      /** Opens it in this store whatever `route` would say (a restore, a draft, a request the other place sent). */
+      here?: boolean;
     },
   ): void;
   /** A preview tab becomes a normal tab (a double click on it, REQ-DOC-18). */
   pin(id: string): void;
   newUntitled(): void;
-  /** Opens (or activates) a view of Kodare's own as a tab (Settings, T-M9-06). */
-  openView(view: D.ViewId): void;
+  /** Opens (or activates) a view of Kodare's own as a tab (Settings, T-M9-06); `here` as `open`'s. */
+  openView(view: D.ViewId, here?: boolean): void;
+  /**
+   * The tab to hand over to the other place (TASK-000090: "Move to window" / "Move to panel"), with the keystrokes its
+   * view still holds: null when it cannot move (Settings, a decision, a task) or a save of it is running.
+   */
+  handOver(id: string): D.Doc | null;
+  /** The tab went to the other place: it closes without a question and is not offered by "Reopen". */
+  release(id: string): void;
+  /**
+   * A tab handed over from the other place joins this row as it was (unsaved changes, baseline, disk state), is read
+   * if it was still loading and checked against the disk if not; resolves to its id here. A tab of the same file with
+   * unsaved changes here is kept, and the incoming text opens as a new untitled document instead.
+   */
+  adopt(doc: D.Doc): string;
   /** The right panel's "Documents" tab (D-095): leaves Settings for `prefer`, else the right-most document. */
   showDocuments(prefer: string | null): void;
   activate(id: string): void;
@@ -78,6 +148,8 @@ export interface DocumentsStore extends D.DocumentsModel {
   setTree(id: string, tree: D.TreeState): void;
   edit(id: string, text: string): void;
   gotoDone(id: string): void;
+  /** The preview has shown (or not found) the pending heading of `open(…, { anchor })` (T-INV-66). */
+  anchorDone(id: string): void;
   focusDone(): void;
   /** Saves a dirty file tab; an untitled one opens the save dialog instead. */
   save(id: string): Promise<SaveResult>;
@@ -89,8 +161,16 @@ export interface DocumentsStore extends D.DocumentsModel {
    * "unchanged". A failed or conflicting save says so (the store's notice) and the rest are still saved.
    */
   saveMany(ids: readonly string[]): Promise<Map<string, SaveResult>>;
-  /** The save dialog's answer for an untitled document: create `path` (never overwriting). */
-  saveUntitledAs(id: string, path: string): Promise<SaveAsResult>;
+  /**
+   * "Save as…" (T-INV-65, DOC-16): opens the save dialog for an untitled document or a file tab whose text can be
+   * edited; false (nothing opens) for anything else.
+   */
+  requestSaveAs(id: string): boolean;
+  /**
+   * The save dialog's answer: create `path` in the project (never overwriting) with the document's text; the tab then
+   * shows that file. A file tab's old file stays as it is on disk.
+   */
+  saveAsPath(id: string, path: string): Promise<SaveAsResult>;
   cancelSaveAs(): void;
   /**
    * Closes tabs; dirty ones are asked about first, one at a time. Resolves true when all of them closed, false when
@@ -106,6 +186,16 @@ export interface DocumentsStore extends D.DocumentsModel {
   /** File sync (T-M4-04): the watcher reported these paths (under `root`, absent = the project); their open tabs read
    * the file again. */
   checkDisk(paths: readonly string[], root?: RootKind): void;
+  /**
+   * Re-checks open file tabs against the disk (`ids`, or every one) as the watcher would (T-INV-65, DOC-28): a clean tab
+   * takes a changed file, a tab with unsaved changes gets the conflict banner, a deleted file its banner. For when
+   * watching fails: the Explorer's Refresh and the tab menu's "Reload from disk".
+   */
+  recheck(ids?: readonly string[]): Promise<Checked>;
+  /** Shows or ends the comparison of the file on disk with the tab's text (T-INV-65, DOC-17). */
+  compare(id: string, on: boolean): void;
+  /** The failed-save banner of a tab was dismissed (T-INV-65). */
+  dismissSaveError(id: string): void;
   /** Conflict: show the disk version read-only (or back to mine). */
   viewDisk(id: string, viewing: boolean): void;
   /** Conflict: write my version over the disk version (the caller has asked the user). */
@@ -125,15 +215,57 @@ export interface DocumentsStore extends D.DocumentsModel {
 
 export type DocumentsStoreApi = StoreApi<DocumentsStore>;
 
+/**
+ * Unsaved work a view tab holds outside the store (T-TASK-g: a task document's edits): closing the tab asks about it
+ * like a dirty file — Save (`save`: true when saved; it says itself why not) / Discard (`discard`) / Cancel.
+ */
+export interface ViewUnsaved {
+  save(): Promise<boolean>;
+  discard(): void;
+}
+
 export interface DocumentsStoreOptions {
   /** A file was created by a save (the Explorer shows it, AC-M3-43). */
   onCreated?(path: string): void;
+  /** The unsaved work a view tab holds (a task document's edits), or null when it holds none. */
+  viewUnsaved?(doc: D.Doc): ViewUnsaved | null;
+  /** The mode a new tab of a plain text or code file opens in (`documents.defaultMode`, T-INV-73); View without it. */
+  textMode?(): TextMode;
+  /**
+   * Asked before a new tab opens (TASK-000090): true when the other place takes the open (the Documents window, or the
+   * panel where the document is already); then nothing opens here.
+   */
+  route?(target: OpenTarget): boolean;
+  /**
+   * What the project's `.editorconfig` says about the file at `path` (T-INV-77, D-285), read before every save: its
+   * whitespace rules are applied to the text written (whitespace.ts). Without it, or when it fails, the text is
+   * written as typed.
+   */
+  editorConfig?(path: string, root: RootKind): Promise<EditorConfig | null>;
+}
+
+/** What reopening tab `d` needs, or null for tabs that are not reopened: untitled documents (their text is gone with
+ * the question that discarded it), Settings (the panel's own tab), a file deleted on disk. */
+function closedEntry(d: D.Doc): ClosedTab | null {
+  if (d.kind === "view") {
+    const view = D.viewOf(d);
+    return view === null || view === "settings" ? null : { kind: "view", view };
+  }
+  if (d.kind !== "file" || d.path === null || d.sync.kind === "deleted") return null;
+  return {
+    kind: "file",
+    path: d.path,
+    root: d.root,
+    mode: d.mode,
+    scrollTop: d.scrollTop,
+    tree: d.tree,
+  };
 }
 
 export function createDocumentsStore(
   projectId: string,
   ipc: Pick<Ipc, "fsReadFile" | "fsWriteFile">,
-  notify: (text: string) => void,
+  notify: (text: string, level?: NoticeLevel) => void,
   options: DocumentsStoreOptions = {},
 ): DocumentsStoreApi {
   let nextToken = 1;
@@ -170,19 +302,58 @@ export function createDocumentsStore(
       done?.(closed);
     };
 
+    /** The unsaved work of a view tab held outside the store (a task document's edits, T-TASK-g). */
+    const viewUnsaved = (doc: D.Doc | undefined): ViewUnsaved | null =>
+      doc?.kind === "view" ? (options.viewUnsaved?.(doc) ?? null) : null;
+
+    /** Closes tab `id`, remembered for "Reopen the last closed tab" (T-INV-64). */
+    const closeTab = (id: string) => {
+      const doc = find(id);
+      if (!doc) return;
+      const entry = closedEntry(doc);
+      apply(D.close(model(), id));
+      if (entry) {
+        const same = (c: ClosedTab) =>
+          c.kind === "file" && entry.kind === "file"
+            ? c.path === entry.path && c.root === entry.root
+            : c.kind === "view" && entry.kind === "view" && c.view === entry.view;
+        set({
+          closedTabs: [...get().closedTabs.filter((c) => !same(c)), entry].slice(-CLOSED_MAX),
+        });
+      }
+    };
+
     /** Closes the queued tabs in order and stops at the next dirty one to ask about it. */
     const continueClosing = (queue: string[]) => {
       let rest = queue;
       while (rest.length > 0) {
         const doc = find(rest[0]!);
-        if (doc && D.holdsUnsaved(doc)) {
+        if (doc && (D.holdsUnsaved(doc) || viewUnsaved(doc))) {
           set({ pendingClose: { queue: rest } });
           return;
         }
-        if (doc) apply(D.close(model(), doc.id));
+        if (doc) closeTab(doc.id);
         rest = rest.slice(1);
       }
       finishClose(true);
+    };
+
+    /**
+     * `text` as it is written to `path`: with the whitespace rules of the project's `.editorconfig` (T-INV-77,
+     * DEC-000015 `formatting`: only what it asks for, only on save). A failed lookup never stops a save: the text is
+     * written as typed. Only called with `options.editorConfig` (without it the write starts at once, as before).
+     */
+    const forDisk = async (
+      read: NonNullable<DocumentsStoreOptions["editorConfig"]>,
+      path: string,
+      root: RootKind,
+      text: string,
+    ): Promise<string> => {
+      try {
+        return applyEditorConfig(text, await read(path, root));
+      } catch {
+        return text;
+      }
     };
 
     const save = async (id: string): Promise<SaveResult> => {
@@ -216,7 +387,7 @@ export function createDocumentsStore(
       noBackup = false,
       overwrites: Baseline | null = null,
     ): Promise<SaveResult> => {
-      const text = D.currentText(doc);
+      const typed = D.currentText(doc);
       const current = () => get().docs.find((d) => d.uid === doc.uid) ?? find(id);
       // A conflict blocks Save until the user chooses (AC-M4-04); a deleted file is recreated (AC-M4-06). `overwrites`:
       // the user chose to overwrite that version on disk (and only that one).
@@ -228,6 +399,10 @@ export function createDocumentsStore(
       }
       const expected = overwrites ?? (doc.sync.kind === "deleted" ? null : doc.baseline);
       try {
+        // The tab then holds what was written: the editor shows the trimmed text (T-INV-77).
+        const text = options.editorConfig
+          ? await forDisk(options.editorConfig, doc.path!, doc.root, typed)
+          : typed;
         const outcome = noBackup
           ? await ipc.fsWriteFile(projectId, doc.path!, text, expected, force, doc.root, true)
           : await ipc.fsWriteFile(
@@ -250,7 +425,7 @@ export function createDocumentsStore(
           const latest = D.currentText(now);
           apply(D.saved(model(), now.id, text, outcome.baseline));
           // Typing during the save: the newer text stays as an edit on top of what was saved.
-          if (latest !== text) apply(D.edit(model(), now.id, latest));
+          if (latest !== typed) apply(D.edit(model(), now.id, latest));
         }
         return "saved";
       } catch (e) {
@@ -270,7 +445,12 @@ export function createDocumentsStore(
           });
           return "failed";
         }
-        notify(`Could not save ${doc.title}: ${err.message}`);
+        // The reason without the file's path: the notice and the tab name the file (F-T-M4-07-02).
+        const reason = reasonAbout(err.message, exactPath(doc.path ?? ""));
+        notify(`Could not save ${doc.title}: ${reason}`, "error");
+        // The tab says so too, with "Save as…" to put the text elsewhere (T-INV-65, DOC-16).
+        const failed = current();
+        if (failed) apply(D.saveFailed(model(), failed.id, reason));
         return "failed";
       }
     };
@@ -310,7 +490,8 @@ export function createDocumentsStore(
       if (after?.sync.kind === "reloaded" && (before !== "reloaded" || after !== now))
         showReloaded(uid);
     };
-    const checkDisk = (paths: readonly string[], root: RootKind = "project") => {
+    const checkDisk = (paths: readonly string[], root: RootKind = "project"): Promise<Checked> => {
+      const reads: Promise<Checked>[] = [];
       for (const doc of get().docs) {
         if (doc.kind !== "file" || doc.path === null || doc.root !== root) continue;
         // A reported folder (moved away, deleted) covers the tabs inside it (F-T-M4-04-07).
@@ -333,38 +514,46 @@ export function createDocumentsStore(
             D.readsAsText(now) === D.readsAsText(doc);
           return same ? now : undefined;
         };
-        ipc
+        const run = ipc
           .fsReadFile(projectId, doc.path, D.readsAsText(doc), ...D.rootArg(doc.root))
           .then(
-            (content) => {
+            (content): Checked => {
               const now = current();
-              if (!now) return;
+              if (!now) return new Map();
               checkFailures.delete(doc.uid);
               // Keystrokes the view has not handed over yet become edits first (F-T-M4-04-09).
               flushers.get(D.editorKey(now))?.();
               applySync(doc.uid, (m, id) => D.diskChanged(m, id, content));
+              return new Map([[doc.uid, true]]);
             },
-            (e: unknown) => {
+            (e: unknown): Checked => {
               const now = current();
-              if (!now) return;
+              if (!now) return new Map();
               const err = toIpcError(e);
               if (err.kind === "NotFound" || err.kind === "NotADirectory") {
                 checkFailures.delete(doc.uid);
                 apply(D.diskDeleted(model(), now.id));
-              } else if (checkFailures.get(doc.uid) !== err.kind) {
+                return new Map([[doc.uid, true]]);
+              }
+              if (checkFailures.get(doc.uid) !== err.kind) {
                 // Unreadable now (permissions, an I/O error, too large): the tab keeps what it shows, and says so.
                 checkFailures.set(doc.uid, err.kind);
-                notify(`Could not check ${now.title} on disk: ${err.message}`);
+                notify(
+                  `Could not check ${now.title} on disk: ${reasonAbout(err.message, exactPath(doc.path ?? ""))}`,
+                );
               }
+              return new Map([[doc.uid, false]]);
             },
           )
           .finally(() => {
             reading.delete(doc.uid);
             if (!readAgain.delete(doc.uid)) return;
             const now = get().docs.find((d) => d.uid === doc.uid);
-            if (now?.kind === "file" && now.path !== null) checkDisk([now.path], now.root);
+            if (now?.kind === "file" && now.path !== null) return checkDisk([now.path], now.root);
           });
+        reads.push(run);
       }
+      return Promise.all(reads).then((all) => new Map(all.flatMap((m) => [...m])));
     };
 
     /** Reads a file tab's content for read `token` (an SVG as text in its text modes, D-044). */
@@ -375,7 +564,10 @@ export function createDocumentsStore(
           // The mode may have changed while it was read (F-T-M3-11-02).
           reloadIfNeeded(doc.id);
         },
-        (e: unknown) => apply(D.loadFailed(model(), token, toIpcError(e).message)),
+        (e: unknown) =>
+          apply(
+            D.loadFailed(model(), token, reasonAbout(toIpcError(e).message, exactPath(doc.path!))),
+          ),
       );
     };
     /** After a mode switch: an SVG between Image and its text modes is read again (never with unsaved edits). */
@@ -390,9 +582,34 @@ export function createDocumentsStore(
     return {
       ...D.EMPTY_DOCUMENTS,
       pendingClose: null,
+      closedTabs: [],
       saveAs: null,
       focusRequest: null,
       backupFailed: null,
+      reopenClosed() {
+        const open = (c: ClosedTab) =>
+          c.kind === "file"
+            ? get().docs.some((d) => D.isFileAt(d, c.path, c.root))
+            : get().docs.some((d) => d.id === D.viewTabId(c.view));
+        const rest = [...get().closedTabs];
+        let entry = rest.pop();
+        // A closed tab opened again meanwhile is passed over.
+        while (entry && open(entry)) entry = rest.pop();
+        set({ closedTabs: rest });
+        if (!entry) return false;
+        if (entry.kind === "view") {
+          get().openView(entry.view);
+          return true;
+        }
+        const id = D.fileDocId(entry.path, entry.root);
+        get().open(entry.path, { mode: entry.mode, root: entry.root, here: true });
+        apply(D.setScroll(model(), id, entry.scrollTop));
+        if (entry.tree) apply(D.setTree(model(), id, entry.tree));
+        set({ focusRequest: id });
+        return true;
+      },
+      move: (id, to) => apply(D.moveTab(model(), id, to)),
+      requestFocus: (id) => set({ focusRequest: id }),
       async saveWithoutBackup() {
         const asked = get().backupFailed;
         if (!asked) return "unchanged";
@@ -425,6 +642,14 @@ export function createDocumentsStore(
         // A preview about to be replaced hands over keystrokes its view still holds first: an edit keeps the tab
         // (F-T-M4-10-02).
         const id = D.fileDocId(path, opts?.root);
+        // Not open here: the other place may take it (TASK-000090).
+        if (!opts?.here && !opts?.defer && options.route && !get().docs.some((d) => d.id === id)) {
+          const { goto, mode, preview, root, anchor } = opts ?? {};
+          const target: OpenOptions = { goto, mode, preview, root, anchor };
+          for (const k of Object.keys(target) as (keyof OpenOptions)[])
+            if (target[k] === undefined) delete target[k];
+          if (options.route({ kind: "file", path, options: target })) return;
+        }
         if (opts?.preview) {
           const old = get().docs.find((d) => d.preview && d.id !== id);
           if (old) flushers.get(D.editorKey(old))?.();
@@ -441,15 +666,59 @@ export function createDocumentsStore(
           suppressRead = true;
         }
         try {
-          apply(D.openFile(model(), path, { ...opts, token }));
+          apply(D.openFile(model(), path, { ...opts, token, textMode: options.textMode?.() }));
         } finally {
           suppressRead = false;
         }
         if (!opts?.defer) read(find(id)!, token);
       },
-      openView(view) {
+      openView(view, here) {
+        const open = get().docs.some((d) => d.id === D.viewTabId(view));
+        if (!here && !open && options.route?.({ kind: "view", view })) return;
         // No focus request: a view takes no editor focus (nothing would consume it, F-M9-R-11).
         apply(D.openView(model(), view));
+      },
+      handOver(id) {
+        const doc = find(id);
+        if (!doc || !D.isMovable(doc) || saving.has(D.editorKey(doc))) return null;
+        // What the view still holds is part of the text handed over.
+        flushers.get(D.editorKey(doc))?.();
+        const now = find(id)!;
+        // A pending close question about it ends: the tab is no longer here to ask about.
+        return { ...now, compare: false };
+      },
+      release(id) {
+        if (!find(id)) return;
+        apply(D.close(model(), id));
+        const pending = get().pendingClose;
+        if (pending?.queue.includes(id))
+          set({ pendingClose: { queue: pending.queue.filter((q) => q !== id) } });
+        if (get().saveAs === id) set({ saveAs: null });
+      },
+      adopt(doc) {
+        const token = nextToken++;
+        const same = doc.kind === "untitled" ? undefined : find(doc.id);
+        // Unsaved work here is never replaced: the incoming text becomes a new untitled document.
+        if (same && D.holdsUnsaved(same)) {
+          apply(D.newUntitled(model()));
+          const id = get().activeId!;
+          apply(D.edit(model(), id, D.currentText(doc)));
+          notify(
+            `${doc.title} has unsaved changes here already; the moved text opened as ${find(id)?.title ?? "a new document"}.`,
+          );
+          set({ focusRequest: id });
+          return id;
+        }
+        apply(D.adopt(model(), doc, token));
+        const id = get().activeId!;
+        const now = find(id)!;
+        if (now.kind === "file" && now.path !== null) {
+          if (now.load.status === "loading") read(now, token);
+          // It may have changed on disk while it moved.
+          else void checkDisk([now.path], now.root);
+        }
+        set({ focusRequest: id });
+        return id;
       },
       newUntitled() {
         apply(D.newUntitled(model()));
@@ -480,6 +749,7 @@ export function createDocumentsStore(
           showReloaded(after.uid);
       },
       gotoDone: (id) => apply(D.gotoDone(model(), id)),
+      anchorDone: (id) => apply(D.anchorDone(model(), id)),
       focusDone: () => set({ focusRequest: null }),
       save,
       async saveMany(ids) {
@@ -499,20 +769,37 @@ export function createDocumentsStore(
         }
         return results;
       },
-      async saveUntitledAs(id, path) {
+      requestSaveAs(id) {
+        const doc = find(id);
+        const can =
+          !!doc && (doc.kind === "untitled" || (doc.kind === "file" && D.isEditableText(doc)));
+        if (can) {
+          // What the view still holds is part of the text saved.
+          flushers.get(D.editorKey(doc))?.();
+          set({ saveAs: id });
+        }
+        return can;
+      },
+      async saveAsPath(id, path) {
         const doc = find(id);
         if (!doc) return { failed: "the document is no longer open" };
         // A dirty tab of the same file (deleted on disk meanwhile) is never replaced (F-T-M3-07-05).
         if (D.dirtyTabAt(model(), path, id)) return "openDirty";
-        const text = D.currentText(doc);
+        const typed = D.currentText(doc);
         try {
+          // The new file's own `.editorconfig` rules (T-INV-77).
+          const text = options.editorConfig
+            ? await forDisk(options.editorConfig, path, "project", typed)
+            : typed;
           // `expected = null`: create only; an existing file is a conflict and stays untouched (D-029).
           const outcome = await ipc.fsWriteFile(projectId, path, text, null, false);
           if (outcome.kind === "conflict") return "exists";
           const latest = D.currentText(find(id) ?? doc);
+          // A check of the old file started before this is about another file now (F-T-M4-04-03).
+          checks.set(doc.uid, nextCheck++);
           apply(D.bind(model(), id, path, text, outcome.baseline));
           // Typing during the write stays as an edit (F-T-M3-07-11).
-          if (latest !== text) apply(D.edit(model(), D.fileDocId(path), latest));
+          if (latest !== typed) apply(D.edit(model(), D.fileDocId(path), latest));
           set({ saveAs: null, focusRequest: D.fileDocId(path) });
           options.onCreated?.(path);
           // A close that waited for this save continues.
@@ -532,7 +819,7 @@ export function createDocumentsStore(
       },
       closeAnswered(id) {
         if (!find(id)) return;
-        apply(D.close(model(), id));
+        closeTab(id);
         set({ focusRequest: get().activeId });
       },
       requestClose(ids) {
@@ -551,13 +838,21 @@ export function createDocumentsStore(
           finishClose(false);
           return;
         }
+        const held = viewUnsaved(find(id));
         if (answer === "discard") {
-          apply(D.close(model(), id));
+          held?.discard();
+          closeTab(id);
           continueClosing(pending.queue.slice(1));
           return;
         }
         answering = true;
         try {
+          if (held) {
+            // A view's own save (a task's edits): it says itself why it did not save; the tab then stays.
+            if (await held.save()) continueClosing(get().pendingClose?.queue ?? []);
+            else finishClose(false);
+            return;
+          }
           let result = await save(id);
           // A save already running (Ctrl+S just before): wait for it, then save what is left (F-M3-Q-07).
           if (result === "busy") {
@@ -571,7 +866,42 @@ export function createDocumentsStore(
           answering = false;
         }
       },
-      checkDisk,
+      checkDisk: (paths, root) => void checkDisk(paths, root),
+      async recheck(ids) {
+        const docs = get().docs.filter(
+          (d) =>
+            d.kind === "file" &&
+            d.path !== null &&
+            d.load.status === "loaded" &&
+            (ids === undefined || ids.includes(d.id)),
+        );
+        for (const d of docs) {
+          // Keystrokes the views hold are edits first: a changed file is a conflict, never typed over.
+          flushers.get(D.editorKey(d))?.();
+          // Asked for: a file that still cannot be read is said again.
+          checkFailures.delete(d.uid);
+        }
+        const results = await Promise.all(
+          (["project", "aiWorkspace"] as const).map((root) => {
+            const paths = docs.filter((d) => d.root === root).map((d) => d.path!);
+            return paths.length > 0 ? checkDisk(paths, root) : Promise.resolve<Checked>(new Map());
+          }),
+        );
+        return new Map(results.flatMap((m) => [...m]));
+      },
+      compare(id, on) {
+        const doc = find(id);
+        if (!doc) return;
+        // The comparison shows what the view holds now.
+        if (on) flushers.get(D.editorKey(doc))?.();
+        apply(D.setCompare(model(), id, on));
+        if (!on) set({ focusRequest: get().activeId });
+      },
+      dismissSaveError(id) {
+        apply(D.saveFailed(model(), id, null));
+        // The banner's button is gone: the document takes the focus.
+        set({ focusRequest: get().activeId });
+      },
       viewDisk: (id, viewing) => apply(D.viewDisk(model(), id, viewing)),
       discardMine: (id) => {
         const doc = find(id);

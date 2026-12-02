@@ -1,9 +1,38 @@
-# Keeps the GitHub Actions in .github/workflows/ current (PR-B-10). The workflows pin every action to a full commit
-# SHA with its release in a comment; Dependabot proposes the new SHA and comment as a pull request. Runs only in the
-# public repository.
+# Keeps the dependencies current (PR-B-10, T-INV-10). Runs only in the public repository.
+# - GitHub Actions: the workflows pin every action to a full commit SHA with its release in a comment; Dependabot
+#   proposes the new SHA and comment as a pull request.
+# - npm (package.json) and cargo (src-tauri, the Cargo workspace): version updates once a week, minor and patch
+#   releases grouped into one pull request per ecosystem, a major release on its own. Security updates are not
+#   grouped and not scheduled: Dependabot opens one as soon as an advisory affects a locked version (they need
+#   "Dependabot security updates" turned on in the repository's settings). The rule for how fast a security release
+#   of a rendering library is taken: SECURITY.md.
+# - The Rust toolchain pinned in rust-toolchain.toml: the next stable release as a pull request.
 version: 2
 updates:
   - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      npm-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+
+  - package-ecosystem: cargo
+    directory: /src-tauri
+    schedule:
+      interval: weekly
+    groups:
+      cargo-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+
+  - package-ecosystem: rust-toolchain
     directory: /
     schedule:
       interval: weekly

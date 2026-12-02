@@ -72,6 +72,8 @@ export type ImageSource =
 
 export function classifyImage(docPath: string | null, src: string): ImageSource {
   const s = src.trim();
+  // No source names no file (not the document's folder).
+  if (s === "" || /^[?#]/.test(s)) return { kind: "blocked" };
   if (/^https?:/i.test(s) || s.startsWith("//")) return { kind: "remote", url: s };
   if (/^data:image\/(png|gif|jpe?g|webp);/i.test(s)) return { kind: "data", url: s };
   if (SCHEME.test(s) || docPath === null) return { kind: "blocked" };

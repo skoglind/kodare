@@ -29,7 +29,7 @@ use super::resolve::State;
 use super::AiwsStatus;
 use crate::error::{AppError, AppResult};
 use crate::persist::{read_bounded, save_versioned, Source, Versioned};
-use crate::project::registry::{prepare_kodare_dir, KODARE_DIR};
+use crate::project::registry::{prepare_records_dir, records_dir};
 
 pub const OWNER_FILE: &str = "owner.json";
 pub const OWNER_VERSION: u32 = 1;
@@ -92,9 +92,9 @@ pub struct Outcome {
 /// One read-modify-write of a record at a time.
 static WRITE: Mutex<()> = Mutex::new(());
 
-/// `<dir>/.kodare/owner.json`.
+/// `<dir>/.kodare/owner.json` (`<dir>/owner.json` for the Kodare layout's `.kodare/`, TASK-000078).
 pub fn owner_path(dir: &Path) -> PathBuf {
-    dir.join(KODARE_DIR).join(OWNER_FILE)
+    records_dir(dir).join(OWNER_FILE)
 }
 
 /// The folder whose record is looked at: the AI workspace's canonical path, when its state allows looking (`ok`,
@@ -107,7 +107,7 @@ fn looked_at<'a>(status: &'a AiwsStatus, root: &Path) -> Option<&'a Path> {
 /// The record in `dir`: None when there is none, the reason when it cannot be used. Reads only (bounded, no link
 /// followed at `.kodare/owner.json`); also for a folder named without a project (`kodare-decision --dir`, T-M6-03).
 pub fn read_record(dir: &Path) -> Result<Option<OwnerRecord>, String> {
-    let kodare = dir.join(KODARE_DIR);
+    let kodare = records_dir(dir);
     match std::fs::symlink_metadata(&kodare) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{} cannot be read ({e})", kodare.display())),
@@ -207,7 +207,7 @@ fn check_unchanged(status: &AiwsStatus) -> AppResult<()> {
 }
 
 fn write_record(dir: &Path, project_id: &uuid::Uuid, root: &str) -> AppResult<()> {
-    prepare_kodare_dir(dir)?;
+    prepare_records_dir(dir)?;
     save_versioned(
         &owner_path(dir),
         &OwnerRecord {

@@ -32,6 +32,8 @@ export function aiwsTreeServices(services: ExplorerServices): ExplorerServices {
   const ipc = services.ipc;
   return {
     ...services,
+    // Its paths are not the project's: no Git history of them (T-INV-36; the menu entry is hidden too).
+    openHistory: undefined,
     ipc: {
       ...ipc,
       fsListDir: (id, path, showExcluded) => ipc.fsListDir(id, path, showExcluded, R),
@@ -89,7 +91,7 @@ export function AiwsNode({
       label: "AI workspace files",
       rootName: "the AI workspace",
       outsideOf: "the AI workspace",
-      // Its folders are not the project's: no terminal there.
+      // Its folders are not the project's: no terminal there, no project history (T-INV-36).
       hide:
         status?.state === "notWritable"
           ? [
@@ -101,8 +103,9 @@ export function AiwsNode({
               "trash",
               "cut",
               "paste",
+              "showHistory",
             ]
-          : ["openInTerminal"],
+          : ["openInTerminal", "showHistory"],
     }),
     [projectId, status?.state],
   );

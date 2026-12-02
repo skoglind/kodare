@@ -18,6 +18,57 @@ pub fn settings_load(
     Ok(load(crate::paths::config_dir().as_deref(), root.as_deref()))
 }
 
+/// Where the settings files are (SET-05): the global file and, with `id`, that project's two files; each with whether it
+/// exists yet.
+#[tauri::command(async)]
+pub fn settings_files(
+    registry: tauri::State<'_, crate::project::registry::Registry>,
+    id: Option<String>,
+) -> crate::error::AppResult<SettingsFiles> {
+    let root = id.map(|id| registry.root(&id)).transpose()?;
+    Ok(settings_files_of(
+        crate::paths::config_dir().as_deref(),
+        root.as_deref(),
+    ))
+}
+
+/// Shows a settings file in the system file manager (SET-05; D-077 stays: the keys that run programs are still edited
+/// by hand, and the global file is outside every project, so this is how it is found). Only the three fixed files; a
+/// file not created yet is refused with a word on when it will be.
+#[tauri::command]
+pub async fn settings_reveal(
+    registry: tauri::State<'_, crate::project::registry::Registry>,
+    which: SettingsFileKind,
+    id: Option<String>,
+) -> crate::error::AppResult<()> {
+    use crate::error::AppError;
+    let (target, folder) = match which {
+        SettingsFileKind::Global => {
+            let dir = crate::paths::config_dir().ok_or_else(|| {
+                AppError::Unavailable("neither XDG_CONFIG_HOME nor HOME is usable".into())
+            })?;
+            (global_settings_path(&dir), dir)
+        }
+        SettingsFileKind::Project | SettingsFileKind::Shared => {
+            let id = id.ok_or_else(|| AppError::Invalid("a project is needed".into()))?;
+            let root = registry.root(&id)?;
+            let path = if which == SettingsFileKind::Project {
+                project_settings_path(&root)
+            } else {
+                shared_config_path(&root)
+            };
+            (path, root.join(crate::project::registry::KODARE_DIR))
+        }
+    };
+    if !target.is_file() {
+        return Err(AppError::Invalid(format!(
+            "{} does not exist yet; Kodare creates it when a setting there is first changed",
+            target.display()
+        )));
+    }
+    crate::fs::reveal::show(target, folder).await
+}
+
 /// Sets one Kodare-owned key (dotted path, e.g. `terminal.fontSize`) in the global `settings.json`: [`write_global`]
 /// without a baseline check (the font size, written by Kodare itself as the user zooms).
 pub fn write_global_key(
@@ -92,6 +143,7 @@ pub fn write_global(
                 SETTINGS_FILE,
             )
         }),
+        true,
     )
 }
 
@@ -251,6 +303,7 @@ fn write_local_file(
                 PROJECT_SETTINGS_BACKUP_KEY,
             )
         }),
+        false,
     )
 }
 
@@ -271,17 +324,20 @@ fn write_shared_file(
                 SHARED_CONFIG_BACKUP_KEY,
             )
         }),
+        false,
     )
 }
 
 /// The read-modify-write of a settings file at `path` (already resolved): see [`write_global`]. `validate` reads the
-/// patched file the way it will be loaded; a notice about a written key refuses the write.
+/// patched file the way it will be loaded; a notice about a written key refuses the write. `private`: the file is in
+/// Kodare's config folder and, when new, is created 0600 (SEC-09).
 fn write_file(
     path: &Path,
     patch: &[(String, serde_json::Value)],
     expected: Expected,
     validate: impl FnOnce(&mut Reader),
     backup: Option<(&crate::fs::backup::Store, String, &str)>,
+    private: bool,
 ) -> crate::error::AppResult<String> {
     use crate::error::AppError;
     // One read-modify-write at a time, so concurrent commands never lose each other's keys (F-M2-Q-07).
@@ -318,13 +374,14 @@ fn write_file(
             AppError::Invalid(format!("{}: {parent} is not an object", path.display()))
         })?;
     }
-    // What the reader would say about the written keys: a value it would not use is not written.
+    // What the reader would say about the written keys: a value it would not use (or would use only in part) is not
+    // written. Found by key (STAB-18): a notice about another key that merely names this one does not refuse it.
     let mut notices = Vec::new();
     let mut reader = Reader::of_value(root.clone(), path.display().to_string(), &mut notices);
     validate(&mut reader);
-    let bad: Vec<String> = notices
-        .into_iter()
-        .filter(|n| patch.iter().any(|(key, _)| n.contains(key.as_str())))
+    let bad: Vec<String> = patch
+        .iter()
+        .flat_map(|(key, _)| reader.problems_with(key))
         .collect();
     if !bad.is_empty() {
         return Err(AppError::Invalid(bad.join(" ")));
@@ -337,7 +394,11 @@ fn write_file(
             store.backup(&scope, Path::new(name), path)?;
         }
     }
-    crate::persist::atomic_write(path, &bytes)?;
+    if private {
+        crate::persist::atomic_write_private(path, &bytes)?;
+    } else {
+        crate::persist::atomic_write(path, &bytes)?;
+    }
     Ok(version_of(&bytes))
 }
 
@@ -354,7 +415,9 @@ fn set_dotted(
         let obj = node.as_object_mut().ok_or_else(|| parts[..i].join("."))?;
         if i + 1 == parts.len() {
             if value.is_null() {
-                obj.remove(*part);
+                // `shift_remove`: the keys after it keep their order (`remove` is a swap-remove with
+                // `preserve_order`, BUG-02).
+                obj.shift_remove(*part);
             } else {
                 obj.insert((*part).to_string(), value);
             }
@@ -383,6 +446,7 @@ pub struct SettingPatch {
 #[tauri::command(async)]
 pub fn settings_write_global(
     watches: tauri::State<'_, crate::fs::watch::Watches>,
+    appearance: tauri::State<'_, crate::appearance::Appearance>,
     patch: Vec<SettingPatch>,
     baseline: Option<String>,
 ) -> crate::error::AppResult<String> {
@@ -408,6 +472,11 @@ pub fn settings_write_global(
         Some(&crate::fs::backup::Store::system()),
     );
     watches.watch_global();
+    // T-THEME-c, T-INV-73: every window switches its theme, zoom and fonts at once, also when the file's watch is
+    // unavailable (after a write of another key nothing changes there).
+    if written.is_ok() {
+        appearance.reload_settings(Some(&dir));
+    }
     written
 }
 

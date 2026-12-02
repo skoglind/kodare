@@ -45,8 +45,8 @@ finish-args:
   - --talk-name=org.freedesktop.Flatpak
   # The Jira API token in the Secret Service (keyring crate).
   - --talk-name=org.freedesktop.secrets
-  # The single-instance hand-over (tauri-plugin-single-instance) until its name follows the app ID (T-PUB-07c).
-  - --own-name=se.kodare.app.SingleInstance
+  # The single-instance hand-over (tauri-plugin-single-instance) owns app.kodare.Kodare.SingleInstance, a name under
+  # the app's own ID, which a Flatpak may own without --own-name (TASK-000043, T-PUB-07c).
 
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/node22/bin
@@ -76,10 +76,10 @@ modules:
       - >-
         v=$(build/version.sh) &&
         KODARE_VERSION="$v" cargo build --offline --release --locked --manifest-path src-tauri/Cargo.toml
-        -p kodare-decision &&
+        -p kodare-decision -p kodare-task &&
         KODARE_VERSION="$v" npm run tauri build -- --no-bundle --config "{\"version\":\"$v\"}"
       - install -Dm755 -t /app/bin src-tauri/target/release/kodare src-tauri/target/release/kodare-statusline
-        src-tauri/target/release/kodare-decision
+        src-tauri/target/release/kodare-decision src-tauri/target/release/kodare-task
       - install -Dm644 flatpak/app.kodare.Kodare.desktop /app/share/applications/app.kodare.Kodare.desktop
       - install -Dm644 flatpak/app.kodare.Kodare.metainfo.xml /app/share/metainfo/app.kodare.Kodare.metainfo.xml
       - install -Dm644 src-tauri/icons/icon.svg /app/share/icons/hicolor/scalable/apps/app.kodare.Kodare.svg

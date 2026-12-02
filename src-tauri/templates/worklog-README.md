@@ -1,4 +1,4 @@
-<!-- Kodare template worklog-README v3. Kodare creates this file when it is missing and never changes it. -->
+<!-- Kodare template worklog-README v4. Kodare creates this file when it is missing and never changes it. -->
 
 # Worklog
 
@@ -20,6 +20,8 @@ This file describes a simple convention for it. Adapt it to your project: edit o
 - When a session starts, read "Current state" and the last few entries, and compare them with the repository (for
   example `git status` and `git log`) before relying on them.
 - Update "Current state" when it changes, and add an entry after a step worth remembering.
+- When the AI workspace has a `decisions/` folder, questions for the user to decide become decisions there
+  (`kodare-decision`, see its `README.md`); `kodare-decision list --pending` shows the ones still waiting.
 - When Kodare (or the user) asks to save the status — Kodare can do this before it closes — bring "Current state"
   up to date and add an entry.
 

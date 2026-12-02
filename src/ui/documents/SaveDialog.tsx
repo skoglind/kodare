@@ -1,19 +1,26 @@
-// Save dialog for untitled documents (REQ-DOC-15, AC-M3-43): the project's folders (lazily listed, preselected on the
-// Explorer's folder, keyboard-navigable), a file-name field that has focus, create-only saving — an existing name
+// Save dialog for untitled documents (REQ-DOC-15, AC-M3-43) and a file tab's "Save as…" (T-INV-65, DOC-16): the
+// project's folders (lazily listed, preselected on the Explorer's folder or the file's own, keyboard-navigable), a
+// file-name field that has focus (a file's name filled in, its stem selected), create-only saving — an existing name
 // shows an error and nothing is overwritten.
 import { useEffect, useRef, useState, type KeyboardEvent, useId } from "react";
-import { toIpcError } from "../../ipc/errors";
+import { reasonAbout, toIpcError } from "../../ipc/errors";
 import type { DirEntry } from "../../ipc/types";
 import { ancestorsOf, displayName, nameProblem, parentOf } from "../../state/explorer";
 import type { SaveAsResult } from "../../state/documentsStore";
-import { shownPath } from "../../state/wirePath";
+import { exactPath, shownPath } from "../../state/wirePath";
 import { Dialog } from "../Dialog";
 import type { DocumentsServices } from "./DocumentsHost";
 
 export interface SaveDialogProps {
   projectId: string;
-  /** The document's current title ("Untitled-1"). */
+  /** The document's current title ("Untitled-1", "notes.md"). */
   title: string;
+  /** "Save as…" of a file tab: the title says so. */
+  saveAs?: boolean;
+  /** The name filled in (its stem selected). */
+  initialName?: string;
+  /** The folder selected first (absent: the Explorer's). */
+  initialFolder?: string;
   services: DocumentsServices;
   onSave(path: string): Promise<SaveAsResult>;
   onCancel(): void;
@@ -25,10 +32,20 @@ interface FolderRow {
   depth: number;
 }
 
-export function SaveDialog({ projectId, title, services, onSave, onCancel }: SaveDialogProps) {
-  const [folder, setFolder] = useState(() => services.explorerFolder(projectId));
+export function SaveDialog({
+  projectId,
+  title,
+  saveAs = false,
+  initialName,
+  initialFolder,
+  services,
+  onSave,
+  onCancel,
+}: SaveDialogProps) {
+  const [startFolder] = useState(() => initialFolder ?? services.explorerFolder(projectId));
+  const [folder, setFolder] = useState(startFolder);
   const [expanded, setExpanded] = useState<Set<string>>(
-    () => new Set(["", ...ancestorsOf(`${services.explorerFolder(projectId)}/x`)]),
+    () => new Set(["", ...ancestorsOf(`${startFolder}/x`)]),
   );
   const [children, setChildren] = useState<Map<string, DirEntry[]>>(() => new Map());
   const [error, setError] = useState<string | null>(null);
@@ -36,7 +53,17 @@ export function SaveDialog({ projectId, title, services, onSave, onCancel }: Sav
   const nameRef = useRef<HTMLInputElement>(null);
   const requested = useRef(new Set<string>());
 
-  useEffect(() => nameRef.current?.focus(), []);
+  useEffect(() => {
+    const input = nameRef.current;
+    if (!input) return;
+    input.focus();
+    // A name filled in: its stem is selected, so typing renames and keeps the extension.
+    if (initialName) {
+      const dot = initialName.lastIndexOf(".");
+      input.setSelectionRange(0, dot > 0 ? dot : initialName.length);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // List every expanded folder not listed yet; a preselected folder that is gone falls back to the root
   // (F-T-M3-07-16).
@@ -57,7 +84,9 @@ export function SaveDialog({ projectId, title, services, onSave, onCancel }: Sav
           if (dir === "") setError(`Could not list the folders: ${err.message}`);
           // A folder gone meanwhile just falls back; anything else is said (T-M4-07).
           else if (err.kind !== "NotFound" && err.kind !== "NotADirectory")
-            setError(`Could not list ${shownPath(dir)}: ${err.message}`);
+            setError(
+              `Could not list ${shownPath(dir)}: ${reasonAbout(err.message, exactPath(dir))}`,
+            );
           setFolder((f) => (f === dir || f.startsWith(`${dir}/`) ? "" : f));
         },
       );
@@ -129,7 +158,7 @@ export function SaveDialog({ projectId, title, services, onSave, onCancel }: Sav
         }}
       >
         <p id={titleId} className="dialog__title">
-          Save {title}
+          {saveAs ? `Save ${title} as` : `Save ${title}`}
         </p>
         <div
           className="save__folders"
@@ -166,6 +195,7 @@ export function SaveDialog({ projectId, title, services, onSave, onCancel }: Sav
           File name
           <input
             ref={nameRef}
+            defaultValue={initialName}
             aria-invalid={error !== null}
             onChange={() => setError(null)}
             autoComplete="off"

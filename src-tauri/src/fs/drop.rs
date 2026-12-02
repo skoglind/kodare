@@ -22,7 +22,9 @@ use tauri::ipc::Channel;
 use tauri::{DragDropEvent, Manager, Runtime, Window};
 
 use super::beneath;
-use super::guard::{beneath_error, resolve_in_root, select_root, shown, Access, RootKind};
+use super::guard::{
+    beneath_error, refuse_kodare_target, resolve_in_root, select_root, shown, Access, RootKind,
+};
 use super::ops::{copy_tree_with, count_tree, Budget, CopyError, MAX_COPY_ENTRIES};
 use super::relpath;
 use crate::error::{AppError, AppResult};
@@ -127,17 +129,31 @@ pub struct Drops {
 
 impl Drops {
     pub fn listen(&self, channel: Channel<DropMessage>) {
-        *self.listener.lock().expect("drops poisoned") = Some(channel);
+        *self
+            .listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(channel);
     }
 
     /// A (re)loading page has no listener until it calls `drop_listen` again.
     pub fn page_loading(&self) {
-        *self.listener.lock().expect("drops poisoned") = None;
-        self.tokens.lock().expect("drops poisoned").pending = None;
+        *self
+            .listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending = None;
     }
 
     fn send(&self, message: DropMessage) {
-        if let Some(channel) = self.listener.lock().expect("drops poisoned").as_ref() {
+        if let Some(channel) = self
+            .listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
             let _ = channel.send(message);
         }
     }
@@ -145,12 +161,15 @@ impl Drops {
     pub fn take(&self, token: &str) -> AppResult<Vec<PathBuf>> {
         self.tokens
             .lock()
-            .expect("drops poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take(token, Instant::now())
     }
 
     pub fn discard(&self, token: &str) {
-        self.tokens.lock().expect("drops poisoned").discard(token);
+        self.tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .discard(token);
     }
 }
 
@@ -169,21 +188,14 @@ impl Drops {
 /// so `on_drag_drop` can ignore them (F-T-M3-03-01). If that is impossible, external drops are disabled.
 pub fn watch_internal_drags<R: Runtime>(window: &tauri::WebviewWindow<R>) {
     let app = window.app_handle().clone();
-    let result = window.with_webview(move |platform| {
-        use gtk::prelude::*;
-        let webview = platform.inner();
-        let begin = app.clone();
-        webview.connect_drag_begin(move |_, _| begin.state::<Drops>().set_internal_drag(true));
-        let end = app.clone();
-        webview.connect_drag_end(move |_, _| end.state::<Drops>().set_internal_drag(false));
-        let failed = app;
-        webview.connect_drag_failed(move |_, _, _| {
-            failed.state::<Drops>().set_internal_drag(false);
-            gtk::glib::Propagation::Proceed
-        });
+    let result = crate::platform::webview::watch_drags(window, move |active| {
+        app.state::<Drops>().set_internal_drag(active)
     });
     if let Err(e) = result {
-        eprintln!("kodare: cannot watch drags in the window; dropping files is disabled: {e}");
+        crate::diag_warn!(
+            "drop",
+            "kodare: cannot watch drags in the window; dropping files is disabled: {e}"
+        );
         window.state::<Drops>().set_internal_drag(true);
     }
 }
@@ -220,7 +232,7 @@ pub fn on_drag_drop<R: Runtime>(window: &Window<R>, event: &DragDropEvent) {
             let token = drops
                 .tokens
                 .lock()
-                .expect("drops poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .record(paths.clone(), Instant::now());
             drops.send(DropMessage::Drop {
                 token,
@@ -266,6 +278,8 @@ pub fn import_protected(
     if !dest.is_dir() {
         return Err(AppError::NotADirectory(shown(to_dir)));
     }
+    // A drop is a copy: not directly into `.kodare/` or its `prompts/` (TASK-000084).
+    refuse_kodare_target(root, &dest)?;
     let to = beneath::open_dir(root, &dest).map_err(|e| beneath_error(to_dir, e))?;
     let Some((total, _)) = count_tree(sources) else {
         return Err(AppError::TooLarge(format!(

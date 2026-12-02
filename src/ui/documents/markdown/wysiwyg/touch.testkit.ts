@@ -14,6 +14,11 @@ export function touchEveryBlock(src: string): string[] {
     const o = parsed.originals.get(n.attrs.bid as string)!;
     pieces.push(o.own + o.gap);
   });
+  // The unedited blocks around block i are slices of the whole (cheap in V8) instead of joins per block: a file of
+  // 700 blocks joined them 1 400 times (T-INV-70).
+  const whole = pieces.join("");
+  const ends: number[] = [];
+  pieces.reduce((end, p) => (ends.push(end + p.length), end + p.length), 0);
   const problems: string[] = [];
   doc.forEach((block, offset, i) => {
     let pos = -1;
@@ -26,8 +31,8 @@ export function touchEveryBlock(src: string): string[] {
       return pos < 0;
     });
     if (pos < 0) return;
-    const before = parsed.prefix + pieces.slice(0, i).join("");
-    const after = pieces.slice(i + 1).join("");
+    const before = parsed.prefix + whole.slice(0, i === 0 ? 0 : ends[i - 1]);
+    const after = whole.slice(ends[i]);
     const edits = [EditorState.create({ doc }).tr.insertText("X", pos)];
     if (size > 0) edits.push(EditorState.create({ doc }).tr.delete(pos, pos + 1));
     for (const tr of edits) {

@@ -9,6 +9,11 @@ import { deferred } from "../test/fixtures";
 import { ageText } from "./WidgetFrame";
 import { defineWidget, type WidgetDefinition } from "./registry";
 import { WorkspacePanel } from "./WorkspacePanel";
+import {
+  clearSettingsSectionRequest,
+  clearSettingsTabRequest,
+  settingsTabRequest,
+} from "../ui/settings/fieldDrafts";
 
 /** A widget over a list of strings, with a fetch the test controls. */
 function listWidget(id: WidgetId, title: string, Body?: WidgetDefinition<string[]>["Body"]) {
@@ -163,7 +168,7 @@ describe("WorkspacePanel", () => {
     );
     await git.answer(new Error("index.lock exists"));
     expect(within(section).getByRole("status")).toHaveTextContent(
-      "Could not refresh (index.lock exists); showing data from just now.",
+      "Could not refresh: index.lock exists. Showing what was read just now.",
     );
     expect(within(section).getAllByRole("listitem")).toHaveLength(2);
     fireEvent.click(screen.getByRole("button", { name: "Refresh Git" }));
@@ -172,6 +177,150 @@ describe("WorkspacePanel", () => {
     expect(ageText(3 * 60_000)).toBe("3 min ago");
     expect(ageText(2 * 3_600_000)).toBe("2 h ago");
     expect(ageText(26 * 3_600_000)).toBe("1 day ago");
+  });
+
+  it("a collapsed widget: slow background reads, the count's age, dimmed when overdue; Refresh reads once (T-INV-45)", async () => {
+    vi.useFakeTimers();
+    try {
+      // GitHub-like: polled slowly while collapsed (DEC-000014 collapsed_poll).
+      const inbox = vi.fn<() => Promise<string[]>>().mockResolvedValue(["pr"]);
+      const github = createSource<string[]>({
+        fetch: inbox,
+        interval: 60_000,
+        backgroundInterval: 600_000,
+      });
+      // Git-like: no background interval, so collapsed it rests.
+      const status = vi.fn<() => Promise<string[]>>().mockResolvedValue(["a.ts", "b.ts"]);
+      const git = createSource<string[]>({ fetch: status, interval: 30_000 });
+      const widget = (id: WidgetId, title: string, source: Source<string[]>) =>
+        defineWidget<string[]>({
+          id,
+          title,
+          source: () => source,
+          count: (d) => d.length,
+          emptyText: "",
+          Body: () => null,
+        });
+      const view = render(
+        <WorkspacePanel
+          projectId="p1"
+          services={{
+            widgets: [widget("github", "GitHub", github), widget("git", "Git", git)],
+            settings: settingsWith([
+              { id: "github", visible: true },
+              { id: "git", visible: true },
+            ]),
+            openFile: vi.fn(),
+          }}
+          collapsed={["github", "git"]}
+          shown
+          onCollapse={vi.fn()}
+        />,
+      );
+      await act(async () => vi.advanceTimersByTimeAsync(0));
+      const gh = screen.getByRole("region", { name: /GitHub/ });
+      expect(inbox).toHaveBeenCalledTimes(1);
+      expect(status).not.toHaveBeenCalled();
+      expect(gh.querySelector(".widget__count")).toHaveTextContent("1");
+      expect(gh.querySelector(".widget__age")).toBeNull(); // under a minute: no age
+      await act(async () => vi.advanceTimersByTimeAsync(5 * 60_000));
+      expect(gh.querySelector(".widget__age")).toHaveTextContent("5 min ago");
+      expect(gh.querySelector(".widget__count")).not.toHaveClass("widget__count--old");
+      expect(inbox).toHaveBeenCalledTimes(1);
+      await act(async () => vi.advanceTimersByTimeAsync(5 * 60_000));
+      expect(inbox).toHaveBeenCalledTimes(2); // the slow interval
+      expect(gh.querySelector(".widget__age")).toBeNull();
+      // A failed background read: the count stays, dimmed, and says why.
+      inbox.mockRejectedValueOnce(new Error("offline"));
+      await act(async () => vi.advanceTimersByTimeAsync(10 * 60_000));
+      expect(inbox).toHaveBeenCalledTimes(3);
+      expect(gh.querySelector(".widget__count")).toHaveClass("widget__count--old");
+      expect(gh.querySelector(".widget__age")).toHaveAttribute(
+        "title",
+        "Updated 10 min ago; the last refresh failed: offline",
+      );
+      // Git collapsed: Refresh reads once, then it rests again; its count gets old.
+      const gitSection = document.getElementById("widget-p1-git-title")!.closest("section")!;
+      fireEvent.click(screen.getByRole("button", { name: "Refresh Git" }));
+      await act(async () => vi.advanceTimersByTimeAsync(0));
+      expect(status).toHaveBeenCalledTimes(1);
+      expect(gitSection.querySelector(".widget__count")).toHaveTextContent("2");
+      await act(async () => vi.advanceTimersByTimeAsync(5 * 60_000));
+      expect(status).toHaveBeenCalledTimes(1);
+      expect(gitSection.querySelector(".widget__count")).toHaveClass("widget__count--old");
+      expect(gitSection.querySelector(".widget__age")).toHaveTextContent("5 min ago");
+      // The refresh tooltip says when the data was read.
+      const refresh = screen.getByRole("button", { name: "Refresh Git" });
+      fireEvent.pointerEnter(refresh);
+      expect(refresh).toHaveAttribute("title", "Refresh (updated 5 min ago)");
+      // Hidden (another tab, another project): no background reads.
+      view.unmount();
+      await act(async () => vi.advanceTimersByTimeAsync(60 * 60_000));
+      expect(inbox).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the header menu: Settings for this widget, Move up / down, Hide, and when the data was read (T-INV-52)", async () => {
+    const git = listWidget("git", "Git");
+    const jira = listWidget("jira", "Jira");
+    const list: WidgetSetting[] = [
+      { id: "git", visible: true },
+      { id: "agents", visible: false },
+      { id: "jira", visible: true },
+    ];
+    const writeWidgets = vi.fn(async () => undefined);
+    const openView = vi.fn();
+    render(
+      <WorkspacePanel
+        projectId="p1"
+        services={{
+          widgets: [git.definition, jira.definition],
+          settings: settingsWith(list),
+          openFile: vi.fn(),
+          openView,
+          writeWidgets,
+        }}
+        collapsed={[]}
+        shown
+        onCollapse={vi.fn()}
+      />,
+    );
+    await git.answer(["a.ts"]);
+    // From the keyboard (detail 0): the focus comes back to the button when the menu closes.
+    const button = screen.getByRole("button", { name: "Git options" });
+    button.focus();
+    fireEvent.click(button, { detail: 0 });
+    let menu = screen.getByRole("menu", { name: "Git options" });
+    expect(menu).toHaveTextContent("Git · updated just now");
+    expect(within(menu).getByRole("menuitem", { name: "Move up" })).toBeDisabled();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Move down" }));
+    expect(writeWidgets).toHaveBeenLastCalledWith("p1", [
+      { id: "jira", visible: true },
+      { id: "agents", visible: false },
+      { id: "git", visible: true },
+    ]);
+    expect(button).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Jira options" }));
+    menu = screen.getByRole("menu", { name: "Jira options" });
+    expect(menu).toHaveTextContent(/^Jira/); // not read yet: no age
+    expect(within(menu).getByRole("menuitem", { name: "Move down" })).toBeDisabled();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Hide" }));
+    expect(writeWidgets).toHaveBeenLastCalledWith("p1", [
+      { id: "git", visible: true },
+      { id: "agents", visible: false },
+      { id: "jira", visible: false },
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "Jira options" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Settings for this widget" }));
+    expect(openView).toHaveBeenCalledWith("p1", "settings");
+    expect(settingsTabRequest.getState().section.p1).toMatchObject({
+      tab: "project",
+      id: "settings-widget-jira",
+    });
+    clearSettingsSectionRequest("p1");
+    clearSettingsTabRequest("p1");
   });
 
   it("a source with no data and a failure shows the error", async () => {
@@ -191,6 +340,33 @@ describe("WorkspacePanel", () => {
     );
     await jira.answer(new Error("Jira is not configured"));
     expect(screen.getByRole("alert")).toHaveTextContent("Jira is not configured");
+  });
+
+  it("a project without a session: the title and Loading…, no source runs (F-M9-A-03)", () => {
+    const git = defineWidget<string[]>({
+      id: "git",
+      title: "Git",
+      source: () => null,
+      emptyText: "",
+      Body: () => <p>never</p>,
+    });
+    const { container } = render(
+      <WorkspacePanel
+        projectId="p1"
+        services={{
+          widgets: [git],
+          settings: settingsWith([{ id: "git", visible: true }]),
+          openFile: vi.fn(),
+        }}
+        collapsed={[]}
+        shown
+        onCollapse={vi.fn()}
+      />,
+    );
+    const section = container.querySelector("section.widget")!;
+    expect(section).toHaveAccessibleName("Git");
+    expect(within(section as HTMLElement).getByRole("status")).toHaveTextContent("Loading…");
+    expect(screen.queryByText("never")).toBeNull();
   });
 
   it("a widget that throws shows its error with Retry; the others keep working (AC-M9-06)", async () => {
@@ -250,16 +426,26 @@ describe("WorkspacePanel", () => {
     expect(git.fetch).toHaveBeenCalledTimes(1);
   });
 
-  it("says so when no widget is shown", () => {
+  it("says so when no widget is shown, with a button to Settings › Widgets (T-INV-38, WB-34)", () => {
+    const openView = vi.fn();
     render(
       <WorkspacePanel
         projectId="p1"
-        services={{ widgets: [], settings: settingsWith([]), openFile: vi.fn() }}
+        services={{ widgets: [], settings: settingsWith([]), openFile: vi.fn(), openView }}
         collapsed={[]}
         shown
         onCollapse={vi.fn()}
       />,
     );
-    expect(screen.getByText(/No widgets to show/)).toBeInTheDocument();
+    expect(screen.getByText(/No widgets to show/)).not.toHaveTextContent("workspace.widgets");
+    fireEvent.click(screen.getByRole("button", { name: "Open Settings" }), { detail: 0 });
+    expect(openView).toHaveBeenCalledWith("p1", "settings");
+    expect(settingsTabRequest.getState().section.p1).toEqual({
+      tab: "project",
+      id: "settings-widgets",
+      focus: true,
+    });
+    clearSettingsSectionRequest("p1");
+    clearSettingsTabRequest("p1");
   });
 });

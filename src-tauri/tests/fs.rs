@@ -11,8 +11,8 @@ use kodare_lib::fs::exclude::{check_pattern, Exclude};
 use kodare_lib::fs::guard::{resolve_in_root, resolve_new, validate_name};
 use kodare_lib::fs::list::{list_dir, DirEntry, EntryKind, MAX_DIR_ENTRIES};
 use kodare_lib::fs::read::{
-    image_mime, read_file, read_file_as, read_image, stat, FileContent, BINARY_SNIFF, EDITABLE_MAX,
-    IMAGE_MAX, READ_MAX,
+    cut_to_whole_lines, image_mime, read_file, read_file_as, read_image, stat, Encoding,
+    FileContent, BINARY_SNIFF, EDITABLE_MAX, HEAD_MAX, IMAGE_MAX, READ_MAX,
 };
 use kodare_lib::fs::relpath;
 
@@ -452,8 +452,14 @@ fn reading_text_with_a_baseline() {
             editable,
             baseline,
             decision,
+            read_only,
+            encoding,
+            truncated,
         } => {
             assert_eq!(decision, None);
+            assert_eq!(encoding, None);
+            assert_eq!(truncated, None);
+            assert!(!read_only);
             assert_eq!(text, "hello\n");
             assert!(editable);
             assert_eq!(baseline.size, 6);
@@ -485,8 +491,9 @@ fn size_thresholds() {
     let mut over = at_limit.clone();
     over.push(b'b');
     std::fs::write(t.root.join("six.txt"), &over).unwrap();
-    let huge = std::fs::File::create(t.root.join("huge.txt")).unwrap();
-    huge.set_len(50 * 1024 * 1024 + 1).unwrap(); // sparse
+    // Over 50 MiB: zeros (sparse) are binary, whatever the size.
+    let huge = std::fs::File::create(t.root.join("huge.bin")).unwrap();
+    huge.set_len(50 * 1024 * 1024 + 1).unwrap();
     let editable = |rel: &str| match read_file(&t.root, Path::new(rel)).unwrap() {
         FileContent::Text { editable, .. } => editable,
         other => panic!("{rel}: {other:?}"),
@@ -494,9 +501,96 @@ fn size_thresholds() {
     assert!(editable("five.txt"));
     assert!(!editable("six.txt"));
     assert!(matches!(
-        read_file(&t.root, Path::new("huge.txt")).unwrap(),
-        FileContent::TooLarge { size } if size == 50 * 1024 * 1024 + 1
+        read_file(&t.root, Path::new("huge.bin")).unwrap(),
+        FileContent::Binary { size } if size == 50 * 1024 * 1024 + 1
     ));
+}
+
+// T-INV-71 (STAB-20, D-277): text over 50 MiB opens by its head, read-only, ending on a whole line; only the head is
+// read (a sparse tail of zeros after it is never looked at).
+#[test]
+fn a_huge_text_file_opens_by_its_head() {
+    let t = tree();
+    let line = "2026-11-30T12:00:00Z INFO a line of the log\n";
+    let head_lines = HEAD_MAX as usize / line.len() + 10;
+    let log = std::fs::File::create(t.root.join("huge.log")).unwrap();
+    use std::io::Write;
+    let mut w = std::io::BufWriter::new(&log);
+    for _ in 0..head_lines {
+        w.write_all(line.as_bytes()).unwrap();
+    }
+    drop(w);
+    log.set_len(READ_MAX + 1024).unwrap(); // the rest sparse: zeros nobody reads
+    match read_file(&t.root, Path::new("huge.log")).unwrap() {
+        FileContent::Text {
+            text,
+            editable,
+            baseline,
+            truncated,
+            encoding,
+            ..
+        } => {
+            assert!(!editable);
+            assert_eq!(truncated, Some(READ_MAX + 1024));
+            assert_eq!(encoding, None);
+            assert!(text.len() as u64 <= HEAD_MAX);
+            assert!(text.len() as u64 > HEAD_MAX - line.len() as u64);
+            assert!(text.ends_with('\n') && text.len() % line.len() == 0);
+            assert_eq!(baseline.size, text.len() as u64);
+        }
+        other => panic!("{other:?}"),
+    }
+    // Latin-1 over the limit: decoded and named, still only the head.
+    let latin = std::fs::File::create(t.root.join("latin.txt")).unwrap();
+    let mut w = std::io::BufWriter::new(&latin);
+    for _ in 0..HEAD_MAX / 8 + 10 {
+        w.write_all(b"caf\xe9 ok\n").unwrap();
+    }
+    drop(w);
+    latin.set_len(READ_MAX + 1).unwrap();
+    match read_file(&t.root, Path::new("latin.txt")).unwrap() {
+        FileContent::Text {
+            text,
+            encoding,
+            truncated,
+            ..
+        } => {
+            assert_eq!(encoding, Some(Encoding::Windows1252));
+            assert_eq!(truncated, Some(READ_MAX + 1));
+            assert!(text.starts_with("café ok\n") && text.ends_with("ok\n"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_head_is_cut_on_a_whole_line_or_a_whole_character() {
+    let cut = |b: &[u8]| {
+        let mut v = b.to_vec();
+        cut_to_whole_lines(&mut v);
+        v
+    };
+    // After the last line break in the second half.
+    assert_eq!(cut(b"aaaa\nbbbb\ncc"), b"aaaa\nbbbb\n");
+    // No line break late enough: the text is kept, but a character cut in two is dropped.
+    assert_eq!(cut(b"a\nbbbbbbbbbb"), b"a\nbbbbbbbbbb");
+    assert_eq!(cut("abcdé".as_bytes()), "abcdé".as_bytes());
+    assert_eq!(cut(&"abcd€".as_bytes()[..6]), b"abcd");
+    assert_eq!(cut(&"abcd😀".as_bytes()[..7]), b"abcd");
+    // Invalid bytes are no character to keep whole: left for the decoding.
+    assert_eq!(cut(b"abcd\xff"), b"abcd\xff");
+    // UTF-16 by its units: after the last line feed, else an odd byte or a lone high surrogate is dropped.
+    let le = |s: &str| {
+        let mut v = vec![0xFF, 0xFE];
+        v.extend(s.encode_utf16().flat_map(u16::to_le_bytes));
+        v
+    };
+    assert_eq!(cut(&le("ab\ncd\nef")), le("ab\ncd\n"));
+    let mut odd = le("abcdefgh");
+    odd.push(b'x');
+    assert_eq!(cut(&odd), le("abcdefgh"));
+    let emoji = le("abcdefgh😀");
+    assert_eq!(cut(&emoji[..emoji.len() - 2]), le("abcdefgh"));
 }
 
 // AC-M3-07: binary and images.
@@ -521,7 +615,8 @@ fn binary_and_images() {
     assert_eq!(k("nul.bin"), "binary");
     // A NUL after the first 8 KiB is no binary marker, but it is not text either: NUL is valid UTF-8, so it stays text.
     assert_eq!(k("late-nul.txt"), "text");
-    assert_eq!(k("latin1.txt"), "binary");
+    // Text in another encoding is text, read-only (T-INV-63; `the_encoding_of_text_that_is_not_utf8`).
+    assert_eq!(k("latin1.txt"), "text");
     assert_eq!(k("pic.PNG"), "image");
     assert_eq!(k("empty.txt"), "text");
     match read_file(r, Path::new("icon.svg")).unwrap() {
@@ -608,7 +703,7 @@ fn listing_a_non_plain_path_uses_the_canonical_location() {
 }
 
 // AC-M3-07 boundaries: exactly 50 MiB is still text (read-only); the binary sniff covers exactly 8 KiB; invalid UTF-8
-// late in the file is binary; an image above the image limit is `tooLarge`.
+// late in the file is text in another encoding (T-INV-63); an image above the image limit is `tooLarge`.
 #[test]
 fn boundaries() {
     let t = tree();
@@ -627,9 +722,12 @@ fn boundaries() {
     let mut first_unsniffed = vec![b'a'; 9000];
     first_unsniffed[BINARY_SNIFF] = 0;
     std::fs::write(r.join("nul-8192.txt"), &first_unsniffed).unwrap();
+    // Invalid UTF-8 late in the file: Windows-1252 text (T-INV-63), unless a control byte says binary.
     let mut late_invalid = vec![b'a'; 20_000];
     late_invalid[19_000] = 0xff;
     std::fs::write(r.join("late-invalid.txt"), &late_invalid).unwrap();
+    late_invalid[19_500] = 0x01;
+    std::fs::write(r.join("late-control.txt"), &late_invalid).unwrap();
     let is_text = |rel: &str| {
         matches!(
             read_file(r, Path::new(rel)).unwrap(),
@@ -638,7 +736,8 @@ fn boundaries() {
     };
     assert!(!is_text("nul-8191.txt"));
     assert!(is_text("nul-8192.txt"));
-    assert!(!is_text("late-invalid.txt"));
+    assert!(is_text("late-invalid.txt"));
+    assert!(!is_text("late-control.txt"));
     let big = std::fs::File::create(r.join("huge.png")).unwrap();
     big.set_len(IMAGE_MAX + 1).unwrap();
     assert!(matches!(
@@ -716,8 +815,113 @@ fn the_bounded_read_judges_binary_early_and_stops_at_its_limit() {
         bounded_text(&mut open(b"hello!"), 5).unwrap(),
         Bounded::TooLarge
     );
+    // A UTF-16 byte-order mark followed by an odd number of bytes is no UTF-16.
     assert_eq!(
         bounded_text(&mut open(&[0xff, 0xfe, b'a']), 10).unwrap(),
         Bounded::Binary
     );
+}
+
+// T-INV-63 (DOC-08, DEC-000015 `encodings`, D-266): text that is not UTF-8 is decoded, read-only with its encoding
+// named; what is not text stays binary.
+#[test]
+fn the_encoding_of_text_that_is_not_utf8() {
+    use kodare_lib::fs::read::{decode_other, Bounded, Encoding};
+    let decoded = |bytes: &[u8]| match decode_other(bytes.to_vec()) {
+        Bounded::Decoded {
+            text,
+            encoding,
+            bytes: kept,
+        } => {
+            assert_eq!(kept, bytes, "the file's bytes are kept for the baseline");
+            Some((text, encoding))
+        }
+        Bounded::Binary => None,
+        other => panic!("{other:?}"),
+    };
+    let utf16 = |text: &str, big_endian: bool| -> Vec<u8> {
+        let mut bytes = if big_endian {
+            vec![0xFE, 0xFF]
+        } else {
+            vec![0xFF, 0xFE]
+        };
+        for unit in text.encode_utf16() {
+            bytes.extend(if big_endian {
+                unit.to_be_bytes()
+            } else {
+                unit.to_le_bytes()
+            });
+        }
+        bytes
+    };
+    // UTF-16 by its byte-order mark, both orders, the mark not part of the text; a surrogate pair is one character.
+    assert_eq!(
+        decoded(&utf16("Grüße 🎉\r\n", false)),
+        Some(("Grüße 🎉\r\n".into(), Encoding::Utf16Le))
+    );
+    assert_eq!(
+        decoded(&utf16("häst\n", true)),
+        Some(("häst\n".into(), Encoding::Utf16Be))
+    );
+    // An unpaired surrogate, or a control character in it, is no text.
+    assert_eq!(decoded(&[0xFF, 0xFE, 0x00, 0xD8, b'a', 0]), None);
+    assert_eq!(decoded(&utf16("a\u{1}b", false)), None);
+    // A single-byte file: Windows-1252 (ISO-8859-1's letters, and its signs at 0x80..=0x9F).
+    assert_eq!(
+        decoded(b"r\xe4ksm\xf6rg\xe5s \x80 \x93quoted\x94\t\r\n"),
+        Some((
+            "räksmörgås € \u{201C}quoted\u{201D}\t\r\n".into(),
+            Encoding::Windows1252
+        ))
+    );
+    // An ANSI escape is text (a log); its other control bytes and Windows-1252's undefined bytes are not.
+    assert_eq!(
+        decoded(b"\x1b[31mr\xf6d\x1b[0m\n"),
+        Some(("\u{1b}[31mröd\u{1b}[0m\n".into(), Encoding::Windows1252))
+    );
+    assert_eq!(decoded(b"caf\xe9\x01"), None);
+    assert_eq!(decoded(b"caf\xe9\x81"), None);
+    assert_eq!(decoded(b"caf\xe9 \0 late"), None);
+    // UTF-8 with a stray invalid byte: UTF-8, the byte shown as U+FFFD.
+    assert_eq!(
+        decoded(
+            "smörgås, smörgåsar och "
+                .bytes()
+                .chain(*b"r\xe4ka")
+                .collect::<Vec<_>>()
+                .as_slice()
+        ),
+        Some((
+            "smörgås, smörgåsar och r\u{FFFD}ka".into(),
+            Encoding::Utf8Invalid
+        ))
+    );
+
+    // Documents: read-only, the baseline of the file's bytes; search finds the decoded text.
+    let t = tree();
+    let latin1 = b"caf\xe9 au lait\n";
+    std::fs::write(t.root.join("latin1.txt"), latin1).unwrap();
+    match read_file(&t.root, Path::new("latin1.txt")).unwrap() {
+        FileContent::Text {
+            text,
+            editable,
+            baseline,
+            encoding,
+            ..
+        } => {
+            assert_eq!(text, "café au lait\n");
+            assert!(!editable);
+            assert_eq!(encoding, Some(Encoding::Windows1252));
+            assert_eq!(baseline.size, latin1.len() as u64);
+        }
+        other => panic!("{other:?}"),
+    }
+    std::fs::write(t.root.join("wide.txt"), utf16("wide text\n", false)).unwrap();
+    match read_file(&t.root, Path::new("wide.txt")).unwrap() {
+        FileContent::Text { text, encoding, .. } => {
+            assert_eq!(text, "wide text\n");
+            assert_eq!(encoding, Some(Encoding::Utf16Le));
+        }
+        other => panic!("{other:?}"),
+    }
 }

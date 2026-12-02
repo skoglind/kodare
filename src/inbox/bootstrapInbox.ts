@@ -22,17 +22,18 @@ export type InboxIpc = Pick<
   | "decisionsListen"
   | "decisionsList"
   | "decisionShow"
+  | "decisionsArchived"
   | "decisionAnswer"
   | "decisionCommitProposal"
   | "decisionAutoStatus"
   | "decisionProposalPause"
   | "decisionProposalsPaused"
   | "inboxListen"
-  | "inboxShowing"
   | "inboxOptionsSet"
   | "inboxClose"
   | "inboxDrafts"
   | "inboxOpenFile"
+  | "inboxOpenSettings"
 >;
 
 export interface InboxApp {
@@ -45,8 +46,9 @@ export interface InboxApp {
 export function bootstrapInbox(ipc: InboxIpc): InboxApp {
   const decisions = createDecisionsStore({
     listen: (onUpdate) => ipc.decisionsListen(onUpdate),
-    list: (id) => ipc.decisionsList(id),
+    list: (id, fresh) => ipc.decisionsList(id, fresh),
     show: (id, decisionId) => ipc.decisionShow(id, decisionId),
+    archived: (id) => ipc.decisionsArchived(id),
   });
   const auto = createDecisionAuto(decisions, {
     status: (id) => ipc.decisionAutoStatus(id),
@@ -65,11 +67,12 @@ export function bootstrapInbox(ipc: InboxIpc): InboxApp {
   };
   const inbox = createInboxState({
     listen: (onChange) => ipc.inboxListen(onChange),
-    showing: (id) => ipc.inboxShowing(id),
     setOptions: (alwaysOnTop, reopen) => ipc.inboxOptionsSet(alwaysOnTop, reopen),
     close: () => ipc.inboxClose(),
     drafts: (list) => ipc.inboxDrafts(list),
     openFile: (projectId, path, line) => ipc.inboxOpenFile(projectId, path, line),
+    // The auto mode chip (T-INV-48): the setting opens in the main window, where it is changed.
+    openSettings: (projectId) => ipc.inboxOpenSettings(projectId),
   });
 
   // The decisions of every open project of the main window (the switcher shows their waiting counts).

@@ -63,10 +63,11 @@ describe("navigation.openAt (F-M3-A-02, F-T-M4-01-06)", () => {
     expect(await gone.nav.openAt(gone.id, "a.md")).toBe(false);
     expect(gone.notify).toHaveBeenCalledWith("File no longer exists: a.md");
     const io = await setup(async () => {
-      throw { kind: "Io", message: "denied" };
+      throw { kind: "Io", message: "a.md: Permission denied (os error 13)" };
     });
     expect(await io.nav.openAt(io.id, "a.md")).toBe(false);
-    expect(io.notify).toHaveBeenCalledWith("Could not open a.md: denied");
+    // The path named once (F-T-M4-07-02).
+    expect(io.notify).toHaveBeenCalledWith("Could not open a.md: Permission denied (os error 13)");
     const closed = await setup(async () => ({}));
     closed.close();
     expect(await closed.nav.openAt(closed.id, "a.md", { reveal: true })).toBe(false);

@@ -29,7 +29,7 @@ impl Searches {
         let previous = self
             .active
             .lock()
-            .expect("searches poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(project.to_owned(), (search_id.clone(), cancel.clone()));
         if let Some((_, old)) = previous {
             old.store(true, Ordering::Relaxed);
@@ -42,7 +42,7 @@ impl Searches {
         if let Some((_, flag)) = self
             .active
             .lock()
-            .expect("searches poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(project)
         {
             flag.store(true, Ordering::Relaxed);
@@ -51,7 +51,10 @@ impl Searches {
 
     /// Cancels search `search_id` (unknown ids are ignored: it may have finished).
     pub fn cancel(&self, search_id: &str) {
-        let active = self.active.lock().expect("searches poisoned");
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((_, flag)) = active.values().find(|(id, _)| id == search_id) {
             flag.store(true, Ordering::Relaxed);
         }
@@ -59,7 +62,10 @@ impl Searches {
 
     /// Forgets a finished search (unless a newer one replaced it).
     pub fn finish(&self, project: &str, search_id: &str) {
-        let mut active = self.active.lock().expect("searches poisoned");
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if active.get(project).is_some_and(|(id, _)| id == search_id) {
             active.remove(project);
         }

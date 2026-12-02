@@ -14,5 +14,5 @@
     "allowImportingTsExtensions": true,
     "types": ["node"]
   },
-  "include": ["tests", "build", "vite.config.ts"]
+  "include": ["tests", "build", "vite.config.ts", "vitest.perf.config.ts"]
 }

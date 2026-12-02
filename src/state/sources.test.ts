@@ -135,6 +135,20 @@ describe("source scheduler", () => {
     expect(source.store.getState().error).toBe("index locked");
   });
 
+  it("keeps the failure as thrown beside its text until the next success (T-INV-38)", async () => {
+    const c = controlled();
+    const source = createSource({ fetch: c.fetch, interval: null, now: () => Date.now() });
+    source.show();
+    const thrown = { kind: "Io", message: "index locked" };
+    c.last().reject(thrown);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(source.store.getState().failure).toBe(thrown);
+    source.trigger();
+    c.last().resolve(1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(source.store.getState().failure).toBeUndefined();
+  });
+
   it("dispose stops timers and ignores a fetch still running", async () => {
     const c = controlled();
     const source = createSource({ fetch: c.fetch, interval: 1000, now: () => Date.now() });
@@ -170,6 +184,38 @@ describe("source scheduler review fixes (M9)", () => {
   });
 });
 
+describe("restart: what the fetch asks about changed (the m10 Agents race, TASK-000057)", () => {
+  it("abandons a running fetch — its answer is never shown — and fetches again now", async () => {
+    const old = deferred<string>();
+    const answers = [old.promise, Promise.resolve("new claude: one session")];
+    const fetch = vi.fn(() => answers.shift()!);
+    const source = createSource({ fetch, interval: 60_000 });
+    source.show();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).toHaveBeenCalledTimes(1); // the old claude.path's fetch, still running
+    source.restart();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(source.store.getState().data).toBe("new claude: one session");
+    // The old answer arrives late: ignored.
+    old.resolve("old claude: no sessions");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(source.store.getState().data).toBe("new claude: one session");
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("while nothing shows the source, it fetches when next shown", async () => {
+    const fetch = vi.fn(async () => 1);
+    const source = createSource({ fetch, interval: 60_000 });
+    source.restart();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).not.toHaveBeenCalled();
+    source.show();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("agents poll backoff (J14, AC-M10-10')", () => {
   const empty: AgentsList = { kind: "sessions", sessions: [] };
   const one: AgentsList = {
@@ -187,6 +233,7 @@ describe("agents poll backoff (J14, AC-M10-10')", () => {
         status: "busy",
         waitingFor: null,
         projects: ["p1"],
+        canonicalCwd: null,
       },
     ],
   };
@@ -295,5 +342,100 @@ describe("agents poll backoff (J14, AC-M10-10')", () => {
     expect(noAgentSessions({ kind: "cliMissing" })).toBe(true);
     expect(noAgentSessions(empty)).toBe(true);
     expect(noAgentSessions(one)).toBe(false);
+  });
+});
+
+describe("background consumers: a collapsed widget's count (T-INV-45, DEC-000014 collapsed_poll)", () => {
+  const slowSource = (c: ReturnType<typeof controlled>, background?: number) =>
+    createSource({
+      fetch: c.fetch,
+      interval: 1000,
+      unfocusedInterval: 4000,
+      ...(background !== undefined ? { backgroundInterval: background } : {}),
+      now: () => Date.now(),
+    });
+
+  it("refreshes on the slow interval while only a background consumer shows it", async () => {
+    const c = controlled();
+    const source = slowSource(c, 10_000);
+    const hide = source.show({ background: true });
+    expect(c.fetch).toHaveBeenCalledTimes(1); // never read: due at once
+    c.last().resolve(1);
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(c.fetch).toHaveBeenCalledTimes(1);
+    expect(source.overdueAfter?.()).toBe(10_000);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(c.fetch).toHaveBeenCalledTimes(2);
+    c.last().resolve(2);
+    await vi.advanceTimersByTimeAsync(0);
+    hide();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(c.fetch).toHaveBeenCalledTimes(2); // nothing shows it: paused
+  });
+
+  it("starts nothing for a source without a background interval (REQ-WS-05 stands for it)", async () => {
+    const c = controlled();
+    const source = slowSource(c);
+    source.show({ background: true });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(c.fetch).not.toHaveBeenCalled();
+    source.trigger();
+    expect(c.fetch).not.toHaveBeenCalled(); // remembered until shown
+    source.show();
+    expect(c.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("expanding the widget returns to the normal interval; collapsing it again to the slow one", async () => {
+    const c = controlled();
+    const source = slowSource(c, 10_000);
+    source.show({ background: true });
+    c.last().resolve(1);
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(c.fetch).toHaveBeenCalledTimes(1);
+    // Expanded: the data is older than the normal interval, so it is read at once.
+    const hide = source.show();
+    expect(c.fetch).toHaveBeenCalledTimes(2);
+    c.last().resolve(2);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(c.fetch).toHaveBeenCalledTimes(3);
+    c.last().resolve(3);
+    await vi.advanceTimersByTimeAsync(0);
+    hide();
+    expect(source.overdueAfter?.()).toBe(10_000);
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(c.fetch).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(c.fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it("is never faster than the interval in use otherwise (unfocused)", async () => {
+    const c = controlled();
+    const source = slowSource(c, 2_000);
+    source.setFocused(false);
+    source.show({ background: true });
+    c.last().resolve(1);
+    await vi.advanceTimersByTimeAsync(3_999);
+    expect(c.fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(c.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("a trigger fetches at once while a background consumer keeps it refreshing", async () => {
+    const c = controlled();
+    const source = slowSource(c, 10_000);
+    source.show({ background: true });
+    c.last().resolve(1);
+    await vi.advanceTimersByTimeAsync(0);
+    source.trigger();
+    expect(c.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("overdueAfter: the interval in use, null for a source refreshed only on triggers", () => {
+    const c = controlled();
+    const source = slowSource(c, 10_000);
+    expect(source.overdueAfter?.()).toBe(1000);
+    source.setFocused(false);
+    expect(source.overdueAfter?.()).toBe(4000);
+    expect(createSource({ fetch: c.fetch, interval: null }).overdueAfter?.()).toBeNull();
   });
 });

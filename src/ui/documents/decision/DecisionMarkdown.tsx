@@ -5,16 +5,22 @@
 // relative link resolves: images show as text (a remote one with its URL, never requested), and a click on a link
 // never navigates — http(s) and mailto links are handed to `onExternalLink` (which asks before opening), anything else
 // only says why it is not followed. Project files are linked through the decision's `context.files`, not its text.
-import { useLayoutEffect, useMemo, useRef } from "react";
-import { highlightFence, renderMarkdown, sanitizeHtml } from "../markdown/render";
-import { renderDiagrams } from "../markdown/mermaid";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  highlightFence,
+  renderMarkdown,
+  sanitizeHtml,
+  settled,
+  type Rendered,
+} from "../markdown/render";
 import { PREVIEW_CSS } from "../markdown/previewStyle";
+import { markHiddenInHtml } from "../specialChars";
 
 const EXTERNAL = /^(https?:\/\/|mailto:)/i;
 
 /** Extra rules for decision text inside the shadow root. */
 const DECISION_CSS = `
-.md.md--decision { color: var(--decision-text, #e8edf3); }
+.md.md--decision { color: var(--decision-text, var(--text)); }
 .md--decision.md--code pre.md-code { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .md--decision.md--code { padding: 0; background: transparent; }
 `;
@@ -29,13 +35,36 @@ export interface DecisionMarkdownProps {
   onExternalLink?(url: string): void;
   /** Says why a link is not followed. */
   notify?(text: string): void;
+  /** What `notify` says for a link that is not followed (default: a decision's words; a task says its own). */
+  unfollowed?: string;
   className?: string;
 }
 
 /** The HTML of a code preview: the editor's highlighting classes, everything escaped, then sanitized again. */
-export function codeHtml(content: string, language?: string): string {
+export function codeHtml(
+  content: string,
+  language?: string,
+  pending?: (loading: Promise<unknown>) => void,
+): string {
   const lang = language ?? "";
-  return sanitizeHtml(`<pre class="md-code"><code>${highlightFence(content, lang)}</code></pre>`);
+  // Hidden and bidirectional characters as badges, as in rendered Markdown (SEC-16).
+  return markHiddenInHtml(
+    sanitizeHtml(
+      `<pre class="md-code"><code>${highlightFence(content, lang, pending)}</code></pre>`,
+    ),
+  );
+}
+
+/** A code preview with `pending` set while its grammar is still loading (T-INV-62). */
+function codeRendered(content: string, language?: string): Rendered {
+  const loading: Promise<unknown>[] = [];
+  const html = codeHtml(content, language, (p) => loading.push(p));
+  return {
+    html,
+    headings: [],
+    mermaid: [],
+    ...(loading.length > 0 && { pending: settled(loading) }),
+  };
 }
 
 export function DecisionMarkdown({
@@ -44,18 +73,32 @@ export function DecisionMarkdown({
   label,
   onExternalLink,
   notify,
+  unfollowed,
   className,
 }: DecisionMarkdownProps) {
   const host = useRef<HTMLDivElement>(null);
-  const latest = useRef({ onExternalLink, notify });
-  latest.current = { onExternalLink, notify };
+  const latest = useRef({ onExternalLink, notify, unfollowed });
+  latest.current = { onExternalLink, notify, unfollowed };
+  // Bumped when a grammar loaded on first use has arrived (T-INV-62): rendered again, highlighted.
+  const [grammars, setGrammars] = useState(0);
   const rendered = useMemo(
     () =>
       code
-        ? { html: codeHtml(code.content, code.language), mermaid: [] as string[] }
-        : renderMarkdown(text ?? "", null),
-    [text, code],
+        ? codeRendered(code.content, code.language)
+        : // A repository can ship decision files: their `mermaid` fences show as code (SEC-02).
+          renderMarkdown(text ?? "", null, { diagrams: false }),
+    // `grammars` is not read: a change only asks for the render again.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [text, code, grammars],
   );
+  useEffect(() => {
+    if (!rendered.pending) return;
+    let live = true;
+    void rendered.pending.then(() => live && setGrammars((n) => n + 1));
+    return () => {
+      live = false;
+    };
+  }, [rendered]);
 
   useLayoutEffect(() => {
     const el = host.current;
@@ -68,7 +111,6 @@ export function DecisionMarkdown({
     // Sanitized by render.ts.
     body.innerHTML = rendered.html;
     root.replaceChildren(style, body);
-    if (rendered.mermaid.length > 0) void renderDiagrams(body, rendered.mermaid);
     const onClick = (e: Event) => {
       const a = (e.target as Element | null)?.closest?.("a");
       if (!a) return;
@@ -79,9 +121,10 @@ export function DecisionMarkdown({
         return;
       }
       latest.current.notify?.(
-        href.startsWith("#") || href === ""
-          ? "Links inside a decision's text are not followed."
-          : "Links inside a decision's text are not followed. The files Claude points to are listed under Files.",
+        latest.current.unfollowed ??
+          (href.startsWith("#") || href === ""
+            ? "Links inside a decision's text are not followed."
+            : "Links inside a decision's text are not followed. The files Claude points to are listed under Files."),
       );
     };
     // WebKit's own menu on a link would offer "Open Link" past the question.

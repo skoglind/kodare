@@ -16,3 +16,16 @@ pub fn project_gitignore_share(
     let root = registry.root(&id)?;
     share(&root, current.as_deref())
 }
+
+/// Shares exactly the items `shared` of project `id`'s `.kodare/` in Git (the Kodare layout, TASK-000078, DEC-000025):
+/// rewrites `.kodare/.gitignore` after the user saw `current` (null: there was no file). Returns the status after it.
+#[tauri::command(async)]
+pub fn project_layout_share(
+    registry: tauri::State<'_, super::registry::Registry>,
+    id: String,
+    shared: Vec<String>,
+    current: Option<String>,
+) -> AppResult<kodare_core::project::layout::ShareStatus> {
+    let root = registry.root(&id)?;
+    kodare_core::project::layout::share(&root, &shared, current.as_deref())
+}

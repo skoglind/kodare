@@ -156,7 +156,7 @@ describe("M3 Explorer", () => {
     ).not.toExist();
   });
 
-  it("Ctrl+N from a focused terminal opens Untitled-1 and the shell receives nothing (AC-M3-43, REQ-TERM-08)", async () => {
+  it("Ctrl+N in a focused terminal reaches the shell; from Documents it opens Untitled-1 (AC-M3-43, DEC-000015)", async () => {
     await $(`${B} [data-terminal-role='personal'] .terminal__xterm`).click();
     for (const ch of "cat -v > keys.txt") await browser.keys([ch]);
     await browser.keys(["Enter"]);
@@ -165,9 +165,8 @@ describe("M3 Explorer", () => {
       timeout: 5_000,
       timeoutMsg: "cat did not start",
     });
+    // readline's next-history key goes to the program (T-INV-56): cat -v writes it as ^N.
     await browser.keys(["Control", "n"]);
-    await expect($(`${B} [role='tab'][data-doc-id='/untitled/1']`)).toExist();
-    await $(`${B} [data-terminal-role='personal'] .terminal__xterm`).click();
     await browser.keys(["x"]);
     await browser.keys(["Enter"]);
     await browser.keys(["Control", "d"]);
@@ -179,7 +178,12 @@ describe("M3 Explorer", () => {
         timeoutMsg: "cat did not write keys.txt",
       },
     );
-    expect(readFileSync(join(BETA, "keys.txt"), "utf8")).toBe("x\n");
+    expect(readFileSync(join(BETA, "keys.txt"), "utf8")).toBe("^Nx\n");
+    await expect($(`${B} [role='tab'][data-doc-id='/untitled/1']`)).not.toExist();
+    // Outside the terminals Ctrl+N is a new document.
+    await $(`${B} [role='tab'][data-doc-id='src/main.rs']`).click();
+    await browser.keys(["Control", "n"]);
+    await expect($(`${B} [role='tab'][data-doc-id='/untitled/1']`)).toExist();
   });
 
   it("the untitled document is saved through the save dialog (AC-M3-43)", async () => {
@@ -259,7 +263,7 @@ describe("M3 Explorer", () => {
         const root = document.querySelector("[aria-label='Preview of guide.md (editable)']");
         const svg = root?.querySelector(".md-mermaid svg");
         // ProseMirror's own separator images are not the document's.
-        const img = root?.querySelector<HTMLImageElement>("img:not(.ProseMirror-separator)");
+        const img = root?.querySelector<HTMLImageElement>("img[alt='logo']");
         return {
           h1: root?.querySelector("h1")?.textContent ?? null,
           scripts: root?.querySelectorAll("script, [onerror]").length ?? -1,
@@ -276,8 +280,14 @@ describe("M3 Explorer", () => {
           image: img
             ? img.src.startsWith("blob:") && img.complete && img.naturalWidth === 1
             : false,
-          remote: root?.querySelector(".md-blocked-image")?.textContent ?? null,
-          images: root?.querySelectorAll("img:not(.ProseMirror-separator)").length ?? -1,
+          // `<img src=x onerror=…>` is in the HTML subset (T-INV-66): it asks for project file "x" (missing: a
+          // note), its handler gone; only the logo becomes a picture.
+          remote:
+            [...(root?.querySelectorAll(".md-blocked-image") ?? [])]
+              .map((e) => e.textContent ?? "")
+              .find((t) => t.startsWith("Remote")) ?? null,
+          images:
+            root?.querySelectorAll("img:not(.ProseMirror-separator)[src^='blob:']").length ?? -1,
           pwned: (window as unknown as { __pwned?: number }).__pwned ?? 0,
           failure: root?.querySelector("p.md-mermaid-error")?.textContent ?? null,
         };
@@ -326,6 +336,7 @@ describe("M3 Explorer", () => {
     );
     file("views/app.log", "\x1b[31merror\x1b[0m one\n\x1b]0;title\x07two\n");
     file("views/blob.bin", "\0\x01\x02binary");
+    writeFileSync(join(BETA, "views/latin1.txt"), Buffer.from("räksmörgås", "latin1"));
     file("views/.keep");
     writeFileSync(join(BETA, "views/pic.png"), Buffer.from(PNG_1X1, "base64"));
     writeFileSync(join(BETA, "views/huge.txt"), Buffer.alloc(51 * 1024 * 1024, 0x61));
@@ -411,10 +422,24 @@ describe("M3 Explorer", () => {
     await expect($(`${B} .documents__note`)).toHaveText(
       expect.stringContaining("blob.bin looks like a binary file"),
     );
+    // The note offers a way on (T-INV-63, DOC-08); not clicked: it would open the desktop's file manager.
+    await expect($(`${B} .documents__note-actions`).$("button=Show in file manager")).toExist();
 
-    // Too large: an explanation, and the UI answers at once (AC-M3-26).
+    // Text in another encoding: shown decoded, read-only, the encoding named (T-INV-63, DEC-000015 `encodings`).
+    await row("views/latin1.txt").click();
+    await expect($(`${B} .documents__notice`)).toHaveText(
+      "latin1.txt is encoded as Windows-1252 (Latin-1), not UTF-8. It is shown read-only, since Kodare saves UTF-8 only.",
+    );
+    await expect($(`${B} [aria-label='Contents of latin1.txt'] .cm-line`)).toHaveText("räksmörgås");
+    await expect($(`${B} .documents__modes`).$("button=Edit")).toBeDisabled();
+
+    // Over 50 MiB: its first 5 MiB, read-only, its size named (AC-M3-26, amended by T-INV-71, STAB-20); the UI
+    // answers at once.
     await row("views/huge.txt").click();
-    await expect($(`${B} .documents__note`)).toHaveText("huge.txt is too large to show (51.0 MB).");
+    await expect($(`${B} .documents__notice`)).toHaveText(
+      "huge.txt is 51.0 MB: only its first 5 MB are shown (whole lines), read-only. Open it in another program to see the rest.",
+    );
+    await expect($(`${B} .documents__modes`).$("button=Edit")).toBeDisabled();
     const started = Date.now();
     await row("views/data.csv").click();
     await expect($(`${B} [role='tab'][data-doc-id='views/data.csv']`)).toHaveAttribute(
@@ -593,10 +618,10 @@ describe("M3 Explorer", () => {
     await browser.keys(["Enter"]);
     await row("lib2").waitForExist({ timeout: 5_000 });
     await menuOn("NOTES.md");
-    await $("[role='menuitem']=Cut").click();
+    await $("[role='menuitem']*=Cut").click();
     await expect(row("NOTES.md")).toHaveElementClass("explorer__row--cut");
     await menuOn("lib2");
-    await $("[role='menuitem']=Paste").click();
+    await $("[role='menuitem']*=Paste").click();
     await browser.waitUntil(() => existsSync(join(BETA, "lib2/NOTES.md")), {
       timeout: 5_000,
       timeoutMsg: "Paste did not move NOTES.md",
@@ -616,6 +641,47 @@ describe("M3 Explorer", () => {
     await browser.waitUntil(() => existsSync(join(BETA, "src/drag-me.txt")), {
       timeout: 5_000,
       timeoutMsg: "the drag did not move drag-me.txt into src",
+    });
+  });
+
+  it("holding a dragged row over a collapsed folder opens it (AC-M3-35, TASK-000057)", async function () {
+    if (LOCKED) this.skip();
+    mkdirSync(join(BETA, "hover-dir"), { recursive: true });
+    file("hover-dir/inside.txt", "x");
+    file("hover-me.txt", "x");
+    await refreshFiles(B);
+    await row("hover-me.txt").waitForExist({ timeout: 5_000 });
+    await expect(row("hover-dir")).toHaveAttribute("aria-expanded", "false");
+    const from = await row("hover-me.txt").getLocation();
+    const fromSize = await row("hover-me.txt").getSize();
+    const to = await row("hover-dir").getLocation();
+    const toSize = await row("hover-dir").getSize();
+    const x = Math.round(from.x + fromSize.width / 2);
+    const y = Math.round(from.y + fromSize.height / 2);
+    const tx = Math.round(to.x + toSize.width / 2);
+    const ty = Math.round(to.y + toSize.height / 2);
+    await browser.performActions([
+      {
+        type: "pointer",
+        id: "mouse",
+        parameters: { pointerType: "mouse" },
+        actions: [
+          { type: "pointerMove", origin: "viewport", x, y },
+          { type: "pointerDown", button: 0 },
+          { type: "pointerMove", origin: "viewport", x: x + 10, y: y + 5, duration: 50 },
+          { type: "pointerMove", origin: "viewport", x: tx, y: ty, duration: 100 },
+          // Held over the folder for longer than its open delay (~0.6 s).
+          { type: "pause", duration: 1_200 },
+          { type: "pointerMove", origin: "viewport", x: tx + 1, y: ty, duration: 20 },
+          { type: "pointerUp", button: 0 },
+        ],
+      },
+    ]);
+    await browser.releaseActions();
+    await expect(row("hover-dir")).toHaveAttribute("aria-expanded", "true", { wait: 5_000 });
+    await browser.waitUntil(() => existsSync(join(BETA, "hover-dir/hover-me.txt")), {
+      timeout: 5_000,
+      timeoutMsg: "the drop did not move hover-me.txt into hover-dir",
     });
   });
 
@@ -666,6 +732,8 @@ describe("M3 Explorer", () => {
     await refreshFiles(B);
     await row("restore").waitForExist({ timeout: 5_000 });
     await row("restore").click();
+    // The folder's rows render after the click (waited for: a slow CI runner double-clicked before they existed).
+    await row("restore/long.txt").waitForExist({ timeout: 5_000 });
     // Double clicks: kept tabs, not one preview tab replaced by the next (REQ-DOC-18).
     // Scrolled into the middle: a text View and a Markdown preview (scroll per tab, F-T-M3-13-02).
     await doubleClick(row("restore/long.txt"));

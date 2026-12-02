@@ -1,15 +1,18 @@
 //! `show <id> [--json]`: one decision — its fields, questions and options, Claude's recommendations (marked as
-//! such), the active answer and every other version, the proposal and the closure. No provenance: the CLI does not
-//! read Kodare's Activity key (D-175); `answered_by` is printed as the file states it.
+//! such), the active answer and every other version with its provenance on this machine, the proposal and the
+//! closure. `answered_by` is printed as the file states it — a claim; the provenance is what this machine recorded
+//! (T-INV-49, SEC-12, [`crate::provenance`]; it replaces D-175's "no provenance in the CLI").
 
 use std::fmt::Write as _;
 
-use kodare_core::decisions::auto;
+use kodare_core::activity::Provenance;
+use kodare_core::decisions::auto::{self, Ineligible};
 use kodare_core::decisions::model::{Decision, Priority, Question, QuestionAnswer, QuestionKind};
 use kodare_core::decisions::status::{AnswerState, DecisionState, ProposalStatus, VersionStatus};
 
 use crate::folder::{Auto, Ctx};
 use crate::list;
+use crate::provenance::{self, Records};
 use crate::report::{self, OK};
 
 pub fn run(ctx: &Ctx, id: &str, json: bool) -> u8 {
@@ -17,31 +20,44 @@ pub fn run(ctx: &Ctx, id: &str, json: bool) -> u8 {
         Ok(i) => i,
         Err(why) => return report::refuse(&why),
     };
+    // An archived decision (T-INV-50) is read from the archive, with the folder for its references.
+    let inbox = if inbox.decision(id).is_none() && inbox.archived.iter().any(|a| a == id) {
+        match ctx.derive_all() {
+            Ok(i) => i,
+            Err(why) => return report::refuse(&why),
+        }
+    } else {
+        inbox
+    };
     let Some(d) = inbox.decision(id) else {
-        return report::refuse(&format!(
-            "no decision {id} in {}",
-            ctx.decisions().display()
-        ));
+        return report::refuse(&ctx.no_decision(&inbox, id));
     };
     let auto = ctx.auto();
+    let records = ctx.records(&auto);
     let eligible = auto::eligible(auto.setting.level, d);
     if json {
         let mut a = auto.json();
         if let Some(map) = a.as_object_mut() {
             map.insert("eligible".into(), eligible.is_ok().into());
-            map.insert("notEligible".into(), eligible.err().into());
+            let (reason, message) = match &eligible {
+                Ok(()) => (None, None),
+                Err(e) => (Some(e.reason.as_str()), Some(e.message.clone())),
+            };
+            map.insert("notEligible".into(), message.into());
+            map.insert("notEligibleReason".into(), reason.into());
         }
+        let mut decision = serde_json::to_value(d).unwrap_or_default();
+        records.annotate(&mut decision, d);
         let value = serde_json::json!({
             "decisionsFolder": ctx.decisions().display().to_string(),
             "auto": a,
-            "decision": d,
+            "provenanceNote": records.note,
+            "decision": decision,
         });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&value).unwrap_or_default()
-        );
+        // No raw control character reaches the terminal (SEC-17).
+        println!("{}", report::json_text(&value));
     } else {
-        print!("{}", text(d, &auto, eligible));
+        print!("{}", report::printable(&text(d, &auto, eligible, &records)));
     }
     OK
 }
@@ -58,11 +74,22 @@ fn indent(text: &str, by: &str) -> String {
     out
 }
 
-pub fn text(d: &DecisionState, auto: &Auto, eligible: Result<(), String>) -> String {
+pub fn text(
+    d: &DecisionState,
+    auto: &Auto,
+    eligible: Result<(), Ineligible>,
+    records: &Records,
+) -> String {
     let mut o = String::new();
-    let _ = writeln!(o, "{}", list::line(d));
+    let _ = writeln!(o, "{}", list::line(d, records));
     if let Some(file) = &d.file {
         let _ = writeln!(o, "file: {file}");
+    }
+    if d.archived {
+        let _ = writeln!(
+            o,
+            "archived: in decisions/archive/ (read-only; to reconsider it, create a new decision with supersedes)"
+        );
     }
     match eligible {
         Ok(()) => {
@@ -108,7 +135,7 @@ pub fn text(d: &DecisionState, auto: &Auto, eligible: Result<(), String>) -> Str
             let _ = writeln!(o, "{what}: {}", ids.join(", "));
         }
     }
-    answers(&mut o, d);
+    answers(&mut o, d, records);
     if let Some(p) = &d.proposal {
         let state = match p.state {
             ProposalStatus::Open => {
@@ -129,6 +156,27 @@ pub fn text(d: &DecisionState, auto: &Auto, eligible: Result<(), String>) -> Str
         }
         for problem in &p.problems {
             let _ = writeln!(o, "  {}", report::problem_line(&p.file, problem));
+        }
+    }
+    if let Some(u) = &d.used {
+        let state = match (u.current, u.answer_version, &u.used) {
+            (true, Some(v), _) => format!("current (answer v{v})"),
+            (false, Some(v), _) => format!(
+                "names answer v{v}, which is no longer the active one: act on the active answer"
+            ),
+            (false, None, Some(_)) => "names no answer version of this decision".to_owned(),
+            _ => "invalid".to_owned(),
+        };
+        let _ = writeln!(o, "\nused ({}): {state}", u.file);
+        if let Some(m) = &u.used {
+            let _ = writeln!(o, "  used_at: {}", m.used_at);
+            if let Some(n) = &m.note {
+                let _ = writeln!(o, "  note:");
+                o.push_str(&indent(n, "    "));
+            }
+        }
+        for problem in &u.problems {
+            let _ = writeln!(o, "  {}", report::problem_line(&u.file, problem));
         }
     }
     if let Some(c) = &d.closure {
@@ -304,7 +352,7 @@ fn entries(o: &mut String, d: Option<&Decision>, list: &[QuestionAnswer]) {
     }
 }
 
-fn version_line(a: &AnswerState) -> String {
+fn version_line(a: &AnswerState, provenance: Provenance) -> String {
     let state = match a.state {
         VersionStatus::Active => "active",
         VersionStatus::Replaced => "replaced",
@@ -319,10 +367,15 @@ fn version_line(a: &AnswerState) -> String {
         .as_deref()
         .map(|t| format!(", at {t}"))
         .unwrap_or_default();
-    format!("version {} ({}): {state}{by}{at}", a.version, a.file)
+    format!(
+        "version {} ({}): {state}{by}{at}; {}",
+        a.version,
+        a.file,
+        provenance::text(provenance)
+    )
 }
 
-fn answers(o: &mut String, d: &DecisionState) {
+fn answers(o: &mut String, d: &DecisionState, records: &Records) {
     if d.answers.is_empty() {
         return;
     }
@@ -339,8 +392,18 @@ fn answers(o: &mut String, d: &DecisionState) {
     rest.sort_by_key(|a| std::cmp::Reverse(a.version));
     ordered.extend(rest);
     let _ = writeln!(o, "\nanswers (follow the active version):");
+    if let Some(l) = records.line() {
+        let _ = writeln!(o, "{l}");
+    }
+    if records.active(d) == Some(Provenance::External) {
+        let _ = writeln!(
+            o,
+            "the active answer is external: {}",
+            provenance::EXTERNAL_WHY
+        );
+    }
     for a in ordered {
-        let _ = writeln!(o, "{}", version_line(a));
+        let _ = writeln!(o, "{}", version_line(a, records.of(a)));
         if let Some(ans) = &a.answer {
             entries(o, d.decision.as_ref(), &ans.answers);
             if let Some(n) = &ans.note {

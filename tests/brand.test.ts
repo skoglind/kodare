@@ -1,5 +1,6 @@
 // @vitest-environment node
-// Brand tests — AC-M0-04 (path-only logo), AC-M0-05 (kodare.se theme tokens).
+// Brand tests — AC-M0-04 (path-only logo), AC-M0-05 (kodare.se theme tokens in the dark palette; a light palette
+// may redefine them once, T-THEME-b).
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -23,13 +24,38 @@ const KODARE_SE_TOKENS: Record<string, string> = {
 };
 
 describe("theme tokens (AC-M0-05)", () => {
-  const css = read("src/styles/theme.css");
+  const css = read("src/styles/theme.css").replace(/\/\*[\s\S]*?\*\//g, "");
+  /** The body of the block of `selector` (theme.css has no nested blocks). */
+  const block = (selector: string) => {
+    const start = css.indexOf(`${selector} {`);
+    return start < 0 ? "" : css.slice(start, css.indexOf("}", start));
+  };
+  const defs = (text: string, name: string) =>
+    [...text.matchAll(new RegExp(`(?<![\\w-])${name}:\\s*([^;]+);`, "g"))].map((m) => m[1]!.trim());
+  const dark = block(":root");
+  const light = block(':root[data-theme="light"]');
 
-  it.each(Object.entries(KODARE_SE_TOKENS))("%s is %s and defined exactly once", (name, value) => {
-    const defs = [...css.matchAll(new RegExp(`(?<![\\w-])${name}:\\s*([^;]+);`, "g"))].map((m) =>
-      m[1]!.trim(),
-    );
-    expect(defs).toEqual([value]);
+  it.each(Object.entries(KODARE_SE_TOKENS))(
+    "%s is %s in the dark palette (:root), defined once",
+    (name, value) => {
+      expect(defs(dark, name)).toEqual([value]);
+    },
+  );
+
+  // A second palette may redefine a token once (T-THEME-b, TH-03); there are no other definitions.
+  it.each(Object.keys(KODARE_SE_TOKENS))(
+    "%s has one definition per palette and none outside the two palettes",
+    (name) => {
+      expect(defs(light, name).length).toBeLessThanOrEqual(1);
+      expect(defs(css, name).length).toBe(defs(dark, name).length + defs(light, name).length);
+    },
+  );
+
+  it('theme.css has exactly the two palettes: :root (dark) and :root[data-theme="light"]', () => {
+    expect([...css.matchAll(/([^{}]+)\{/g)].map((m) => m[1]!.trim())).toEqual([
+      ":root",
+      ':root[data-theme="light"]',
+    ]);
   });
 });
 

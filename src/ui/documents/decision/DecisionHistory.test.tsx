@@ -11,6 +11,7 @@ import {
   version,
 } from "../../../test/decisionFixtures";
 import { DecisionHistory } from "./DecisionHistory";
+import { clearSelection, mouseClick, selectText } from "../../../test/selection";
 
 const pending = detailOf({ lastEventAt: "2026-11-28T14:05:00+01:00" });
 const answered = detailOf({
@@ -58,6 +59,56 @@ const rowTitles = () =>
 describe("DecisionHistory", () => {
   it("is a view tab of its own", () => {
     expect(isViewId(DECISION_HISTORY_VIEW)).toBe(true);
+  });
+
+  it("lists the archived decisions on request, marked, and opens them (T-INV-50)", async () => {
+    const openDecision = vi.fn();
+    const archivedOne = detailOf({
+      ...answered,
+      id: "DEC-000009",
+      title: "An archived question",
+      archived: true,
+      lastEventAt: "2026-10-01T08:00:00Z",
+    });
+    const { store } = storeWith([pending], undefined, null, [archivedOne]);
+    render(<DecisionHistory projectId="p1" decisions={store} openDecision={openDecision} />);
+    await screen.findByRole("list", { name: "Decisions" });
+    expect(rowTitles()).toEqual(["DEC-000012 Storage format for exported reports"]);
+    const box = screen.getByRole("checkbox", { name: /Archived/ });
+    expect(box).toHaveTextContent("");
+    expect(box.closest("label")).toHaveTextContent("Archived 1");
+    fireEvent.click(box);
+    await waitFor(() =>
+      expect(rowTitles()).toEqual([
+        "DEC-000012 Storage format for exported reports",
+        "DEC-000009 An archived question",
+      ]),
+    );
+    const rows = within(screen.getByRole("list", { name: "Decisions" })).getAllByRole("button");
+    expect(rows[1]).toHaveTextContent("Archived");
+    mouseClick(rows[1]!);
+    expect(openDecision).toHaveBeenCalledWith("DEC-000009");
+    fireEvent.click(box);
+    expect(rowTitles()).toHaveLength(1);
+  });
+
+  it("the filter is one tab stop moved with the arrow keys (WB-46, T-INV-46)", async () => {
+    const { store } = storeWith(all);
+    render(<DecisionHistory projectId="p1" decisions={store} openDecision={vi.fn()} />);
+    await screen.findByRole("list", { name: "Decisions" });
+    const radios = () =>
+      within(screen.getByRole("radiogroup", { name: "Show" })).getAllByRole("radio");
+    // All is chosen at first and is the tab stop.
+    expect(radios().map((r) => r.tabIndex)).toEqual([-1, -1, 0]);
+    radios()[2]!.focus();
+    fireEvent.keyDown(radios()[2]!, { key: "Home" });
+    expect(radios()[0]).toHaveFocus();
+    expect(radios()[0]).toHaveAttribute("aria-checked", "true");
+    expect(radios()[0]).toHaveClass("decision-history__filter--on");
+    expect(rowTitles()).toEqual(["DEC-000012 Storage format for exported reports"]);
+    fireEvent.keyDown(radios()[0]!, { key: "ArrowRight" });
+    expect(radios()[1]).toHaveFocus();
+    expect(rowTitles()).toEqual(["DEC-000013 Wording of the empty-state message"]);
   });
 
   it("lists every decision newest first with status, provenance and counts; filters and sorts", async () => {
@@ -147,6 +198,21 @@ describe("DecisionHistory", () => {
     fireEvent.keyDown(rows[0]!, { key: "ArrowUp" }); // stays at the top
     expect(document.activeElement).toBe(rows[0]);
     fireEvent.click(rows[0]!); // Enter on a button clicks it
+    expect(openDecision).toHaveBeenCalledWith("DEC-000013");
+  });
+
+  it("a row's text can be selected: a drag-selection in it does not open the decision (T-INV-13, WB-37)", async () => {
+    const openDecision = vi.fn();
+    const { store } = storeWith(all);
+    render(<DecisionHistory projectId="p1" decisions={store} openDecision={openDecision} />);
+    const list = await screen.findByRole("list", { name: "Decisions" });
+    const row = within(list).getAllByRole("button")[0]!;
+    expect(row).toHaveAttribute("data-selectable-row");
+    selectText(row);
+    mouseClick(row);
+    expect(openDecision).not.toHaveBeenCalled();
+    clearSelection();
+    mouseClick(row);
     expect(openDecision).toHaveBeenCalledWith("DEC-000013");
   });
 

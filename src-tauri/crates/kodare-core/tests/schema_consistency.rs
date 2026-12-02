@@ -25,6 +25,10 @@ const ELSEWHERE: &[(Code, &str)] = &[
     (Code::YamlDepth, "tests/yaml.rs"),
     (Code::YamlMultipleDocuments, "tests/yaml.rs"),
     (
+        Code::MergeConflict,
+        "validate.rs and kodare-decision tests/commands.rs",
+    ),
+    (
         Code::ProposalMismatch,
         "a rule between two files: validate.rs",
     ),
@@ -58,6 +62,7 @@ struct Schemas {
     answer: jsonschema::Validator,
     closed: jsonschema::Validator,
     proposed: jsonschema::Validator,
+    used: jsonschema::Validator,
 }
 
 fn schema(name: &str) -> jsonschema::Validator {
@@ -79,6 +84,7 @@ fn schemas() -> Schemas {
         answer: schema("answer"),
         closed: schema("closed"),
         proposed: schema("proposed"),
+        used: schema("used"),
     }
 }
 
@@ -91,6 +97,7 @@ impl Schemas {
             Kind::Answer => &self.answer,
             Kind::Closed => &self.closed,
             Kind::Proposed => &self.proposed,
+            Kind::Used => &self.used,
         };
         Some(
             v.iter_errors(&json)
@@ -169,7 +176,7 @@ fn every_code_has_a_fixture_or_a_named_test() {
 
 #[test]
 fn the_schemas_carry_their_template_stamp_first() {
-    for name in ["decision", "answer", "closed", "proposed"] {
+    for name in ["decision", "answer", "closed", "proposed", "used"] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../templates/decisions/schema")
             .join(format!("{name}.schema.json"));

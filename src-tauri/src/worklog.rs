@@ -16,13 +16,23 @@
 //!
 //! The resume line (REQ-WLOG-03, D-069) is Claude Code's first prompt when Kodare starts it (`claude "<line>"`):
 //! Claude Code shows it once it is ready, after its own trust question, so nothing is typed into a dialog. It names the
-//! worklog folder relative to the project root when the AI workspace is inside it, else by its absolute path — only
-//! when every component is a plain name (D-122, D-136); otherwise, or when the write gate refuses, Claude Code starts
-//! without it and a notice says why.
+//! worklog folder relative to the terminal's start directory when the AI workspace is inside the project (`..` up
+//! from a subfolder, STAB-17), else by its absolute path — only when every component is a plain name (D-122, D-136);
+//! otherwise, or when the write gate refuses, Claude Code starts without it and a notice says why. It is sent only in a
+//! project the user trusts (D-135; DEC-000013 `resume_trusted`, T-INV-30): elsewhere the line is withheld and the
+//! Claude terminal offers "Resume anyway". When Claude has a task in progress in the AI workspace's `tasks/` (T-TASK-f) the
+//! line names it — its ID, and its title reduced to [`line_title`]'s safe characters, since a task file is untrusted
+//! text and the line is put into a shell command — so Claude asks whether to continue it.
+//!
+//! The worklog's ensure also writes the task protocol `tasks/README.md` where `tasks/` exists without it
+//! ([`crate::tasks::ensure_readme`], T-TASK-f), through the same gate.
 
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
+use kodare_core::tasks::board;
+use kodare_core::tasks::model::{Assignee, TASKS_DIR};
 use serde::Serialize;
 use tauri::State;
 
@@ -32,6 +42,7 @@ use crate::aiws::resolve::State as AiwsState;
 use crate::error::{AppError, AppResult};
 use crate::fs::guard::{resolve_in_root, resolve_new, shown, RootKind};
 use crate::fs::relpath;
+use crate::fs::watch::DECISIONS_DIR;
 use crate::managed::templates;
 use crate::project::registry::Registry;
 
@@ -52,14 +63,134 @@ pub struct WorklogInfo {
     pub prompt_dir: Option<String>,
 }
 
+/// The task Claude has in progress, as the resume line names it (T-TASK-f).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InProgress {
+    /// `TASK-NNNNNN` (validated: the ID equals the file name).
+    pub id: String,
+    /// The title as [`line_title`] leaves it; empty when nothing of it is left.
+    pub title: String,
+}
+
+/// The most characters of a task's title the resume line carries.
+pub const MAX_LINE_TITLE: usize = 80;
+
+/// Punctuation a title keeps in the resume line, besides letters, digits and spaces.
+const LINE_TITLE_PUNCTUATION: &str = ".,:;-_()/+#&%!?=@";
+
+/// A task's title as the resume line may carry it: the title is untrusted text (a task file can come with a cloned
+/// repository), and the line is single-quoted into the shell command that starts Claude Code, where fish reads `\`
+/// inside quotes. So only letters, digits, spaces and [`LINE_TITLE_PUNCTUATION`] are kept — no quote, backtick,
+/// backslash, `$`, bracket or control/format character; anything else becomes a space — runs of white space are
+/// collapsed, and the result is cut to [`MAX_LINE_TITLE`] characters (`...` marks the cut).
+pub fn line_title(title: &str) -> String {
+    let kept: String = title
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == ' ' || LINE_TITLE_PUNCTUATION.contains(c) {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    let words = kept.split_whitespace().collect::<Vec<_>>().join(" ");
+    if words.chars().count() <= MAX_LINE_TITLE {
+        return words;
+    }
+    let cut: String = words.chars().take(MAX_LINE_TITLE - 3).collect();
+    format!("{}...", cut.trim_end())
+}
+
 /// The line Claude Code starts with: read the worklog, report and ask before any work (REQ-WLOG-03, D-069). `dir`
-/// is a plain path ([`crate::aiws::resolve::plain_path`]).
-pub fn resume_line(dir: &str) -> String {
+/// is a plain path ([`crate::aiws::resolve::plain_path`]). With `decisions` (the AI workspace has a `decisions/`
+/// folder) it also names `kodare-decision list --pending`, so that the agent learns the decision protocol exists
+/// (T-INV-20). With `task` (Claude's task in progress, T-TASK-f) it names the task, has Claude read it with
+/// `kodare-task show`, and asks whether to continue with it — still without starting any work.
+pub fn resume_line(dir: &str, decisions: bool, task: Option<&InProgress>) -> String {
+    let pending = if decisions {
+        ", and run kodare-decision list --pending for the decisions waiting for me"
+    } else {
+        ""
+    };
+    let (task_text, continue_with) = match task {
+        Some(t) => {
+            let id = &t.id;
+            let titled = if t.title.is_empty() {
+                String::new()
+            } else {
+                format!(" (titled \"{}\")", t.title)
+            };
+            (
+                format!(" Your task in progress is {id}{titled}: run kodare-task show {id}."),
+                format!(" with {id}"),
+            )
+        }
+        None => (String::new(), String::new()),
+    };
     format!(
         "Kodare: read {dir}/README.md and {dir}/worklog.md (\"Current state\" first) and check that state \
-         against the repository. Report it briefly and ask me whether to continue or do something else. Do not \
-         start any work until I say so."
+         against the repository{pending}.{task_text} Report it briefly and ask me whether to continue{continue_with} \
+         or do something else. Do not start any work until I say so."
     )
+}
+
+/// Claude's task in progress in the `tasks/` folder of the AI workspace at `aiws` (canonical; read beneath it, no
+/// link followed out): the first in the backlog's order when there are several (WIP 1 makes that rare). None when
+/// there is no folder, it cannot be read, or Claude has no task in progress.
+pub fn task_in_progress(aiws: &Path) -> Option<InProgress> {
+    let board = board::derive(aiws, Path::new(TASKS_DIR), SystemTime::now()).ok()?;
+    let task = board.in_progress_of(Assignee::Claude).next()?;
+    // The board has validated the ID (`TASK-NNNNNN`, the file's name); checked again before it goes into a command.
+    let plain = task
+        .task
+        .id
+        .strip_prefix("TASK-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    plain.then(|| InProgress {
+        id: task.task.id.clone(),
+        title: line_title(&task.task.title),
+    })
+}
+
+/// Whether the AI workspace of `ctx` has a `decisions/` folder (through the path guard).
+fn has_decisions(ctx: &Context) -> bool {
+    ctx.base.as_ref().is_some_and(|b| {
+        resolve_in_root(&b.root, &b.rel.join(DECISIONS_DIR)).is_ok_and(|p| p.is_dir())
+    })
+}
+
+/// The worklog folder `dir` as a Claude Code started in `start` finds it (STAB-17, T-INV-30). `dir` is a line's path
+/// ([`Context::named`] plus `/worklog`): absolute, kept as it is, or relative to the project root; `start` is the
+/// terminal's start directory relative to the project root (from the canonical start directory; empty for the root).
+/// A relative `dir` is made relative to `start`: up (`..`) out of the part of `start` it does not share, then the rest
+/// of `dir` — so the result holds only `..`, `.` and `dir`'s own plain names. None when `start` is not a relative
+/// path below the root (it has `..` or a root of its own).
+pub fn dir_from(dir: &str, start: &Path) -> Option<String> {
+    let mut from = Vec::new();
+    for component in start.components() {
+        match component {
+            Component::Normal(name) => from.push(name),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if dir.starts_with('/') {
+        return Some(dir.to_owned());
+    }
+    let target: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+    let shared = from
+        .iter()
+        .zip(&target)
+        .take_while(|(a, b)| a.to_str() == Some(**b))
+        .count();
+    let mut parts = vec![".."; from.len() - shared];
+    parts.extend(&target[shared..]);
+    Some(if parts.is_empty() {
+        ".".into()
+    } else {
+        parts.join("/")
+    })
 }
 
 /// The first prompt for a new Claude Code session, and the notice when there is none although there would be one.
@@ -67,20 +198,48 @@ pub fn resume_line(dir: &str) -> String {
 pub struct Resume {
     pub prompt: Option<String>,
     pub notice: Option<String>,
+    /// The resume line Kodare did not send because the user does not trust the project (DEC-000013 `resume_trusted`,
+    /// T-INV-30): the Claude terminal offers it with "Resume anyway", which types it under the safe-send rules.
+    pub withheld: Option<String>,
 }
 
-/// The resume line for the project `project_id` at `root` (canonical) whose AI workspace is `ctx`, when `wanted`
+/// What a new Claude Code session asks of the resume line: whether `claude.resumeFromWorklog` wants one, whether the
+/// user trusts the project (D-135), and the terminal's start directory relative to the project root (empty: the root).
+#[derive(Debug, Clone, Copy)]
+pub struct ResumeAsk<'a> {
+    pub wanted: bool,
+    pub trusted: bool,
+    pub start: &'a Path,
+}
+
+impl ResumeAsk<'static> {
+    /// Wanted, in a trusted project, for a terminal that starts in the project root.
+    pub fn trusted_at_root() -> Self {
+        Self {
+            wanted: true,
+            trusted: true,
+            start: Path::new(""),
+        }
+    }
+}
+
+/// The resume line for the project `project_id` at `root` (canonical) whose AI workspace is `ctx`, when `ask.wanted`
 /// (`claude.resumeFromWorklog`): only when the AI workspace exists and the write gate lets this project use it (its
-/// worklog files are created here when missing, D-118), and only naming a plain path (D-122). A missing or
+/// worklog files are created here when missing, D-118), and only naming a plain path (D-122) — relative to the
+/// terminal's start directory `ask.start` when the AI workspace is inside the project (STAB-17). A missing or
 /// unconfirmed AI workspace gives no line and no notice (nothing to resume from yet; the trust notice asks).
+///
+/// In a project the user does not trust (D-135; DEC-000013 `resume_trusted`) the line is not sent: the worklog is the
+/// repository's text, and a cloned repository can bring one written to steer Claude (S-A10). The line is `withheld`
+/// instead, for the Claude terminal's "Resume anyway".
 pub fn resume_with(
     locks: &Locks,
     ctx: &Context,
     project_id: &uuid::Uuid,
     root: &Path,
-    wanted: bool,
+    ask: ResumeAsk<'_>,
 ) -> Resume {
-    if !wanted
+    if !ask.wanted
         || matches!(
             ctx.status.state,
             AiwsState::Missing | AiwsState::Unconfirmed
@@ -89,39 +248,70 @@ pub fn resume_with(
         return Resume::default();
     }
     let without = |why: String| Resume {
-        prompt: None,
         notice: Some(format!(
             "Claude Code starts without the worklog resume line: {why}"
         )),
+        ..Resume::default()
     };
     let info = match ensure_with(locks, ctx, project_id, root) {
         Ok(Some(info)) => info,
         Ok(None) => return Resume::default(),
         Err(r) => return without(r.message()),
     };
-    match info.prompt_dir {
-        Some(dir) => Resume {
-            prompt: Some(resume_line(&dir)),
-            notice: None,
-        },
-        None => without(format!(
+    let Some(named) = info.prompt_dir else {
+        return without(format!(
             "the AI workspace's path {} is not made of plain names (letters, digits, '.', '_', '-'), so it is not \
              put into a line for Claude Code. Tell Claude Code yourself where the worklog is, or use a folder with \
              such a path.",
             ctx.status.path
-        )),
+        ));
+    };
+    let Some(dir) = dir_from(&named, ask.start) else {
+        return without(format!(
+            "its start directory {} is not a folder of the project.",
+            ask.start.display()
+        ));
+    };
+    let line = resume_line(
+        &dir,
+        has_decisions(ctx),
+        task_in_progress(&ctx.status.canonical).as_ref(),
+    );
+    if ask.trusted {
+        Resume {
+            prompt: Some(line),
+            ..Resume::default()
+        }
+    } else {
+        Resume {
+            withheld: Some(line),
+            ..Resume::default()
+        }
     }
 }
 
-/// [`resume_with`] for a new Claude Code session of the project at `root`, with the settings read now.
-pub fn resume_prompt(root: &Path, project_id: &uuid::Uuid) -> Resume {
-    let loaded = crate::settings::load(crate::paths::config_dir().as_deref(), Some(root));
+/// [`resume_with`] for a new Claude Code session of the project at `root` (canonical) that starts in `start`
+/// (relative to the root, empty for the root), with the settings and the project trust read now.
+pub fn resume_prompt(root: &Path, project_id: &uuid::Uuid, start: &Path) -> Resume {
+    let config = crate::paths::config_dir();
+    let loaded = crate::settings::load(config.as_deref(), Some(root));
     let wanted = loaded.settings.claude.resume_from_worklog;
     if !wanted {
         return Resume::default();
     }
+    let trusted = crate::project_trust::is_trusted(config.as_deref(), project_id, root);
     let ctx = crate::aiws::context(root, project_id);
-    resume_with(Locks::global(), &ctx, project_id, root, wanted)
+    resume_with(
+        Locks::global(),
+        &ctx,
+        project_id,
+        root,
+        ResumeAsk {
+            wanted,
+            trusted,
+            start,
+        },
+    )
 }
 
 /// Creates the folders of `rel` that are missing, one by one through the guard (also the AI workspace's own, by
@@ -217,6 +407,10 @@ pub fn ensure_with(
         )))
     })?;
     let mut info = ensure(&base.root, &base.rel).map_err(Refusal::State)?;
+    // The task protocol where `tasks/` came without it (`kodare-task new`), best effort (T-TASK-f).
+    if let Err(e) = crate::tasks::ensure_readme(&ctx.status.canonical) {
+        crate::diag_warn!("worklog", "kodare: the tasks README was not written: {e}");
+    }
     info.root = base.kind;
     info.prompt_dir = ctx.named().map(|d| format!("{d}/{WORKLOG_DIR}"));
     Ok(Some(info))
@@ -258,10 +452,161 @@ mod tests {
 
     #[test]
     fn the_resume_line_names_the_worklog_files() {
-        let line = resume_line("workspace/worklog");
+        let line = resume_line("workspace/worklog", false, None);
         assert!(line.contains("workspace/worklog/README.md and workspace/worklog/worklog.md"));
         assert!(line.contains("Do not start any work until I say so."));
+        assert!(!line.contains("kodare-decision"));
         assert!(!line.contains('\n') && !line.contains('\''));
+    }
+
+    #[test]
+    fn the_resume_line_names_pending_decisions_when_asked() {
+        // T-INV-20: the agent learns that the decision protocol exists; still one short line.
+        let line = resume_line("workspace/worklog", true, None);
+        assert!(line.contains("workspace/worklog/README.md and workspace/worklog/worklog.md"));
+        assert!(
+            line.contains("run kodare-decision list --pending"),
+            "{line}"
+        );
+        assert!(line.contains("Do not start any work until I say so."));
+        assert!(!line.contains('\n') && !line.contains('\'') && !line.contains('`'));
+        assert!(line.len() < resume_line("workspace/worklog", false, None).len() + 80);
+    }
+
+    #[test]
+    fn the_resume_line_names_the_task_in_progress_but_starts_nothing() {
+        // T-TASK-f: the task in progress is named so Claude continues it — after asking (D-069).
+        let task = InProgress {
+            id: "TASK-000012".into(),
+            title: line_title("Terminals keep the user's PATH order"),
+        };
+        let line = resume_line("workspace/worklog", true, Some(&task));
+        assert_eq!(
+            line,
+            "Kodare: read workspace/worklog/README.md and workspace/worklog/worklog.md (\"Current state\" first) and \
+             check that state against the repository, and run kodare-decision list --pending for the decisions \
+             waiting for me. Your task in progress is TASK-000012 (titled \"Terminals keep the user s PATH order\"): \
+             run kodare-task show TASK-000012. Report it briefly and ask me whether to continue with TASK-000012 or \
+             do something else. Do not start any work until I say so."
+        );
+        assert!(!line.contains('\n') && !line.contains('\'') && !line.contains('`'));
+        // A title with nothing left: the ID alone.
+        let bare = InProgress {
+            id: "TASK-000003".into(),
+            title: line_title("\"`$'\\"),
+        };
+        let line = resume_line("workspace/worklog", false, Some(&bare));
+        assert!(
+            line.contains(
+                "Your task in progress is TASK-000003: run kodare-task show TASK-000003."
+            ),
+            "{line}"
+        );
+        assert!(line.contains("continue with TASK-000003 or do something else"));
+    }
+
+    #[test]
+    fn the_worklog_folder_is_named_from_the_start_directory() {
+        // STAB-17: relative to where Claude Code starts; only `..`, `.` and the folder's own names.
+        let from = |dir: &str, start: &str| dir_from(dir, Path::new(start));
+        assert_eq!(
+            from("workspace/worklog", "").as_deref(),
+            Some("workspace/worklog")
+        );
+        assert_eq!(
+            from("workspace/worklog", ".").as_deref(),
+            Some("workspace/worklog")
+        );
+        assert_eq!(
+            from("workspace/worklog", "src").as_deref(),
+            Some("../workspace/worklog")
+        );
+        assert_eq!(
+            from("ai/ws/worklog", "src/a b/c").as_deref(),
+            Some("../../../ai/ws/worklog")
+        );
+        assert_eq!(from("ai/ws/worklog", "ai").as_deref(), Some("ws/worklog"));
+        assert_eq!(
+            from("ai/ws/worklog", "ai/other").as_deref(),
+            Some("../ws/worklog")
+        );
+        assert_eq!(from("ai/ws/worklog", "ai/ws/worklog").as_deref(), Some("."));
+        assert_eq!(
+            from("ai/ws/worklog", "ai/ws/worklog/x").as_deref(),
+            Some("..")
+        );
+        // A name is shared only when it is the same name.
+        assert_eq!(from("ai/worklog", "aim").as_deref(), Some("../ai/worklog"));
+        // An absolute folder stays as it is.
+        assert_eq!(
+            from("/home/u/ai/worklog", "src").as_deref(),
+            Some("/home/u/ai/worklog")
+        );
+        // A start directory that is not below the root.
+        assert_eq!(from("workspace/worklog", "../x"), None);
+        assert_eq!(from("workspace/worklog", "/etc"), None);
+    }
+
+    #[test]
+    fn a_title_keeps_only_safe_characters_and_is_cut() {
+        assert_eq!(
+            line_title("Fix: the PATH order (BUG-04), 100% #2 & más!"),
+            "Fix: the PATH order (BUG-04), 100% #2 & más!"
+        );
+        // Quotes, backticks, backslashes, $, brackets, format characters and control characters go.
+        assert_eq!(
+            line_title("Run `rm -rf ~` \\' \"now\" $(id) {x} [y] <z> |a\u{202e}b\u{7}c"),
+            "Run rm -rf now (id) x y z a b c"
+        );
+        assert_eq!(
+            line_title("  many   spaces\u{a0}here  "),
+            "many spaces here"
+        );
+        let long = "word ".repeat(40);
+        let cut = line_title(&long);
+        assert!(cut.chars().count() <= MAX_LINE_TITLE, "{cut}");
+        assert!(
+            cut.ends_with("...") && cut.starts_with("word word"),
+            "{cut}"
+        );
+        let wide = "å".repeat(200);
+        assert_eq!(line_title(&wide).chars().count(), MAX_LINE_TITLE);
+    }
+
+    #[test]
+    fn the_task_in_progress_is_claudes() {
+        let (_t, r) = root();
+        assert_eq!(task_in_progress(&r), None, "no tasks folder");
+        let tasks = r.join("tasks");
+        fs::create_dir(&tasks).unwrap();
+        let task = |id: &str, status: &str, assignee: &str, title: &str| {
+            fs::write(
+                tasks.join(format!("{id}.md")),
+                format!(
+                    "---\nschema_version: 1\nid: {id}\ntitle: {title}\nstatus: {status}\n\
+                     created_at: 2026-11-29T15:10:00+01:00\nupdated_at: 2026-11-29T15:10:00+01:00\n\
+                     created_by: user\nassignee: {assignee}\nlabels: []\nblocked_reason: null\nrefs: []\n---\n\n\
+                     ## Description\n\nx\n"
+                ),
+            )
+            .unwrap();
+        };
+        task("TASK-000001", "todo", "claude", "Waiting");
+        task("TASK-000002", "in_progress", "user", "The user's own");
+        assert_eq!(task_in_progress(&r), None, "only the user's is in progress");
+        task("TASK-000003", "in_progress", "claude", "Keep `PATH` order");
+        assert_eq!(
+            task_in_progress(&r),
+            Some(InProgress {
+                id: "TASK-000003".into(),
+                title: "Keep PATH order".into()
+            })
+        );
+        // A tasks link out of the AI workspace is not followed.
+        let (_o, outside) = root();
+        fs::rename(&tasks, outside.join("tasks")).unwrap();
+        std::os::unix::fs::symlink(outside.join("tasks"), &tasks).unwrap();
+        assert_eq!(task_in_progress(&r), None);
     }
 
     #[test]
@@ -274,7 +619,7 @@ mod tests {
             vec!["ai/ws/worklog/README.md", "ai/ws/worklog/worklog.md"]
         );
         let readme = fs::read_to_string(r.join("ai/ws/worklog/README.md")).unwrap();
-        assert!(readme.starts_with("<!-- Kodare template worklog-README v3."));
+        assert!(readme.starts_with("<!-- Kodare template worklog-README v4."));
         let log = fs::read_to_string(r.join("ai/ws/worklog/worklog.md")).unwrap();
         assert!(log.contains("## Current state"));
     }

@@ -61,6 +61,18 @@ describe("documents model", () => {
     expect(D.gotoDone(m, "a.txt").docs[0]!.goto).toBeNull();
   });
 
+  it("opens at a heading (`other.md#usage`), also when the tab exists, keeping its mode (T-INV-66)", () => {
+    let m = D.openFile(D.EMPTY_DOCUMENTS, "a.md", { anchor: "usage" });
+    expect(doc(m, "a.md")).toMatchObject({ anchor: "usage", mode: "preview" });
+    m = D.anchorDone(m, "a.md");
+    expect(doc(m, "a.md").anchor).toBeNull();
+    m = D.openFile(m, "b.md");
+    m = D.openFile(m, "a.md", { anchor: "install" });
+    expect(m.activeId).toBe("a.md");
+    expect(doc(m, "a.md")).toMatchObject({ anchor: "install", mode: "preview" });
+    expect(D.anchorDone(D.anchorDone(m, "a.md"), "a.md").docs[0]!.anchor).toBeNull();
+  });
+
   it("closing the active tab activates the right neighbour, else the left (AC-M3-17)", () => {
     let m = ["a", "b", "c"].reduce((acc, p) => D.openFile(acc, p), D.EMPTY_DOCUMENTS);
     m = D.activate(m, "b");
@@ -260,6 +272,33 @@ describe("image modes (D-060)", () => {
   });
 });
 
+describe("documents.defaultMode (T-INV-73, DOC-06)", () => {
+  it("opens plain text and code in Edit when set; files with a view of their own keep it", () => {
+    expect(D.defaultMode("src/a.rs")).toBe("view");
+    expect(D.defaultMode("src/a.rs", "view")).toBe("view");
+    expect(D.defaultMode("src/a.rs", "edit")).toBe("edit");
+    expect(D.defaultMode("notes.txt", "edit")).toBe("edit");
+    for (const [name, mode] of [
+      ["README.md", "preview"],
+      ["index.html", "rendered"],
+      ["data.csv", "table"],
+      ["a.json", "tree"],
+      ["logo.svg", "image"],
+      ["a.png", "image"],
+    ] as const)
+      expect(D.defaultMode(name, "edit")).toBe(mode);
+    const m = D.openFile(D.EMPTY_DOCUMENTS, "src/a.rs", { textMode: "edit" });
+    expect(m.docs[0]!.mode).toBe("edit");
+    // An explicit mode and a line still decide.
+    expect(
+      D.openFile(D.EMPTY_DOCUMENTS, "a.rs", { textMode: "edit", mode: "diff" }).docs[0]!.mode,
+    ).toBe("diff");
+    expect(
+      D.openFile(D.EMPTY_DOCUMENTS, "a.rs", { textMode: "edit", goto: { line: 3 } }).docs[0]!.mode,
+    ).toBe("view");
+  });
+});
+
 describe("GitHub pull-request views (T-CHG-13)", () => {
   it("round-trip through the view id; only checked repository names and numbers are views", () => {
     const view = D.githubPrView("octo/hello", 7);
@@ -274,6 +313,55 @@ describe("GitHub pull-request views (T-CHG-13)", () => {
       "github:a/b/c#1",
       "github:a b/c#1",
     ])
+      expect(D.isViewId(bad), bad).toBe(false);
+  });
+});
+
+describe("Git diff views (T-INV-33, WA-04)", () => {
+  it("round-trip through the view id; only relative paths without dot components are views", () => {
+    const view = D.gitDiffView("src/gone.ts");
+    expect(view).toBe("gitdiff:src/gone.ts");
+    expect(D.gitDiffPathOf(view)).toBe("src/gone.ts");
+    expect(D.viewTitle(view)).toBe("gone.ts (diff)");
+    expect(D.isViewId(view)).toBe(true);
+    for (const bad of [
+      "gitdiff:",
+      "gitdiff:/etc/passwd",
+      "gitdiff:../x",
+      "gitdiff:a//b",
+      "gitdiff:a/./b",
+    ])
+      expect(D.isViewId(bad), bad).toBe(false);
+    const m = D.openView(D.EMPTY_DOCUMENTS, view);
+    expect(m.docs[0]!.title).toBe("gone.ts (diff)");
+  });
+});
+
+describe("commit and history views (T-INV-36)", () => {
+  it("a commit view names a hash of 4 to 64 hex digits; its title is the short hash", () => {
+    const view = D.commitView("abcdef1234567890");
+    expect(view).toBe("commit:abcdef1234567890");
+    expect(D.commitOf(view)).toBe("abcdef1234567890");
+    expect(D.viewTitle(view)).toBe("abcdef12");
+    expect(D.isViewId(view)).toBe(true);
+    for (const bad of [
+      "commit:",
+      "commit:abc",
+      "commit:HEAD",
+      "commit:--all",
+      `commit:${"a".repeat(65)}`,
+    ])
+      expect(D.isViewId(bad), bad).toBe(false);
+  });
+
+  it("a history view names a project path or the project folder", () => {
+    expect(D.gitHistoryView("src/a.ts")).toBe("githistory:src/a.ts");
+    expect(D.gitHistoryPathOf("githistory:src/a.ts")).toBe("src/a.ts");
+    expect(D.viewTitle(D.gitHistoryView("src/a.ts"))).toBe("a.ts (history)");
+    expect(D.gitHistoryPathOf("githistory:")).toBe("");
+    expect(D.viewTitle(D.gitHistoryView(""))).toBe("History");
+    expect(D.isViewId("githistory:")).toBe(true);
+    for (const bad of ["githistory:/etc", "githistory:../x", "githistory:a//b", "githistory:./a"])
       expect(D.isViewId(bad), bad).toBe(false);
   });
 });

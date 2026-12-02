@@ -6,17 +6,24 @@
 //
 // The header names the project and switches among the main window's open projects (each with its waiting count);
 // "Follow the active tab" makes the window follow the main window's project tab (the default), else it stays where
-// it is. Its two window options (D-164): "Always on top" and "Open at start" (when it was open as Kodare closed).
+// it is. Its two window options (D-164), in the "Window" menu (T-INV-48): "Always on top" and "Open at start" (when
+// it was open as Kodare closed).
 //
 // Keyboard (AC-M7-09): Up/Down/Home/End in the list, Enter opens (the focus goes to the decision's first open
 // question), Tab into the questions, Esc back to the list (to the same row), Ctrl+W closes the window. Opening a
 // decision from the list is the user stepping in: auto mode's countdown for it stops (D-165), as in the widget.
 //
 // T-M7-07: a project file named in a decision opens in the main window's Documents (this window reads no file);
-// closing the window with an unsent answer asks first ("Discard and close" / "Keep editing").
+// closing the window with an unsent answer asks first ("Discard and close" / "Keep editing", focused — the common
+// order of Kodare's questions, UX-21).
+//
+// T-INV-48: saving a first answer moves on to the next waiting decision (blocking first) and says so in the notice
+// line (WB-25); the header shows auto mode's level, which opens the setting in the main window (WB-24); "Always on
+// top" and "Open at start" sit in a "Window" menu beside "Follow the active tab" (WB-29, D-196); blocking is amber
+// (WB-28).
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useStore } from "zustand";
-import type { DecisionsStore, ProjectDecisions } from "../state/decisions";
+import { detailKey, type DecisionsStore, type ProjectDecisions } from "../state/decisions";
 import type { DecisionAutoStore } from "../state/decisionAuto";
 import { DialogButton, DialogCard } from "../ui/common/DialogCard";
 import { DecisionHistory } from "../ui/documents/decision/DecisionHistory";
@@ -26,7 +33,9 @@ import {
   type DecisionAnswering,
 } from "../ui/documents/decision/DecisionView";
 import { unsentDrafts } from "../ui/documents/decision/drafts";
-import { sortEntries, visible } from "../ui/documents/decision/render";
+import { sortEntries, visible, waitingAfter } from "../ui/documents/decision/render";
+import { ContextMenu } from "../ui/ContextMenu";
+import { AutoChip } from "../widgets/decisions/AutoChip";
 import { returnToWidget } from "../widgets/decisions/focusReturn";
 import { currentProject, type InboxStore } from "./inboxState";
 
@@ -73,7 +82,11 @@ export function InboxApp({ inbox, decisions, answering, auto }: InboxAppProps) {
   const byProject = useStore(decisions, (s) => s.byProject);
   const narrow = useNarrow();
   const [detailShown, setDetailShown] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  /** The notice line: an info (a saved answer, moved on) or a warning (a link's failure). */
+  const [notice, setNotice] = useState<{ text: string; level: "info" | "warning" } | null>(null);
+  const [menuAt, setMenuAt] = useState<{ x: number; y: number } | null>(null);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const closingByPress = useRef(false);
   const switcherId = useId();
 
   const projectId = project?.id ?? null;
@@ -108,6 +121,37 @@ export function InboxApp({ inbox, decisions, answering, auto }: InboxAppProps) {
 
   // A new project: back to its list in a narrow window.
   useEffect(() => setDetailShown(false), [projectId]);
+
+  // A first answer saved here: on to the next waiting decision (blocking first), said in the notice line (WB-25). A
+  // correction stays (its view offers "Next waiting decision").
+  useEffect(
+    () =>
+      answering.drafts.subscribe((s, prev) => {
+        const st = inbox.getState();
+        const pid = st.current;
+        const sel = pid !== null ? st.selected[pid] : undefined;
+        if (pid === null || sel === undefined) return;
+        const key = detailKey(pid, sel);
+        const d = s.drafts[key];
+        if (d?.phase !== "saved" || prev.drafts[key]?.phase === "saved" || d.mode !== "answer")
+          return;
+        const p = decisions.getState().byProject[pid];
+        const waiting = waitingAfter(p?.kind === "ready" ? p.summary.entries : [], sel);
+        const next = waiting[0];
+        if (next) {
+          st.select(next.id);
+          setNotice({
+            level: "info",
+            text: `Answer to ${sel} saved. Showing the next waiting decision, ${next.id} (${waiting.length} left).`,
+          });
+        } else
+          setNotice({
+            level: "info",
+            text: `Answer to ${sel} saved. Nothing else is waiting for you.`,
+          });
+      }),
+    [answering.drafts, decisions, inbox],
+  );
 
   const open = (decisionId: string) => {
     // Opening it is the user stepping in: a running countdown stops for good (D-165).
@@ -208,7 +252,7 @@ export function InboxApp({ inbox, decisions, answering, auto }: InboxAppProps) {
                 links={{
                   openDecision: (id) => open(id),
                   openFile: (path, line) => void inbox.getState().openFile(project.id, path, line),
-                  notify: (text) => setNotice(text),
+                  notify: (text) => setNotice({ text, level: "warning" }),
                 }}
               />
             ) : (
@@ -255,6 +299,17 @@ export function InboxApp({ inbox, decisions, answering, auto }: InboxAppProps) {
                   {waitingText(summary)}
                 </span>
               )}
+              {project && auto && (
+                <AutoChip
+                  projectId={project.id}
+                  auto={auto}
+                  onOpen={
+                    inbox.getState().canOpenSettings
+                      ? () => void inbox.getState().openSettings(project.id)
+                      : undefined
+                  }
+                />
+              )}
             </>
           )}
         </div>
@@ -270,43 +325,81 @@ export function InboxApp({ inbox, decisions, answering, auto }: InboxAppProps) {
             />
             Follow the active tab
           </label>
-          <label className="inbox__option" title="Keep this window above other windows">
-            <input
-              type="checkbox"
-              checked={alwaysOnTop}
-              onChange={(e) => void inbox.getState().setOptions({ alwaysOnTop: e.target.checked })}
-            />
-            Always on top
-          </label>
-          <label
-            className="inbox__option"
-            title="Open this window again when Kodare starts, if it was open when Kodare closed"
-          >
-            <input
-              type="checkbox"
-              checked={reopenAtStart}
-              onChange={(e) =>
-                void inbox.getState().setOptions({ reopenAtStart: e.target.checked })
+          <button
+            ref={menuButton}
+            type="button"
+            className="inbox__menu-button"
+            aria-haspopup="menu"
+            aria-expanded={menuAt !== null}
+            title="Always on top, Open at start"
+            // A press while the menu is open closes it (the menu's own outside-press does): the click must not
+            // open it again.
+            onMouseDown={() => {
+              closingByPress.current = menuAt !== null;
+            }}
+            onClick={(e) => {
+              if (closingByPress.current) {
+                closingByPress.current = false;
+                return;
               }
-            />
-            Open at start
-          </label>
+              const r = e.currentTarget.getBoundingClientRect();
+              setMenuAt((m) => (m ? null : { x: r.left, y: r.bottom }));
+            }}
+          >
+            Window ▾
+          </button>
         </div>
       </header>
-      {(optionsError !== null || fileError !== null || notice !== null) && (
-        <p className="inbox__notice" role="alert">
+      {menuAt && (
+        <ContextMenu
+          x={menuAt.x}
+          y={menuAt.y}
+          label="Window options"
+          items={[
+            {
+              label: "Always on top",
+              checked: alwaysOnTop,
+              onSelect: () => void inbox.getState().setOptions({ alwaysOnTop: !alwaysOnTop }),
+            },
+            {
+              label: "Open at start",
+              checked: reopenAtStart,
+              onSelect: () => void inbox.getState().setOptions({ reopenAtStart: !reopenAtStart }),
+            },
+          ]}
+          onClose={() => {
+            setMenuAt(null);
+            // Back to the button when the menu took the focus along (T-UX-01).
+            setTimeout(() => {
+              const at = document.activeElement;
+              if (!at || at === document.body) menuButton.current?.focus();
+            }, 0);
+          }}
+        />
+      )}
+      {(optionsError !== null || fileError !== null) && (
+        <p className="inbox__notice selectable" role="alert">
           {optionsError !== null
             ? `Could not change the window option: ${visible(optionsError)}`
-            : visible(fileError ?? notice ?? "")}
+            : visible(fileError ?? "")}
         </p>
       )}
-      <main className="inbox__body">{body}</main>
+      {optionsError === null && fileError === null && notice !== null && (
+        <p
+          className={`inbox__notice inbox__notice--${notice.level} selectable`}
+          role={notice.level === "info" ? "status" : "alert"}
+        >
+          {visible(notice.text)}
+        </p>
+      )}
+      <main className="inbox__body selectable">{body}</main>
       {closeAsked && <CloseQuestion inbox={inbox} answering={answering} />}
     </div>
   );
 }
 
-/** Closing the window with unsent answers (T-M7-07): they are named; "Keep editing" (focused) or discard and close. */
+/** Closing the window with unsent answers (T-M7-07): they are named; "Discard and close" (the primary, red) or "Keep
+ * editing" (the safe one, focused) — the common order of Kodare's questions (UX-21, DialogCard.tsx). */
 function CloseQuestion({ inbox, answering }: { inbox: InboxStore; answering: DecisionAnswering }) {
   const drafts = useStore(answering.drafts, (s) => s.drafts);
   const projects = useStore(inbox, (s) => s.projects);
@@ -326,9 +419,6 @@ function CloseQuestion({ inbox, answering }: { inbox: InboxStore; answering: Dec
       className="inbox__close-question"
       actions={
         <>
-          <DialogButton autoFocus kind="accent" onClick={() => inbox.getState().keepOpen()}>
-            Keep editing
-          </DialogButton>
           <DialogButton
             kind="danger"
             onClick={() => {
@@ -338,6 +428,9 @@ function CloseQuestion({ inbox, answering }: { inbox: InboxStore; answering: Dec
             }}
           >
             Discard and close
+          </DialogButton>
+          <DialogButton autoFocus onClick={() => inbox.getState().keepOpen()}>
+            Keep editing
           </DialogButton>
         </>
       }

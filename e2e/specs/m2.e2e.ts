@@ -7,6 +7,7 @@ import { existsSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { drag, LOCKED } from "../helpers";
 import { E2E_APPLICATION, E2E_PROJECTS } from "../paths";
+import { Key } from "webdriverio";
 
 const BETA = E2E_PROJECTS[1]!;
 const B = "[aria-label='beta']";
@@ -173,5 +174,101 @@ describe("M2: live terminals", () => {
     expect(notices.map(String)).toContainEqual(
       "The terminal's last directory moving no longer exists; it starts in the project root.",
     );
+  });
+
+  it("a click outside text fields gives the typing focus back to the terminal; its header and Ctrl+Shift+T focus it (T-UX-01)", async () => {
+    // From the test above: personal is in sub/, claude in the project root, so `pwd` tells which shell got the keys.
+    const keys = async (text: string) => {
+      for (const ch of text) await browser.keys([ch]);
+      await browser.keys(["Enter"]);
+    };
+    // Which terminal has the keyboard (checked before typing, so a failure says where the focus went).
+    const focused = () =>
+      browser.execute(
+        () =>
+          document.activeElement?.closest<HTMLElement>("[data-terminal-role]")?.dataset
+            .terminalRole ?? document.activeElement?.tagName,
+      );
+    // A click on the left panel's Workspace tab (a button) after typing in Personal: the keys still reach Personal.
+    await $(`${B} [data-terminal-role='personal'] .terminal__xterm`).click();
+    await $(`${B} [id^='left-tab-'][id$='-workspace']`).click();
+    expect(await focused()).toBe("personal");
+    await keys("pwd > focus-tab.txt");
+    expect(await fileText("sub/focus-tab.txt")).toBe(join(BETA, "sub"));
+    // The statusbar's clock (text): the same.
+    await $(".statusbar__clock").click();
+    expect(await focused()).toBe("personal");
+    await keys("pwd > focus-statusbar.txt");
+    expect(await fileText("sub/focus-statusbar.txt")).toBe(join(BETA, "sub"));
+    await $(`${B} [id^='left-tab-'][id$='-files']`).click();
+    // A click on the Claude pane's header focuses its terminal, not the pane.
+    await $(`${B} [data-terminal-role='claude'] .terminal__header`).click();
+    expect(await focused()).toBe("claude");
+    await keys("pwd > focus-header.txt");
+    expect(await fileText("focus-header.txt")).toBe(BETA);
+    // Ctrl+Shift+T from the Personal terminal focuses the Claude terminal.
+    await $(`${B} [data-terminal-role='personal'] .terminal__xterm`).click();
+    await browser.keys(["Control", "Shift", "t"]);
+    await keys("pwd > focus-shortcut.txt");
+    expect(await fileText("focus-shortcut.txt")).toBe(BETA);
+  });
+
+  it("terminals find kodare-decision through a private folder and keep the user's PATH order (T-INV-02, BUG-04)", async () => {
+    await type("claude", 'command -v kodare-decision > which.txt; printf %s "$PATH" > path.txt');
+    expect(await fileText("which.txt")).toMatch(/\/kodare\/bin\/kodare-decision$/);
+    const [first, ...rest] = (await fileText("path.txt")).split(":");
+    expect(first).toMatch(/\/kodare\/bin$/);
+    // The folder of Kodare's executable is not put before the user's entries any more.
+    const appDir = E2E_APPLICATION.slice(0, E2E_APPLICATION.lastIndexOf("/"));
+    expect(rest[0]).not.toBe(appDir);
+  });
+
+  it("Ctrl+Shift+F finds text in the scrollback and counts it; Escape returns to the terminal (T-INV-58)", async () => {
+    const pane = `${B} [data-terminal-role='personal']`;
+    // The needle is printed, not typed: the command line holds `k%sw`, the output `k7w` three times.
+    await type("personal", "printf 'k%sw\\n' 7 7 7");
+    await browser.keys(["Control", "Shift", "f"]);
+    const field = $(`${pane} input[aria-label='Find in terminal']`);
+    await field.waitForExist({ timeout: 5000 });
+    expect(await browser.execute(() => document.activeElement?.getAttribute("aria-label"))).toBe(
+      "Find in terminal",
+    );
+    for (const ch of "k7w") await browser.keys([ch]);
+    const status = $(`${pane} .terminal-find [role='status']`);
+    await browser.waitUntil(async () => /(of 3|3 matches)$/.test(await status.getText()), {
+      timeout: 5000,
+      timeoutMsg: "the find bar did not count three matches",
+    });
+    await browser.keys(["Escape"]);
+    await field.waitForExist({ reverse: true, timeout: 5000 });
+    expect(
+      await browser.execute(
+        () =>
+          document.activeElement?.closest<HTMLElement>("[data-terminal-role]")?.dataset
+            .terminalRole,
+      ),
+    ).toBe("personal");
+  });
+
+  it("Ctrl+C/Z/D/R/L, Alt and F keys reach the shell as their bytes (AC-M2-19, TASK-000015)", async () => {
+    // The terminal reads exactly the keys' 12 bytes in raw mode (so none acts on the shell meanwhile) into a file.
+    const path = join(BETA, "keys.bin");
+    rmSync(path, { force: true });
+    // An absolute path: an earlier test left this terminal in beta/sub.
+    await type("personal", `stty raw -echo; timeout 8 head -c 12 > ${path}; stty sane`);
+    await browser.pause(500);
+    await browser.keys(["Control", "r"]);
+    await browser.keys(["Control", "l"]);
+    await browser.keys(["Alt", "x"]);
+    await browser.keys([Key.F5]);
+    await browser.keys(["Control", "c"]);
+    await browser.keys(["Control", "z"]);
+    await browser.keys(["Control", "d"]);
+    await browser.waitUntil(() => existsSync(path) && readFileSync(path).length >= 12, {
+      timeout: 10_000,
+      timeoutMsg: `the keys did not arrive: ${existsSync(path) ? readFileSync(path).toString("hex") : "no file"}`,
+    });
+    expect(readFileSync(path).toString("hex")).toBe("120c1b781b5b31357e031a04");
+    rmSync(path, { force: true });
   });
 });

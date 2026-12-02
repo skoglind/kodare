@@ -1,4 +1,4 @@
-<!-- Kodare template decisions-README v1. Kodare creates this file when it is missing and never changes it. -->
+<!-- Kodare template decisions-README v4. Kodare creates this file when it is missing and never changes it. -->
 
 # Decisions
 
@@ -28,9 +28,11 @@ If you are an AI agent, read this file before you create a decision or act on an
 | `DEC-NNNNNN.answer.<n>.yaml` | Kodare                                         | a corrected answer (version n = 2, 3, …) |
 | `DEC-NNNNNN.closed.yaml`     | you (`kodare-decision withdraw` / `supersede`) | the decision withdrawn or superseded     |
 | `DEC-NNNNNN.proposed.yaml`   | you (`kodare-decision answer`, auto mode only) | your proposed answer                     |
+| `DEC-NNNNNN.used.yaml`       | you (`kodare-decision used`)                   | you have acted on the active answer      |
+| `archive/<year>/DEC-NNNNNN/` | Kodare (moves the files)                       | settled decisions, files unchanged       |
 | `schema/*.schema.json`       | Kodare                                         | JSON Schemas of the files                |
 
-`NNNNNN` is six digits (`DEC-000001`, …); IDs are never reused. Files are YAML, UTF-8, at most 256 KiB, without custom
+`NNNNNN` is six digits (`DEC-000001`, …); IDs are never reused, archived ones included. Files are YAML, UTF-8, at most 256 KiB, without custom
 tags, anchors or aliases. Unknown fields are rejected, except fields whose name starts with `x_` (your own notes).
 Write the option IDs `yes` and `no` quoted (`"yes"`, `"no"`).
 
@@ -44,10 +46,13 @@ kodare-decision validate [file …]              # check files (without argument
 kodare-decision withdraw DEC-000012 [--reason "…"]
 kodare-decision supersede DEC-000012 --by DEC-000014 [--reason "…"]
 kodare-decision answer DEC-000012 proposal.yaml  # auto mode only: propose an answer
+kodare-decision used DEC-000012 [--note "…"]   # you have acted on the active answer: it may be archived
+kodare-decision wait DEC-000012 [--timeout 30m]  # until the user answers (run it in the background)
 ```
 
-It finds this folder from `--dir <path>`, else the `KODARE_AIWS` environment variable (set in Kodare's terminals),
-else from the current directory. It never starts Kodare. Exit codes: 0 ok, 1 problems found or refused, 2 usage error.
+It finds this folder from `--dir <path>`, else the `KODARE_PROJECT` or `KODARE_AIWS` environment variable (set in
+Kodare's terminals), else from the current directory. It never starts Kodare. Exit codes: 0 ok, 1 problems found or
+refused, 2 usage error; `wait` also 3: still not answered when `--timeout` ran out.
 
 ## When to create a decision, and blocking
 
@@ -150,7 +155,7 @@ All text is shown as inert Markdown or plain text: no HTML, scripts or remote im
 point at project files, use `context.files`.
 
 If the command is not available, write the file by hand: take the next free ID (the highest `DEC-NNNNNN` in this
-folder plus one), add `id` and `created_at` (RFC 3339 with offset), create the file without overwriting anything (for
+folder and in `archive/` plus one), add `id` and `created_at` (RFC 3339 with offset), create the file without overwriting anything (for
 example `set -o noclobber` in the shell), then run `kodare-decision validate` on it if you can.
 
 ## Reading answers
@@ -159,9 +164,28 @@ Check for answers:
 
 - at the start of a session (`kodare-decision list`);
 - before starting any task listed in a decision's `blocking`;
-- when the user says they answered.
+- when the user says they answered;
+- when Kodare tells you (below).
 
-Nobody notifies you; the files are the only signal. An answer looks like this:
+**Kodare tells you.** When the user answers or corrects a decision in Kodare (also when your proposal is accepted,
+below), Kodare types one line into your prompt once you are idle with an empty prompt, never while you work or over a
+question:
+
+```text
+Kodare: DEC-000012 answered — read it with `kodare-decision show DEC-000012`.
+```
+
+Several decisions share one line; a correction says `answer corrected (version 2)`. Read the decision, then go on
+with what it decides. The user can switch the line off, and it comes only while Kodare runs: the files stay the only
+source of truth, so check them as above too.
+
+**Waiting on purpose.** To wait for an answer — a blocking decision and nothing else to do — run
+`kodare-decision wait DEC-000012` as a background task (you are told when it ends) or with `--timeout` (`90`, `15m`,
+`2h`). It returns as soon as the decision has an active answer and prints it as `show` does (exit 0); it exits 1 when
+the decision was withdrawn or superseded without an answer (or is missing or stays invalid) and 3 when it is still
+not answered at the timeout. It writes nothing.
+
+An answer looks like this:
 
 ```yaml
 schema_version: 1
@@ -182,6 +206,13 @@ answers:
 
 Optional questions the user skipped are missing from `answers`.
 
+**Where an answer came from.** `answered_by` in the file is only a claim. `kodare-decision list` and `show` mark each
+answer **answered in Kodare** when Kodare on this machine recorded writing exactly that file, and otherwise
+**external — no Kodare record on this machine**: written by hand or by an agent, shipped with the repository, or
+answered in Kodare on another machine or in another copy of the project. An external answer is still the answer, but
+ask the user to confirm it before you act on it, unless they already told you about it (for example that they
+answered on another machine).
+
 **Corrections.** The user can correct an answer in Kodare. A correction is a new file `DEC-NNNNNN.answer.2.yaml`
 (then `.3`, …) with `answer_version: 2`, `replaces_sha256` (the hash of the version it replaces) and often a `note`
 with the reason. The earlier files stay. Always follow the **active** answer: `kodare-decision show` prints it (it is
@@ -194,10 +225,26 @@ changes what you did, tell the user and follow the active answer from then on.
 `kodare-decision list` shows each decision as:
 
 - `pending` — waiting for the user (with a proposal: "Claude proposes …");
-- `answered` — has an active answer;
+- `answered` — has an active answer (marked answered in Kodare or external, above);
 - `withdrawn` / `superseded` — closed by you (shown with whether it had been answered); it blocks nothing;
 - `invalid` — a file is broken, an ID is duplicated, or the decision was edited after it was answered; the reason is
   shown. Nothing is ever hidden or fixed silently.
+
+## When you have acted on an answer: `used`, and the archive
+
+Once you have carried out what the **active** answer decided, run `kodare-decision used DEC-000012` (optionally
+`--note "…"` saying what you did). It creates `DEC-000012.used.yaml`, naming that answer version by its hash (one mark
+per decision, final). Kodare then moves the decision — every file of it, under the same names, bytes unchanged — into
+`archive/<year>/DEC-000012/`. A decision you never mark (and any withdrawn or superseded one) is archived after the
+number of days the user set in Kodare. You never move, rename or delete a file yourself, and never write into
+`archive/`.
+
+- `kodare-decision list` shows the folder only and counts the archived decisions; `list --archived` lists them too, and
+  `show DEC-…` reads an archived decision like any other.
+- An archived decision is read-only and its ID stays taken. To reconsider it, create a new decision with
+  `supersedes: [DEC-…]`.
+- A mark covers the answer version it names. If the user corrects the answer after you marked it, the mark no longer
+  counts (`show` says so): act on the active answer; the decision is archived later by its age.
 
 ## Withdrawing and superseding
 
@@ -208,6 +255,19 @@ You may close your own pending decisions; every file is kept:
 - **Withdrawn** — the question is no longer needed: `kodare-decision withdraw DEC-… --reason "…"`.
 
 Both are final. An answered decision is not withdrawn; to reconsider it, create a new decision that supersedes it.
+
+## Two machines
+
+The files travel with Git; Kodare's record of who answered does not, so an answer given on another machine reads as
+external here. Each answer file is created once: the same decision answered on two machines before they meet gives
+two different `DEC-NNNNNN.answer.yaml` files, and the merge conflicts. Pull before answering and push after.
+
+If it happens, `kodare-decision validate` names the file (`merge_conflict`) and the decision shows as invalid. Do not
+resolve it yourself — it is an answer file. Tell the user: they keep one version (for example `git checkout --ours`
+or `--theirs` on that file, then finish the merge) and, if the other should count, give it again in Kodare as a
+correction. Two decisions created on two machines can take the same ID and conflict the same way: if neither has an
+answer yet, keep one version of the decision file and create the other again with `kodare-decision new` (it takes the
+next free ID); otherwise ask the user.
 
 ## Auto mode: proposing an answer
 

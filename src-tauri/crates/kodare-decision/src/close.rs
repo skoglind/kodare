@@ -64,10 +64,7 @@ pub fn run(ctx: &Ctx, id: &str, by: Option<&str>, reason: Option<&str>) -> u8 {
         .decision(id)
         .filter(|d| has_valid_file(d) || d.file.is_some())
     else {
-        return report::refuse(&format!(
-            "no decision {id} in {}",
-            ctx.decisions().display()
-        ));
+        return report::refuse(&ctx.no_decision(&inbox, id));
     };
     if let Some(why) = not_closable(d) {
         return report::refuse(&why);

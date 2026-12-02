@@ -3,8 +3,9 @@
 //
 // The app starts with alpha and beta (wdio.conf.ts).
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { expectSaved } from "../helpers";
 import { E2E_PROJECTS, E2E_TMP } from "../paths";
 
 const BETA = E2E_PROJECTS[1]!;
@@ -41,9 +42,11 @@ describe("M9 Workspace and Git", () => {
     await $(B).$("button=Workspace").click();
     const widget = $(`${B} section.widget[aria-labelledby$='-git-title']`);
     await expect(widget).toHaveText(expect.stringContaining("main"), { wait: 10_000 });
-    await expect(widget).toHaveText(expect.stringContaining("1 changed"));
-    await expect(widget).toHaveText(expect.stringContaining("First notes"));
-    await widget.$("button=notes.md").click();
+    // Grouped (T-INV-35, D-196): the "Changes" heading with its count; the row named by its path and change.
+    await expect(widget).toHaveText(expect.stringContaining("Changes"));
+    // The last commit is a commit row (its subject is in a clipped span: matched by its DOM text).
+    await expect(widget.$("ul[aria-label='Last commit']").$("button*=First notes")).toBeExisting();
+    await widget.$("button[aria-label='notes.md, modified']").click();
     await expect($(`${B} [role='tab'][data-doc-id='notes.md']`)).toHaveAttribute(
       "aria-selected",
       "true",
@@ -64,13 +67,54 @@ describe("M9 Workspace and Git", () => {
     git("commit", "-q", "-m", "Second notes");
     const widget = $(`${B} section.widget[aria-labelledby$='-git-title']`);
     await expect(widget).toHaveText(expect.stringContaining("Clean"), { wait: 3_000 });
-    await expect(widget).toHaveText(expect.stringContaining("Second notes"));
+    await expect(widget.$("ul[aria-label='Last commit']").$("button*=Second notes")).toBeExisting();
   });
 
   it("the statusbar shows beta's branch, clean, from the same source (AC-M9-15)", async () => {
     const bar = $("footer[aria-label='Status bar']");
     await expect(bar).toHaveText(expect.stringContaining("main"), { wait: 5_000 });
     await expect(bar).toHaveText(expect.stringContaining("✓"));
+  });
+
+  it("the statusbar keeps Kodare's version in a window wide enough for it (TASK-000048, WB-32)", async () => {
+    const version = $("footer[aria-label='Status bar'] .statusbar__build");
+    await expect(version).toHaveText(expect.stringMatching(/^v\d+\.\d+\.\d+/));
+    const { bar, text } = await browser.execute(() => {
+      const el = document.querySelector<HTMLElement>("footer .statusbar__build")!;
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      return {
+        bar: document.querySelector<HTMLElement>("footer[aria-label='Status bar']")!.clientWidth,
+        text: range.getBoundingClientRect().width,
+      };
+    });
+    // Room for the fields and the version twice over (its mirror on the left): it must be shown.
+    expect(bar).toBeGreaterThan(900);
+    expect(text).toBeGreaterThan(0);
+    await expect(version).not.toHaveAttribute("data-dropped");
+    await expect(version).toBeDisplayed();
+  });
+
+  it("the statusbar's Git field is a button to the Git widget; with the keyboard the focus follows (T-INV-51, D-196)", async () => {
+    const field = $("footer[aria-label='Status bar'] button.statusbar__git");
+    const workspaceTab = $(`${B} [id^='left-tab-'][id$='-workspace']`);
+    await $(`${B} [id^='left-tab-'][id$='-files']`).click();
+    await expect(workspaceTab).toHaveAttribute("aria-selected", "false");
+    // A click: the Workspace tab, the Git widget expanded; the focus goes back to the terminal (T-UX-01).
+    await field.click();
+    await expect(workspaceTab).toHaveAttribute("aria-selected", "true");
+    await expect($(`${B} [id$='-git-title']`)).toHaveAttribute("aria-expanded", "true");
+    await $(`${B} [id^='left-tab-'][id$='-files']`).click();
+    // Enter on the focused field: the same, and the focus on the widget's header.
+    await browser.execute(() =>
+      document.querySelector<HTMLElement>("footer button.statusbar__git")?.focus(),
+    );
+    await browser.keys(["Enter"]);
+    await expect(workspaceTab).toHaveAttribute("aria-selected", "true");
+    await browser.waitUntil(
+      () => browser.execute(() => document.activeElement?.id.endsWith("-git-title") ?? false),
+      { timeout: 5_000, timeoutMsg: "the Git widget's header did not get the focus" },
+    );
   });
 
   it("the Settings view hides a widget, saved at once to the project's shared config.json; the global file is untouched; the panel follows (AC-M9-16, AC-M9-20, F14-13, Q2)", async () => {
@@ -84,7 +128,7 @@ describe("M9 Workspace and Git", () => {
       expect.stringContaining("Project"),
     );
     await view.$("label=Git").$("input").click();
-    await expect(view.$(".settings__saved")).toHaveText("Saved.", { wait: 5_000 });
+    await expectSaved();
     // The widgets are shareable (Q2, D-147): set nowhere in the project, they go to .kodare/config.json.
     const written = JSON.parse(readFileSync(join(BETA, ".kodare/config.json"), "utf8"));
     expect(written.workspace.widgets[0]).toEqual({ id: "decisions", visible: true });
@@ -104,5 +148,87 @@ describe("M9 Workspace and Git", () => {
     expect(globalAfter === null ? null : globalAfter.toString("utf8")).toBe(
       globalBefore === null ? null : globalBefore.toString("utf8"),
     );
+  });
+
+  it("the project's own exclude patterns are set in Settings and shared through config.json (T-INV-76, SET-07, D-198)", async () => {
+    // The Settings tab is still open from the test above.
+    const view = $(`${B} .settings`);
+    await view.waitForDisplayed({ timeout: 5_000 });
+    const control = "textarea[aria-label='Excluded patterns in this project']";
+    const field = view.$(control);
+    await field.scrollIntoView();
+    // Two lines; WebKitWebDriver drops a "\n" inside setValue, so the line break is a real Enter.
+    await field.setValue("*.log");
+    await browser.keys(["Enter"]);
+    for (const ch of "scratch/") await browser.keys([ch]);
+    // Saved when the field is left.
+    await view.$("#settings-project-files-search").click();
+    await expectSaved();
+    // Set nowhere in the project: shared, in .kodare/config.json.
+    const written = JSON.parse(readFileSync(join(BETA, ".kodare/config.json"), "utf8"));
+    expect(written.explorer.exclude).toEqual(["*.log", "scratch/"]);
+    await expect(view.$("section[aria-labelledby='settings-project-files-search']")).toHaveText(
+      expect.stringContaining("Shared: .kodare/config.json"),
+      { wait: 5_000 },
+    );
+    // Emptied: the key is removed again, for the rest of the run.
+    // Emptied with keys: clearValue sends no input event, so React would not see it.
+    await field.click();
+    await browser.keys(["Control", "a"]);
+    await browser.keys(["Backspace"]);
+    await view.$("#settings-project-files-search").click();
+    await browser.waitUntil(
+      () =>
+        JSON.parse(readFileSync(join(BETA, ".kodare/config.json"), "utf8")).explorer?.exclude ===
+        undefined,
+      { timeout: 5_000, timeoutMsg: "explorer.exclude was not removed from config.json" },
+    );
+  });
+
+  it("switching Files | Workspace keeps the Files tree's scroll position (AC-M9-04, F-M9-R-06)", async () => {
+    // A tree longer than the panel: a folder of 150 files, expanded.
+    const dir = join(BETA, "scroll-check");
+    mkdirSync(dir, { recursive: true });
+    for (let i = 0; i < 150; i++)
+      writeFileSync(join(dir, `f${String(i).padStart(3, "0")}.txt`), "");
+    try {
+      const files = $(`${B} [id^='left-tab-'][id$='-files']`);
+      const workspace = $(`${B} [id^='left-tab-'][id$='-workspace']`);
+      await files.click();
+      await $(`${B} [role='treeitem'][data-path='scroll-check']`).click();
+      await expect($(`${B} [role='treeitem'][data-path='scroll-check/f000.txt']`)).toBeExisting({
+        wait: 5_000,
+      });
+      // The scroll position and the first row drawn at the top of the tree.
+      const position = () =>
+        browser.execute((sel: string) => {
+          const tree = document.querySelector<HTMLElement>(sel);
+          if (!tree) return { top: -1, row: null };
+          const edge = tree.getBoundingClientRect().top;
+          const row = [...tree.querySelectorAll<HTMLElement>("[role='treeitem']")].find(
+            (r) => r.getBoundingClientRect().bottom > edge + 1,
+          );
+          return { top: tree.scrollTop, row: row?.dataset.path ?? null };
+        }, `${B} .explorer__tree`);
+      // Scrolled the way the user does: End moves the focus to the last row and the tree follows it (a scrollTop set
+      // from outside would be taken back to keep the focused folder row in view).
+      await browser.keys(["End"]);
+      // Let the virtualised tree draw the rows of the new position.
+      await browser.waitUntil(async () => (await position()).row?.startsWith("scroll-check/f"), {
+        timeout: 5_000,
+        timeoutMsg: "the tree did not scroll into the long folder",
+      });
+      const before = await position();
+      expect(before.top).toBeGreaterThan(100);
+      await workspace.click();
+      await expect(workspace).toHaveAttribute("aria-selected", "true");
+      await files.click();
+      await expect(files).toHaveAttribute("aria-selected", "true");
+      // The same position, and its rows drawn (a virtualised tree that measured itself as 0 high while hidden
+      // would not).
+      expect(await position()).toEqual(before);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

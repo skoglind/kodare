@@ -19,8 +19,58 @@ export const CSV_MAX_ROWS = 5000;
 /** Columns shown in the table view. */
 export const CSV_MAX_COLUMNS = 200;
 
-/** The delimiter for a file name: tab for `.tsv` / `.tab`, otherwise a comma. */
+/** The delimiter a file name suggests: tab for `.tsv` / `.tab`, otherwise a comma. */
 export const delimiterOf = (name: string): string => (/\.(tsv|tab)$/i.test(name) ? "\t" : ",");
+
+/** The delimiters the table view knows, in the order it offers them (T-INV-67, DOC-22). */
+export const CSV_DELIMITERS = [
+  { delimiter: ",", label: "Comma" },
+  { delimiter: ";", label: "Semicolon" },
+  { delimiter: "\t", label: "Tab" },
+  { delimiter: "|", label: "Pipe" },
+] as const;
+
+/** Records the delimiter is chosen from: enough to see a pattern, cheap on any file. */
+const SNIFF_RECORDS = 50;
+/** Characters the delimiter is chosen from. */
+const SNIFF_CHARS = 64 * 1024;
+
+/**
+ * The delimiter of a CSV file, from its first records (T-INV-67, DOC-22): `,` `;` tab or `|`, quote-aware (a delimiter
+ * inside a quoted field does not count). Each candidate splits the sample into records; the one that gives the most
+ * records with the same number of fields (more than one) wins — a `;` file whose numbers have decimal commas, as
+ * Excel writes it in most European locales, splits evenly by `;` only. A tie, or a single column, keeps what the
+ * file name suggests (`delimiterOf`), then the order of `CSV_DELIMITERS`.
+ */
+export function sniffDelimiter(text: string, name: string): string {
+  const suggested = delimiterOf(name);
+  let sample = text.length > SNIFF_CHARS ? text.slice(0, SNIFF_CHARS) : text;
+  // A sample cut inside a record would count its last record short.
+  if (sample.length < text.length) {
+    const end = Math.max(sample.lastIndexOf("\n"), sample.lastIndexOf("\r"));
+    if (end > 0) sample = sample.slice(0, end);
+  }
+  const order = [
+    suggested,
+    ...CSV_DELIMITERS.map((d) => d.delimiter).filter((d) => d !== suggested),
+  ];
+  let best = suggested;
+  let bestScore = 0;
+  for (const delimiter of order) {
+    if (!sample.includes(delimiter)) continue;
+    const { rows } = parseCsv(sample, delimiter, SNIFF_RECORDS, CSV_MAX_COLUMNS);
+    // The most common field count above one, and how many records have it.
+    const counts = new Map<number, number>();
+    for (const r of rows) if (r.length > 1) counts.set(r.length, (counts.get(r.length) ?? 0) + 1);
+    let score = 0;
+    for (const n of counts.values()) score = Math.max(score, n);
+    if (score > bestScore) {
+      best = delimiter;
+      bestScore = score;
+    }
+  }
+  return best;
+}
 
 export function parseCsv(
   text: string,

@@ -6,6 +6,16 @@ import { fileURLToPath } from "node:url";
 import { fixForFrozenPrototype } from "../../build/frozenPrototypeFix.ts";
 
 registerHooks({
+  // Kodare's own modules import each other without the `.ts` extension, as Vite allows (tests/frozen/markdown.mjs).
+  resolve(specifier, context, nextResolve) {
+    try {
+      return nextResolve(specifier, context);
+    } catch (e) {
+      if (specifier.startsWith(".") && context.parentURL?.endsWith(".ts"))
+        return nextResolve(`${specifier}.ts`, context);
+      throw e;
+    }
+  },
   load(url, context, nextLoad) {
     const result = nextLoad(url, context);
     if (!url.startsWith("file:") || !url.includes("/node_modules/")) return result;

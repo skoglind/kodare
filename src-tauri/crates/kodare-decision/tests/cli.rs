@@ -30,6 +30,7 @@ impl Fixture {
             .env("HOME", self.path().join("home"))
             .env("XDG_CONFIG_HOME", self.path().join("home/.config"))
             .env_remove("KODARE_AIWS")
+            .env_remove("KODARE_PROJECT")
             .env_remove("DBUS_SESSION_BUS_ADDRESS");
         if let Some(v) = env_aiws {
             cmd.env("KODARE_AIWS", v);
@@ -213,4 +214,24 @@ fn no_project_above_creates_nothing() {
     }
     assert_eq!(f.snapshot(), before);
     assert!(!plain.join(".kodare").exists());
+}
+
+#[test]
+fn the_kodare_layout_finds_the_projects_kodare_decisions_folder() {
+    // TASK-000079 (TASK-000078): with `.kodare` as the AI workspace the decisions folder is `.kodare/decisions`, found
+    // from the root and from inside `.kodare/`; discovery creates nothing.
+    let f = Fixture::new();
+    let root = f.project("p", Some(r#"{"aiWorkspace":{"directory":".kodare"}}"#));
+    let before = f.snapshot();
+    for cwd in [root.clone(), root.join(".kodare")] {
+        let out = f.run(&cwd, None, &["list"]);
+        assert_eq!(
+            folder_of(&out),
+            root.join(".kodare/decisions").display().to_string()
+        );
+    }
+    assert_eq!(f.snapshot(), before);
+    std::fs::create_dir(root.join(".kodare/decisions")).unwrap();
+    let out = f.run(&root, None, &["list", "--pending"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
 }

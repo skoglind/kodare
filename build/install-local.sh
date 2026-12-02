@@ -3,6 +3,7 @@
 #   ~/.local/opt/kodare/kodare                     the binary (a copy: later builds do not touch a running app)
 #   ~/.local/opt/kodare/kodare-statusline          the small statusline hook (D-090)
 #   ~/.local/opt/kodare/kodare-decision            the decision CLI (T-DEC-02; Kodare's terminals find it on PATH)
+#   ~/.local/opt/kodare/kodare-task                the task CLI (T-TASK-b; found on PATH the same way)
 #   ~/.local/share/applications/kodare.desktop     the application-menu entry
 #   <desktop>/kodare.desktop                       a desktop launcher (xdg-user-dir DESKTOP)
 # Run again to update. `--skip-build` installs the last release build without rebuilding.
@@ -26,42 +27,57 @@ if [[ "${1:-}" != "--skip-build" ]]; then
     CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-thin}" \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" \
     CARGO_TARGET_DIR="$target" npm run tauri build -- --no-bundle --config "{\"version\":\"$version\"}")
-  # The small statusline hook binary (D-090) and the decision CLI (T-DEC-02), installed next to Kodare.
+  # The small statusline hook binary (D-090), the decision CLI (T-DEC-02) and the task CLI (T-TASK-b), installed next
+  # to Kodare.
   (cd "$repo/src-tauri" && KODARE_VERSION="$version" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" CARGO_TARGET_DIR="$target" \
-    cargo build --release -p kodare -p kodare-decision --bin kodare-statusline --bin kodare-decision)
+    cargo build --release -p kodare -p kodare-decision -p kodare-task --bin kodare-statusline --bin kodare-decision \
+      --bin kodare-task)
 fi
 
 bin="$target/release/kodare"
 hook="$target/release/kodare-statusline"
 decision="$target/release/kodare-decision"
+task="$target/release/kodare-task"
 [[ -x "$bin" ]] || { echo "no release build at $bin" >&2; exit 1; }
 [[ -x "$hook" ]] || { echo "no release build at $hook" >&2; exit 1; }
 [[ -x "$decision" ]] || { echo "no release build at $decision" >&2; exit 1; }
+[[ -x "$task" ]] || { echo "no release build at $task" >&2; exit 1; }
 
 mkdir -p "$dest" "$apps" "$desktop"
 # Copy to a temporary name and rename, so a running Kodare keeps its own file.
 install -m 755 "$bin" "$dest/kodare.new" && mv -f "$dest/kodare.new" "$dest/kodare"
 install -m 755 "$hook" "$dest/kodare-statusline.new" && mv -f "$dest/kodare-statusline.new" "$dest/kodare-statusline"
 install -m 755 "$decision" "$dest/kodare-decision.new" && mv -f "$dest/kodare-decision.new" "$dest/kodare-decision"
+install -m 755 "$task" "$dest/kodare-task.new" && mv -f "$dest/kodare-task.new" "$dest/kodare-task"
+# The man pages (TASK-000095): `man kodare-task` finds ~/.local/share/man when ~/.local/bin is on PATH.
+mkdir -p "${XDG_DATA_HOME:-$HOME/.local/share}/man/man1"
+install -m 644 "$repo"/src-tauri/man/*.1 "${XDG_DATA_HOME:-$HOME/.local/share}/man/man1/"
 install -m 644 "$repo/src-tauri/icons/128x128@2x.png" "$dest/kodare.png"
 # The version of the checkout (with --skip-build: not necessarily that of the binary reinstalled).
 printf '%s\n' "$("$repo/build/version.sh" display) ($(git -C "$repo" describe --always --dirty --tags 2>/dev/null ||
   echo unknown))" > "$dest/VERSION"
 
+# StartupWMClass is the windows' app id (src-tauri/src/identity.rs WINDOW_CLASS): the desktop finds this entry for
+# Kodare's windows by it (the file keeps its name, kodare.desktop, so a pinned launcher stays).
 entry="[Desktop Entry]
 Type=Application
 Name=Kodare
 Comment=Project-based IDE around Claude Code
-Exec=$dest/kodare
+Exec=$dest/kodare %F
 Icon=$dest/kodare.png
 Terminal=false
 Categories=Development;IDE;
+StartupNotify=true
 StartupWMClass=kodare
-Actions=decisions;
+Actions=decisions;tasks;
 
 [Desktop Action decisions]
 Name=Decision Inbox
-Exec=$dest/kodare --decisions"
+Exec=$dest/kodare --decisions
+
+[Desktop Action tasks]
+Name=Tasks
+Exec=$dest/kodare --tasks"
 printf '%s\n' "$entry" > "$apps/kodare.desktop"
 printf '%s\n' "$entry" > "$desktop/kodare.desktop"
 chmod 755 "$desktop/kodare.desktop"

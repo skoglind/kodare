@@ -1,15 +1,17 @@
 // Keys the terminal handles itself instead of sending them to the shell (REQ-TERM-05, REQ-TERM-08). Everything else
-// — Ctrl+C without a selection, Ctrl+Z/D/R/L, Alt+key, arrows, F-keys — reaches the shell. The application's own shortcuts (src/ui/shortcuts.ts)
-// are stopped before they reach the terminal, in the capture phase.
+// — Ctrl+C without a selection, Ctrl+Z/D/R/L/N, Alt+key, arrows, F-keys — reaches the shell. The application's own
+// shortcuts (src/ui/shortcuts.ts: Ctrl+P, F6, F11, …) are stopped before they reach the terminal, in the capture phase,
+// except those in `TERMINAL_KEEPS` (Ctrl+N, DEC-000015).
 import type { Foreground } from "../ipc/types";
 import type { KeyLike } from "../ui/shortcuts";
 
-export type TerminalKeyAction = "copy" | "paste" | "contextPaste";
+export type TerminalKeyAction = "copy" | "paste" | "contextPaste" | "find";
 
 /**
  * Ctrl+Shift+C / Ctrl+Shift+V, and without Shift (source 14, F14-09; D-092): Ctrl+Shift+V pastes, Ctrl+V is the
  * contextual paste (`contextPaste`, J6: see [`ctrlVOutcome`]), Ctrl+C copies while text is selected (without a
- * selection it reaches the shell as the interrupt). The physical key (`code`) is used when the layout's character is
+ * selection it reaches the shell as the interrupt). Ctrl+Shift+F opens the find bar over the scrollback (T-INV-58);
+ * Ctrl+F stays the shell's (readline's forward-char). The physical key (`code`) is used when the layout's character is
  * not Latin (e.g. Cyrillic "с"), so the shortcuts work on every layout (F-T-M2-05-06).
  */
 export function terminalKeyAction(
@@ -25,6 +27,9 @@ export function terminalKeyAction(
     case "v":
     case "KeyV":
       return e.shiftKey ? "paste" : "contextPaste";
+    case "f":
+    case "KeyF":
+      return e.shiftKey ? "find" : null;
     default:
       return null;
   }

@@ -104,7 +104,6 @@ fn local_only_keys_in_config_json_are_reported_and_ignored() {
             r#"{ "jira": { "email": "me@example.com", "token": "secret", "refreshMinutes": 2 },
                  "workspace": { "agents": { "max": 3 }, "github": { "showOwner": false } },
                  "search": { "includeIgnored": true },
-                 "explorer": { "exclude": ["dist"] },
                  "terminal": { "shell": "/bin/evil" } }"#,
         ),
         None,
@@ -116,7 +115,6 @@ fn local_only_keys_in_config_json_are_reported_and_ignored() {
     assert_eq!(s.workspace.agents.max, 10);
     assert!(s.workspace.github.show_owner);
     assert!(!s.search.include_ignored);
-    assert!(s.explorer.exclude.is_empty());
     assert_eq!(s.terminal.shell, None);
     for key in [
         "jira.email",
@@ -124,7 +122,6 @@ fn local_only_keys_in_config_json_are_reported_and_ignored() {
         "workspace.agents.max",
         "workspace.github.showOwner",
         "search.includeIgnored",
-        "explorer.exclude",
     ] {
         assert!(
             loaded.notices.iter().any(|n| n.contains("config.json")
@@ -499,4 +496,90 @@ fn config_json_is_backed_up_apart_from_a_top_level_config_json() {
         store.read(&scope, key, &kodare[0].name).unwrap(),
         original.as_bytes()
     );
+}
+
+// T-INV-76 (SET-07, D-198): a project's own exclude patterns are shareable through config.json, settings.json's list
+// wins over it, either extends the global list, and Settings › Project writes them where they come from.
+#[test]
+fn project_exclude_patterns_are_shared_through_config_json() {
+    let f = fixture(
+        Some(r#"{ "explorer": { "exclude": ["target"] } }"#),
+        Some(r#"{ "explorer": { "exclude": ["dist", "target"] } }"#),
+        None,
+    );
+    let loaded = f.load();
+    assert!(loaded.notices.is_empty(), "{:?}", loaded.notices);
+    assert_eq!(loaded.settings.explorer.exclude, vec!["target", "dist"]);
+    let shared = loaded.shared.unwrap();
+    assert_eq!(
+        shared.sources.get("explorer.exclude"),
+        Some(&ProjectSource::Shared)
+    );
+    assert_eq!(shared.exclude, vec!["dist", "target"]);
+    assert!(shared.movable.is_empty());
+    // Settings › Project writes them back to config.json (where they come from).
+    let version = write_project(
+        &f.root,
+        &[("explorer.exclude".into(), json!(["dist", "coverage"]))],
+        Expected::Version(loaded.project_version),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        f.shared_json(),
+        json!({ "explorer": { "exclude": ["dist", "coverage"] } })
+    );
+    assert!(!f.root.join(".kodare/settings.json").exists());
+    // An invalid glob is refused and nothing is written.
+    assert!(write_project(
+        &f.root,
+        &[("explorer.exclude".into(), json!(["["]))],
+        Expected::Version(Some(version)),
+        None,
+    )
+    .is_err());
+    assert_eq!(
+        f.shared_json()["explorer"]["exclude"],
+        json!(["dist", "coverage"])
+    );
+    // A list in the local file wins over config.json's (an empty one too), and is offered to move.
+    fs::write(
+        f.root.join(".kodare/settings.json"),
+        r#"{ "explorer": { "exclude": [] } }"#,
+    )
+    .unwrap();
+    let loaded = f.load();
+    assert_eq!(loaded.settings.explorer.exclude, vec!["target"]);
+    let shared = loaded.shared.unwrap();
+    assert_eq!(
+        shared.sources.get("explorer.exclude"),
+        Some(&ProjectSource::Local)
+    );
+    assert!(shared.exclude.is_empty());
+    assert_eq!(shared.movable, vec!["explorer.exclude".to_string()]);
+    // Set nowhere in the project: a write goes to config.json; removing them removes the key there.
+    let g = fixture(None, None, None);
+    let version = write_project(
+        &g.root,
+        &[("explorer.exclude".into(), json!(["build"]))],
+        Expected::Version(g.load().project_version),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        g.shared_json(),
+        json!({ "explorer": { "exclude": ["build"] } })
+    );
+    assert_eq!(g.load().settings.explorer.exclude, vec!["build"]);
+    write_project(
+        &g.root,
+        &[("explorer.exclude".into(), json!(null))],
+        Expected::Version(Some(version)),
+        None,
+    )
+    .unwrap();
+    assert_eq!(g.shared_json(), json!({ "explorer": {} }));
+    let after = g.load();
+    assert!(after.settings.explorer.exclude.is_empty());
+    assert_eq!(after.shared.unwrap().sources.get("explorer.exclude"), None);
 }

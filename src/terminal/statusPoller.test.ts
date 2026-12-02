@@ -1,7 +1,7 @@
 // F-M2-A-02 — one status call per tick for all terminals, paused while hidden, never overlapping.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionStatus } from "../ipc/types";
-import { createStatusPoller } from "./statusPoller";
+import { createStatusPoller, HIDDEN_POLL_MS } from "./statusPoller";
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -65,6 +65,31 @@ describe("createStatusPoller", () => {
     expect(ptyStatus).not.toHaveBeenCalled();
     show();
     expect(ptyStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it("goes on every HIDDEN_POLL_MS while hidden when asked to (Claude notification on, T-INV-19)", async () => {
+    let wanted = true;
+    const ptyStatus = vi.fn((ids: string[]) => Promise.resolve(ids.map((id) => status(id))));
+    const poller = createStatusPoller(
+      { ptyStatus },
+      {
+        intervalMs: 1000,
+        isVisible: () => false,
+        onVisibilityChange: () => () => undefined,
+        pollWhileHidden: () => wanted,
+        now: () => Date.now(),
+      },
+    );
+    poller.watch("s1", vi.fn());
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(ptyStatus).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(HIDDEN_POLL_MS - 1000);
+    expect(ptyStatus).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(ptyStatus).toHaveBeenCalledTimes(2);
+    wanted = false;
+    await vi.advanceTimersByTimeAsync(3 * HIDDEN_POLL_MS);
+    expect(ptyStatus).toHaveBeenCalledTimes(2);
   });
 
   it("never starts a call while the previous one is pending", async () => {

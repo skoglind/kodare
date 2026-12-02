@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 use kodare_lib::pty::manager::{PtyManager, Role};
 use kodare_lib::pty::session::{session_members, SessionEvent, SpawnSpec};
 
+mod support;
+
 fn sh(cwd: &Path) -> SpawnSpec {
     SpawnSpec {
         program: PathBuf::from("/bin/sh"),
@@ -184,11 +186,14 @@ fn dropping_the_manager_ends_every_session_and_its_jobs() {
     let members: Vec<i32> = [session_members(sa), session_members(sb)].concat();
     drop(m);
     // kill_all waits for the grace period and sends SIGKILL before returning, so everything is gone at once
-    // (allowing a moment for init to reap reparented jobs).
+    // (allowing a moment for init to reap reparented jobs; without an init, as in CI's container, they stay zombies).
     eventually("all gone", Duration::from_millis(500), || {
-        members
-            .iter()
-            .all(|p| !Path::new(&format!("/proc/{p}")).exists())
+        members.iter().all(|p| {
+            std::fs::read_to_string(format!("/proc/{p}/stat")).map_or(true, |stat| {
+                stat.rsplit_once(')')
+                    .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+            })
+        })
     });
 }
 
@@ -262,12 +267,16 @@ mod start_dir {
     }
 }
 
-// T-DEC-02, D-169: what Kodare's terminals get for `kodare-decision`.
+// T-DEC-02, D-169: what Kodare's terminals get for `kodare-decision`; T-INV-02 (BUG-04): the user's PATH keeps its
+// order — only a private folder holding the CLI's link is put first.
 mod decision_env {
     use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
-    use kodare_lib::pty::commands::{decision_env, ENV_AIWS};
+    use kodare_lib::pty::commands::{
+        decision_bin_dir, decision_env, DECISION_BIN, ENV_AIWS, ENV_DECISION, ENV_PROJECT,
+    };
 
     fn get(set: &[(OsString, OsString)], key: &str) -> Option<String> {
         set.iter()
@@ -275,39 +284,160 @@ mod decision_env {
             .map(|(_, v)| v.to_string_lossy().into_owned())
     }
 
+    const BIN: &str = "/run/user/1000/kodare/bin";
+    const CLI: &str = "/usr/bin/kodare-decision";
+
     #[test]
-    fn names_a_usable_ai_workspace_and_puts_kodares_folder_first_on_path() {
+    fn names_a_usable_ai_workspace_and_puts_only_the_private_folder_first() {
         let (set, remove) = decision_env(
+            Some(Path::new("/p")),
             Some(Path::new("/p/workspace")),
-            Some(Path::new("/opt/kodare")),
-            Some("/usr/local/bin:/opt/kodare:/usr/bin".into()),
+            Some((Path::new(BIN), Path::new(CLI))),
+            Some("/home/u/.local/bin:/usr/local/bin:/usr/bin".into()),
         );
+        assert_eq!(get(&set, ENV_PROJECT).as_deref(), Some("/p"));
         assert_eq!(get(&set, ENV_AIWS).as_deref(), Some("/p/workspace"));
+        assert_eq!(get(&set, ENV_DECISION).as_deref(), Some(CLI));
+        // The user's entries in their own order: /usr/bin is not moved before ~/.local/bin or /usr/local/bin.
         assert_eq!(
             get(&set, "PATH").as_deref(),
-            Some("/opt/kodare:/usr/local/bin:/usr/bin")
+            Some("/run/user/1000/kodare/bin:/home/u/.local/bin:/usr/local/bin:/usr/bin")
         );
         assert!(remove.is_empty());
     }
 
     #[test]
-    fn removes_an_inherited_value_when_the_ai_workspace_is_not_usable() {
-        let (set, remove) = decision_env(None, Some(Path::new("/opt/kodare")), None);
+    fn removes_inherited_values_when_the_ai_workspace_or_the_cli_is_not_usable() {
+        let (set, remove) = decision_env(None, None, None, Some("/usr/bin".into()));
         assert_eq!(get(&set, ENV_AIWS), None);
-        assert_eq!(remove, vec![OsString::from(ENV_AIWS)]);
-        assert_eq!(get(&set, "PATH").as_deref(), Some("/opt/kodare"));
+        assert_eq!(get(&set, "PATH"), None);
+        assert_eq!(
+            remove,
+            vec![
+                OsString::from(ENV_PROJECT),
+                OsString::from(ENV_AIWS),
+                OsString::from(ENV_DECISION)
+            ]
+        );
     }
 
     #[test]
-    fn leaves_path_alone_when_kodares_folder_is_already_first_or_unusable() {
-        for exe_dir in [
-            Some(Path::new("/opt/kodare")),
-            Some(Path::new("relative")),
-            Some(Path::new("/odd:dir")),
+    fn leaves_path_alone_when_the_private_folder_is_already_first_or_unusable() {
+        for bin in [BIN, "relative", "/odd:dir"] {
+            let (set, _) = decision_env(
+                None,
+                None,
+                Some((Path::new(bin), Path::new(CLI))),
+                Some(format!("{BIN}:/usr/bin").into()),
+            );
+            assert_eq!(get(&set, "PATH"), None, "{bin}");
+        }
+        // An earlier copy further down is moved up, not repeated.
+        let (set, _) = decision_env(
             None,
+            None,
+            Some((Path::new(BIN), Path::new(CLI))),
+            Some(format!("/usr/bin:{BIN}").into()),
+        );
+        assert_eq!(get(&set, "PATH"), Some(format!("{BIN}:/usr/bin")));
+    }
+
+    #[test]
+    fn the_private_folder_holds_a_link_to_the_cli_found_by_a_shell() {
+        let runtime = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let install = tempfile::tempdir().unwrap();
+        let program = install.path().join(DECISION_BIN);
+        crate::support::write_script(&program, "echo kodare-decision-here");
+
+        let bin = decision_bin_dir(Some(runtime.path()), &program).expect("private folder");
+        assert_eq!(bin, runtime.path().join("kodare/bin"));
+        let mode = std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let entries: Vec<_> = std::fs::read_dir(&bin)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![OsString::from(DECISION_BIN)]);
+        assert_eq!(std::fs::read_link(bin.join(DECISION_BIN)).unwrap(), program);
+        // Again (another terminal): unchanged; a different Kodare replaces the link.
+        assert_eq!(
+            decision_bin_dir(Some(runtime.path()), &program),
+            Some(bin.clone())
+        );
+        let other = install.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let program2 = other.join(DECISION_BIN);
+        std::fs::copy(&program, &program2).unwrap();
+        decision_bin_dir(Some(runtime.path()), &program2).unwrap();
+        assert_eq!(
+            std::fs::read_link(bin.join(DECISION_BIN)).unwrap(),
+            program2
+        );
+
+        // A shell with the terminal's PATH runs it.
+        let (set, _) = decision_env(
+            None,
+            None,
+            Some((&bin, &program2)),
+            Some("/usr/bin:/bin".into()),
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-c", "kodare-decision"])
+            .env("PATH", get(&set, "PATH").unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "kodare-decision-here"
+        );
+
+        // Without the CLI, or without an absolute runtime folder: nothing.
+        assert_eq!(
+            decision_bin_dir(Some(runtime.path()), &install.path().join("none")),
+            None
+        );
+        assert_eq!(
+            decision_bin_dir(Some(Path::new("relative")), &program),
+            None
+        );
+        assert_eq!(decision_bin_dir(None, &program), None);
+    }
+
+    #[test]
+    fn kodare_task_is_linked_beside_kodare_decision() {
+        use kodare_lib::pty::commands::{task_env, ENV_TASK, TASK_BIN};
+        let runtime = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let install = tempfile::tempdir().unwrap();
+        let decision = install.path().join(DECISION_BIN);
+        let task = install.path().join(TASK_BIN);
+        std::fs::write(&decision, "#!/bin/sh\n").unwrap();
+        crate::support::write_script(&task, "echo kodare-task-here");
+        let bin = decision_bin_dir(Some(runtime.path()), &decision).unwrap();
+        let (set, remove) = task_env(Some(&bin), Some(&task));
+        assert_eq!(get(&set, ENV_TASK).as_deref(), Some(task.to_str().unwrap()));
+        assert!(remove.is_empty());
+        assert_eq!(std::fs::read_link(bin.join(TASK_BIN)).unwrap(), task);
+        let path = std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+            .unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", "kodare-task"])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "kodare-task-here"
+        );
+        // No CLI next to Kodare, or no private folder: the variable is removed.
+        for (b, p) in [
+            (Some(bin.as_path()), install.path().join("none")),
+            (None, task.clone()),
         ] {
-            let (set, _) = decision_env(None, exe_dir, Some("/opt/kodare:/usr/bin".into()));
-            assert_eq!(get(&set, "PATH"), None, "{exe_dir:?}");
+            let (set, remove) = task_env(b, Some(&p));
+            assert!(set.is_empty());
+            assert_eq!(remove, vec![OsString::from(ENV_TASK)]);
         }
     }
 }
@@ -492,16 +622,10 @@ fn kodare_writes_reach_claude_code_only_while_it_is_the_foreground_program() {
     let bin = root.join("bin");
     std::fs::create_dir(&bin).unwrap();
     // A fake Claude Code: reads one line, echoes it, exits.
-    std::fs::write(
-        bin.join("claude"),
-        "#!/bin/sh\nstty -echo\nread line\necho \"claude got:$line\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        bin.join("claude"),
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_script(
+        &bin.join("claude"),
+        "stty -echo\nread line\necho \"claude got:$line\"",
+    );
     let m = PtyManager::default();
     let (out, s) = sink();
     let upper = m.spawn("p", Role::Claude, sh(&root), s).unwrap();

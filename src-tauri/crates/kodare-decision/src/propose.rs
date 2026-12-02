@@ -66,10 +66,7 @@ pub fn run(ctx: &Ctx, id: &str, input: &Input) -> u8 {
         Err(why) => return report::refuse(&why),
     };
     let Some(state) = inbox.decision(id) else {
-        return report::refuse(&format!(
-            "no decision {id} in {}",
-            ctx.decisions().display()
-        ));
+        return report::refuse(&ctx.no_decision(&inbox, id));
     };
     if let Err(why) = auto::eligible(auto.setting.level, state) {
         return report::refuse(&format!("{why}; nothing was written"));

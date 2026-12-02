@@ -9,15 +9,18 @@
 // The app starts with alpha and beta (wdio.conf.ts), on a fresh temporary folder per spec. Not run yet at the time
 // of writing (screen locked): first run with T-M5-09.
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { E2E_APPLICATION, E2E_PROJECTS, E2E_TMP } from "../paths";
+import { clickElement } from "../helpers";
 
 const [ALPHA, BETA] = [E2E_PROJECTS[0]!, E2E_PROJECTS[1]!];
 /** The shared folder outside both projects. */
@@ -44,7 +47,7 @@ async function aiwsSection(P: string) {
 /** The AI workspace node of the Files tab in project region `P`. */
 async function aiwsNode(P: string) {
   await $(P).$("button=Files").click();
-  const node = $(`${P} section.aiws-node`);
+  const node = $(`${P} section.aiws-node:not(.worktrees-node)`);
   await node.waitForDisplayed({ timeout: 10_000 });
   return node;
 }
@@ -57,7 +60,7 @@ async function trust(name: string): Promise<void> {
   const section = $(`${P} .settings section[aria-labelledby='settings-project-trust']`);
   await rightTabs.$("button=Settings").click();
   await section.waitForDisplayed({ timeout: 10_000 });
-  await section.$("button=Trust this project").click();
+  await clickElement(section.$("button=Trust this project"));
   await expect(section.$("[role='status']")).toHaveText(expect.stringContaining("Trusted at"), {
     wait: 10_000,
   });
@@ -285,5 +288,134 @@ describe("M5 AI workspace outside the project", () => {
     await expect(beta).toHaveText(expect.stringContaining("the global default: ai-default"));
     await $(`${B} .settings button#settings-tab-global`).click();
     await expect($(`${B} .settings input[aria-label='Default folder']`)).toHaveValue("ai-default");
+  });
+
+  // ---- TASK-000057 (BL-13): checklist items automated ----
+
+  it("a read-only AI workspace is shown as Read-only and nothing is written there (manual checklist M5)", async () => {
+    const RO = join(E2E_TMP, "ai-readonly");
+    mkdirSync(RO, { recursive: true });
+    chmodSync(RO, 0o555);
+    try {
+      await show("alpha");
+      writeFileSync(
+        join(ALPHA, ".kodare/settings.json"),
+        JSON.stringify({ aiWorkspace: { directory: RO } }, null, 2),
+      );
+      const node = await aiwsNode(A);
+      await expect(node.$(".aiws-node__state")).toHaveText("Read-only", { wait: 10_000 });
+      await browser.pause(1_000);
+      // No worklog, no owner record, no lock: nothing at all.
+      expect(readdirSync(RO)).toEqual([]);
+    } finally {
+      chmodSync(RO, 0o755);
+    }
+  });
+
+  it("D-143: ~/.ssh is refused and nothing is written; ~/.config/ai is used with a Sensitive folder warning", async () => {
+    // The app's HOME is the run's own folder (wdio.conf.ts), never the user's.
+    const home = join(E2E_TMP, "home");
+    const ssh = join(home, ".ssh");
+    const configAi = join(home, ".config/ai");
+    mkdirSync(ssh, { recursive: true });
+    mkdirSync(configAi, { recursive: true });
+    await show("alpha");
+    writeFileSync(
+      join(ALPHA, ".kodare/settings.json"),
+      JSON.stringify({ aiWorkspace: { directory: ssh } }, null, 2),
+    );
+    const node = await aiwsNode(A);
+    await expect(node.$(".aiws-node__state")).toHaveText("Refused", { wait: 10_000 });
+    await browser.pause(1_000);
+    expect(readdirSync(ssh)).toEqual([]);
+    writeFileSync(
+      join(ALPHA, ".kodare/settings.json"),
+      JSON.stringify({ aiWorkspace: { directory: configAi } }, null, 2),
+    );
+    await expect(node.$(".aiws-node__state--caution")).toHaveText(
+      expect.stringContaining("Sensitive folder"),
+      { wait: 10_000 },
+    );
+    await expect(node.$(".aiws-node__state--caution")).toHaveAttribute(
+      "title",
+      expect.stringContaining("Choose another folder unless you mean it"),
+    );
+  });
+
+  it("Take ownership is offered once the holder is closed and Check again is pressed; it moves the owner record (manual checklist M5)", async () => {
+    // A shared folder of its own: beta (trusted) claims it, alpha then names beta as owner and holder.
+    const SH = join(E2E_TMP, "ai-shared");
+    mkdirSync(SH, { recursive: true });
+    const point = (root: string) =>
+      writeFileSync(
+        join(root, ".kodare/settings.json"),
+        JSON.stringify({ aiWorkspace: { directory: SH } }, null, 2),
+      );
+    await show("beta");
+    point(BETA);
+    await browser.waitUntil(() => existsSync(join(SH, ".kodare/owner.json")), {
+      timeout: 15_000,
+      timeoutMsg: "beta did not claim the shared folder",
+    });
+    expect(read(join(SH, ".kodare/owner.json")).projectRoot).toBe(BETA);
+    await show("alpha");
+    point(ALPHA);
+    let alpha = await aiwsSection(A);
+    await expect(alpha).toHaveText(expect.stringContaining("In use by the project beta"), {
+      wait: 10_000,
+    });
+    await expect(alpha.$("button=Take ownership…")).not.toExist();
+    // Close beta (the holder).
+    await show("beta");
+    await $(".tab--active .tab__close").click();
+    await $(`.tab__label[title='${BETA}']`).waitForExist({ reverse: true, timeout: 10_000 });
+    // Check again in alpha: Take ownership is offered; after the confirmation the record names alpha.
+    await show("alpha");
+    alpha = await aiwsSection(A);
+    await alpha.$("button=Check again").click();
+    await alpha.$("button=Take ownership…").waitForExist({ timeout: 10_000 });
+    await alpha.$("button=Take ownership…").click();
+    await $("[aria-label='Take ownership']").$("button=Take ownership").click();
+    await browser.waitUntil(() => read(join(SH, ".kodare/owner.json")).projectRoot === ALPHA, {
+      timeout: 10_000,
+      timeoutMsg: "the owner record does not name alpha after Take ownership",
+    });
+  });
+
+  it("a project moved while Kodare was closed: opened from its new place, the notice says so and the owner record follows (manual checklist M5)", async () => {
+    // A relative AI workspace (inside the project; an outside one needs the moved folder trusted again, D-135):
+    // alpha claims it; Kodare ends; the folder moves; Kodare opens it at the new place.
+    const MOVED = `${ALPHA}-moved`;
+    // It exists: a missing AI workspace is never created by itself (AC-M5-04).
+    mkdirSync(join(ALPHA, "ai-rel"), { recursive: true });
+    writeFileSync(
+      join(ALPHA, ".kodare/settings.json"),
+      JSON.stringify({ aiWorkspace: { directory: "ai-rel" } }, null, 2),
+    );
+    await browser.waitUntil(() => existsSync(join(ALPHA, "ai-rel/.kodare/owner.json")), {
+      timeout: 15_000,
+      timeoutMsg: "alpha did not claim its relative AI workspace",
+    });
+    await browser.deleteSession();
+    renameSync(ALPHA, MOVED);
+    await browser.reloadSession({
+      "tauri:options": { application: E2E_APPLICATION, args: [MOVED] },
+    } as WebdriverIO.Capabilities);
+    await $("#app-root").waitForExist({ timeout: 10_000 });
+    const moved = `This project moved from ${ALPHA} to ${MOVED}`;
+    let seen: string[] = [];
+    await browser
+      .waitUntil(
+        async () =>
+          (seen = await $$(".notice__text").map((n) => n.getText())).some(
+            (t) => t.includes(moved) && t.includes("owner record was updated"),
+          ),
+        { timeout: 15_000 },
+      )
+      .catch(() => {
+        throw new Error(`no notice that the project moved; notices: ${JSON.stringify(seen)}`);
+      });
+    // The relative path resolves inside the new place; its owner record names the new place.
+    expect(read(join(MOVED, "ai-rel/.kodare/owner.json")).projectRoot).toBe(MOVED);
   });
 });

@@ -6,7 +6,7 @@
 // The app starts with alpha and beta (wdio.conf.ts); this spec works in beta's `html/` folder.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { LOCKED, pngPixel, refreshFiles } from "../helpers";
+import { LOCKED, clickElement, pngPixel, refreshFiles } from "../helpers";
 import { E2E_PROJECTS } from "../paths";
 
 const BETA = E2E_PROJECTS[1]!;
@@ -235,21 +235,21 @@ describe("M4 rendered HTML", () => {
   it("a trusted project runs its pages on open; revoking brings the gate back (D-135, T-TRUST-01)", async () => {
     const rightTabs = $(`${B} [role='tablist'][aria-label='Right panel']`);
     const trustSection = $(`${B} .settings section[aria-labelledby='settings-project-trust']`);
-    // Untrusted so far: the one question shows above the documents.
-    await $(`${B} [role='group'][aria-label='Trust this project']`).waitForExist({
+    // Untrusted so far: the one question shows in the notice strip at the top (TASK-000085).
+    await $(".notice-strip [role='group'][aria-label='Trust this project']").waitForExist({
       timeout: 10_000,
     });
     // Trusted in Settings › Project (the Project tab is the one shown first).
     await rightTabs.$("button=Settings").click();
     await trustSection.waitForDisplayed({ timeout: 10_000 });
-    await trustSection.$("button=Trust this project").click();
+    await clickElement(trustSection.$("button=Trust this project"));
     await expect(trustSection.$("[role='status']")).toHaveText(
       expect.stringContaining("Trusted at"),
       { wait: 10_000 },
     );
-    expect(await $(`${B} [role='group'][aria-label='Trust this project']`).isExisting()).toBe(
-      false,
-    );
+    expect(
+      await $(".notice-strip [role='group'][aria-label='Trust this project']").isExisting(),
+    ).toBe(false);
     await rightTabs.$("button=Documents").click();
 
     file(
@@ -277,7 +277,7 @@ describe("M4 rendered HTML", () => {
     // Revoked: the shown page goes back behind its gate at once.
     await rightTabs.$("button=Settings").click();
     await trustSection.waitForDisplayed({ timeout: 10_000 });
-    await trustSection.$("button=Revoke trust").click();
+    await clickElement(trustSection.$("button=Revoke trust"));
     await expect(trustSection.$("[role='status']")).toHaveText(
       expect.stringContaining("Not trusted"),
       { wait: 10_000 },

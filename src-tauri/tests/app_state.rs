@@ -59,7 +59,19 @@ fn every_field_round_trips_in_the_documented_format() {
         "inbox": {
             "width": 900.0, "height": 640.0, "x": -1280, "y": 0, "monitor": "HDMI-A-1",
             "maximized": false, "open": true, "reopen": true, "alwaysOnTop": true
-        }
+        },
+        // The Tasks window (T-TASK-e).
+        "tasksWindow": {
+            "width": 1400.0, "height": 800.0, "x": 1920, "y": 40, "monitor": "DP-2",
+            "maximized": true, "open": false, "reopen": true, "alwaysOnTop": false
+        },
+        // The Documents window (TASK-000090).
+        "documentsWindow": {
+            "width": 1000.0, "height": 700.0, "x": 0, "y": 0, "monitor": "DP-1",
+            "maximized": false, "open": true, "reopen": false, "alwaysOnTop": true
+        },
+        // The setup guide was finished or skipped (TASK-000087).
+        "guideSeen": true
     });
     fs::write(&path, doc.to_string()).unwrap();
 
@@ -353,4 +365,149 @@ fn the_normal_size_is_recorded_only_while_neither_maximized_nor_fullscreen() {
 
     let unknown_size = next_geometry(&normal, false, false, None);
     assert_eq!(unknown_size, normal);
+}
+
+// T-INV-57 (UX-20): a size saved on a large monitor is fitted to the work area of the one the window opens on.
+#[test]
+fn restored_size_fits_the_monitor_work_area() {
+    use kodare_lib::inbox::MonitorArea;
+    use kodare_lib::window::fitted_size;
+    let saved = WindowState {
+        width: 2400.0,
+        height: 1300.0,
+        maximized: false,
+        fullscreen: false,
+    };
+    let laptop = |scale: f64| MonitorArea {
+        name: Some("eDP-1".into()),
+        x: 0,
+        y: 0,
+        width: 2880,
+        height: 1720,
+        scale,
+    };
+    // 2880×1720 physical at 2× is 1440×860 logical.
+    assert_eq!(fitted_size(&saved, Some(&laptop(2.0))), (1440.0, 860.0));
+    // At 1× it fits as saved.
+    assert_eq!(fitted_size(&saved, Some(&laptop(1.0))), (2400.0, 1300.0));
+    // A fractional scale rounds down to whole logical pixels.
+    assert_eq!(fitted_size(&saved, Some(&laptop(1.5))), (1920.0, 1146.0));
+    // Unknown monitor, or a nonsense scale: the saved size as it is.
+    assert_eq!(fitted_size(&saved, None), (2400.0, 1300.0));
+    assert_eq!(fitted_size(&saved, Some(&laptop(0.0))), (2400.0, 1300.0));
+    // A work area smaller than the minimum is not trusted (never below WINDOW_MIN).
+    let tiny = MonitorArea {
+        width: 100,
+        height: 100,
+        ..laptop(1.0)
+    };
+    assert_eq!(fitted_size(&saved, Some(&tiny)), (2400.0, 1300.0));
+}
+
+// T-INV-57 (UX-07): the home folder for the terminal header's `~`, as HOME names it and canonical.
+#[test]
+fn home_folders_lists_home_and_its_canonical_path() {
+    use kodare_lib::app_state::home_folders;
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("var-home").join("u");
+    fs::create_dir_all(&real).unwrap();
+    let link = dir.path().join("home");
+    std::os::unix::fs::symlink(dir.path().join("var-home"), &link).unwrap();
+    let canonical = fs::canonicalize(&real).unwrap();
+    let via_link = link.join("u");
+    assert_eq!(
+        home_folders(Some(&via_link)),
+        vec![
+            via_link.to_str().unwrap().to_owned(),
+            canonical.to_str().unwrap().to_owned()
+        ]
+    );
+    // Already canonical (and a trailing slash dropped): once.
+    let with_slash = format!("{}/", canonical.display());
+    assert_eq!(
+        home_folders(Some(Path::new(&with_slash))),
+        vec![canonical.to_str().unwrap().to_owned()]
+    );
+    // A missing home is still named as given.
+    assert_eq!(
+        home_folders(Some(Path::new("/nonexistent/kodare-home"))),
+        vec!["/nonexistent/kodare-home".to_owned()]
+    );
+    // None, relative or `/`: nothing (every path would become `~`).
+    assert!(home_folders(None).is_empty());
+    assert!(home_folders(Some(Path::new("relative/home"))).is_empty());
+    assert!(home_folders(Some(Path::new("/"))).is_empty());
+}
+
+// T-INV-57 (UX-03): the recent folders and whether each still exists; only the backend's own list is checked.
+#[test]
+fn recent_projects_report_missing_folders() {
+    use kodare_lib::app_state::{recent_status, RecentProject};
+    let dir = tempfile::tempdir().unwrap();
+    let here = dir.path().join("here");
+    fs::create_dir(&here).unwrap();
+    let file = dir.path().join("file");
+    fs::write(&file, "").unwrap();
+    let gone = dir.path().join("gone");
+    let roots: Vec<String> = [&here, &gone, &file]
+        .iter()
+        .map(|p| p.to_str().unwrap().to_owned())
+        .chain(["relative".to_owned()])
+        .collect();
+    let status = |root: &str, exists: bool| RecentProject {
+        root: root.into(),
+        exists,
+    };
+    assert_eq!(
+        recent_status(&roots),
+        vec![
+            status(&roots[0], true),
+            status(&roots[1], false),
+            status(&roots[2], false),
+            status("relative", false),
+        ]
+    );
+    // At most MAX_RECENT are checked.
+    let many = vec![roots[0].clone(); MAX_RECENT + 5];
+    assert_eq!(recent_status(&many).len(), MAX_RECENT);
+
+    // The store answers with the list the frontend saved last (none before the load).
+    let config = tempfile::tempdir().unwrap();
+    let store = AppStateStore::default();
+    assert!(store.recent().is_empty());
+    store.load(Some(config.path()));
+    store
+        .save_session(
+            config.path(),
+            AppSession {
+                projects: vec![],
+                active: None,
+                recent: vec![roots[1].clone(), roots[0].clone()],
+            },
+        )
+        .unwrap();
+    assert_eq!(store.recent(), vec![roots[1].clone(), roots[0].clone()]);
+}
+
+/// TASK-000087: the setup guide is offered by itself only at a first start.
+#[test]
+fn the_setup_guide_is_offered_only_at_a_first_start() {
+    use kodare_lib::app_state::offers_guide;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.json");
+    // No app.json and no settings.json: a first start.
+    let store = AppStateStore::default();
+    assert!(!store.guide_seen(Some(dir.path())));
+    assert!(offers_guide(false, Some(dir.path())));
+    // Finished or skipped: written, and not offered again.
+    store.set_guide_seen(dir.path()).unwrap();
+    assert_eq!(read_json(&path)["guideSeen"], true);
+    assert!(AppStateStore::default().guide_seen(Some(dir.path())));
+    // An app.json of an earlier Kodare (no field): set up before, not asked.
+    fs::write(&path, r#"{"version":1,"projects":[],"recent":[]}"#).unwrap();
+    assert!(AppStateStore::default().guide_seen(Some(dir.path())));
+    // A global settings file without app.json: set up some other way, not asked; nor without a config folder.
+    fs::write(dir.path().join("settings.json"), "{}").unwrap();
+    assert!(!offers_guide(false, Some(dir.path())));
+    assert!(!offers_guide(false, None));
 }

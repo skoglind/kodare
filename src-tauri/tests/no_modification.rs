@@ -420,6 +420,7 @@ fn run_cli(base: &Path, cwd: &Path, args: &[&str], input: Option<&str>) -> std::
         .env("HOME", base.join("home"))
         .env("XDG_CONFIG_HOME", base.join("xdg"))
         .env_remove("KODARE_AIWS")
+        .env_remove("KODARE_PROJECT")
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

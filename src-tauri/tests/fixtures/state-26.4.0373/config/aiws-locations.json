@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "projects": {
+    "6f9619ff-8b86-4d01-b42d-00cf4fc964ff": {
+      "root": "/home/user/code/my-project",
+      "current": {
+        "path": "/home/user/notes/my-project-ai",
+        "configured": "~/notes/my-project-ai",
+        "source": "project"
+      },
+      "previous": {
+        "path": "/home/user/code/my-project/workspace",
+        "configured": "workspace",
+        "source": "builtin"
+      }
+    }
+  }
+}

@@ -1,5 +1,7 @@
-//! Which `decisions/` folder the CLI works on (T-DEC-02, D-169), read-only: `--dir` → `$KODARE_AIWS/decisions`
-//! (Kodare sets it in the terminals it starts, for an AI workspace in state `ok`) → the decisions folder of the AI
+//! Which `decisions/` folder the CLI works on (T-DEC-02, D-169), read-only: `--dir` → the AI workspace of the
+//! project `$KODARE_PROJECT` names, resolved now (Kodare sets it in the terminals it starts; a live lookup, so a
+//! terminal started before the AI workspace moved follows the move — T-INV-07, BUG-06) → `$KODARE_AIWS/decisions`
+//! (set by Kodare as well, for an AI workspace in state `ok`; what an older Kodare sets) → the decisions folder of the AI
 //! workspace of the nearest Kodare project above the current folder, through the core resolver (the project's
 //! settings, the confirmations and the project trust from Kodare's config directory). Nothing is created: not
 //! `.kodare/`, not the AI workspace, not `decisions/` (AC-M6-09).
@@ -12,6 +14,8 @@ use kodare_core::project::registry::{KODARE_DIR, PROJECT_FILE};
 
 /// The environment variable Kodare sets in its terminals: the absolute path of the project's AI workspace.
 pub const ENV_AIWS: &str = "KODARE_AIWS";
+/// The environment variable Kodare sets in its terminals: the project's root, whose AI workspace is resolved live.
+pub const ENV_PROJECT: &str = "KODARE_PROJECT";
 /// The decisions folder in an AI workspace.
 pub const DECISIONS_DIR: &str = "decisions";
 
@@ -22,6 +26,8 @@ pub enum Source {
     Dir,
     /// `$KODARE_AIWS`.
     Env,
+    /// The project `$KODARE_PROJECT` names.
+    EnvProject,
     /// The project above the current folder.
     Project,
 }
@@ -31,6 +37,7 @@ impl Source {
         match self {
             Source::Dir => "from --dir",
             Source::Env => "from $KODARE_AIWS",
+            Source::EnvProject => "from the project $KODARE_PROJECT names",
             Source::Project => "from the project above the current folder",
         }
     }
@@ -60,6 +67,8 @@ pub struct Inputs<'a> {
     pub dir: Option<&'a Path>,
     /// `$KODARE_AIWS` (an empty value counts as unset).
     pub env_aiws: Option<&'a OsStr>,
+    /// `$KODARE_PROJECT` (an empty value counts as unset).
+    pub env_project: Option<&'a OsStr>,
     /// The current folder (absolute).
     pub cwd: &'a Path,
     pub config_dir: Option<&'a Path>,
@@ -74,6 +83,25 @@ pub fn locate(inputs: &Inputs<'_>) -> Result<Location, String> {
             source: Source::Dir,
             project: None,
         });
+    }
+    if let Some(root) = inputs.env_project.filter(|v| !v.is_empty()) {
+        let root = Path::new(root);
+        if !root.is_absolute() {
+            return Err(format!(
+                "${ENV_PROJECT} must be an absolute path, not {}",
+                root.display()
+            ));
+        }
+        let root = root
+            .canonicalize()
+            .map_err(|e| format!("the project ${ENV_PROJECT} names, {}: {e}", root.display()))?;
+        if std::fs::symlink_metadata(root.join(KODARE_DIR).join(PROJECT_FILE)).is_err() {
+            return Err(format!(
+                "${ENV_PROJECT} names {}, which is no Kodare project (no {KODARE_DIR}/{PROJECT_FILE})",
+                root.display()
+            ));
+        }
+        return from_root(root, inputs, Source::EnvProject);
     }
     if let Some(aiws) = inputs.env_aiws.filter(|v| !v.is_empty()) {
         let aiws = Path::new(aiws);
@@ -118,6 +146,12 @@ fn from_project(inputs: &Inputs<'_>) -> Result<Location, String> {
             cwd.display()
         ));
     };
+    from_root(root, inputs, Source::Project)
+}
+
+/// The decisions folder of the AI workspace of the project at `root` (canonical, holding `.kodare/project.json`), as
+/// the core resolver sees it now.
+fn from_root(root: PathBuf, inputs: &Inputs<'_>, source: Source) -> Result<Location, String> {
     let Some(id) = kodare_core::project::lookup(&root) else {
         return Err(format!(
             "{} names no usable project (open the project in Kodare once), or pass --dir <decisions folder>",
@@ -152,7 +186,7 @@ fn from_project(inputs: &Inputs<'_>) -> Result<Location, String> {
     let decisions = base.root.join(&base.rel).join(DECISIONS_DIR);
     Ok(Location {
         decisions,
-        source: Source::Project,
+        source,
         project: Some(Project {
             root,
             id,
@@ -169,6 +203,7 @@ mod tests {
         Inputs {
             dir: None,
             env_aiws: None,
+            env_project: None,
             cwd,
             config_dir: Some(config),
             home: None,
@@ -213,11 +248,69 @@ mod tests {
     }
 
     #[test]
+    fn kodare_project_resolves_the_ai_workspace_live_and_wins_over_kodare_aiws() {
+        // T-INV-07, BUG-06: a terminal started before the AI workspace moved still has the old $KODARE_AIWS; the
+        // project it names is resolved each time, so a new decision goes into the new folder.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("p").canonicalize_or_create();
+        project(&root, Some(r#"{"aiWorkspace":{"directory":"old"}}"#));
+        std::fs::create_dir_all(root.join("old")).unwrap();
+        std::fs::create_dir_all(root.join("new")).unwrap();
+        let config = tmp.path().join("config");
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let mut i = inputs(&elsewhere, &config);
+        let old = root.join("old");
+        i.env_aiws = Some(old.as_os_str());
+        i.env_project = Some(root.as_os_str());
+        let got = locate(&i).unwrap();
+        assert_eq!(got.decisions, root.join("old/decisions"));
+        assert_eq!(got.source, Source::EnvProject);
+        assert!(got.project.is_some());
+        // The AI workspace is changed in Settings while the terminal runs.
+        std::fs::write(
+            root.join(".kodare/settings.json"),
+            r#"{"aiWorkspace":{"directory":"new"}}"#,
+        )
+        .unwrap();
+        assert_eq!(locate(&i).unwrap().decisions, root.join("new/decisions"));
+        // Not a project, or relative: said.
+        i.env_project = Some(elsewhere.as_os_str());
+        assert!(locate(&i).unwrap_err().contains("no Kodare project"));
+        i.env_project = Some(OsStr::new("relative"));
+        assert!(locate(&i).unwrap_err().contains("absolute"));
+    }
+
+    #[test]
     fn an_empty_environment_value_counts_as_unset() {
         let tmp = tempfile::tempdir().unwrap();
         let mut i = inputs(tmp.path(), tmp.path());
         i.env_aiws = Some(OsStr::new(""));
         assert!(locate(&i).unwrap_err().contains("no Kodare project"));
+    }
+
+    #[test]
+    fn the_kodare_layout_resolves_into_the_projects_kodare_folder() {
+        // TASK-000079: the AI workspace is `.kodare/` (TASK-000078), found from the root, from inside `.kodare/`
+        // and through $KODARE_PROJECT.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("p").canonicalize_or_create();
+        let id = project(&root, Some(r#"{"aiWorkspace":{"directory":".kodare"}}"#));
+        let inner = root.join(".kodare/decisions");
+        std::fs::create_dir_all(&inner).unwrap();
+        let config = tmp.path().join("config");
+        for cwd in [root.clone(), root.join(".kodare"), inner.clone()] {
+            let got = locate(&inputs(&cwd, &config)).unwrap();
+            assert_eq!(got.decisions, inner, "from {}", cwd.display());
+            assert_eq!(got.source, Source::Project);
+            let project = got.project.unwrap();
+            assert_eq!((project.root, project.id), (root.clone(), id));
+        }
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let mut i = inputs(&elsewhere, &config);
+        i.env_project = Some(root.as_os_str());
+        assert_eq!(locate(&i).unwrap().decisions, inner);
     }
 
     #[test]

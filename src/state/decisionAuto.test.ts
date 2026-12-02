@@ -111,7 +111,9 @@ describe("decision auto mode", () => {
       .fn<() => Promise<DecisionAnswerOutcome>>()
       .mockResolvedValueOnce({
         kind: "notEligible",
-        message: "DEC-000012's proposal has not been shown for the whole countdown (10 s) yet",
+        reason: "notYet",
+        // The code decides, not the text (WB-22).
+        message: "Noch nicht",
       })
       .mockResolvedValueOnce(ANSWERED);
     const { auto, services } = autoSetup(withProposal(), { commit });
@@ -124,9 +126,41 @@ describe("decision auto mode", () => {
     auto.getState().dispose();
   });
 
+  it("treats the backend's 'paused' as a pause made in another window, by its code (WB-22)", async () => {
+    const commit = vi.fn<() => Promise<DecisionAnswerOutcome>>().mockResolvedValue({
+      kind: "notEligible",
+      reason: "paused",
+      message: "Angehalten",
+    });
+    const { auto, services } = autoSetup(withProposal(), { commit });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(services.commit).toHaveBeenCalledTimes(1);
+    expect(stateOf(auto)).toEqual({ kind: "paused" });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(services.commit).toHaveBeenCalledTimes(1);
+    auto.getState().dispose();
+  });
+
+  it("a refusal whose text mentions the countdown but whose code is not 'notYet' is not retried", async () => {
+    const commit = vi.fn<() => Promise<DecisionAnswerOutcome>>().mockResolvedValue({
+      kind: "notEligible",
+      reason: "blocking",
+      message: "not been shown for the whole countdown; the user paused",
+    });
+    const { auto, services } = autoSetup(withProposal(), { commit });
+    await vi.advanceTimersByTimeAsync(10_000 + RETRY_MS * 2);
+    expect(services.commit).toHaveBeenCalledTimes(1);
+    expect(stateOf(auto)?.kind).toBe("stopped");
+    auto.getState().dispose();
+  });
+
   it("any other refusal ends the countdown and says why; the proposal stays a suggestion", async () => {
     const { auto, services } = autoSetup(withProposal(), {
-      commit: async () => ({ kind: "notEligible", message: "auto mode is off for this project" }),
+      commit: async () => ({
+        kind: "notEligible",
+        reason: "off",
+        message: "auto mode is off for this project",
+      }),
     });
     await vi.advanceTimersByTimeAsync(10_000);
     expect(stateOf(auto)).toEqual({

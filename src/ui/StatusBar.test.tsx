@@ -1,9 +1,10 @@
 // T-M9-05 — the statusbar (AC-M9-14, AC-M9-15).
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentsList, GitStatus, RepoStatus, UsageSnapshot } from "../ipc/types";
+import type { AgentsList, ClaudeStatus, GitStatus, RepoStatus, UsageSnapshot } from "../ipc/types";
 import { createSource } from "../state/sources";
-import { clockText, StatusBar, usageText } from "./StatusBar";
+import { clockText, gitExtras, StatusBar, USAGE_FULL, USAGE_NEAR, usageText } from "./StatusBar";
+import { fieldsToDrop, fitStatusbar } from "./statusbarFit";
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -28,13 +29,21 @@ const repo = (patch: Partial<RepoStatus> = {}): GitStatus => ({
   more: 0,
   lastCommit: null,
   operation: null,
+  unpushed: [],
+  stashes: [],
+  moreStashes: false,
+  slow: false,
+  untrackedSkipped: false,
   ...patch,
 });
 
 describe("StatusBar", () => {
   it("shows the time and updates it at minute boundaries with one timer", async () => {
     render(<StatusBar git={null} />);
-    const clock = screen.getByRole("contentinfo", { name: "Status bar" }).querySelector("time")!;
+    const bar = screen.getByRole("contentinfo", { name: "Status bar" });
+    // Its fields can be selected and copied (T-INV-13, WB-37).
+    expect(bar).toHaveClass("selectable");
+    const clock = bar.querySelector("time")!;
     expect(clock).toHaveTextContent("09:41");
     expect(vi.getTimerCount()).toBe(1);
     await act(async () => vi.advanceTimersByTimeAsync(29_999));
@@ -112,9 +121,10 @@ describe("StatusBar Claude field (T-M10-06, AC-M10-08)", () => {
     status: null,
     waitingFor: null,
     projects: ["p1"],
+    canonicalCwd: null,
     ...patch,
   });
-  const show = async (list: AgentsList | Error) => {
+  const show = async (list: AgentsList | Error, hook: ClaudeStatus | null = null) => {
     const agents = createSource<AgentsList>({
       fetch: async () => {
         if (list instanceof Error) throw list;
@@ -122,10 +132,42 @@ describe("StatusBar Claude field (T-M10-06, AC-M10-08)", () => {
       },
       interval: null,
     });
-    render(<StatusBar git={null} agents={agents} projectId="p1" />);
+    render(<StatusBar git={null} agents={agents} projectId="p1" claudeHook={hook} />);
     await act(async () => undefined);
     return screen.getByRole("contentinfo");
   };
+  const hook = (state: ClaudeStatus["state"], event: string | null = "Stop"): ClaudeStatus => ({
+    state,
+    event,
+    detail: null,
+    sessionId: "own-1",
+    backgroundTasks: null,
+    at: 1,
+    usage: null,
+  });
+
+  it("the Claude terminal's session counts as its hooks say (T-INV-53, WB-11)", async () => {
+    // The CLI (polled every 15–60 s) still says busy; the hooks say Claude Code finished and waits.
+    const list: AgentsList = {
+      kind: "sessions",
+      sessions: [session({ sessionId: "own-1", status: "busy" }), session({ state: "working" })],
+    };
+    expect(await show(list, hook("idle"))).toHaveTextContent("Claude: 1 busy · 1 waiting");
+    cleanup();
+    expect(await show(list, hook("asking", "Notification"))).toHaveTextContent(
+      "Claude: 1 busy · 1 waiting",
+    );
+    cleanup();
+    // Not listed yet (a fresh start between two polls): the field is there from the hooks alone.
+    expect(await show({ kind: "sessions", sessions: [] }, hook("busy"))).toHaveTextContent(
+      "Claude: 1 busy",
+    );
+    cleanup();
+    // Hooks of a Claude Code that ended say nothing.
+    expect(await show({ kind: "sessions", sessions: [] }, hook("ended"))).not.toHaveTextContent(
+      "Claude",
+    );
+  });
 
   it("counts the active project's busy and waiting sessions", async () => {
     const bar = await show({
@@ -261,5 +303,246 @@ describe("Kodare's version at the far right (T-UI-02, T-UI-03)", () => {
     expect(screen.getByRole("contentinfo").lastElementChild).toHaveTextContent(
       `v${__APP_BUILD__.display}`,
     );
+  });
+});
+
+describe("fields as buttons (T-INV-51, D-196; WA-14, WB-30)", () => {
+  const gitSource = (status: GitStatus) =>
+    createSource<GitStatus>({ fetch: async () => status, interval: null });
+
+  it("the Git field opens the Git widget: Enter / Space move the focus there, a click does not", async () => {
+    const showGit = vi.fn((_keyboard: boolean) => undefined);
+    render(<StatusBar git={gitSource(repo({ unstaged: 2, staged: 1 }))} actions={{ showGit }} />);
+    await act(async () => undefined);
+    const button = screen.getByRole("button", { name: /^Git: main, uncommitted changes$/ });
+    // The details are its accessible description (and the tooltip), not only a hover.
+    expect(button).toHaveAccessibleDescription("main: uncommitted changes (1 staged, 2 changed)");
+    expect(button).toHaveAttribute("title", "main: uncommitted changes (1 staged, 2 changed)");
+    fireEvent.click(button); // detail 0: Enter / Space
+    expect(showGit).toHaveBeenLastCalledWith(true);
+    fireEvent.click(button, { detail: 1 }); // a pointer click
+    expect(showGit).toHaveBeenLastCalledWith(false);
+  });
+
+  it("without an action a field is text, not a button", async () => {
+    render(<StatusBar git={gitSource(repo())} />);
+    await act(async () => undefined);
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.getByRole("contentinfo")).toHaveTextContent("main ✓");
+  });
+
+  it("the Git field says ahead / behind and an operation in progress (WA-14)", async () => {
+    render(
+      <StatusBar
+        git={gitSource(
+          repo({
+            upstream: "origin/main",
+            ahead: 2,
+            behind: 0,
+            operation: "rebase",
+            conflicted: 1,
+          }),
+        )}
+        actions={{ showGit: vi.fn() }}
+      />,
+    );
+    await act(async () => undefined);
+    const button = screen.getByRole("button", { name: /^Git: main/ });
+    expect(button).toHaveTextContent("main ↑2 · rebasing ●");
+    expect(button).toHaveAccessibleDescription(
+      "main: uncommitted changes (1 conflicted)\n2 ahead, 0 behind origin/main\nA rebase is in progress",
+    );
+    // In sync with the upstream: no arrows.
+    const synced = repo({ upstream: "origin/main", ahead: 0, behind: 0 }) as RepoStatus;
+    expect(gitExtras(synced)).toEqual({ sync: null, operation: null });
+  });
+
+  it("the Claude field opens the Agents widget, the usage field Settings › Claude usage", async () => {
+    const showAgents = vi.fn();
+    const showUsage = vi.fn();
+    const agents = createSource<AgentsList>({
+      fetch: async () => ({
+        kind: "sessions",
+        sessions: [
+          {
+            id: null,
+            sessionId: null,
+            pid: null,
+            cwd: null,
+            kind: null,
+            startedAt: null,
+            name: null,
+            state: null,
+            status: "busy",
+            waitingFor: null,
+            projects: ["p1"],
+            canonicalCwd: null,
+          },
+        ],
+      }),
+      interval: null,
+    });
+    const usage = createSource<UsageSnapshot | null>({ fetch: async () => null, interval: null });
+    render(
+      <StatusBar
+        git={null}
+        agents={agents}
+        projectId="p1"
+        usage={usage}
+        actions={{ showAgents, showUsage }}
+      />,
+    );
+    await act(async () => undefined);
+    fireEvent.click(screen.getByRole("button", { name: "Claude: 1 busy" }), { detail: 1 });
+    expect(showAgents).toHaveBeenCalledWith(false);
+    const usageButton = screen.getByRole("button", { name: "Usage N/A" });
+    expect(usageButton).toHaveAccessibleDescription(/Install the usage hook in Settings/);
+    fireEvent.click(usageButton);
+    expect(showUsage).toHaveBeenCalledWith(true);
+  });
+
+  it("“Claude: asking in …” makes that project the active one", () => {
+    const showProject = vi.fn();
+    render(
+      <StatusBar
+        git={null}
+        claudeWaiting={[
+          { id: "p2", name: "two", kind: "asking" },
+          { id: "p3", name: "three", kind: "waiting" },
+        ]}
+        actions={{ showProject }}
+      />,
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Claude: asking in two · waiting in three" }),
+    );
+    expect(showProject).toHaveBeenCalledWith("p2");
+  });
+
+  it("a drag that selects a field's text does not activate it (T-INV-13)", async () => {
+    const showGit = vi.fn();
+    render(<StatusBar git={gitSource(repo())} actions={{ showGit }} />);
+    await act(async () => undefined);
+    const button = screen.getByRole("button", { name: /^Git: main/ });
+    const range = document.createRange();
+    range.selectNodeContents(button);
+    window.getSelection()!.addRange(range);
+    fireEvent.click(button, { detail: 1 });
+    expect(showGit).not.toHaveBeenCalled();
+    window.getSelection()!.removeAllRanges();
+  });
+});
+
+describe("usage near a limit and outdated (T-INV-51, WB-31)", () => {
+  const now = new Date(2026, 10, 27, 9, 41, 30);
+  const snap = (five: number, seven: number, fiveReset = 3600): UsageSnapshot => ({
+    capturedAt: now.getTime() - 5 * 60_000,
+    sessionId: "s",
+    fiveHour: { usedPercentage: five, resetsAt: now.getTime() / 1000 + fiveReset },
+    sevenDay: { usedPercentage: seven, resetsAt: now.getTime() / 1000 + 86_400 * 3 },
+    model: null,
+    effort: null,
+    contextUsed: null,
+  });
+
+  it("is near from 80 %, at the limit from 95 %; the hover names the window", () => {
+    expect(usageText(snap(79.4, 50), now)!.level).toBe("ok");
+    const near = usageText(snap(20, USAGE_NEAR), now)!;
+    expect(near.level).toBe("near");
+    expect(near.title).toContain("Near the 7-day limit: 80% used");
+    const full = usageText(snap(USAGE_FULL + 1, 85), now)!;
+    expect(full.level).toBe("full");
+    expect(full.title).toContain("At the 5-hour limit: 96% used");
+  });
+
+  it("an outdated window is marked (old) in the text and does not count towards the limit", () => {
+    const old = usageText(
+      { ...snap(97, 30, -600), capturedAt: now.getTime() - 6 * 3600_000 },
+      now,
+    )!;
+    expect(old.text).toBe("5h 97% (old) · 7d 30%");
+    expect(old.stale).toBe(true);
+    expect(old.level).toBe("ok");
+  });
+
+  it("the field shows the tone and a ⚠ mark that is not read out", () => {
+    const source = createSource<UsageSnapshot | null>({ fetch: async () => null, interval: null });
+    render(<StatusBar git={null} usage={source} actions={{ showUsage: vi.fn() }} />);
+    act(() =>
+      source.store.setState({ data: snap(90, 10), updatedAt: 1, error: null, loading: false }),
+    );
+    const button = screen.getByRole("button", { name: "5h 90% · 7d 10%" });
+    expect(button).toHaveClass("statusbar__usage--near");
+    expect(button).toHaveTextContent("⚠");
+    act(() =>
+      source.store.setState({ data: snap(99, 10), updatedAt: 2, error: null, loading: false }),
+    );
+    expect(screen.getByRole("button", { name: "5h 99% · 7d 10%" })).toHaveClass(
+      "statusbar__usage--full",
+    );
+  });
+});
+
+describe("narrow windows (T-INV-51, WB-32)", () => {
+  it("drops the version, then the clock, the usage and the Claude sessions until the rest fits", () => {
+    const widths = { build: 160, git: 120, agents: 90, usage: 110, clock: 50 };
+    expect(fieldsToDrop(1000, widths)).toEqual([]);
+    expect(fieldsToDrop(530, widths)).toEqual([]);
+    expect(fieldsToDrop(529, widths)).toEqual(["build"]);
+    expect(fieldsToDrop(320, widths)).toEqual(["build", "clock"]);
+    expect(fieldsToDrop(250, widths)).toEqual(["build", "clock", "usage"]);
+    // Git stays even when it alone is too wide (it shortens with an ellipsis).
+    expect(fieldsToDrop(60, widths)).toEqual(["build", "clock", "usage", "agents"]);
+    // A field that is not there is not dropped.
+    expect(fieldsToDrop(150, { build: 160, git: 120, clock: 50 })).toEqual(["build", "clock"]);
+  });
+
+  it("measures the bar and hides the dropped fields; wider again, they come back", () => {
+    render(<StatusBar git={null} claudeWaiting={[{ name: "two", kind: "asking" }]} />);
+    const bar = screen.getByRole("contentinfo");
+    const size = (el: Element, w: number) => {
+      Object.defineProperty(el, "scrollWidth", { configurable: true, value: w });
+      Object.defineProperty(el, "offsetWidth", { configurable: true, value: w });
+      Object.defineProperty(el, "clientWidth", { configurable: true, value: w });
+    };
+    const clock = bar.querySelector("time")!;
+    const version = bar.querySelector(".statusbar__build")!;
+    size(clock, 50);
+    // The version grows into the free space (`flex: 1`); only its text counts (TASK-000048).
+    size(version, 500);
+    size(version.querySelector("[data-fit-content]")!, 80);
+    size(bar.querySelector(".statusbar__claude-waiting")!, 140);
+    size(bar, 300);
+    fitStatusbar(bar);
+    // 140 + 50 + 2 × 80 > 300: the version (and its mirror) go; 140 + 50 fits.
+    expect(version).toHaveAttribute("data-dropped");
+    expect(bar.querySelector(".statusbar__spacer")).toHaveAttribute("data-dropped");
+    expect(clock).not.toHaveAttribute("data-dropped");
+    size(bar, 150);
+    fitStatusbar(bar);
+    expect(clock).toHaveAttribute("data-dropped");
+    expect(bar.querySelector(".statusbar__claude-waiting")).not.toHaveAttribute("data-dropped");
+    size(bar, 400);
+    fitStatusbar(bar);
+    expect(bar.querySelectorAll("[data-dropped]")).toHaveLength(0);
+  });
+
+  it("keeps the version in a wide bar although it has grown into the free space (TASK-000048)", () => {
+    render(<StatusBar git={null} claudeWaiting={[{ name: "two", kind: "asking" }]} />);
+    const bar = screen.getByRole("contentinfo");
+    const size = (el: Element, w: number) => {
+      for (const prop of ["scrollWidth", "offsetWidth", "clientWidth"])
+        Object.defineProperty(el, prop, { configurable: true, value: w });
+    };
+    const version = bar.querySelector(".statusbar__build")!;
+    size(bar.querySelector("time")!, 53);
+    size(bar.querySelector(".statusbar__claude-waiting")!, 140);
+    // As measured in WebKit: a 1400 px bar, the version grown to 536 px, its text 110 px.
+    size(bar.querySelector(".statusbar__spacer")!, 522);
+    size(version, 536);
+    size(version.querySelector("[data-fit-content]")!, 110);
+    size(bar, 1400);
+    fitStatusbar(bar);
+    expect(bar.querySelectorAll("[data-dropped]")).toHaveLength(0);
   });
 });

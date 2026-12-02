@@ -1,0 +1,112 @@
+# Known vulnerabilities in the dependencies (T-INV-10, SEC-01, STAB-10): `npm audit` on the production npm
+# dependencies and `cargo audit` (the RustSec advisory database) on src-tauri/Cargo.lock. Runs on every push to main
+# and pull request, and daily, so an advisory published after a dependency was locked still turns a run red. Only the
+# public repository runs it: every job is guarded with `github.repository == 'skoglind/kodare'`. No advisory is
+# ignored; one that must be goes into src-tauri/.cargo/audit.toml (`[advisories] ignore`) with a comment that names it
+# and says why. Fixes arrive as Dependabot pull requests (.github/dependabot.yml); how fast a security release of a
+# rendering library is taken: SECURITY.md.
+# The daily run also checks the latest release's AppImage, which carries its own WebKitGTK (job appimage-webkitgtk).
+# Third-party actions are pinned to full commit SHAs (the release in a comment); Dependabot updates them.
+name: Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  npm:
+    if: github.repository == 'skoglind/kodare'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      # Reads package-lock.json only: nothing is installed and no dependency code runs. The production dependencies
+      # are what users get (the renderers among them); development tools (the E2E runner, the build) are left out.
+      - name: npm audit (production dependencies, moderate and above)
+        run: npm audit --omit=dev --audit-level=moderate
+
+  cargo:
+    if: github.repository == 'skoglind/kodare'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A released binary, checked against the checksum in the action's manifest.
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-audit@0.23.0
+      # Run as cargo-audit rather than `cargo audit`: it reads only Cargo.lock, so no Rust toolchain is installed. A
+      # vulnerability fails the run; unmaintained, unsound and yanked crates are printed as warnings.
+      - name: cargo audit
+        working-directory: src-tauri
+        run: cargo-audit audit
+
+  # The AppImage's own WebKitGTK (T-INV-28, SEC-03, D-199): the RPM and the .deb use the distribution's WebKitGTK, the
+  # AppImage keeps the Ubuntu 22.04 WebKitGTK of its build until the next release. Daily (and by hand), not on pushes
+  # and pull requests (it checks what was released, not the change): the latest release's x86_64 AppImage, checked
+  # against the release's SHA256SUMS, is compared with Ubuntu 22.04's newest WebKitGTK (build/webkitgtk-check.sh, in
+  # the release build's container), and the release must be at most 31 days old. Either failure turns the run red: a
+  # Kodare release is due (SECURITY.md, Dependencies: within 7 days of a WebKitGTK security update, at least monthly
+  # while the AppImage is offered).
+  appimage-webkitgtk:
+    if: >-
+      github.repository == 'skoglind/kodare' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    # The release build's image (release.yml), so apt names the same Ubuntu 22.04 updates the build would bundle.
+    container:
+      image: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Ubuntu 22.04's package lists, curl and python3
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl python3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The latest release's AppImage (checked against its SHA256SUMS)
+        run: |
+          mkdir latest
+          cd latest
+          for f in kodare-x86_64.AppImage SHA256SUMS; do
+            curl -fsSL --retry 3 -o "$f" "https://github.com/skoglind/kodare/releases/latest/download/$f"
+          done
+          grep ' kodare-x86_64.AppImage$' SHA256SUMS | sha256sum -c
+          chmod +x kodare-x86_64.AppImage
+      - name: Its WebKitGTK is Ubuntu 22.04's newest
+        run: build/webkitgtk-check.sh --fail-if-older latest/kodare-x86_64.AppImage
+      - name: The latest release is at most 31 days old
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          published=$(curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/skoglind/kodare/releases/latest |
+            python3 -c 'import json, sys; print(json.load(sys.stdin)["published_at"])')
+          days=$(( ($(date +%s) - $(date -d "$published" +%s)) / 86400 ))
+          echo "The latest release was published $published ($days days ago)"
+          if [ "$days" -gt 31 ]; then
+            echo "::warning title=Monthly release::The latest release is $days days old: the AppImage is rebuilt at least monthly (SECURITY.md, Dependencies)."
+            exit 1
+          fi

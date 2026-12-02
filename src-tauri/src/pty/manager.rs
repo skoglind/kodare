@@ -104,7 +104,10 @@ impl PtyManager {
             hooks,
         });
         let replaced: Vec<Arc<Entry>> = {
-            let mut map = self.sessions.lock().expect("pty sessions poisoned");
+            let mut map = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let old: Vec<String> = map
                 .values()
                 .filter(|e| e.project == project && e.role == role)
@@ -129,7 +132,7 @@ impl PtyManager {
     pub fn session_of(&self, project: &str, role: Role) -> Option<String> {
         self.sessions
             .lock()
-            .expect("pty sessions poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .find(|e| e.project == project && e.role == role)
             .map(|e| e.id.clone())
@@ -138,7 +141,7 @@ impl PtyManager {
     fn get(&self, id: &str) -> AppResult<Arc<Entry>> {
         self.sessions
             .lock()
-            .expect("pty sessions poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(id)
             .cloned()
             .ok_or(AppError::UnknownSession)
@@ -154,9 +157,19 @@ impl PtyManager {
         entry.session.write(bytes)
     }
 
-    /// Claude Code's state from its hooks, in a terminal where Kodare started it with them; None otherwise.
+    /// Claude Code's state from its hooks, in a terminal where Kodare started it with them; None otherwise. While a
+    /// Claude Code is the foreground program, the hooks must have come from it: one started by hand there reads
+    /// `unknown` (`unhooked`, DEC-000013).
     pub fn claude_status(&self, id: &str) -> AppResult<Option<ClaudeStatus>> {
-        Ok(self.get(id)?.hooks.as_ref().map(HookFiles::status))
+        let entry = self.get(id)?;
+        let Some(hooks) = entry.hooks.as_ref() else {
+            return Ok(None);
+        };
+        let group = entry
+            .session
+            .foreground_group()
+            .filter(|g| *g != entry.session.pid() && super::claude::runs_claude(*g));
+        Ok(Some(hooks.status_for(group)))
     }
 
     /// The runtime settings file of a terminal's hooks (tests and diagnostics).
@@ -220,13 +233,16 @@ impl PtyManager {
             // The pid may belong to another process by now (F-T-M2-02-01).
             return Ok(None);
         }
-        let mut cache = entry.cwd.lock().expect("cwd cache poisoned");
+        let mut cache = entry
+            .cwd
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((at, cwd)) = cache.as_ref() {
             if at.elapsed() < CWD_CACHE {
                 return Ok(cwd.clone());
             }
         }
-        let cwd = std::fs::read_link(format!("/proc/{}/cwd", entry.session.pid())).ok();
+        let cwd = crate::platform::process::cwd(entry.session.pid());
         *cache = Some((Instant::now(), cwd.clone()));
         Ok(cwd)
     }
@@ -241,7 +257,7 @@ impl PtyManager {
         let entry = self
             .sessions
             .lock()
-            .expect("pty sessions poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id)
             .ok_or(AppError::UnknownSession)?;
         entry.session.kill();
@@ -251,7 +267,10 @@ impl PtyManager {
     /// Kills every session of `project` (on `project_close`).
     pub fn kill_project(&self, project: &str) {
         let removed: Vec<Arc<Entry>> = {
-            let mut map = self.sessions.lock().expect("pty sessions poisoned");
+            let mut map = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let ids: Vec<String> = map
                 .values()
                 .filter(|e| e.project == project)
@@ -271,7 +290,7 @@ impl PtyManager {
         let all: Vec<Arc<Entry>> = self
             .sessions
             .lock()
-            .expect("pty sessions poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain()
             .map(|(_, e)| e)
             .collect();
@@ -293,7 +312,10 @@ impl PtyManager {
 
     /// Number of live entries (tests).
     pub fn len(&self) -> usize {
-        self.sessions.lock().expect("pty sessions poisoned").len()
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {

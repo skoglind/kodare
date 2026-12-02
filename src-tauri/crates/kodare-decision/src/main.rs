@@ -3,8 +3,10 @@
 //! or talks to the GUI, finds the `decisions/` folder read-only ([`locate`]) and creates no `.kodare/`.
 //!
 //! The command line and the folder discovery are T-DEC-02's; the commands are T-M6-05's: `list` ([`list`]), `show`
-//! ([`show`]), `validate` ([`validate`]), `new` ([`new`]), `withdraw` / `supersede` ([`close`]) and `answer` — a
-//! proposal only, D-165 — ([`propose`]). Exit codes ([`report`]): 0 ok, 1 problems found or refused, 2 usage error.
+//! ([`show`]), `validate` ([`validate`]), `new` ([`new`]), `withdraw` / `supersede` ([`close`]), `answer` — a
+//! proposal only, D-165 — ([`propose`]) and `used` ([`used`], T-INV-50: the mark that lets Kodare archive the
+//! decision) and `wait` ([`wait`], T-DEC-07: until the user has answered). Exit codes ([`report`]): 0 ok, 1 problems
+//! found or refused, 2 usage error, 3 `wait` timed out.
 
 mod args;
 mod close;
@@ -14,9 +16,12 @@ mod list;
 mod locate;
 mod new;
 mod propose;
+mod provenance;
 mod report;
 mod show;
+mod used;
 mod validate;
+mod wait;
 
 use std::process::ExitCode;
 
@@ -68,11 +73,13 @@ fn main() -> ExitCode {
         }
     }
     let env_aiws = std::env::var_os(locate::ENV_AIWS);
+    let env_project = std::env::var_os(locate::ENV_PROJECT);
     let config_dir = kodare_core::paths::config_dir();
     let home = kodare_core::aiws::resolve::home();
     let found = locate::locate(&locate::Inputs {
         dir: dir.as_deref(),
         env_aiws: env_aiws.as_deref(),
+        env_project: env_project.as_deref(),
         cwd: &cwd,
         config_dir: config_dir.as_deref(),
         home: home.as_deref(),
@@ -91,20 +98,30 @@ fn main() -> ExitCode {
         home,
     };
     report::exit(match &command {
-        Command::List { pending, json } => list::run(&ctx, *pending, *json),
+        Command::List {
+            pending,
+            archived,
+            json,
+        } => list::run(&ctx, *pending, *archived, *json),
         Command::Show { id, json } => show::run(&ctx, id, *json),
         Command::Validate { .. } => validate::run(&ctx),
         Command::New { draft } => new::run(&ctx, draft),
         Command::Withdraw { id, reason } => close::run(&ctx, id, None, reason.as_deref()),
         Command::Supersede { id, by, reason } => close::run(&ctx, id, Some(by), reason.as_deref()),
         Command::Answer { id, answer } => propose::run(&ctx, id, answer),
+        Command::Used { id, note } => used::run(&ctx, id, note.as_deref()),
+        Command::Wait { id, timeout, json } => wait::run(&ctx, id, *timeout, *json),
     })
 }
 
 /// Decision IDs in the arguments must be `DEC-NNNNNN` (a usage error otherwise).
 fn check_ids(command: &Command) -> Result<(), String> {
     let ids: Vec<&str> = match command {
-        Command::Show { id, .. } | Command::Withdraw { id, .. } | Command::Answer { id, .. } => {
+        Command::Show { id, .. }
+        | Command::Withdraw { id, .. }
+        | Command::Answer { id, .. }
+        | Command::Used { id, .. }
+        | Command::Wait { id, .. } => {
             vec![id]
         }
         Command::Supersede { id, by, .. } => vec![id, by],

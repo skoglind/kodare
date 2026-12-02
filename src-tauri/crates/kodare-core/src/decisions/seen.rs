@@ -4,7 +4,8 @@
 //! ([`super::status::DecisionState::edited_after_seen`]).
 //!
 //! Advisory and rebuildable: a missing, unreadable or malformed cache is an empty one (and is overwritten by the
-//! next [`save`]); deleting it changes nothing but that flag's history. Written only by the app — atomically
+//! next [`save`]; one of a newer version is read as empty and never overwritten: T-INV-21, D-199); deleting it
+//! changes nothing but that flag's history. Written only by the app — atomically
 //! ([`crate::persist`]), in the project's own `.kodare/` (a real folder, never through a link) — never by the
 //! `kodare-decision` CLI, which creates no `.kodare/` (AC-M6-09) and derives with the cache read-only or without it.
 

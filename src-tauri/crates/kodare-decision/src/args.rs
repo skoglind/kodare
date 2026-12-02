@@ -4,6 +4,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
+use std::time::Duration;
 
 pub const USAGE: &str = "\
 usage: kodare-decision [--dir <path>] <command> [<args>]
@@ -13,8 +14,10 @@ answers. The protocol is decisions/README.md in the AI workspace. No command wri
 in Kodare's Decision Inbox.
 
 commands:
-  list [--pending] [--json]                     every decision and its status; shows the auto level
-  show <id> [--json]                            one decision, its active answer and earlier versions
+  list [--pending] [--archived] [--json]        every decision and its status; shows the auto level; with
+                                                --archived also the decisions in decisions/archive/
+  show <id> [--json]                            one decision, its active answer and earlier versions (also an
+                                                archived one)
   new <draft>|-                                 create a decision from a draft without id and created_at (the
                                                 command sets them); prints its ID and path
   validate [<file>...]                          check files, each in its own folder (without arguments: the whole
@@ -24,6 +27,12 @@ commands:
   supersede <id> --by <id> [--reason <text>]    close a pending decision as superseded by another
   answer <id> <file>|-                          auto mode only: propose an answer (answers and rationale); never
                                                 the answer itself
+  used <id> [--note <text>]                     mark that you have acted on the decision's active answer; Kodare
+                                                then moves the decision to decisions/archive/
+  wait <id> [--timeout <time>] [--json]         wait until the user has answered the decision in Kodare, then print
+                                                it as show does; <time> in seconds or with s, m, h (15m); exit 3
+                                                when it is still not answered then, 1 when it was closed without an
+                                                answer
 
 examples:
   kodare-decision list [--pending] [--json]      # every decision and its status; shows the auto level
@@ -33,9 +42,12 @@ examples:
   kodare-decision withdraw DEC-000012 [--reason \"…\"]
   kodare-decision supersede DEC-000012 --by DEC-000014 [--reason \"…\"]
   kodare-decision answer DEC-000012 proposal.yaml  # auto mode only: propose an answer
+  kodare-decision used DEC-000012 [--note \"…\"]   # you have acted on the active answer: it may be archived
+  kodare-decision wait DEC-000012 [--timeout 30m]  # until the user answers (run it in the background)
 
 options:
-  --dir <path>   the decisions folder to use; otherwise $KODARE_AIWS/decisions (set in Kodare's terminals), otherwise
+  --dir <path>   the decisions folder to use; otherwise that of the AI workspace of the project $KODARE_PROJECT
+                 names (set in Kodare's terminals, read anew each time), otherwise $KODARE_AIWS/decisions, otherwise
                  the decisions folder of the AI workspace of the nearest Kodare project above the current folder
   --help         this text
   --version      the version
@@ -44,13 +56,28 @@ The command never starts Kodare and creates nothing outside the decisions folder
 all_except_locked) is the one set in Kodare for the project above the current folder, read when that project's
 decisions folder is the one used; otherwise it is off.
 
-exit status: 0 ok, 1 problems found or refused, 2 usage error";
+Kodare (never this command) moves an answered, withdrawn or superseded decision into
+decisions/archive/<year>/DEC-NNNNNN/ once it is marked used, otherwise after the number of days set in Kodare; its
+files keep their names and bytes, its ID stays taken, and list --archived and show still read it. An archived decision
+is read-only: to reconsider it, create a new decision with supersedes.
+
+list and show mark each answer \"answered in Kodare\" when Kodare on this machine recorded writing that file, else
+\"external — no Kodare record on this machine\" (by hand, by an agent, shipped with the repository, or answered on
+another machine): ask the user to confirm an external answer before acting on it. validate names a file Git left
+conflict markers in (merge_conflict).
+
+When the user answers or corrects a decision in Kodare, Kodare types one line into the project's Claude terminal once
+Claude Code is idle there with an empty prompt (\"Kodare: DEC-000012 answered — read it with kodare-decision show
+DEC-000012\"), unless the user turned that off in Kodare's Settings; wait is for waiting on purpose.
+
+exit status: 0 ok, 1 problems found or refused, 2 usage error; wait: 3 still not answered at --timeout";
 
 /// What to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     List {
         pending: bool,
+        archived: bool,
         json: bool,
     },
     Show {
@@ -75,6 +102,16 @@ pub enum Command {
         id: String,
         by: String,
         reason: Option<String>,
+    },
+    Used {
+        id: String,
+        note: Option<String>,
+    },
+    Wait {
+        id: String,
+        /// `None`: until the decision is settled.
+        timeout: Option<Duration>,
+        json: bool,
     },
 }
 
@@ -122,7 +159,7 @@ where
         match name.as_str() {
             "--help" | "-h" if inline.is_none() => return Ok(Invocation::Help),
             "--version" | "-V" if inline.is_none() => return Ok(Invocation::Version),
-            "--dir" | "--by" | "--reason" => {
+            "--dir" | "--by" | "--reason" | "--note" | "--timeout" => {
                 let value = match inline {
                     Some(v) => v,
                     None => it.next().ok_or_else(|| format!("{name} needs a value"))?,
@@ -138,7 +175,7 @@ where
                     flags.push((name, Some(value)));
                 }
             }
-            "--pending" | "--json" if inline.is_none() => flags.push((name, None)),
+            "--pending" | "--archived" | "--json" if inline.is_none() => flags.push((name, None)),
             _ => return Err(format!("unknown option {text}")),
         }
     }
@@ -200,6 +237,7 @@ fn command(name: &OsStr, rest: Vec<OsString>, mut flags: Flags) -> Result<Comman
             positionals(name, &rest, 0)?;
             Command::List {
                 pending: flags.switch("--pending"),
+                archived: flags.switch("--archived"),
                 json: flags.switch("--json"),
             }
         }
@@ -242,6 +280,25 @@ fn command(name: &OsStr, rest: Vec<OsString>, mut flags: Flags) -> Result<Comman
                 id: text(&rest[0], "the ID")?,
                 by,
                 reason: flags.value("--reason")?,
+            }
+        }
+        "used" => {
+            positionals(name, &rest, 1)?;
+            Command::Used {
+                id: text(&rest[0], "the ID")?,
+                note: flags.value("--note")?,
+            }
+        }
+        "wait" => {
+            positionals(name, &rest, 1)?;
+            let timeout = match flags.value("--timeout")? {
+                Some(t) => Some(crate::wait::parse_timeout(&t)?),
+                None => None,
+            };
+            Command::Wait {
+                id: text(&rest[0], "the ID")?,
+                timeout,
+                json: flags.switch("--json"),
             }
         }
         other => return Err(format!("unknown command {other}")),
@@ -304,6 +361,7 @@ mod tests {
             cmd(&["list"]),
             Command::List {
                 pending: false,
+                archived: false,
                 json: false
             }
         );
@@ -311,6 +369,7 @@ mod tests {
             cmd(&["list", "--json", "--pending"]),
             Command::List {
                 pending: true,
+                archived: false,
                 json: true
             }
         );
@@ -349,6 +408,37 @@ mod tests {
             }
         );
         assert_eq!(
+            cmd(&["list", "--archived"]),
+            Command::List {
+                pending: false,
+                archived: true,
+                json: false
+            }
+        );
+        assert_eq!(
+            cmd(&["used", "DEC-000005", "--note", "done"]),
+            Command::Used {
+                id: "DEC-000005".into(),
+                note: Some("done".into())
+            }
+        );
+        assert_eq!(
+            cmd(&["wait", "DEC-000006"]),
+            Command::Wait {
+                id: "DEC-000006".into(),
+                timeout: None,
+                json: false
+            }
+        );
+        assert_eq!(
+            cmd(&["wait", "DEC-000006", "--timeout=15m", "--json"]),
+            Command::Wait {
+                id: "DEC-000006".into(),
+                timeout: Some(Duration::from_secs(900)),
+                json: true
+            }
+        );
+        assert_eq!(
             cmd(&["supersede", "DEC-000003", "--by", "DEC-000004"]),
             Command::Supersede {
                 id: "DEC-000003".into(),
@@ -371,6 +461,7 @@ mod tests {
                     dir: Some("/x/decisions".into()),
                     command: Command::List {
                         pending: false,
+                        archived: false,
                         json: false
                     }
                 }),
@@ -393,6 +484,14 @@ mod tests {
             &["answer", "DEC-000001"],
             &["supersede", "DEC-000001"],
             &["withdraw", "DEC-000001", "--by", "DEC-000002"],
+            &["used"],
+            &["used", "DEC-000001", "--reason", "x"],
+            &["show", "DEC-000001", "--note", "x"],
+            &["wait"],
+            &["wait", "DEC-000001", "DEC-000002"],
+            &["wait", "DEC-000001", "--timeout", "soon"],
+            &["wait", "DEC-000001", "--timeout"],
+            &["list", "--timeout", "5"],
             &["--dir"],
             &["--dir", "", "list"],
             &["--dir", "a", "--dir", "b", "list"],

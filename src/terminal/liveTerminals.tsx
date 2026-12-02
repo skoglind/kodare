@@ -1,5 +1,7 @@
 // The TerminalHost used by the app: renders TerminalPane with the global terminal settings (font size, scrollback),
-// which are loaded once at startup and can change later (font size, T-M2-06).
+// which are loaded once at startup and can change later (font size, T-M2-06). A project in the background for
+// BACKGROUND_TRIM_MS keeps at most BACKGROUND_SCROLLBACK lines per terminal (T-INV-71, STAB-19, D-276).
+import { useEffect, useState } from "react";
 import { createStore, type StoreApi } from "zustand/vanilla";
 import { useStore } from "zustand";
 import type { ActivityStoreApi } from "../state/activity";
@@ -9,7 +11,12 @@ import { createSaver } from "../state/persistence";
 import { createStatusPoller, type StatusPoller } from "./statusPoller";
 import type { ClaudeWorklog } from "./claudeWorklog";
 import type { RenderTerminal, TerminalSlot } from "./TerminalHost";
-import { TerminalPane, type TerminalIpc } from "./TerminalPane";
+import { TerminalHeader, TerminalPane, type TerminalIpc, type TerminalLinks } from "./TerminalPane";
+import { TerminalGateCard } from "./TerminalGateCard";
+import { AiToolSlot } from "./AiToolPane";
+import { createTerminalGate, gateAllows, type TerminalGateStore } from "../state/terminalGate";
+import type { ProjectTrustStore } from "../state/projectTrust";
+import type { AiToolStatus } from "../ipc/types";
 
 export interface TerminalSettings {
   fontSize: number;
@@ -19,6 +26,36 @@ export interface TerminalSettings {
 export const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = { fontSize: 13, scrollback: 10_000 };
 
 export type TerminalSettingsStore = StoreApi<TerminalSettings>;
+
+/**
+ * The scrollback of a project's terminals once it has been in the background for BACKGROUND_TRIM_MS (T-INV-71,
+ * STAB-19, D-276): xterm.js keeps about 2.3 KB per 160-column line (measured: workspace/quality/
+ * memory-startup-2026-11-30.md), so 5 000 lines are about 12 MB per terminal, against 23 MB at the default 10 000 and
+ * 230 MB at the 100 000 maximum. Lowering it drops the oldest lines; the active project keeps the setting.
+ */
+export const BACKGROUND_SCROLLBACK = 5_000;
+/** How long a project stays in the background before its terminals are trimmed: a look at another project keeps
+ * everything. */
+export const BACKGROUND_TRIM_MS = 10 * 60_000;
+
+/** The scrollback a terminal uses: the setting, or at most BACKGROUND_SCROLLBACK for a project long in the
+ * background. */
+export const scrollbackFor = (setting: number, longInBackground: boolean): number =>
+  longInBackground ? Math.min(setting, BACKGROUND_SCROLLBACK) : setting;
+
+/** Whether a project that is not `active` has been so for `ms` (false again as soon as it is active). */
+function useLongInBackground(active: boolean, ms: number): boolean {
+  const [long, setLong] = useState(false);
+  useEffect(() => {
+    if (active) {
+      setLong(false);
+      return;
+    }
+    const timer = setTimeout(() => setLong(true), ms);
+    return () => clearTimeout(timer);
+  }, [active, ms]);
+  return long && !active;
+}
 
 export const FONT_SIZE_MIN = 6;
 export const FONT_SIZE_MAX = 72;
@@ -74,6 +111,8 @@ export interface TerminalEvents {
    * between activation and the next render never marks the active tab (F-T-M2-07-03).
    */
   isActive?(projectId: string): boolean;
+  /** Ctrl+click on a web address or a project path in the output (T-INV-58); without it no links are shown. */
+  links?: TerminalLinks;
 }
 
 export function createTerminalHost(
@@ -85,11 +124,24 @@ export function createTerminalHost(
   status: StatusPoller = createStatusPoller(ipc),
   /** The worklog lines for Claude Code (T-M4-15). */
   worklog?: ClaudeWorklog,
+  /** The terminal gate and the upper pane's AI tool (T-INV-11); without them every pane starts at once. */
+  gates?: TerminalGates,
 ): RenderTerminal {
+  const gateStore = gates?.gate ?? OPEN_GATE;
   function LiveTerminal(slot: TerminalSlot) {
-    const { fontSize, scrollback } = useStore(settings);
+    const { fontSize, scrollback: setting } = useStore(settings);
     const { projectId, role } = slot;
-    return (
+    const scrollback = scrollbackFor(setting, useLongInBackground(slot.active, BACKGROUND_TRIM_MS));
+    const allowed = useStore(gateStore, (s) => !gates || gateAllows(s.byProject[projectId]));
+    const header = <TerminalHeader title={slot.title} root={slot.root} cwd={slot.cwd} />;
+    if (!allowed && gates)
+      return (
+        <>
+          {header}
+          <TerminalGateCard projectId={projectId} gate={gates.gate} trust={gates.trust} />
+        </>
+      );
+    const pane = (install: boolean) => (
       <TerminalPane
         {...slot}
         fontSize={fontSize}
@@ -98,6 +150,8 @@ export function createTerminalHost(
         status={status}
         worklog={worklog}
         notify={notify}
+        install={install}
+        links={events.links}
         onCwd={(cwd) => events.setCwd?.(projectId, role, cwd)}
         onOutput={() => {
           if (!events.isActive?.(projectId)) events.activity?.getState().markUnseen(projectId);
@@ -105,6 +159,23 @@ export function createTerminalHost(
         onBusy={(busy) => events.activity?.getState().setBusy(projectId, role, busy)}
       />
     );
+    if (role === "claude" && gates?.aiTools)
+      return <AiToolSlot check={gates.aiTools} terminal={pane} header={header} />;
+    return pane(false);
   }
   return (slot) => <LiveTerminal key={`${slot.projectId}:${slot.role}`} {...slot} />;
 }
+
+/** The terminal gate and the upper pane's AI tool (T-INV-11, SEC-07, D-023 amended). */
+export interface TerminalGates {
+  gate: TerminalGateStore;
+  trust: ProjectTrustStore;
+  /** Whether the upper terminal's AI tool is there (never installs anything). */
+  aiTools?(): Promise<AiToolStatus>;
+}
+
+/** A gate store for a host without gates (never read: `gates` is absent then). */
+const OPEN_GATE: TerminalGateStore = createTerminalGate({
+  status: () => Promise.resolve({ allowed: true, trusted: false }),
+  start: () => Promise.resolve({ allowed: true, trusted: false }),
+});

@@ -115,7 +115,7 @@ pub fn login_path() -> std::ffi::OsString {
                     Some(std::ffi::OsString::from(&text[start..end]))
                 })
                 .filter(|p| !p.is_empty())
-                .unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default())
+                .unwrap_or_else(|| crate::child_env::var_os("PATH").unwrap_or_default())
         })
         .clone()
 }
@@ -228,11 +228,12 @@ pub fn test(configured: Option<&str>) -> ClaudeTest {
     }
 }
 
-/// "Test" with the `claude` at `claude`.
+/// "Test" with the `claude` at `claude`: understood the way the Agents widget reads it (`agents::parse`), else the
+/// same "not understood" message with the CLI's version (M10-03).
 pub fn test_at(claude: &Path) -> ClaudeTest {
     match run(claude, &["agents", "--json"]) {
-        Ok(o) if o.success() => match serde_json::from_slice::<serde_json::Value>(&o.stdout) {
-            Ok(serde_json::Value::Array(list)) => ClaudeTest {
+        Ok(o) if o.success() => match crate::agents::parse(&o.stdout) {
+            Ok(list) => ClaudeTest {
                 ok: true,
                 message: format!(
                     "claude agents --json answered: {} session{}.",
@@ -240,10 +241,9 @@ pub fn test_at(claude: &Path) -> ClaudeTest {
                     if list.len() == 1 { "" } else { "s" }
                 ),
             },
-            _ => ClaudeTest {
+            Err(why) => ClaudeTest {
                 ok: false,
-                message: "claude agents --json did not answer with a list (an older Claude Code?)."
-                    .into(),
+                message: crate::agents::not_understood(&crate::agents::named(claude), &why),
             },
         },
         Ok(o) => ClaudeTest {
@@ -278,4 +278,88 @@ pub async fn claude_test() -> crate::error::AppResult<ClaudeTest> {
     tauri::async_runtime::spawn_blocking(|| test(configured_path().as_deref()))
         .await
         .map_err(|e| crate::error::AppError::Io(e.to_string()))
+}
+
+/// The upper terminal's AI tool (T-INV-11, DEC-000013 `claude_install`, D-023 amended): whether the pane starts a
+/// terminal or shows the Kodare logo and "Choose AI tool". Asking never installs anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AiToolState {
+    /// The tool is found (or `claude.path` names it): the upper terminal starts it.
+    Ready,
+    /// It is not found: the pane shows the logo and "Choose AI tool" instead of a terminal.
+    Missing,
+    /// The upper terminal is a plain shell (`claude.autoStart` off, a shell Kodare cannot start it in, an unusable
+    /// `claude.path`: the spawn says why).
+    Off,
+}
+
+/// One AI tool the upper pane offers (today Claude Code only; a later CLI tool is one more entry).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiTool {
+    pub id: String,
+    pub name: String,
+    pub installed: bool,
+    /// Kodare may run the tool's official installer on the user's click (`claude.autoInstall`).
+    pub can_install: bool,
+    /// What the user can run to install it by hand.
+    pub install_command: String,
+}
+
+/// What `ai_tool_status` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiToolStatus {
+    pub state: AiToolState,
+    pub tools: Vec<AiTool>,
+}
+
+/// The upper pane's state from the global settings, the shell and a discovery (injected for tests).
+pub fn ai_tool_status_with(
+    settings: &crate::settings::ClaudeSettings,
+    shell: &Path,
+    discover: impl FnOnce() -> Discovery,
+) -> AiToolStatus {
+    let state = match crate::pty::claude::launch(settings, shell) {
+        crate::pty::claude::Launch::Command(_) => {
+            let configured = settings.path.as_deref().is_some_and(|p| !p.is_empty());
+            if configured || matches!(discover(), Discovery::Found { .. }) {
+                AiToolState::Ready
+            } else {
+                AiToolState::Missing
+            }
+        }
+        _ => AiToolState::Off,
+    };
+    AiToolStatus {
+        state,
+        tools: vec![AiTool {
+            id: "claude".into(),
+            name: "Claude Code".into(),
+            installed: state == AiToolState::Ready,
+            can_install: settings.auto_install,
+            install_command: format!("curl -fsSL {} | bash", crate::pty::claude::INSTALL_URL),
+        }],
+    }
+}
+
+/// Whether the upper terminal can start Claude Code, or shows "Choose AI tool" (T-INV-11). Found the way the
+/// launcher looks: `claude.path`, the login shell's `PATH`, `~/.local/bin/claude`.
+#[tauri::command]
+pub async fn ai_tool_status() -> crate::error::AppResult<AiToolStatus> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let config = crate::paths::config_dir();
+        let loaded = crate::settings::load(config.as_deref(), None);
+        let shell = loaded
+            .settings
+            .terminal
+            .shell
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(crate::pty::session::passwd_shell);
+        ai_tool_status_with(&loaded.settings.claude, &shell, || discover(None))
+    })
+    .await
+    .map_err(|e| crate::error::AppError::Io(e.to_string()))
 }

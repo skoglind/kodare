@@ -76,14 +76,16 @@ impl Context {
 
     /// The AI workspace as a line for Claude Code names it (D-122, D-136): its path relative to the project root
     /// when it is inside, else its absolute path — only when every component is a plain name
-    /// ([`super::resolve::plain_path`]); None otherwise (no line names it).
+    /// ([`super::resolve::plain_path`]), or it is the Kodare layout's `.kodare`; None otherwise (no line names it).
     pub fn named(&self) -> Option<String> {
         let named = if self.status.inside_root {
             self.status.wire_path.clone()?
         } else {
             self.status.path.clone()
         };
-        super::resolve::plain_path(&named).then_some(named)
+        // The Kodare layout's `.kodare` is a fixed name of Kodare's, not one a repository chose (TASK-000078).
+        let layout = self.status.inside_root && named == super::resolve::KODARE_LAYOUT_VALUE;
+        (layout || super::resolve::plain_path(&named)).then_some(named)
     }
 
     /// The text shown for the AI workspace: its wire path inside the project, else its absolute path.

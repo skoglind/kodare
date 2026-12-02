@@ -1,18 +1,17 @@
 //! T-M10-01 — Claude CLI discovery, version and test with a fake `claude` (AC-M10-01, AC-M10-02).
 
 use std::ffi::OsStr;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use kodare_lib::claude_cli::{self, Discovery, Source};
+use kodare_lib::claude_cli::{self, AiToolState, Discovery, Source};
 use kodare_lib::proc::{self, ProcError, Spec};
+use kodare_lib::settings::ClaudeSettings;
 
-/// A fake `claude` script in `dir` with `body` (sh).
+mod support;
+
+/// A fake `claude` script in `dir` with `body` (sh), safe to run at once (see `support`).
 fn fake(dir: &Path, name: &str, body: &str) -> PathBuf {
-    let p = dir.join(name);
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    p
+    support::write_script(&dir.join(name), body)
 }
 
 #[test]
@@ -96,6 +95,19 @@ fn version_and_test_with_a_fake_cli() {
     assert!(problem.unwrap().contains("code 2"));
     let not_list = fake(tmp.path(), "obj", r#"echo '{"sessions":[]}'"#);
     assert!(!claude_cli::test_at(&not_list).ok);
+    // A changed format is "not understood" with the version (M10-03, T-INV-31), the way the Agents widget reads it.
+    let renamed = fake(
+        tmp.path(),
+        "renamed",
+        r#"case "$1" in --version) echo "9.0.1 (Claude Code)";; agents) echo '[{"session_id":"a"}]';; esac"#,
+    );
+    let t = claude_cli::test_at(&renamed);
+    assert!(!t.ok, "{t:?}");
+    assert!(
+        t.message
+            .contains("The output of Claude Code 9.0.1 (claude agents --json) was not understood"),
+        "{t:?}"
+    );
     assert_eq!(
         claude_cli::parse_version("claude v1.0.3"),
         Some("1.0.3".into())
@@ -202,4 +214,72 @@ fn a_process_that_left_the_group_cannot_hold_a_call_open() {
         started.elapsed()
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "started\n");
+}
+
+// ---- T-INV-11 (D-023 amended): the upper pane's AI tool ---------------------------------------------------------
+
+fn claude_settings(auto_start: bool, auto_install: bool, path: Option<&str>) -> ClaudeSettings {
+    ClaudeSettings {
+        auto_start,
+        auto_install,
+        path: path.map(str::to_owned),
+        ..ClaudeSettings::default()
+    }
+}
+
+#[test]
+fn a_missing_claude_shows_the_chooser_and_a_found_one_starts() {
+    let bash = Path::new("/bin/bash");
+    let not_found = || Discovery::NotFound { configured: None };
+    let s = claude_cli::ai_tool_status_with(&claude_settings(true, true, None), bash, not_found);
+    assert_eq!(s.state, AiToolState::Missing);
+    assert_eq!(s.tools.len(), 1);
+    let tool = &s.tools[0];
+    assert_eq!(
+        (tool.id.as_str(), tool.installed, tool.can_install),
+        ("claude", false, true)
+    );
+    assert_eq!(
+        tool.install_command,
+        "curl -fsSL https://claude.ai/install.sh | bash"
+    );
+    // Kodare's installer turned off: the chooser only shows the command.
+    let off = claude_cli::ai_tool_status_with(&claude_settings(true, false, None), bash, not_found);
+    assert!(!off.tools[0].can_install);
+    let found = claude_cli::ai_tool_status_with(&claude_settings(true, true, None), bash, || {
+        Discovery::Found {
+            path: "/usr/bin/claude".into(),
+            source: Source::Path,
+        }
+    });
+    assert_eq!(found.state, AiToolState::Ready);
+    assert!(found.tools[0].installed);
+}
+
+#[test]
+fn a_plain_upper_shell_or_a_configured_path_never_asks_for_a_tool() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mine = fake(tmp.path(), "my-claude", "echo mine");
+    let never = || -> Discovery { panic!("no discovery needed") };
+    let bash = Path::new("/bin/bash");
+    // claude.autoStart off: a plain shell.
+    let s = claude_cli::ai_tool_status_with(&claude_settings(false, true, None), bash, never);
+    assert_eq!(s.state, AiToolState::Off);
+    // A shell Kodare cannot start Claude Code in, or an unusable claude.path: a plain shell with a notice.
+    let s = claude_cli::ai_tool_status_with(
+        &claude_settings(true, true, None),
+        Path::new("/usr/bin/nu"),
+        never,
+    );
+    assert_eq!(s.state, AiToolState::Off);
+    let s = claude_cli::ai_tool_status_with(
+        &claude_settings(true, true, Some("/nonexistent/claude")),
+        bash,
+        never,
+    );
+    assert_eq!(s.state, AiToolState::Off);
+    // A configured, executable claude.path is the user's choice: started as it is.
+    let s =
+        claude_cli::ai_tool_status_with(&claude_settings(true, true, mine.to_str()), bash, never);
+    assert_eq!(s.state, AiToolState::Ready);
 }

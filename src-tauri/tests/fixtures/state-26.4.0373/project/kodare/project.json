@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "projectId": "6f9619ff-8b86-4d01-b42d-00cf4fc964ff",
+  "layout": {
+    "explorerWidth": 280.0,
+    "documentsWidth": 600.0,
+    "terminalSplit": 0.55,
+    "explorerVisible": true,
+    "documentsVisible": true,
+    "zoomedTerminal": null
+  },
+  "explorer": {
+    "expanded": [
+      "src",
+      "src/ui"
+    ],
+    "showExcluded": false,
+    "aiwsExpanded": [
+      "decisions"
+    ]
+  },
+  "documents": {
+    "tabs": [
+      {
+        "path": "README.md",
+        "mode": "preview",
+        "scrollTop": 120.0
+      },
+      {
+        "path": "src/main.rs",
+        "mode": "edit",
+        "scrollTop": 0.0,
+        "preview": true
+      },
+      {
+        "path": "decisions/DEC-000001.yaml",
+        "mode": "edit",
+        "scrollTop": 0.0,
+        "root": "aiWorkspace"
+      },
+      {
+        "path": "data/config.json",
+        "mode": "edit",
+        "scrollTop": 0.0,
+        "tree": {
+          "expanded": [
+            "$"
+          ]
+        },
+        "view": "tree"
+      }
+    ],
+    "active": 1
+  },
+  "terminals": {
+    "claude": {
+      "cwd": null
+    },
+    "personal": {
+      "cwd": "/home/user/code/my-project/src"
+    }
+  },
+  "quickOpen": {
+    "recents": [
+      "src/main.rs",
+      "README.md"
+    ]
+  },
+  "workspace": {
+    "tab": "workspace",
+    "collapsed": [
+      "git"
+    ]
+  }
+}

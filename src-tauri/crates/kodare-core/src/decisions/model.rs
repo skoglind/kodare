@@ -252,6 +252,21 @@ pub struct Proposal {
     pub rationale: Option<String>,
 }
 
+/// Claude's mark `DEC-NNNNNN.used.yaml` (§6a, DEC-000014 `archive`, T-INV-50): Claude Code has acted on the answer
+/// whose file hashes to `answer_sha256`. Written only by `kodare-decision used`; once it names the active answer,
+/// Kodare may move the decision to the archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UsedMark {
+    pub schema_version: u32,
+    pub decision_id: String,
+    pub decision_sha256: String,
+    /// SHA-256 of the answer version Claude acted on (the active one when it was marked).
+    pub answer_sha256: String,
+    pub used_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// What a protocol file is, by its name (§2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileKind {
@@ -260,6 +275,8 @@ pub enum FileKind {
     Answer(u32),
     Closed,
     Proposed,
+    /// Claude's mark that it has acted on the active answer (`kodare-decision used`, §6a, T-INV-50).
+    Used,
 }
 
 /// A file name in `decisions/` (§2).
@@ -292,6 +309,7 @@ impl FileName {
             ".answer" => FileKind::Answer(1),
             ".closed" => FileKind::Closed,
             ".proposed" => FileKind::Proposed,
+            ".used" => FileKind::Used,
             _ => match kind.strip_prefix(".answer.").and_then(answer_number) {
                 Some(n) => FileKind::Answer(n),
                 None => return FileName::Malformed,
@@ -325,6 +343,7 @@ pub fn file_name(id: &str, kind: &FileKind) -> String {
         FileKind::Answer(n) => format!("{id}.answer.{n}.yaml"),
         FileKind::Closed => format!("{id}.closed.yaml"),
         FileKind::Proposed => format!("{id}.proposed.yaml"),
+        FileKind::Used => format!("{id}.used.yaml"),
     }
 }
 
@@ -360,6 +379,7 @@ mod tests {
                 "DEC-000012.proposed.yaml",
                 p("DEC-000012", FileKind::Proposed),
             ),
+            ("DEC-000012.used.yaml", p("DEC-000012", FileKind::Used)),
             ("DEC-12.decision.yaml", FileName::Malformed),
             ("DEC-000000.decision.yaml", FileName::Malformed),
             ("DEC-000012.answer.1.yaml", FileName::Malformed),

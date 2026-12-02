@@ -71,7 +71,10 @@ impl Registry {
         }
         let (file, persistent, notices) = load_project(&root);
 
-        let mut projects = self.projects.lock().expect("registry poisoned");
+        let mut projects = self
+            .projects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(found) = find_in(&projects, &root, &root_str, &name) {
             return Ok(found); // opened concurrently while we were loading
         }
@@ -118,7 +121,7 @@ impl Registry {
     pub fn close(&self, id: &str) -> AppResult<()> {
         self.projects
             .lock()
-            .expect("registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id)
             .map(|_| ())
             .ok_or(AppError::UnknownProject)
@@ -128,7 +131,7 @@ impl Registry {
     pub fn roots(&self) -> Vec<(String, PathBuf)> {
         self.projects
             .lock()
-            .expect("registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .map(|(id, p)| (id.clone(), p.root.clone()))
             .collect()
@@ -147,7 +150,7 @@ impl Registry {
     fn get(&self, id: &str) -> AppResult<Project> {
         self.projects
             .lock()
-            .expect("registry poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(id)
             .cloned()
             .ok_or(AppError::UnknownProject)
@@ -155,7 +158,10 @@ impl Registry {
 
     fn find_open(&self, root: &Path, root_str: &str, name: &str) -> Option<OpenResult> {
         find_in(
-            &self.projects.lock().expect("registry poisoned"),
+            &self
+                .projects
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
             root,
             root_str,
             name,
@@ -189,9 +195,18 @@ fn find_in(
 fn load_project(root: &Path) -> (ProjectFile, bool, Vec<String>) {
     let mut notices = Vec::new();
     let dir = root.join(KODARE_DIR);
-    let mut problem = prepare_project_kodare_dir(root)
-        .err()
-        .map(|e| e.to_string());
+    // A folder opened for the first time gets the Kodare layout (TASK-000078, D-321): `.kodare/` is its AI
+    // workspace, and nothing of Kodare's is in Git until the user shares it. Existing projects keep theirs.
+    let global_default = kodare_core::settings::load(crate::paths::config_dir().as_deref(), None)
+        .settings
+        .ai_workspace
+        .default_from_global;
+    let prepared = if kodare_core::project::layout::is_new_project(root, global_default) {
+        kodare_core::project::layout::prepare_new(root)
+    } else {
+        prepare_project_kodare_dir(root)
+    };
+    let mut problem = prepared.err().map(|e| e.to_string());
     let mut file = ProjectFile::default();
     if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
         let path = dir.join(PROJECT_FILE);
@@ -209,7 +224,8 @@ fn load_project(root: &Path) -> (ProjectFile, bool, Vec<String>) {
             file.project_id = id;
         }
         if !loaded.writable && problem.is_none() {
-            problem = Some("the existing project.json could not be preserved".into());
+            // It could not be moved aside, or a newer Kodare wrote it (T-INV-21, D-199): either way it stays.
+            problem = Some("the existing project.json is kept as it is".into());
         }
         if problem.is_none() {
             // Written on every open so a new or recovered identity is on disk from the first open (AC-M1-25).
@@ -242,4 +258,23 @@ fn display_name(root: &Path) -> String {
     root.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| root.display().to_string())
+}
+
+#[cfg(test)]
+mod poison_tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_while_the_registry_is_locked_leaves_it_working() {
+        // STAB-14: a command that panics holding the lock must not take every later command down with it.
+        let registry = std::sync::Arc::new(Registry::new());
+        let held = registry.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = held.projects.lock().unwrap();
+            panic!("a bug in a command");
+        })
+        .join();
+        assert!(registry.projects.is_poisoned());
+        assert!(registry.roots().is_empty());
+    }
 }

@@ -3,11 +3,13 @@
 // of the AI workspace outside the project by NUL + "aiws:" + its path; untitled documents by NUL + "untitled:N". No
 // wire path can start with NUL followed by a non-hex letter, so the keys never collide (F-T-M3-07-13). File tabs are saved to project.json by state/restore.ts (T-M3-13); the views per
 // mode live in ui/documents/.
-import type { Baseline, FileContent, RootKind } from "../ipc/types";
-import { isWithin, movedPath, shownBaseName } from "./wirePath";
+import type { Baseline, FileContent, RootKind, TextMode } from "../ipc/types";
+import { isWithin, movedPath, shownBaseName, shownName } from "./wirePath";
 import { validDecisionId } from "./decisions";
+import { validTaskId } from "./tasks";
 
-/** How a document is shown. Text: "view" | "edit" | "raw"; Markdown adds "preview"; CSV "table" / "edit" only. */
+/** How a document is shown: one of `modesOfName` ("view", "edit", "preview", "table", "tree", "image", "rendered",
+ * "diff"). */
 export type DocMode = string;
 
 export type DocLoad =
@@ -40,6 +42,9 @@ export interface Doc {
   baseline: Baseline | null;
   /** A pending "go to line" (REQ-DOC-17), consumed by the view. */
   goto: GoTo | null;
+  /** A pending heading to show (`other.md#usage` followed from a Markdown preview, T-INV-66), consumed by the
+   * preview; absent or null: none. */
+  anchor?: string | null;
   /** How the tab relates to the file on disk (file sync, T-M4-04, ADR-0004). */
   sync: SyncState;
   /** A preview tab (REQ-DOC-18): replaced by the next file opened as a preview; an edit or a pin keeps it. At most
@@ -47,6 +52,13 @@ export interface Doc {
   preview: boolean;
   /** The tree view's expanded nodes and first row (REQ-DOC-19); null until the tree is used (its default). */
   tree: TreeState | null;
+  /**
+   * The comparison of the file on disk with the tab's text is shown in place of the document (T-INV-65, DOC-17): a
+   * conflict's disk version, else the version the tab was read or saved as. Not kept across restarts.
+   */
+  compare?: boolean;
+  /** Why the last save of the tab failed (T-INV-65, DOC-16): its banner offers "Save as…". Cleared by a save. */
+  saveError?: string;
 }
 
 /**
@@ -90,10 +102,13 @@ const UNTITLED = "Untitled-";
 const UNTITLED_ID = "\0untitled:";
 /** The key prefix of a file of the AI workspace outside the project (T-M5-02); `i` is not a hex digit (D-026). */
 const AIWS_ID = "\0aiws:";
+/** The key prefix of a file of Kodare's prompts folder (TASK-000076): its own, so it never shares an AI-workspace
+ * file's tab. */
+const PROMPTS_ID = "\0prompts:";
 
 /** The tab id of file `path` under `root`: a project file's id is its wire path, as before T-M5-02. */
 export const fileDocId = (path: string, root: RootKind = "project"): string =>
-  root === "project" ? path : `${AIWS_ID}${path}`;
+  root === "project" ? path : root === "prompts" ? `${PROMPTS_ID}${path}` : `${AIWS_ID}${path}`;
 
 /** Whether tab `d` shows file `path` of `root`. */
 export const isFileAt = (d: Doc, path: string, root: RootKind = "project"): boolean =>
@@ -125,9 +140,11 @@ export const domId = (d: Doc): string =>
     ? `/untitled/${d.id.slice(UNTITLED_ID.length)}`
     : d.kind === "view"
       ? `/view/${viewOf(d)}`
-      : d.root !== "project"
-        ? `/aiws/${d.id.slice(AIWS_ID.length)}`
-        : d.id;
+      : d.root === "prompts"
+        ? `/prompts/${d.id.slice(PROMPTS_ID.length)}`
+        : d.root !== "project"
+          ? `/aiws/${d.id.slice(AIWS_ID.length)}`
+          : d.id;
 
 /** The file name of a wire path; a non-UTF-8 name is decoded lossily, as the Explorer shows it (F-T-M3-07-14). */
 export function titleOf(path: string): string {
@@ -173,6 +190,19 @@ export const isHtml = (name: string): boolean => /\.html?$/i.test(name);
 
 export const isCsv = (name: string): boolean => /\.(csv|tsv|tab)$/i.test(name);
 
+/** Settings files with a settings screen (TASK-000030, REQ-DOC-24): `.env` (and `.env.*`, `*.env`), `.properties`,
+ * `.ini`, `.conf`, `.cfg`, `.editorconfig`. */
+export function isSettingsFile(name: string): boolean {
+  const n = name.toLowerCase();
+  return (
+    n === ".env" ||
+    n.startsWith(".env.") ||
+    n.endsWith(".env") ||
+    n === ".editorconfig" ||
+    /\.(properties|ini|conf|cfg)$/.test(n)
+  );
+}
+
 /** SVG files: shown as an image, or as text in View / Edit (D-044). */
 export const isSvg = (name: string): boolean => /\.svg$/i.test(name);
 
@@ -181,10 +211,12 @@ export const isSvg = (name: string): boolean => /\.svg$/i.test(name);
 export const hasTree = (name: string): boolean =>
   /\.(json|jsonc|geojson|webmanifest|jsonl|ndjson|ya?ml|toml|css)$/i.test(name);
 
-/** Default mode for a file: the first of its modes (`modesOfName`). */
-export function defaultMode(path: string): DocMode {
+/** Default mode for a file: the first of its modes (`modesOfName`); with `text` "edit" (`documents.defaultMode`,
+ * T-INV-73, DOC-06) a plain text or code file opens in Edit instead of View. */
+export function defaultMode(path: string, text: TextMode = "view"): DocMode {
   // By the shown name: a non-UTF-8 name's wire path is hex (F-T-M3-11-06).
-  return modesOfName(titleOf(path))[0]!;
+  const first = modesOfName(titleOf(path))[0]!;
+  return first === "view" && text === "edit" ? "edit" : first;
 }
 
 /** The modes a file offers, the default first (REQ-DOC-06, -09; D-044, D-060): Markdown Preview / Edit (D-068: no Raw), HTML Rendered / Edit, CSV
@@ -197,8 +229,34 @@ export function modesOfName(name: string): DocMode[] {
   if (isSvg(name)) return ["image", "edit", "diff"];
   if (isImageName(name)) return ["image"];
   if (isCsv(name)) return ["table", "edit", "diff"];
+  // Settings files (`.env`, `.properties`, `.ini`, `.conf`, `.cfg`, `.editorconfig`): a settings screen (TASK-000030).
+  if (isSettingsFile(name)) return ["settings", "edit", "diff"];
   if (hasTree(name)) return ["tree", "edit", "diff"];
   return ["view", "edit", "diff"];
+}
+
+/** The modes tab `d` offers: an untitled document has only Edit (no file to view or compare, T-INV-64, DOC-13). */
+export const modesOfDoc = (d: Pick<Doc, "kind" | "title">): DocMode[] =>
+  d.kind === "untitled" ? ["edit"] : modesOfName(d.title);
+
+/**
+ * The mode Ctrl+Shift+E switches tab `d` to (T-INV-64, DOC-09): Edit, or back from Edit to the file's view (its first
+ * mode that is not Edit: Preview, Table, Tree, View …). Null when there is nothing to switch: a view of Kodare's own,
+ * an untitled document, a file with Edit only or without Edit (an image), or a file that cannot be edited.
+ */
+export function toggledMode(d: Doc): DocMode | null {
+  if (d.kind !== "file") return null;
+  const modes = modesOfName(d.title);
+  const view = modes.find((m) => m !== "edit" && m !== "diff");
+  if (!modes.includes("edit") || view === undefined) return null;
+  // An SVG's Image cannot show unsaved text (the mode bar says "Save or discard the changes first").
+  if (d.mode === "edit") return view === "image" && isDirty(d) ? null : view;
+  // Read as something other than editable text (too large, binary, an SVG shown as an image is fine: it reads again).
+  const editable =
+    d.load.status !== "loaded" ||
+    isEditableText(d) ||
+    (d.load.content.kind === "image" && isSvg(d.title));
+  return editable ? "edit" : null;
 }
 
 /** Whether `doc` is read as text although its type is an image (an SVG in View / Edit, D-044). */
@@ -228,7 +286,15 @@ export const reloading = (m: DocumentsModel, id: string, token: number): Documen
   update(m, id, (d) => ({ ...d, load: { status: "loading" }, loadToken: token, text: null }));
 
 /** Modes without lines, where a "go to line" cannot land. */
-const LINELESS = new Set<DocMode>(["preview", "table", "image", "tree", "rendered", "diff"]);
+const LINELESS = new Set<DocMode>([
+  "preview",
+  "table",
+  "image",
+  "tree",
+  "rendered",
+  "diff",
+  "settings",
+]);
 
 /** The text mode a "go to line" opens (D-031, F-T-M3-10-05): View for plain text, else Edit. */
 export function textModeFor(path: string): DocMode {
@@ -251,6 +317,10 @@ export function openFile(
     token?: number;
     preview?: boolean;
     root?: RootKind;
+    /** `documents.defaultMode` for a new tab of a plain text or code file (T-INV-73). */
+    textMode?: TextMode;
+    /** A heading the Markdown preview shows once the file is open (`other.md#usage`, T-INV-66). */
+    anchor?: string;
   } = {},
 ): DocumentsModel {
   const root = options.root ?? "project";
@@ -259,18 +329,19 @@ export function openFile(
     // Opened to keep (a double click, Enter): a preview tab becomes a normal one (REQ-DOC-18).
     const kept = options.preview === false && existing.preview ? pin(m, existing.id) : m;
     const docs =
-      options.goto || options.mode
+      options.goto || options.mode || options.anchor
         ? kept.docs.map((d) =>
             d.id === existing.id
               ? {
                   ...d,
                   goto: options.goto ?? d.goto,
-                  // With a line: a mode without lines, and Markdown in Raw, become the text mode (D-031,
-                  // F-M3-R-04).
+                  anchor: options.anchor ?? d.anchor ?? null,
+                  // With a line: a mode without lines, or one the file does not offer (an old "raw"), becomes the
+                  // text mode (D-031, F-M3-R-04).
                   mode:
                     options.mode ??
                     (options.goto &&
-                    (LINELESS.has(d.mode) || (d.mode === "raw" && textModeFor(path) === "edit"))
+                    (LINELESS.has(d.mode) || !modesOfName(d.title).includes(d.mode))
                       ? textModeFor(path)
                       : d.mode),
                 }
@@ -285,7 +356,7 @@ export function openFile(
     path,
     root,
     title: titleOf(path),
-    mode: options.mode ?? (options.goto ? textModeFor(path) : defaultMode(path)),
+    mode: options.mode ?? (options.goto ? textModeFor(path) : defaultMode(path, options.textMode)),
     scrollTop: 0,
     load: { status: "loading" },
     loadToken: options.token ?? 0,
@@ -294,6 +365,7 @@ export function openFile(
     text: null,
     baseline: null,
     goto: options.goto ?? null,
+    anchor: options.anchor ?? null,
     preview: options.preview === true,
     tree: null,
   };
@@ -347,6 +419,10 @@ export type ViewId =
   | `jira:${string}`
   | `github:${string}#${number}`
   | `decision:${string}`
+  | `task:${string}`
+  | `gitdiff:${string}`
+  | `commit:${string}`
+  | `githistory:${string}`
   | "decision-history";
 /** A view's tab title (a decision's is its id; the Documents panel adds the title once the summary has it). */
 export const viewTitle = (view: ViewId): string => {
@@ -354,6 +430,14 @@ export const viewTitle = (view: ViewId): string => {
   if (view === "decision-history") return "Decision history";
   if (view.startsWith("jira:")) return view.slice("jira:".length);
   if (view.startsWith("decision:")) return view.slice("decision:".length);
+  if (view.startsWith("task:")) return view.slice("task:".length);
+  const diffPath = gitDiffPathOf(view);
+  if (diffPath !== null) return `${shownBaseName(diffPath)} (diff)`;
+  const hash = commitOf(view);
+  if (hash !== null) return hash.slice(0, 8);
+  const historyPath = gitHistoryPathOf(view);
+  if (historyPath !== null)
+    return historyPath === "" ? "History" : `${shownBaseName(historyPath)} (history)`;
   const pr = githubPrOf(view);
   if (pr) return `${pr.repo.slice(pr.repo.indexOf("/") + 1)}#${pr.number}`;
   return view;
@@ -384,6 +468,45 @@ export function decisionOf(view: ViewId | string): string | null {
   const id = view.slice("decision:".length);
   return validDecisionId(id) ? id : null;
 }
+/** The view of task `id` (`TASK-NNNNNN`) of the project's tasks folder (T-TASK-e). */
+export const taskViewOf = (id: string): ViewId => `task:${id}`;
+/** The task id of a task view (T-TASK-e), else null. */
+export function taskOf(view: ViewId | string): string | null {
+  if (!view.startsWith("task:")) return null;
+  const id = view.slice("task:".length);
+  return validTaskId(id) ? id : null;
+}
+/** The uncommitted change of project path `path` as a view of its own (T-INV-33, WA-04): read-only, it needs no
+ * document of the file, so a deleted file's change can be read. */
+export const gitDiffView = (path: string): ViewId => `gitdiff:${path}`;
+/** The wire path of a `gitdiff:` view, else null: relative, without empty, `.` or `..` components. */
+export function gitDiffPathOf(view: ViewId | string): string | null {
+  if (!view.startsWith("gitdiff:")) return null;
+  const path = view.slice("gitdiff:".length);
+  return path !== "" && path.split("/").every((c) => c !== "" && c !== "." && c !== "..")
+    ? path
+    : null;
+}
+/** A commit hash a view may name: 4 to 64 hexadecimal digits (as the backend checks it). */
+export const validHash = (hash: string): boolean => /^[0-9a-f]{4,64}$/i.test(hash);
+/** The commit document of `hash` (T-INV-36): its message, author, files and each file's change. */
+export const commitView = (hash: string): ViewId => `commit:${hash}`;
+/** The hash of a commit view, else null. */
+export function commitOf(view: ViewId | string): string | null {
+  if (!view.startsWith("commit:")) return null;
+  const hash = view.slice("commit:".length);
+  return validHash(hash) ? hash : null;
+}
+/** The Git history of project path `path` (a file or a folder; "" for the project folder) as a view (T-INV-36). */
+export const gitHistoryView = (path: string): ViewId => `githistory:${path}`;
+/** The wire path of a `githistory:` view ("" for the project folder), else null. */
+export function gitHistoryPathOf(view: ViewId | string): string | null {
+  if (!view.startsWith("githistory:")) return null;
+  const path = view.slice("githistory:".length);
+  return path === "" || path.split("/").every((c) => c !== "" && c !== "." && c !== "..")
+    ? path
+    : null;
+}
 /** The project's decisions, open and closed, with filter and search (T-M7-03). */
 export const DECISION_HISTORY_VIEW: ViewId = "decision-history";
 /**
@@ -399,7 +522,11 @@ export const isViewId = (v: unknown): v is ViewId =>
   v === DECISION_HISTORY_VIEW ||
   (typeof v === "string" && v.startsWith("jira:") && validIssueKey(v.slice(5))) ||
   (typeof v === "string" && githubPrOf(v) !== null) ||
-  (typeof v === "string" && decisionOf(v) !== null);
+  (typeof v === "string" && decisionOf(v) !== null) ||
+  (typeof v === "string" && taskOf(v) !== null) ||
+  (typeof v === "string" && gitDiffPathOf(v) !== null) ||
+  (typeof v === "string" && commitOf(v) !== null) ||
+  (typeof v === "string" && gitHistoryPathOf(v) !== null);
 
 /** The Settings view: a tab of the right panel's own ("Documents | Settings", D-095), not in the documents' tab row. */
 export const SETTINGS_ID = viewTabId("settings");
@@ -448,6 +575,38 @@ export function openView(m: DocumentsModel, view: ViewId): DocumentsModel {
   return { docs: [...m.docs, doc], activeId: id };
 }
 
+/**
+ * Views that may be in the Documents window (TASK-000090, DEC-000042 `views`): a file's change, a commit and a
+ * history go where files go; Settings, decisions, tasks, Jira issues and pull requests stay in the panel.
+ */
+export const isWindowView = (view: ViewId | string): boolean =>
+  gitDiffPathOf(view) !== null || commitOf(view) !== null || gitHistoryPathOf(view) !== null;
+
+/** Whether tab `d` may move between the Documents panel and the Documents window (TASK-000090). */
+export const isMovable = (d: Doc): boolean =>
+  d.kind === "file" ||
+  d.kind === "untitled" ||
+  (d.kind === "view" && isWindowView(viewOf(d) ?? ""));
+
+/**
+ * A tab handed over from the other place (the Documents panel ↔ the Documents window, TASK-000090) joins this tab row
+ * as it was — its text, unsaved changes, baseline and disk state — and becomes the active tab. It gets a uid of this
+ * page and `token` as its read token (the caller reads it when it is still loading). It is never a preview tab here.
+ * An untitled document gets the lowest free "Untitled-N"; a tab of the same file or view already open here is
+ * replaced (the caller keeps one that holds unsaved work and adopts the other's text elsewhere).
+ */
+export function adopt(m: DocumentsModel, doc: Doc, token: number): DocumentsModel {
+  let incoming: Doc = { ...doc, uid: nextUid++, loadToken: token, preview: false };
+  if (incoming.kind === "untitled") {
+    const free = newUntitled(m);
+    const made = free.docs[free.docs.length - 1]!;
+    incoming = { ...incoming, id: made.id, title: made.title };
+  }
+  const at = m.docs.findIndex((d) => d.id === incoming.id);
+  const docs = at >= 0 ? m.docs.map((d, i) => (i === at ? incoming : d)) : [...m.docs, incoming];
+  return { docs, activeId: incoming.id };
+}
+
 /** The id of untitled document N (tests, E2E). */
 export const untitledId = (n: number): string => `${UNTITLED_ID}${n}`;
 
@@ -485,6 +644,81 @@ export function tabsOf(m: DocumentsModel, id: string, side: TabSide): Doc[] {
 /** The tabs "Close others" would close (dirty ones then ask, one by one); never Settings (D-095). */
 export function othersOf(m: DocumentsModel, id: string): Doc[] {
   return fileTabs(m).filter((d) => d.id !== id);
+}
+
+/**
+ * The tab `step` places right (+) or left (−) of `id` in the documents' tab row, wrapping round (Ctrl+PageDown /
+ * PageUp, T-INV-64); null when the row holds no other tab. With Settings active (not in the row) the row's first or
+ * last tab.
+ */
+export function neighbourOf(m: DocumentsModel, id: string | null, step: number): Doc | null {
+  const row = fileTabs(m);
+  const i = row.findIndex((d) => d.id === id);
+  if (i < 0) return (step > 0 ? row[0] : row[row.length - 1]) ?? null;
+  if (row.length < 2) return null;
+  return row[(((i + step) % row.length) + row.length) % row.length]!;
+}
+
+/**
+ * Moves tab `id` to place `to` (0-based, clamped) of the documents' tab row (T-INV-64, DOC-11: a drag, or
+ * Ctrl+Shift+←/→ on a tab). Settings keeps its place among the docs; it is not in the row.
+ */
+export function moveTab(m: DocumentsModel, id: string, to: number): DocumentsModel {
+  const row = fileTabs(m);
+  const from = row.findIndex((d) => d.id === id);
+  if (from < 0) return m;
+  const at = Math.max(0, Math.min(row.length - 1, Math.trunc(to)));
+  if (at === from) return m;
+  const moved = row.filter((d) => d.id !== id);
+  moved.splice(at, 0, row[from]!);
+  let next = 0;
+  return { ...m, docs: m.docs.map((d) => (isSettings(d) ? d : moved[next++]!)) };
+}
+
+/**
+ * The folders that tell tab `d` from another tab of the same title (T-INV-64, DOC-10), outermost first: a file's
+ * parent folders (a file of the AI workspace outside the project under "AI workspace"), a change's or history's
+ * path's; null for tabs that have no path (untitled documents, Kodare's views).
+ */
+export function foldersOf(d: Doc): string[] | null {
+  const view = viewOf(d);
+  const path = view !== null ? (gitDiffPathOf(view) ?? gitHistoryPathOf(view) ?? null) : d.path;
+  if (path === null || path === "") return null;
+  const folders = path.split("/").slice(0, -1).map(shownName);
+  return d.root === "project" ? folders : ["AI workspace", ...folders];
+}
+
+/**
+ * Per tab whose title another tab of `tabs` shares, the shortest run of its last folders that no other such tab ends
+ * with ("fs", "src/fs"), as VS Code shows it; "" for a file at the top of the project when the others have a folder.
+ * Tabs with a title of their own are not in the map.
+ */
+export function folderHints(
+  tabs: readonly { id: string; title: string; folders: readonly string[] | null }[],
+): Map<string, string> {
+  const hints = new Map<string, string>();
+  const byTitle = new Map<string, (typeof tabs)[number][]>();
+  for (const t of tabs) {
+    if (t.folders === null) continue;
+    byTitle.set(t.title, [...(byTitle.get(t.title) ?? []), t]);
+  }
+  const tail = (f: readonly string[], k: number) => f.slice(Math.max(0, f.length - k)).join("/");
+  for (const group of byTitle.values()) {
+    if (group.length < 2) continue;
+    for (const t of group) {
+      const folders = t.folders!;
+      let k = 1;
+      while (
+        k < folders.length &&
+        group.some(
+          (o) => o !== t && o.folders!.length >= k && tail(o.folders!, k) === tail(folders, k),
+        )
+      )
+        k++;
+      hints.set(t.id, tail(folders, k));
+    }
+  }
+  return hints;
 }
 
 const update = (m: DocumentsModel, id: string, fn: (d: Doc) => Doc): DocumentsModel => {
@@ -553,6 +787,8 @@ export function saved(
     text: null,
     baseline,
     sync: SYNCED,
+    compare: undefined,
+    saveError: undefined,
     load: { status: "loaded", content: { kind: "text", text, editable: true, baseline } },
   }));
 }
@@ -560,7 +796,8 @@ export function saved(
 /**
  * An untitled document saved at `path` (a project file: the save dialog shows the project) becomes that file's tab and
  * keeps its editing mode (AC-M3-43). A clean tab of the same path is replaced; the caller must not bind over a dirty
- * one (F-T-M3-07-05).
+ * one (F-T-M3-07-05). A file tab saved as another file ("Save as…", T-INV-65) follows the new file the same way: in
+ * sync with it, its mode kept where the new name has it (else Edit); the old file stays as it is on disk.
  */
 export function bind(
   m: DocumentsModel,
@@ -572,16 +809,22 @@ export function bind(
   const doc = m.docs.find((d) => d.id === id);
   if (!doc) return m;
   const others = m.docs.filter((d) => d.id !== id && !isFileAt(d, path));
+  const title = titleOf(path);
   const bound: Doc = {
     ...doc,
     id: fileDocId(path),
     kind: "file",
     path,
     root: "project",
-    title: titleOf(path),
+    title,
+    mode: modesOfName(title).includes(doc.mode) ? doc.mode : "edit",
     text: null,
     baseline,
     load: { status: "loaded", content: { kind: "text", text, editable: true, baseline } },
+    sync: SYNCED,
+    preview: false,
+    compare: undefined,
+    saveError: undefined,
   };
   const at = m.docs.indexOf(doc);
   const docs = [...others];
@@ -628,6 +871,9 @@ export function pathMoved(
 export const gotoDone = (m: DocumentsModel, id: string) =>
   update(m, id, (d) => (d.goto === null ? d : { ...d, goto: null }));
 
+export const anchorDone = (m: DocumentsModel, id: string) =>
+  update(m, id, (d) => (d.anchor ? { ...d, anchor: null } : d));
+
 /** Whether `a` and `b` describe the same file contents (a touch that changes only the time is no change). */
 const sameContents = (a: Baseline | null, b: Baseline | null): boolean =>
   a !== null && b !== null && a.size === b.size && a.sha256 === b.sha256;
@@ -665,6 +911,7 @@ export function diskChanged(m: DocumentsModel, id: string, content: FileContent)
 const reloadedFrom = (d: Doc, content: FileContent): Doc => ({
   ...d,
   text: null,
+  compare: undefined,
   baseline: content.kind === "text" ? content.baseline : null,
   load: { status: "loaded", content },
   sync: { kind: "reloaded" },
@@ -678,9 +925,40 @@ export const diskDeleted = (m: DocumentsModel, id: string): DocumentsModel =>
 export const reloadShown = (m: DocumentsModel, id: string): DocumentsModel =>
   update(m, id, (d) => (d.sync.kind === "reloaded" ? { ...d, sync: SYNCED } : d));
 
-/** Conflict: show the disk version read-only, or back to mine. */
+/** Conflict: show the disk version read-only, or back to mine (which ends a comparison too). */
 export const viewDisk = (m: DocumentsModel, id: string, viewing: boolean): DocumentsModel =>
-  update(m, id, (d) => (d.sync.kind === "conflict" ? { ...d, sync: { ...d.sync, viewing } } : d));
+  update(m, id, (d) =>
+    d.sync.kind === "conflict"
+      ? { ...d, sync: { ...d.sync, viewing }, compare: viewing ? undefined : d.compare }
+      : d,
+  );
+
+/**
+ * The two texts a comparison shows (T-INV-65, DOC-17): the file on disk — a conflict's disk version, else what the
+ * tab was read or saved as — and the tab's text. Null when there is no such pair: not a file read as text, or a
+ * conflict whose disk version is not text.
+ */
+export function compareTexts(d: Doc): { disk: string; mine: string } | null {
+  if (d.kind !== "file" || d.load.status !== "loaded" || d.load.content.kind !== "text")
+    return null;
+  if (d.sync.kind === "conflict")
+    return d.sync.disk.kind === "text" ? { disk: d.sync.disk.text, mine: currentText(d) } : null;
+  return { disk: d.load.content.text, mine: currentText(d) };
+}
+
+/** Shows or ends the comparison of tab `id` (T-INV-65); it replaces a conflict's "View disk version". */
+export const setCompare = (m: DocumentsModel, id: string, on: boolean): DocumentsModel =>
+  update(m, id, (d) => {
+    if (on === !!d.compare || (on && compareTexts(d) === null)) return d;
+    const sync = d.sync.kind === "conflict" && on ? { ...d.sync, viewing: false } : d.sync;
+    return { ...d, sync, compare: on ? true : undefined };
+  });
+
+/** The save of tab `id` failed with `message` (T-INV-65, DOC-16), or `null`: the banner was dismissed. */
+export const saveFailed = (m: DocumentsModel, id: string, message: string | null): DocumentsModel =>
+  update(m, id, (d) =>
+    (d.saveError ?? null) === message ? d : { ...d, saveError: message ?? undefined },
+  );
 
 /** Conflict: drop my edits and take the disk version (confirmed by the user). */
 export const discardMine = (m: DocumentsModel, id: string): DocumentsModel =>

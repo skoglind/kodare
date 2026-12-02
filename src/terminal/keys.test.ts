@@ -1,7 +1,7 @@
 // T-M2-05 — the terminal takes Ctrl+Shift+C/V, Ctrl+V and (with a selection) Ctrl+C from the shell (AC-M2-17, AC-M2-19,
 // F14-09).
 import { describe, expect, it } from "vitest";
-import { matchShortcut } from "../ui/shortcuts";
+import { matchShortcut, TERMINAL_KEEPS } from "../ui/shortcuts";
 import {
   CLAUDE_NEWLINE,
   ctrlVOutcome,
@@ -47,8 +47,18 @@ describe("terminalKeyAction", () => {
     expect(terminalKeyAction(key("v", { ctrl: true, shift: true }))).toBe("paste");
   });
 
+  it("Ctrl+Shift+F opens the find bar; Ctrl+F stays the shell's forward-char (T-INV-58)", () => {
+    expect(terminalKeyAction(key("F", { ctrl: true, shift: true }))).toBe("find");
+    expect(terminalKeyAction({ ...key("А", { ctrl: true, shift: true }), code: "KeyF" })).toBe(
+      "find",
+    );
+    expect(terminalKeyAction(key("f", { ctrl: true }))).toBeNull();
+    expect(matchShortcut(key("F", { ctrl: true, shift: true }))).toBeNull();
+  });
+
   it("leaves every key the shell needs to the shell and is not taken by the app either", () => {
     const shellKeys = [
+      key("f", { ctrl: true }),
       key("c", { ctrl: true }),
       key("z", { ctrl: true }),
       key("d", { ctrl: true }),
@@ -61,7 +71,7 @@ describe("terminalKeyAction", () => {
       key("End"),
       key("PageUp"),
       key("PageDown"),
-      ...["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F12"].map((f) => key(f)),
+      ...["F1", "F2", "F3", "F4", "F5", "F7", "F8", "F9", "F10", "F12"].map((f) => key(f)),
       key("c", { ctrl: true, alt: true, shift: true }),
     ];
     for (const k of shellKeys) {
@@ -70,8 +80,15 @@ describe("terminalKeyAction", () => {
     }
   });
 
-  it("F11 is the only function key the application takes", () => {
+  it("F6 (panels, T-INV-56) and F11 are the only function keys the application takes", () => {
     expect(matchShortcut(key("F11"))).toBe("toggleFullscreen");
+    expect(matchShortcut(key("F6"))).toBe("nextPanel");
+    expect(matchShortcut(key("F6", { shift: true }))).toBe("previousPanel");
+  });
+
+  it("Ctrl+N is the shell's in a terminal: the app leaves it there (DEC-000015)", () => {
+    expect(terminalKeyAction(key("n", { ctrl: true }))).toBeNull();
+    expect(TERMINAL_KEEPS.has(matchShortcut(key("n", { ctrl: true }))!)).toBe(true);
   });
 });
 

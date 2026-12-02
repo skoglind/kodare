@@ -1,34 +1,49 @@
 // The Settings view (REQ-SET-01, REQ-WS-04, AC-M9-16; F14-13): the "Settings" tab in Documents. Two tabs (D-110,
 // D-111): Project — the widgets of that project (a subgroup per widget with its show checkbox, ↑ / ↓ for the
 // Workspace order, and that widget's own settings: Jira's site, filter and token, the Agents limits, GitHub's) and
-// This project (its trust, its AI workspace with state and actions (T-M5-08), its KODARE.md, D-107), all in its `.kodare/settings.json`; Global — General
-// (terminals, files, the AI workspace default (F-M5-10), shortcuts) and Claude Code. Every key Kodare may write is here and saved as it changes, with the
-// preserving write (T-M9-01) against the file as it was read; a file changed on disk meanwhile is refused and said so
-// (AC-M9-03). The Jira connection is saved with its own button (it is tested together). Keys that run programs stay
-// hand-edited (D-077).
+// This project (its trust, its AI workspace with state and actions (T-M5-08), Kodare's section of its KODARE.md,
+// D-107), all in its `.kodare/settings.json`; Global — General (terminals, files, the AI workspace default (F-M5-10),
+// shortcuts) and Claude Code. Every key Kodare may write is here — but the few left to the file by hand (DEC-000040)
+// — and saved as it changes, with the preserving write (T-M9-01) against the file as it was read; a file changed on
+// disk meanwhile is refused and said so (AC-M9-03). The Jira connection is saved with its own button (it is tested
+// together). Keys that run programs stay hand-edited (D-077).
 import { DecisionAutoSection } from "./DecisionAutoSection";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   createAutosave,
   GeneralSettings,
+  Note,
+  SaveNote,
+  SaveStatusContext,
   ShortcutSettings,
   Sub,
   type GeneralPart,
-  type SaveState,
+  type OnState,
+  type SaveStatus,
 } from "./GeneralSettings";
+import { SettingsFilesSection, type SettingsFilesServices } from "./SettingsFilesSection";
+import { ClaudeMdSection } from "../integration/ClaudeMdSection";
+import { InitPromptSection, type InitPromptServices } from "./InitPromptSection";
 import {
   AgentsChoices,
-  KodareMdEditor,
+  KodareMdSettings,
   ProjectGithubSettings,
   ProjectTrustControl,
   type ProjectSettingsServices,
 } from "./ProjectSettings";
 import { ProjectSearchSettings } from "./ProjectSearchSettings";
+import { ProjectExcludeSettings } from "./ProjectExcludeSettings";
 import { useWidgetScope, type WidgetScope } from "./widgetScope";
 import { AiWorkspaceSection } from "./AiWorkspaceSection";
+import { IntegrationSection } from "../integration/IntegrationSection";
 import { SharedConfigSection } from "./SharedConfigSection";
-import { DialogButton, DialogCard } from "../common/DialogCard";
+import { DialogButton } from "../common/DialogCard";
 import { useStore } from "zustand";
+import {
+  clearSettingsSectionRequest,
+  clearSettingsTabRequest,
+  settingsTabRequest,
+} from "./fieldDrafts";
 import { toIpcError } from "../../ipc/errors";
 import type {
   ClaudeInfo,
@@ -41,8 +56,14 @@ import type {
   WidgetSetting,
 } from "../../ipc/types";
 import { visible } from "../../widgets/git/visible";
-import { TAB_WIDGETS } from "../../widgets/registry";
+import { notSetUpText } from "../../widgets/jira/setup";
+import { TESTED_CLAUDE_CODE } from "../../widgets/claude/claudeCompat";
+import { isOwnTab, TAB_WIDGETS } from "../../widgets/registry";
 import { DEFAULT_WIDGETS, type GlobalSettingsStore } from "../../state/settingsStore";
+import type { ProjectSettingsState } from "../../state/projectSettingsStore";
+import { createStore } from "zustand/vanilla";
+import { useStatusNote } from "./statusNote";
+import { requestGuide } from "../guide/guideRequest";
 
 export interface SettingsViewServices {
   store: GlobalSettingsStore;
@@ -61,18 +82,28 @@ export interface SettingsViewServices {
     remove(projectId: string): Promise<TokenStatus>;
     confirmSite(host: string, projectId: string): Promise<TokenStatus>;
   };
+  /** Opens a link in the system's browser (the Atlassian token page); without it the address is plain text. */
+  openUrl?(url: string): Promise<void>;
   /** The project's own settings (D-103); without it the view shows the global settings only. */
   project?: ProjectSettingsServices;
+  /** Where the settings files are, and showing or opening one (SET-05); without it the section is not shown. */
+  files?: SettingsFilesServices;
   /** Claude usage: the statusline hook in `~/.claude/settings.json` (T-M13-02). */
   usage?: {
     status(): Promise<StatuslineStatus>;
     install(version: string | null): Promise<StatuslineStatus>;
     uninstall(version: string | null): Promise<StatuslineStatus>;
   };
+  /** The workspace-initialization prompt: bundled or the user's copy (TASK-000072); without it the section is not
+   * shown. */
+  initPrompt?: InitPromptServices;
 }
+
+const NO_PATTERNS: readonly string[] = [];
 
 export const WIDGET_TITLES: Record<WidgetId, string> = {
   decisions: "Decisions",
+  tasks: "Tasks",
   jira: "Jira",
   github: "GitHub",
   git: "Git",
@@ -80,23 +111,73 @@ export const WIDGET_TITLES: Record<WidgetId, string> = {
   claude: "Claude",
   activity: "Activity",
   changelog: "Changelog",
+  tasksTab: "Tasks tab",
+  decisionsTab: "Decisions tab",
 };
 
-export function SettingsView({
-  services,
-  projectId,
-}: {
+export function SettingsView(props: {
   services: SettingsViewServices;
   /** The project whose Documents show this tab (its own settings, D-103). */
   projectId?: string;
+}) {
+  // The last save's outcome, said next to the control that changed (SET-03).
+  const [status, setStatus] = useState<SaveStatus | null>(null);
+  const setState: OnState = useCallback((state, at) => setStatus({ state, at }), []);
+  return (
+    <SaveStatusContext.Provider value={status}>
+      <SettingsBody {...props} setState={setState} />
+    </SaveStatusContext.Provider>
+  );
+}
+
+function SettingsBody({
+  services,
+  projectId,
+  setState,
+}: {
+  services: SettingsViewServices;
+  projectId?: string;
+  setState: OnState;
 }) {
   const project = services.project && projectId !== undefined ? services.project : undefined;
   // Two tabs (D-110): Project (this project's own choices) and Global (everything shared, and the widgets' defaults).
   const [tab, setTab] = useState<"project" | "global">(project ? "project" : "global");
   const shown = project ? tab : "global";
+  // A close question's "Show" asks for a tab (T-INV-05, RV-03 rest).
+  const wanted = useStore(settingsTabRequest, (s) =>
+    projectId !== undefined ? s.want[projectId] : undefined,
+  );
+  useEffect(() => {
+    if (wanted === undefined || projectId === undefined) return;
+    setTab(wanted);
+    clearSettingsTabRequest(projectId);
+  }, [wanted, projectId]);
+  // A section asked for (the statusbar's usage field → Claude usage, T-INV-51): scrolled to once its tab shows; a
+  // section the tab does not have (no usage services) is given up.
+  const root = useRef<HTMLDivElement>(null);
+  const section = useStore(settingsTabRequest, (s) =>
+    projectId !== undefined ? s.section[projectId] : undefined,
+  );
+  useEffect(() => {
+    if (section === undefined || projectId === undefined) return;
+    if (wanted !== undefined || shown !== section.tab) return;
+    const heading = root.current?.querySelector<HTMLElement>(`[id="${section.id}"]`);
+    if (heading) {
+      (heading.closest("section") ?? heading).scrollIntoView?.({ block: "start" });
+      if (section.focus) {
+        heading.tabIndex = -1;
+        heading.focus();
+      }
+    }
+    clearSettingsSectionRequest(projectId);
+  }, [section, projectId, shown, wanted]);
   const projectScope = useWidgetScope(services, projectId);
+  // The global exclude patterns, shown beside a project's own (SET-07).
+  const globalExclude = useStore(
+    services.store,
+    (s) => s.settings?.explorer.exclude ?? NO_PATTERNS,
+  );
   const save = useMemo(() => createAutosave(services), [services]);
-  const [state, setState] = useState<SaveState>({ kind: "idle" });
   const general = (part: GeneralPart) => (
     <GeneralSettings services={services} save={save} onState={setState} part={part} />
   );
@@ -115,7 +196,7 @@ export function SettingsView({
   );
 
   return (
-    <div className="settings">
+    <div className="settings" ref={root}>
       <h2 className="settings__title">Settings</h2>
       {project && projectId !== undefined && (
         <div className="settings__tabs" role="tablist" aria-label="Settings">
@@ -123,35 +204,44 @@ export function SettingsView({
           {tabButton("global", "Global")}
         </div>
       )}
-      <p
-        className={`settings__status settings__saved${state.kind === "failed" ? " settings__status--error" : ""}`}
-        role={state.kind === "failed" ? "alert" : "status"}
-      >
-        {state.kind === "saving"
-          ? "Saving…"
-          : state.kind === "saved"
-            ? "Saved."
-            : state.kind === "failed"
-              ? state.message
-              : ""}
+      {/* SET-11: one cue for how changes are kept. */}
+      <p className="settings__note">
+        Saved as you change them (a text field when you leave it or press Enter). Jira has a Save
+        button of its own.
       </p>
       <div
         id="settings-tabpanel"
+        data-settings-tab={shown}
         role={project ? "tabpanel" : undefined}
         aria-labelledby={project ? `settings-tab-${shown}` : undefined}
       >
         {shown === "global" ? (
           <>
             <p className="settings__note">
-              For every project. The widgets (which ones, their order, Jira, GitHub, Agents) and a
-              project's own AI workspace folder are set per project
-              {project ? ", in its Project tab" : ": open Settings in a project"}.
+              For every project. The widgets and a project&apos;s AI workspace folder are set per
+              project{project ? ", in the Project tab" : ": open Settings in a project"}.
             </p>
+            {/* TASK-000087: the setup guide again, over these same settings. */}
+            <div className="settings__row settings__guide">
+              <span className="settings__label">
+                Setup guide
+                <span className="settings__hint">These settings and the widgets, step by step</span>
+              </span>
+              <span className="settings__control">
+                <button type="button" onClick={requestGuide}>
+                  Run the guide…
+                </button>
+              </span>
+            </div>
             <Group id="settings-group-general" title="General">
+              {general("appearance")}
               {general("terminal")}
-              {general("files")}
+              {general("explorer")}
+              {general("documents")}
               {general("aiWorkspace")}
+              {general("system")}
               <ShortcutSettings services={services} save={save} onState={setState} />
+              {services.files && <SettingsFilesSection files={services.files} />}
             </Group>
             <Group id="settings-group-claude" title="Claude Code">
               {general("claude")}
@@ -160,6 +250,7 @@ export function SettingsView({
                 {general("agents")}
               </Sub>
               {services.usage && <UsageSection usage={services.usage} />}
+              {services.initPrompt && <InitPromptSection prompt={services.initPrompt} />}
             </Group>
           </>
         ) : (
@@ -167,14 +258,21 @@ export function SettingsView({
           projectId !== undefined && (
             <>
               <p className="settings__note">
-                For {visible(project.name(projectId))} only: shared settings in its{" "}
-                <code>.kodare/config.json</code> (committed with the project), the rest in its{" "}
-                <code>.kodare/settings.json</code> (this machine). See Shared with the project
-                below.
+                For {visible(project.name(projectId))} only. What is shared with the project is in
+                its <code>.kodare/config.json</code>; the rest stays on this machine.
               </p>
               <WidgetsGroup
                 scope={projectScope}
                 onState={setState}
+                footer={
+                  <WidgetDefaults
+                    services={services}
+                    projectId={projectId}
+                    scope={projectScope}
+                    saveGlobal={save}
+                    onState={setState}
+                  />
+                }
                 own={(id) =>
                   id === "jira" ? (
                     <JiraSection services={services} scope={projectScope} projectId={projectId} />
@@ -182,12 +280,36 @@ export function SettingsView({
                     <AgentsChoices scope={projectScope} onState={setState} />
                   ) : id === "github" ? (
                     <ProjectGithubSettings projectId={projectId} services={project} />
+                  ) : id === "tasks" || id === "tasksTab" ? (
+                    <Note
+                      about={WIDGET_TITLES[id]}
+                      more="Claude Code's first task or Initialize structure creates the folder."
+                    >
+                      {id === "tasks"
+                        ? "In progress, blocked, in review and the next in the backlog."
+                        : "All the tasks."}{" "}
+                      Shown once the AI workspace has a <code>tasks/</code> folder.
+                    </Note>
+                  ) : id === "decisionsTab" ? (
+                    <p className="settings__note">
+                      The decisions waiting for you and the answered ones. Shown once the AI
+                      workspace has a <code>decisions/</code> folder.
+                    </p>
                   ) : id === "decisions" && project.decisionAuto ? (
                     <DecisionAutoSection projectId={projectId} auto={project.decisionAuto} />
                   ) : null
                 }
               />
               <Group id="settings-group-project" title="This project">
+                {project.integration && (
+                  <Sub
+                    id="settings-project-integration"
+                    title="Integration"
+                    more="Kodare's parts of this project: its AI workspace, KODARE.md and Kodare's block in CLAUDE.md."
+                  >
+                    <IntegrationSection projectId={projectId} services={project.integration} />
+                  </Sub>
+                )}
                 {project.trust && (
                   <Sub id="settings-project-trust" title="Trust">
                     <ProjectTrustControl projectId={projectId} trust={project.trust} />
@@ -199,14 +321,45 @@ export function SettingsView({
                   settings={projectScope.settings}
                   onState={setState}
                 />
-                <ProjectSearchSettings projectId={projectId} services={project} />
+                {/* DEC-000040 `files_search`: both decide what search and the Files tab show. */}
+                <Sub id="settings-project-files-search" title="Files and search">
+                  <ProjectSearchSettings projectId={projectId} services={project} />
+                  <ProjectExcludeSettings
+                    projectId={projectId}
+                    services={project}
+                    global={globalExclude}
+                    onState={setState}
+                  />
+                </Sub>
                 <SharedConfigSection projectId={projectId} services={project} />
+                {services.files && (
+                  <SettingsFilesSection files={services.files} projectId={projectId} />
+                )}
                 {project.kodareMd && (
-                  <Sub id="settings-kodare-md" title="KODARE.md">
-                    <p className="settings__note">
-                      Instructions for AI agents working in this project, in its root folder.
-                    </p>
-                    <KodareMdEditor projectId={projectId} drafts={project.kodareMd} />
+                  <Sub
+                    id="settings-kodare-md"
+                    title="KODARE.md"
+                    more="Instructions for AI agents working in this project, in its root folder (in .kodare/ when it uses the Kodare layout)."
+                  >
+                    <KodareMdSettings
+                      projectId={projectId}
+                      drafts={project.kodareMd}
+                      open={project.openKodareMd}
+                    />
+                  </Sub>
+                )}
+                {project.claudeMd && (
+                  <Sub
+                    id="settings-claude-md"
+                    title="CLAUDE.md"
+                    more={
+                      "Claude Code reads the project's CLAUDE.md at start. Kodare's block at its end points it to " +
+                      "KODARE.md, the AI workspace, decisions, tasks and the worklog; the rest of the file is yours. " +
+                      "In the Kodare layout the block is in .claude/CLAUDE.md and imports .kodare/KODARE.md, so the " +
+                      "project's own CLAUDE.md is not touched."
+                    }
+                  >
+                    <ClaudeMdSection projectId={projectId} services={project.claudeMd} />
                   </Sub>
                 )}
               </Group>
@@ -226,25 +379,39 @@ function WidgetsGroup({
   scope,
   onState,
   own,
+  footer,
 }: {
   scope: WidgetScope;
-  onState(s: SaveState): void;
+  onState: OnState;
   own(id: WidgetId): ReactNode;
+  /** Below the lists: the default for new projects and "Copy from" (T-INV-52). */
+  footer?: ReactNode;
 }) {
   const widgets = scope.settings?.workspace.widgets ?? DEFAULT_WIDGETS;
-  const put = (next: readonly WidgetSetting[]) => {
-    onState({ kind: "saving" });
-    void scope.save([{ key: "workspace.widgets", value: next }]).then(onState);
+  /** Saves the list; the outcome is said at the widget that changed (`id`, SET-03). */
+  const put = (next: readonly WidgetSetting[], id: WidgetId) => {
+    const at = widgetAt(id);
+    onState({ kind: "saving" }, at);
+    void scope.save([{ key: "workspace.widgets", value: next }]).then((s) => onState(s, at));
   };
   // Order matters only in the Workspace tab: the widgets with a tab of their own are only turned on or off (source 15,
   // D-099). Moving swaps a widget with its Workspace neighbour; the others keep their places in the list.
-  const inWorkspace = widgets.filter((w) => !TAB_WIDGETS.includes(w.id));
-  const inTabs = widgets.filter((w) => TAB_WIDGETS.includes(w.id));
+  // TASK-000051: the Tasks and Decisions tabs are turned on or off on their own, listed first among the tabs (they
+  // come right after Workspace); their widgets stay in the Workspace list.
+  const inWorkspace = widgets.filter((w) => !TAB_WIDGETS.includes(w.id) && !isOwnTab(w.id));
+  const inTabs = [
+    ...widgets.filter((w) => w.id === "tasksTab"),
+    ...widgets.filter((w) => w.id === "decisionsTab"),
+    ...widgets.filter((w) => TAB_WIDGETS.includes(w.id)),
+  ];
   const move = (k: number, by: -1 | 1) => {
     const a = inWorkspace[k];
     const b = inWorkspace[k + by];
     if (!a || !b) return;
-    put(widgets.map((w) => (w.id === a.id ? b : w.id === b.id ? a : w)));
+    put(
+      widgets.map((w) => (w.id === a.id ? b : w.id === b.id ? a : w)),
+      a.id,
+    );
   };
   /** One widget's subgroup: its show checkbox as the title (with ↑ / ↓ in Workspace), then its settings. */
   const widget = (w: WidgetSetting, k: number | null) => {
@@ -262,6 +429,7 @@ function WidgetsGroup({
                   onChange={(e) =>
                     put(
                       widgets.map((x) => (x.id === w.id ? { ...x, visible: e.target.checked } : x)),
+                      w.id,
                     )
                   }
                 />{" "}
@@ -289,6 +457,7 @@ function WidgetsGroup({
               </span>
             )}
           </div>
+          <SaveNote at={widgetAt(w.id)} />
           {own(w.id)}
         </section>
       </li>
@@ -303,15 +472,105 @@ function WidgetsGroup({
       </ol>
       {inTabs.length > 0 && (
         <>
-          <p className="settings__note">In tabs of their own, beside Files and Workspace:</p>
+          <p className="settings__note">In tabs of their own, beside Workspace:</p>
           <ul className="settings__widgets" aria-label="Widgets in tabs of their own">
             {inTabs.map((w) => widget(w, null))}
           </ul>
         </>
       )}
+      {footer}
     </Group>
   );
 }
+
+/** Two widget lists choose the same widgets in the same order. */
+const sameWidgets = (a: readonly WidgetSetting[], b: readonly WidgetSetting[]): boolean =>
+  a.length === b.length && a.every((w, i) => w.id === b[i]!.id && w.visible === b[i]!.visible);
+
+/**
+ * The widgets of new projects (T-INV-52, WB-35, DEC-000014 `widget_defaults`: "a default, and copying from another
+ * project"). "Use these choices for new projects" writes this project's list to the global file, which every project
+ * without a list of its own follows (D-111 keeps the choices per project otherwise); "Copy from" puts another open
+ * project's list in this project's file.
+ */
+function WidgetDefaults({
+  services,
+  projectId,
+  scope,
+  saveGlobal,
+  onState,
+}: {
+  services: SettingsViewServices;
+  projectId: string;
+  scope: WidgetScope;
+  saveGlobal: ReturnType<typeof createAutosave>;
+  onState: OnState;
+}) {
+  const project = services.project;
+  const selectId = useId();
+  const mine = scope.settings?.workspace.widgets ?? DEFAULT_WIDGETS;
+  const global = useStore(services.store, (s) => s.settings?.workspace.widgets ?? DEFAULT_WIDGETS);
+  // The other open projects whose settings are read (one string, so the selection is stable between renders).
+  const othersKey = useStore(project?.store ?? NO_PROJECT_SETTINGS, (s) =>
+    Object.keys(s.byProject)
+      .filter((id) => id !== projectId && s.byProject[id]?.settings !== undefined)
+      .join("\n"),
+  );
+  const others = othersKey === "" ? [] : othersKey.split("\n");
+  const [from, setFrom] = useState("");
+  const source = others.includes(from) ? from : (others[0] ?? "");
+  const isDefault = sameWidgets(mine, global);
+  const useForNew = () => {
+    onState({ kind: "saving" }, DEFAULTS_AT);
+    void saveGlobal("workspace.widgets", mine).then((s) => onState(s, DEFAULTS_AT));
+  };
+  const copy = () => {
+    const theirs = project?.store.getState().byProject[source]?.settings?.workspace.widgets;
+    if (!theirs) return;
+    onState({ kind: "saving" }, COPY_AT);
+    void scope.save([{ key: "workspace.widgets", value: theirs }]).then((s) => onState(s, COPY_AT));
+  };
+  return (
+    <Sub
+      id="settings-widgets-defaults"
+      title="New projects"
+      more="A project that has not chosen its own widgets shows the default."
+    >
+      <p className="settings__note">
+        {isDefault ? "These choices are the default." : "These choices differ from the default."}
+      </p>
+      <div className="settings__actions">
+        <button type="button" disabled={isDefault} onClick={useForNew}>
+          Use these choices for new projects
+        </button>
+        <SaveNote at={DEFAULTS_AT} />
+      </div>
+      {project && others.length > 0 && (
+        <div className="settings__actions">
+          <label htmlFor={selectId}>Copy the widgets from</label>
+          <select id={selectId} value={source} onChange={(e) => setFrom(e.target.value)}>
+            {others.map((id) => (
+              <option key={id} value={id}>
+                {visible(project.name(id))}
+              </option>
+            ))}
+          </select>
+          <button type="button" onClick={copy}>
+            Copy
+          </button>
+          <SaveNote at={COPY_AT} />
+        </div>
+      )}
+    </Sub>
+  );
+}
+
+const NO_PROJECT_SETTINGS = createStore<ProjectSettingsState>(() => ({ byProject: {} }));
+const DEFAULTS_AT = "workspace.widgets.defaults";
+const COPY_AT = "workspace.widgets.copy";
+
+/** Where a widget's save outcome is said (its subgroup's head). */
+const widgetAt = (id: WidgetId) => `workspace.widgets.${id}`;
 
 /** A group of the Settings view (D-105): a titled region holding subgroups. */
 function Group({ id, title, children }: { id: string; title: string; children: ReactNode }) {
@@ -329,8 +588,11 @@ const SOURCES: Record<"setting" | "path" | "installer", string> = {
   installer: "~/.local/bin (official installer)",
 };
 
-/** Claude Code CLI (AC-M10-01): where it is, its version, and "Test" (`claude agents --json`). */
-function ClaudeSection({ services }: { services: SettingsViewServices }) {
+/**
+ * Claude Code CLI (AC-M10-01): where it is, its version, the version Kodare was tested with (T-INV-31b), and "Test"
+ * (`claude agents --json`).
+ */
+export function ClaudeSection({ services }: { services: SettingsViewServices }) {
   const settings = useStore(services.store, (s) => s.settings);
   const [info, setInfo] = useState<ClaudeInfo | null>(null);
   const [infoError, setInfoError] = useState<string | null>(null);
@@ -382,6 +644,13 @@ function ClaudeSection({ services }: { services: SettingsViewServices }) {
             </dd>
           </>
         )}
+        <dt>Tested with</dt>
+        <dd title="What Kodare reads of Claude Code: its hooks, dialogs and claude agents --json.">
+          Claude Code {TESTED_CLAUDE_CODE}
+          {info?.version && info.version !== TESTED_CLAUDE_CODE
+            ? "; another version may have changed what Kodare reads"
+            : ""}
+        </dd>
       </dl>
       {cli && (
         <div className="settings__actions">
@@ -420,9 +689,14 @@ export function siteHost(url: string | null): string {
   }
 }
 
+/** Where an Atlassian account makes API tokens (the Jira section's set-up hint, WA-42). */
+export const ATLASSIAN_TOKEN_URL = "https://id.atlassian.com/manage-profile/security/api-tokens";
+
 /** Jira (REQ-SET-01, REQ-CRED-01..03, D-111): the project's site, e-mail and filter; the API token of that site,
  * write-only. A site only the project's file names is used once the user confirmed it here (J4): until then the token
- * field and Test connection are not offered. */
+ * field and Test connection are not offered. T-INV-42 (WA-42): the order of the first set-up is said, with a link to
+ * the token page; the token row names the site's host; "Save token" waits for a saved site and is off while the Site
+ * field has another one; a refused token stays in the field; a stored one is tested at once. */
 function JiraSection({
   services,
   scope,
@@ -432,11 +706,17 @@ function JiraSection({
   scope: WidgetScope;
   projectId: string;
 }) {
+  const blockedId = useId();
   const site = scope.settings?.jira.url ?? null;
+  const host = siteHost(site);
   const tokens = services.jiraToken;
   const [status, setStatus] = useState<TokenStatus | null>(null);
   const [draft, setDraft] = useState("");
-  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const [note, setNote] = useStatusNote<{ ok: boolean; text: string }>();
+  // The Site field while it has unsaved edits (null: as saved). The token is kept for the saved site, so it is not
+  // saved while the field names another one (T-INV-42, WA-42).
+  const [siteDraft, setSiteDraft] = useState<string | null>(null);
+  const siteEdited = siteDraft !== null && siteHost(siteDraft.trim() || null) !== host;
   // Asked again when the site changes: the token is kept per site.
   useEffect(() => {
     tokens
@@ -446,24 +726,60 @@ function JiraSection({
       );
   }, [tokens, projectId, site]);
   const unconfirmed = status?.kind === "unconfirmed" ? status.host : null;
-  const act = (run: () => Promise<TokenStatus>, done: string) => {
+  const act = (run: () => Promise<TokenStatus>, done: string, after?: (s: TokenStatus) => void) => {
     setNote(null);
     run().then(
       (s) => {
         setStatus(s);
         setNote({ ok: true, text: done });
+        after?.(s);
       },
       (e: unknown) => setNote({ ok: false, text: toIpcError(e).message }),
     );
   };
+  // After a token is saved the connection is tested at once (WA-42): the note says whether Jira accepts it.
+  const testAfterSave = () => {
+    const jiraTest = services.jiraTest;
+    if (!jiraTest) return;
+    setNote({ ok: true, text: "Token saved. Testing the connection…" });
+    jiraTest(projectId).then(
+      (r) =>
+        setNote(
+          r.kind === "ok"
+            ? { ok: true, text: `Token saved. Connected as ${visible(r.displayName)}.` }
+            : r.kind === "notConfigured"
+              ? { ok: false, text: `Token saved, but ${visible(notSetUpText(r))}.` }
+              : r.kind === "unconfirmed"
+                ? { ok: false, text: `Token saved. Confirm the site ${visible(r.host)} first.` }
+                : { ok: false, text: `Token saved, but the connection test failed: ${r.message}.` },
+        ),
+      (e: unknown) =>
+        setNote({
+          ok: false,
+          text: `Token saved, but the connection test failed: ${toIpcError(e).message}.`,
+        }),
+    );
+  };
+  const tokenBlocked =
+    host === ""
+      ? "Save the site first: the token is kept for the saved site."
+      : siteEdited
+        ? `Save the site first: the token is kept for the saved site (${host}).`
+        : null;
   return (
     <div className="settings__widget-body">
+      {/* A standing state of the project, so a settings row (TASK-000089), not a card. */}
       {tokens && unconfirmed !== null && (
-        <DialogCard
-          tone="warning"
-          className="settings__confirm"
-          title="Use this Jira site?"
-          actions={
+        <div className="settings__row settings__row--attention" role="group" aria-label="Jira site">
+          <span className="settings__label" role="alert">
+            <span>
+              Site from this project&apos;s file: <code>{visible(unconfirmed)}</code>
+            </span>
+            <span className="settings__hint">
+              Not used until you confirm it: no connection, no token.
+            </span>
+          </span>
+          <span className="settings__control">
             <DialogButton
               kind="success"
               onClick={() =>
@@ -472,19 +788,39 @@ function JiraSection({
             >
               Confirm site
             </DialogButton>
-          }
-        >
-          <p role="alert">
-            Site from this project's file: <strong>{visible(unconfirmed)}</strong>. Kodare does not
-            connect to it or keep a token for it until you confirm it.
-          </p>
-        </DialogCard>
+          </span>
+        </div>
+      )}
+      {tokens && (
+        <p className="settings__note">
+          First set-up: the site and your e-mail, Save, then an API token (made at{" "}
+          {services.openUrl ? (
+            <button
+              type="button"
+              className="settings__link"
+              onClick={() =>
+                void services.openUrl?.(ATLASSIAN_TOKEN_URL).catch((e: unknown) =>
+                  setNote({
+                    ok: false,
+                    text: `Could not open ${ATLASSIAN_TOKEN_URL}: ${toIpcError(e).message}`,
+                  }),
+                )
+              }
+            >
+              id.atlassian.com
+            </button>
+          ) : (
+            "id.atlassian.com"
+          )}
+          ).
+        </p>
       )}
       <JiraConnection
         services={services}
         scope={scope}
         projectId={projectId}
         unconfirmed={unconfirmed !== null}
+        onSiteDraft={setSiteDraft}
       />
       <dl className="settings__values">
         {tokens && (
@@ -495,7 +831,9 @@ function JiraSection({
                 ? "…"
                 : status.kind === "unavailable"
                   ? `${TOKEN_TEXT.unavailable}: ${status.reason}`
-                  : TOKEN_TEXT[status.kind]}
+                  : (status.kind === "keyring" || status.kind === "none") && host !== ""
+                    ? `${TOKEN_TEXT[status.kind]} (for ${visible(host)})`
+                    : TOKEN_TEXT[status.kind]}
             </dd>
           </>
         )}
@@ -505,9 +843,17 @@ function JiraSection({
           className="settings__actions"
           onSubmit={(e) => {
             e.preventDefault();
+            if (tokenBlocked !== null) return;
             const token = draft;
-            setDraft("");
-            act(() => tokens.set(token, siteHost(site), projectId), "Token saved.");
+            // The field is cleared only when the token is stored: a refused one can be corrected (WA-42).
+            act(
+              () => tokens.set(token, host, projectId),
+              "Token saved.",
+              () => {
+                setDraft("");
+                testAfterSave();
+              },
+            );
           }}
         >
           <label>
@@ -517,10 +863,11 @@ function JiraSection({
               autoComplete="off"
               spellCheck={false}
               value={draft}
+              aria-describedby={tokenBlocked !== null ? blockedId : undefined}
               onChange={(e) => setDraft(e.target.value)}
             />
           </label>
-          <button type="submit" disabled={draft.trim() === ""}>
+          <button type="submit" disabled={draft.trim() === "" || tokenBlocked !== null}>
             Save token
           </button>
           <button
@@ -530,6 +877,11 @@ function JiraSection({
           >
             Remove token
           </button>
+          {tokenBlocked !== null && (
+            <span className="settings__status" id={blockedId}>
+              {tokenBlocked}
+            </span>
+          )}
           {note && (
             <span
               className={`settings__status${note.ok ? "" : " settings__status--error"}`}
@@ -540,10 +892,12 @@ function JiraSection({
           )}
         </form>
       )}
-      <p className="settings__note">
-        The token is kept for the site above in the system's credential store (KWallet or GNOME
-        Keyring) and is never shown again; projects on the same site share it.
-      </p>
+      <Note
+        about="the API token"
+        more="The token is kept for the saved site in the system's credential store (KWallet or GNOME Keyring); projects on the same site share it. A saved token is tested at once."
+      >
+        Kept in the system&apos;s credential store, never shown again.
+      </Note>
     </div>
   );
 }
@@ -556,6 +910,20 @@ interface JiraForm {
   categories: string[];
   projects: string;
   minutes: string;
+  /** The project's own JQL (TASK-000004); "" uses the built query. */
+  jql: string;
+}
+
+/** The longest `jira.jql` the backend accepts (`JQL_MAX`). */
+const JQL_MAX = 2000;
+
+/** The query Kodare builds from the filters (`Client::jql` in jira.rs), shown as the JQL field's placeholder. */
+export function builtJql(categories: readonly string[], projects: readonly string[]): string {
+  const quote = (s: string) => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  let jql = "assignee = currentUser()";
+  if (categories.length > 0) jql += ` AND statusCategory in (${categories.map(quote).join(", ")})`;
+  if (projects.length > 0) jql += ` AND project in (${projects.map(quote).join(", ")})`;
+  return `${jql} ORDER BY updated DESC`;
 }
 
 /** The project's Jira connection and filter (AC-M11-10, D-111): site, e-mail, status categories, project keys,
@@ -566,16 +934,19 @@ function JiraConnection({
   scope,
   projectId,
   unconfirmed = false,
+  onSiteDraft,
 }: {
   services: SettingsViewServices;
   scope: WidgetScope;
   projectId: string;
   /** The site waits for the user's confirmation (J4): no Test connection. */
   unconfirmed?: boolean;
+  /** The Site field's text while the form has unsaved edits, null once saved (the token form waits, WA-42). */
+  onSiteDraft?(url: string | null): void;
 }) {
   const jira = scope.settings?.jira;
   const [form, setForm] = useState<JiraForm | null>(null);
-  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const [note, setNote] = useStatusNote<{ ok: boolean; text: string }>();
   const [testing, setTesting] = useState(false);
   const jiraTest = services.jiraTest;
   const current: JiraForm = form ?? {
@@ -584,10 +955,14 @@ function JiraConnection({
     categories: jira?.statusCategories ?? ["To Do", "In Progress"],
     projects: (jira?.projects ?? []).join(", "),
     minutes: String(jira?.refreshMinutes ?? 5),
+    jql: jira?.jql ?? "",
   };
+  const ownJql = current.jql.trim() !== "";
   const set = (patch: Partial<JiraForm>) => {
-    setForm({ ...current, ...patch });
+    const next = { ...current, ...patch };
+    setForm(next);
     setNote(null);
+    onSiteDraft?.(next.url);
   };
   const save = async () => {
     const projects = current.projects
@@ -600,18 +975,23 @@ function JiraConnection({
     const url = current.url.trim() || null;
     const urlChanged = url !== (jira?.url?.trim() || null);
     const projectsChanged = projects.join(",") !== (jira?.projects ?? []).join(",");
+    // The JQL: written when changed; emptied, it is removed (the built query again).
+    const jql = current.jql.trim() || null;
+    const jqlChanged = jql !== (jira?.jql?.trim() || null);
     const saved = await scope.save([
       ...(urlChanged ? [{ key: "jira.url" as const, value: url }] : []),
       { key: "jira.email", value: current.email.trim() || null },
       { key: "jira.refreshMinutes", value: Number(current.minutes) },
       { key: "jira.statusCategories", value: current.categories },
       ...(projectsChanged ? [{ key: "jira.projects" as const, value: projects }] : []),
+      ...(jqlChanged ? [{ key: "jira.jql" as const, value: jql }] : []),
     ]);
     if (saved.kind === "failed") {
       setNote({ ok: false, text: saved.message });
       return;
     }
     setForm(null);
+    onSiteDraft?.(null);
     setNote({ ok: true, text: "Saved." });
   };
   const test = () => {
@@ -625,7 +1005,7 @@ function JiraConnection({
             r.kind === "ok"
               ? { ok: true, text: `Connected as ${visible(r.displayName)}.` }
               : r.kind === "notConfigured"
-                ? { ok: false, text: `Not configured: ${r.missing.join(", ")}.` }
+                ? { ok: false, text: `Not set up: ${visible(notSetUpText(r))}.` }
                 : r.kind === "unconfirmed"
                   ? { ok: false, text: `Confirm the site ${visible(r.host)} first.` }
                   : { ok: false, text: r.message },
@@ -662,7 +1042,7 @@ function JiraConnection({
           />
         </label>
       </>
-      <fieldset>
+      <fieldset disabled={ownJql}>
         <legend>Status categories</legend>
         {CATEGORIES.map((c) => (
           <label key={c}>
@@ -684,11 +1064,43 @@ function JiraConnection({
       <label>
         Projects (keys, none for all){" "}
         <input
+          disabled={ownJql}
           value={current.projects}
           placeholder="ABC, DEF"
           onChange={(e) => set({ projects: e.target.value })}
         />
       </label>
+      <label>
+        Own search (JQL){" "}
+        <textarea
+          className="settings__jql"
+          rows={2}
+          maxLength={JQL_MAX}
+          spellCheck={false}
+          placeholder={builtJql(
+            current.categories,
+            current.projects
+              .split(/[\s,]+/)
+              .map((p) => p.trim().toUpperCase())
+              .filter(Boolean),
+          )}
+          value={current.jql}
+          // One line: Jira's JQL needs no line breaks, and the backend refuses them.
+          onChange={(e) => set({ jql: e.target.value.replace(/[\r\n]+/g, " ") })}
+        />
+      </label>
+      {ownJql ? (
+        <p className="settings__note">
+          Used instead of the status categories and project keys above; empty it to use them again.
+        </p>
+      ) : (
+        <Note
+          about="Own search (JQL)"
+          more="A Jira search for this project only — the current sprint, a team's issues, a saved filter (filter = 10001) — listed instead of the issues assigned to you. It can only search; newest first unless it has its own ORDER BY."
+        >
+          Optional: a Jira search instead of the issues assigned to you.
+        </Note>
+      )}
       <label>
         Refresh every (minutes){" "}
         <input
@@ -723,7 +1135,7 @@ function JiraConnection({
 
 /** Claude usage (REQ-USE-02, AC-M13-03): opt-in. The change to Claude Code's settings is shown before it is made;
  * Install and Remove write only `statusLine`, and only if the file is still the one shown. */
-function UsageSection({ usage }: { usage: NonNullable<SettingsViewServices["usage"]> }) {
+export function UsageSection({ usage }: { usage: NonNullable<SettingsViewServices["usage"]> }) {
   const [state, setState] = useState<StatuslineStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -750,12 +1162,15 @@ function UsageSection({ usage }: { usage: NonNullable<SettingsViewServices["usag
       .finally(() => setBusy(false));
   };
   return (
-    <Sub id="settings-usage" title="Claude usage">
-      <p className="settings__note">
-        Kodare can show your 5-hour and 7-day usage in the statusbar. It reads them from the data
-        Claude Code gives its statusline: Kodare's command is put in Claude Code's settings and runs
-        your own statusline command (if any) unchanged.
-      </p>
+    <Sub
+      id="settings-usage"
+      title="Claude usage"
+      more={
+        "Kodare reads the usage from the data Claude Code gives its statusline: Kodare's command is put in " +
+        "Claude Code's settings and runs your own statusline command (if any) unchanged."
+      }
+    >
+      <p className="settings__note">Your 5-hour and 7-day usage in the statusbar.</p>
       {state === null && error === null && <p className="settings__note">…</p>}
       {state && (
         <dl className="settings__values">

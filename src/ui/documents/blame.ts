@@ -1,5 +1,6 @@
 // Inline Git blame in the editor (user request 2026-11-27, D-097): the line with the caret ends with who last changed
-// it, when and the commit's subject, in dimmed text set off to the right.
+// it, when and the commit's subject, in dimmed text set off to the right. A click on it, or Ctrl+Alt+B, opens the
+// commit's document (T-INV-35, WA-08); `documents.inlineBlame` turns it off (the caller then sets no blame).
 //
 // The blame is of the file on disk. Edits after it was read move it with the text: lines an edit touched read
 // "Uncommitted change" until the file is saved and read again.
@@ -12,7 +13,7 @@ import {
   type Extension,
   Text,
 } from "@codemirror/state";
-import { Decoration, EditorView, WidgetType, type DecorationSet } from "@codemirror/view";
+import { Decoration, EditorView, WidgetType, keymap, type DecorationSet } from "@codemirror/view";
 import type { BlameCommit } from "../../ipc/types";
 import { visible } from "../../widgets/git/visible";
 
@@ -124,16 +125,18 @@ export function since(seconds: number, nowMs: number): string {
   return "just now";
 }
 
-/** The text shown after the caret's line, and its tooltip; null when the line has no blame. */
+/** The text shown after the caret's line, its tooltip and the commit (null for an uncommitted line); null when the
+ * line has no blame. */
 export function blameText(
   state: BlameState,
   line: number,
   nowMs: number,
-): { text: string; title: string } | null {
+): { text: string; title: string; hash: string | null } | null {
   const i = state.lines[line - 1];
   if (i === undefined || i === NONE) return null;
   const c = i === EDITED ? null : state.commits[i];
-  if (!c || c.uncommitted) return { text: "Uncommitted change", title: "Not committed yet" };
+  if (!c || c.uncommitted || c.hash === "")
+    return { text: "Uncommitted change", title: "Not committed yet", hash: null };
   // Git data: shown with hidden characters made visible (F-M13-S-09).
   const author = visible(c.author);
   const summary = visible(c.summary);
@@ -141,40 +144,68 @@ export function blameText(
   return {
     text: `${author}, ${since(c.time, nowMs)} · ${summary}`,
     title: `${c.hash} · ${author} · ${date}\n${summary}`,
+    hash: c.hash,
   };
+}
+
+/** The commit of the caret's line, when it has one. */
+function caretCommit(state: EditorState): string | null {
+  const blame = state.field(field, false);
+  if (!blame) return null;
+  return blameText(blame, state.doc.lineAt(state.selection.main.head).number, 0)?.hash ?? null;
 }
 
 class BlameWidget extends WidgetType {
   constructor(
     readonly text: string,
     readonly title: string,
+    readonly hash: string | null,
+    readonly open: ((hash: string) => void) | null,
   ) {
     super();
   }
   eq(other: BlameWidget) {
-    return other.text === this.text && other.title === this.title;
+    return other.text === this.text && other.title === this.title && other.hash === this.hash;
   }
   toDOM() {
     const span = document.createElement("span");
     span.className = "cm-inline-blame";
     span.textContent = this.text;
     span.title = this.title;
+    // The keyboard reaches the commit with Ctrl+Alt+B; the text itself is not read out.
     span.setAttribute("aria-hidden", "true");
+    const { hash, open } = this;
+    if (hash !== null && open) {
+      span.classList.add("cm-inline-blame--link");
+      span.title = `${this.title}\nClick to open the commit (Ctrl+Alt+B)`;
+      span.addEventListener("click", (e) => {
+        e.preventDefault();
+        open(hash);
+      });
+    }
     return span;
   }
-  ignoreEvent() {
-    return false;
+  ignoreEvent(e: Event) {
+    // A click on a blame that opens its commit is the blame's own, not a caret move.
+    return this.hash !== null && this.open !== null && e instanceof MouseEvent;
   }
 }
 
-function decorations(state: EditorState, nowMs: number): DecorationSet {
+function decorations(
+  state: EditorState,
+  nowMs: number,
+  open: ((hash: string) => void) | null,
+): DecorationSet {
   const blame = state.field(field, false);
   if (!blame) return Decoration.none;
   const line = state.doc.lineAt(state.selection.main.head);
   const shown = blameText(blame, line.number, nowMs);
   if (!shown) return Decoration.none;
   return Decoration.set([
-    Decoration.widget({ widget: new BlameWidget(shown.text, shown.title), side: 1 }).range(line.to),
+    Decoration.widget({
+      widget: new BlameWidget(shown.text, shown.title, shown.hash, open),
+      side: 1,
+    }).range(line.to),
   ]);
 }
 
@@ -187,15 +218,41 @@ const theme = EditorView.baseTheme({
     whiteSpace: "pre",
     userSelect: "none",
   },
+  ".cm-inline-blame--link": {
+    cursor: "pointer",
+  },
+  ".cm-inline-blame--link:hover": {
+    color: "var(--link)",
+    opacity: "1",
+    textDecoration: "underline",
+  },
 });
 
-/** The extension: the blame field and the caret line's text. `now` is for tests. */
-export function inlineBlame(now: () => number = Date.now): Extension {
+/** The extension: the blame field and the caret line's text; with `open`, a click on the text and Ctrl+Alt+B open the
+ * line's commit (T-INV-35, WA-08). `now` is for tests. */
+export function inlineBlame(
+  now: () => number = Date.now,
+  open?: (hash: string) => void,
+): Extension {
   return [
     field,
     EditorView.decorations.compute([field, "selection", "doc"], (state) =>
-      decorations(state, now()),
+      decorations(state, now(), open ?? null),
     ),
     theme,
+    open
+      ? keymap.of([
+          {
+            key: "Mod-Alt-b",
+            preventDefault: true,
+            run: (view) => {
+              const hash = caretCommit(view.state);
+              if (hash === null) return false;
+              open(hash);
+              return true;
+            },
+          },
+        ])
+      : [],
   ];
 }

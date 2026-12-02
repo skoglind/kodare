@@ -57,6 +57,45 @@ export function switchRelative(m: ProjectsModel, delta: -1 | 1): ProjectsModel {
   return next ? { ...m, activeId: next.id } : m;
 }
 
+/** Moves a project's tab one place left (-1) or right (+1); at either end nothing changes (T-INV-57, UX-16). */
+export function move(m: ProjectsModel, id: string, delta: -1 | 1): ProjectsModel {
+  const i = m.projects.findIndex((p) => p.id === id);
+  const j = i + delta;
+  if (i < 0 || j < 0 || j >= m.projects.length) return m;
+  const projects = [...m.projects];
+  [projects[i], projects[j]] = [projects[j]!, projects[i]!];
+  return { ...m, projects };
+}
+
+/** The folder names of a path, without empty parts (`/a/b/` → `a`, `b`). */
+const segments = (path: string) => path.split("/").filter((s) => s !== "");
+
+/**
+ * A hint per project whose folder name another open project shares (T-INV-57, UX-16): its parent folders, as few as
+ * tell the clashing ones apart (`work` for `/home/u/work/app` beside `/home/u/play/app`; `a/x` for `/a/x/app` beside
+ * `/b/x/app`). Projects with a name of their own get none.
+ */
+export function nameHints(
+  projects: readonly Pick<OpenProject, "id" | "name" | "root">[],
+): Map<string, string> {
+  const hints = new Map<string, string>();
+  const byName = new Map<string, Pick<OpenProject, "id" | "name" | "root">[]>();
+  for (const p of projects) byName.set(p.name, [...(byName.get(p.name) ?? []), p]);
+  for (const group of byName.values()) {
+    if (group.length < 2) continue;
+    const parents = group.map((p) => segments(p.root).slice(0, -1));
+    const longest = Math.max(...parents.map((s) => s.length));
+    for (let depth = 1; depth <= Math.max(1, longest); depth++) {
+      const tails = parents.map((s) => s.slice(-depth).join("/"));
+      if (new Set(tails).size === tails.length || depth >= longest) {
+        group.forEach((p, i) => hints.set(p.id, tails[i] || "/"));
+        break;
+      }
+    }
+  }
+  return hints;
+}
+
 /**
  * Removes a project. Closing the active tab activates its right neighbour, or the left one when it was last;
  * closing the last project leaves no active project (empty state, AC-M1-12).
@@ -114,9 +153,18 @@ export function setRecents(m: ProjectsModel, id: string, recents: string[]): Pro
 }
 
 /** The left panel's tabs (REQ-WS-01). */
-/** Files, Workspace, or a widget with a tab of its own (F14-04). */
-export type LeftTab = "files" | "workspace" | "activity" | "jira" | "changelog";
-const LEFT_TABS: readonly string[] = ["files", "workspace", "activity", "jira", "changelog"];
+/** Files, Workspace, or a widget with a tab of its own (F14-04; Tasks T-TASK-d, Decisions TASK-000052). */
+export type LeftTab =
+  "files" | "workspace" | "tasks" | "decisions" | "activity" | "jira" | "changelog";
+const LEFT_TABS: readonly string[] = [
+  "files",
+  "workspace",
+  "tasks",
+  "decisions",
+  "activity",
+  "jira",
+  "changelog",
+];
 /** The saved tab; anything unknown (an edited project.json) is Files. */
 export const leftTabOf = (s: ProjectState): LeftTab =>
   LEFT_TABS.includes(s.workspace?.tab ?? "") ? (s.workspace!.tab as LeftTab) : "files";
@@ -141,6 +189,21 @@ export function setWidgetCollapsed(
   if (ws.collapsed.includes(widget) === collapsed) return m;
   const list = collapsed ? [...ws.collapsed, widget] : ws.collapsed.filter((w) => w !== widget);
   return updateState(m, id, (s) => ({ ...s, workspace: { ...ws, collapsed: list } }));
+}
+
+/** The Activity widget's source choice (saved per project, T-INV-54, WB-17); null: all (the key is left out). */
+export function setActivityShown(
+  m: ProjectsModel,
+  id: string,
+  shown: string | null,
+): ProjectsModel {
+  const project = m.projects.find((p) => p.id === id);
+  if (!project) return m;
+  const ws = workspaceOf(project.state);
+  if ((ws.activityShown ?? null) === shown) return m;
+  const { activityShown: _old, ...rest } = ws;
+  const next = shown === null ? rest : { ...rest, activityShown: shown };
+  return updateState(m, id, (s) => ({ ...s, workspace: next }));
 }
 
 const workspaceOf = (s: ProjectState): ProjectState["workspace"] =>

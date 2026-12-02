@@ -1,0 +1,14 @@
+{
+  "explorer": {
+    "exclude": [
+      "target",
+      "node_modules"
+    ]
+  },
+  "search": {
+    "includeIgnored": false
+  },
+  "aiWorkspace": {
+    "directory": "~/notes/my-project-ai"
+  }
+}

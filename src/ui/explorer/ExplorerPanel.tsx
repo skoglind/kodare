@@ -2,14 +2,17 @@
 // characters searches file contents 250 ms after the last keystroke; while it shows results the tree is hidden (it
 // stays mounted, so its expansion and listings survive) and the results take its place as the tree filtered to the
 // folders with hits, one row per hit. Esc or ✕ ends the search; files opened from hits are revealed in the tree.
+// Ctrl+F in the tree and the global `searchInFiles` shortcut (UX-14) focus the field (`data-search-in-files`).
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { shownPath } from "../../state/wirePath";
 import { toIpcError } from "../../ipc/errors";
 import type { SearchDone, SearchHit } from "../../ipc/types";
 import {
   DEBOUNCE_MS,
+  mergeUnsaved,
   runnable,
   searchItems,
+  searchUnsaved,
   snippetParts,
   type SearchItem,
 } from "../../state/search";
@@ -17,13 +20,22 @@ import { ExplorerTree, type ExplorerTreeProps } from "./ExplorerTree";
 import { AiwsNode } from "./AiwsNode";
 import { useAiwsStatus } from "../useAiwsStatus";
 import { insideBadgePath } from "../../state/aiwsView";
-import { iconFor } from "./icons";
+import { mergeBadges, NO_BADGES, type BadgeMap } from "../../state/folderBadges";
+import { insideBadges } from "../../state/worktrees";
+import { useWorktrees } from "./useWorktrees";
+import { WorktreesNode } from "./WorktreesNode";
+import { iconFor, useIconTheme } from "./icons";
 
 interface Search {
   query: string;
   hits: SearchHit[];
   done: SearchDone | null;
   error: string | null;
+  /**
+   * Files open with unsaved changes when the search started, with the hits in their text (T-INV-65, DOC-29): these
+   * replace the disk's hits of those files.
+   */
+  unsaved: ReadonlyMap<string, readonly SearchHit[]>;
 }
 
 const INDENT = 12;
@@ -33,9 +45,20 @@ export function ExplorerPanel(props: ExplorerTreeProps) {
   // The AI workspace (T-M5-07): its own node when it is outside the project, a badge on its folder inside.
   const aiwsStatus = useAiwsStatus(services.aiws, projectId);
   const badgePath = insideBadgePath(aiwsStatus);
-  const badge = useMemo(
-    () => (badgePath === null ? null : { path: badgePath, label: "AI workspace" }),
+  const aiwsBadges = useMemo<BadgeMap>(
+    () =>
+      badgePath === null
+        ? NO_BADGES
+        : new Map([[badgePath, [{ label: "AI workspace", tone: "plain" } as const]]]),
     [badgePath],
+  );
+  // The repository's worktrees (T-UX-02, TASK-000088): their list below the tree, and a badge on each worktree folder
+  // inside it.
+  const worktrees = useWorktrees(services.worktrees, projectId);
+  const worktreeBadges = useMemo(() => insideBadges(worktrees), [worktrees]);
+  const badges = useMemo(
+    () => mergeBadges(aiwsBadges, worktreeBadges),
+    [aiwsBadges, worktreeBadges],
   );
   const [query, setQuery] = useState("");
   const [search, setSearch] = useState<Search | null>(null);
@@ -61,7 +84,9 @@ export function ExplorerPanel(props: ExplorerTreeProps) {
       stop();
       const gen = current.current.gen;
       const mine = () => current.current.gen === gen;
-      setSearch({ query, hits: [], done: null, error: null });
+      // Open documents with unsaved changes are searched in their text, as it is now (DOC-29).
+      const unsaved = searchUnsaved(query, services.unsavedTexts?.(projectId) ?? []);
+      setSearch({ query, hits: [], done: null, error: null, unsaved });
       services.ipc
         .searchStart(projectId, query, explorer.showExcluded, {
           onHits: (hits) => mine() && setSearch((s) => s && { ...s, hits: [...s.hits, ...hits] }),
@@ -116,6 +141,7 @@ export function ExplorerPanel(props: ExplorerTreeProps) {
           ref={field}
           type="search"
           className="search-field__input"
+          data-search-in-files={projectId}
           aria-label="Search in files"
           placeholder="Search in files"
           spellCheck={false}
@@ -148,7 +174,8 @@ export function ExplorerPanel(props: ExplorerTreeProps) {
         {...props}
         revealRequest={revealRequest}
         activePath={activePath}
-        badge={badge}
+        badges={badges}
+        onFind={() => field.current?.focus()}
         replacement={
           search && (
             // A new query starts with a fresh selection (F-T-M3-11-08).
@@ -162,6 +189,16 @@ export function ExplorerPanel(props: ExplorerTreeProps) {
           )
         }
       />
+      {services.worktrees && (
+        <WorktreesNode
+          projectId={projectId}
+          root={props.root}
+          list={worktrees}
+          services={services}
+          worktrees={services.worktrees}
+          onShowInTree={(path) => setRevealRequest((r) => ({ path, seq: (r?.seq ?? 0) + 1 }))}
+        />
+      )}
       {services.aiws && (
         <AiwsNode
           projectId={projectId}
@@ -183,14 +220,18 @@ const HitRow = memo(function HitRow({
   index,
   item,
   selected,
+  unsaved,
   onPick,
 }: {
   id: string;
   index: number;
   item: Extract<SearchItem, { kind: "hit" }>;
   selected: boolean;
+  /** Found in the unsaved text of the file's open document (T-INV-65). */
+  unsaved: boolean;
   onPick(index: number): void;
 }) {
+  useIconTheme();
   return (
     <div
       id={id}
@@ -199,10 +240,10 @@ const HitRow = memo(function HitRow({
       role="treeitem"
       aria-level={item.depth + 1}
       aria-selected={selected}
-      aria-label={`${item.name}, line ${item.hit.line}: ${item.hit.snippet}`}
+      aria-label={`${item.name}, line ${item.hit.line}${unsaved ? ", unsaved changes" : ""}: ${item.hit.snippet}`}
       className={`search-results__row search-results__hit${selected ? " search-results__row--selected" : ""}`}
       style={{ paddingLeft: 6 + item.depth * INDENT }}
-      title={`${shownPath(item.hit.path)}:${item.hit.line}`}
+      title={`${shownPath(item.hit.path)}:${item.hit.line}${unsaved ? " (in the open document's unsaved changes)" : ""}`}
       onClick={() => onPick(index)}
     >
       <img
@@ -214,6 +255,11 @@ const HitRow = memo(function HitRow({
       />
       <span className="search-results__name">{item.name}</span>
       <span className="search-results__line">:{item.hit.line}</span>
+      {unsaved && (
+        <span className="search-results__unsaved" aria-hidden="true">
+          unsaved
+        </span>
+      )}
       <span className="search-results__snippet">
         {snippetParts(item.hit).map((p, i) =>
           p.match ? <mark key={i}>{p.text}</mark> : <span key={i}>{p.text}</span>,
@@ -234,7 +280,11 @@ function SearchResults({
   onOpen(hit: SearchHit): void;
   onClose(): void;
 }) {
-  const items = useMemo(() => searchItems(search.hits), [search.hits]);
+  const hits = useMemo(
+    () => mergeUnsaved(search.hits, search.unsaved),
+    [search.hits, search.unsaved],
+  );
+  const items = useMemo(() => searchItems(hits), [hits]);
   const hitIndexes = useMemo(
     () => items.flatMap((item, i) => (item.kind === "hit" ? [i] : [])),
     [items],
@@ -297,18 +347,24 @@ function SearchResults({
     }
   };
 
-  const count = `${search.hits.length.toLocaleString("en-US")} ${search.hits.length === 1 ? "hit" : "hits"}`;
+  const count = `${hits.length.toLocaleString("en-US")} ${hits.length === 1 ? "hit" : "hits"}`;
   const status = search.error
     ? `Could not search: ${search.error}`
     : search.done === null
       ? "Searching…"
       : search.done.cancelled
         ? `The search was stopped: ${count} so far.`
-        : search.hits.length === 0
+        : hits.length === 0
           ? "No results"
           : search.done.limited
             ? `The search stopped at its limit: ${count} are shown. Refine the query to see the rest.`
             : count;
+  // Files open with unsaved changes were searched in their tab's text (DOC-29): said once, the rows are marked.
+  const open = search.unsaved.size;
+  const unsavedNote =
+    open === 0 || search.error || search.done === null
+      ? ""
+      : ` ${open === 1 ? "1 open document was" : `${open} open documents were`} searched with ${open === 1 ? "its" : "their"} unsaved changes.`;
   const notice = search.error || search.done?.limited || search.done?.cancelled;
 
   return (
@@ -317,7 +373,7 @@ function SearchResults({
         className={`search-results__status${notice ? " search-results__status--notice" : ""}`}
         role="status"
       >
-        {status}
+        {unsavedNote === "" ? status : `${status.replace(/\.?$/, ".")}${unsavedNote}`}
       </p>
       {items.length > 0 && (
         <div
@@ -368,6 +424,7 @@ function SearchResults({
                 index={i}
                 item={item}
                 selected={item.key === selected}
+                unsaved={search.unsaved.has(item.hit.path)}
                 onPick={pick}
               />
             ),

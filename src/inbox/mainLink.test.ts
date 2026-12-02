@@ -10,10 +10,16 @@ describe("the Inbox link of the main window", () => {
     let push: (e: InboxMainEvent) => void = () => undefined;
     const openFile = vi.fn();
     const openDecision = vi.fn();
+    const showProject = vi.fn();
+    const openTask = vi.fn();
+    const openSettings = vi.fn();
     const link = createInboxLink({
       listen: async (on) => void (push = on),
       openFile,
       openDecision,
+      showProject,
+      openTask,
+      openSettings,
     });
     await link.start();
     await link.start();
@@ -32,6 +38,15 @@ describe("the Inbox link of the main window", () => {
     // A clicked desktop notification (D-187).
     push({ kind: "openDecision", projectId: "p1", decisionId: "DEC-000003" });
     expect(openDecision).toHaveBeenCalledWith("p1", "DEC-000003");
+    // A clicked "Claude Code is asking you" notification (T-INV-19).
+    push({ kind: "showProject", projectId: "p2" });
+    expect(showProject).toHaveBeenCalledWith("p2");
+    // A card of the Tasks window (T-TASK-e).
+    push({ kind: "openTask", projectId: "p1", taskId: "TASK-000004" });
+    expect(openTask).toHaveBeenCalledWith("p1", "TASK-000004");
+    // The Inbox window's auto mode chip (T-INV-48).
+    push({ kind: "openSettings", projectId: "p2" });
+    expect(openSettings).toHaveBeenCalledWith("p2");
     push({ kind: "drafts", drafts: [] });
     expect(link.drafts("p1")).toEqual([]);
   });

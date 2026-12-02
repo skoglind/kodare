@@ -288,3 +288,75 @@ fn a_trusted_project_needs_no_site_confirmation_and_old_confirmations_still_coun
     assert!(!w.site().unconfirmed);
     assert!(!project_trust::is_trusted(Some(&w.config), &w.id, &w.root));
 }
+
+/// F-M11-R-08 (TASK-000060): a `jira.url` or `jira.email` the settings reader refused is named as refused, with the
+/// reader's notice, not as missing, in the widget's search and in Test connection; a project file's refused site with
+/// the global file's site in effect is not reported (the global one is used).
+#[test]
+fn a_refused_site_or_email_is_named_as_refused_not_missing() {
+    let config = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        config.path().join("settings.json"),
+        serde_json::json!({ "jira": { "url": "http://jira.example", "email": "nobody" } })
+            .to_string(),
+    )
+    .unwrap();
+    let mock = Mock::default();
+    let s = secrets_with(&mock, None);
+    let site = jira_site::site_at(Some(config.path()), None);
+    assert_eq!(site.settings.url, None);
+    let keys: Vec<&str> = site.refused.iter().map(|r| r.key.as_str()).collect();
+    assert_eq!(keys, ["jira.url", "jira.email"]);
+    assert!(
+        site.refused[0]
+            .reason
+            .contains("jira.url must be an https:// address"),
+        "{:?}",
+        site.refused
+    );
+    assert!(site.refused[1]
+        .reason
+        .contains("jira.email must be an e-mail address"));
+    // Named as refused; only the token (no site to look it up for) is missing.
+    let want_missing = vec!["the API token".to_owned()];
+    match block(kodare_lib::jira::test_with(&site, &s)) {
+        TestResult::NotConfigured { missing, refused } => {
+            assert_eq!(missing, want_missing);
+            assert_eq!(refused, site.refused);
+        }
+        other => panic!("{other:?}"),
+    }
+    match block(kodare_lib::jira::search_with(&site, &s)) {
+        SearchResult::NotConfigured { missing, refused } => {
+            assert_eq!(missing, want_missing);
+            assert_eq!(refused, site.refused);
+        }
+        other => panic!("{other:?}"),
+    }
+    // A valid global site, a refused one in the project's file: the global one is in effect, nothing refused.
+    write_settings(
+        &config.path().join("settings.json"),
+        "https://global.example",
+    );
+    write_settings(
+        &project.path().join(".kodare/settings.json"),
+        "ftp://project.example",
+    );
+    let id = uuid::Uuid::new_v4();
+    let root = project.path().canonicalize().unwrap();
+    let site = jira_site::site_at(Some(config.path()), Some((&id, &root)));
+    assert_eq!(site.host.as_deref(), Some("global.example"));
+    assert!(site.refused.is_empty(), "{:?}", site.refused);
+    // A file without any Jira site: missing, not refused.
+    std::fs::write(config.path().join("settings.json"), "{}").unwrap();
+    let site = jira_site::site_at(Some(config.path()), None);
+    assert!(site.refused.is_empty());
+    match block(kodare_lib::jira::test_with(&site, &s)) {
+        TestResult::NotConfigured { missing, refused } => {
+            assert_eq!(missing, ["jira.url", "jira.email", "the API token"]);
+            assert!(refused.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+}

@@ -23,6 +23,7 @@ const status = (patch: Partial<AiwsStatus> = {}): AiwsStatus => ({
   source: "project",
   path: "/home/u/ai/proj",
   wirePath: null,
+  homePath: null,
   insideRoot: false,
   state: "ok",
   needsConfirmation: true,
@@ -77,6 +78,8 @@ function setup(initial: AiwsStatus) {
   const buttons = () =>
     within(section())
       .queryAllByRole("button")
+      // The actions, not the Folder row's "?" (TASK-000089).
+      .filter((b) => !b.classList.contains("settings__more"))
       .map((b) => b.textContent);
   return { aiws, emit, section, buttons, write };
 }
@@ -87,7 +90,7 @@ describe("the AI workspace section", () => {
     expect(within(section()).getByRole("textbox", { name: "Folder" })).toHaveValue(
       "/home/u/ai/proj",
     );
-    expect(section()).toHaveTextContent("relative to the project");
+    expect(section()).toHaveTextContent("Relative to the project");
     expect(section()).toHaveTextContent("/home/u/ai/proj (outside the project)");
     expect(section()).toHaveTextContent("this project's settings: /home/u/ai/proj");
     expect(within(section()).getByRole("status")).toHaveTextContent("Ready");
@@ -121,7 +124,7 @@ describe("the AI workspace section", () => {
     if (state === "unconfirmed") expect(section()).toHaveTextContent("once you trust this project");
   });
 
-  it("a refused folder (D-143): the reason in a danger card, only Check again", () => {
+  it("a refused folder (D-143): the reason as a line of the facts in the danger colour, only Check again", () => {
     const { section, buttons } = setup(
       status({
         configured: "~/.ssh",
@@ -132,26 +135,28 @@ describe("the AI workspace section", () => {
       }),
     );
     expect(within(section()).getByRole("status")).toHaveTextContent("Refused");
-    const card = within(section()).getByRole("group", {
-      name: "Kodare does not use this folder as an AI workspace",
-    });
-    expect(card).toHaveClass("dialog-card--danger");
-    expect(card).toHaveTextContent("/home/u/.ssh: it holds your SSH keys");
+    const line = within(section()).getByLabelText(
+      "Kodare does not use this folder as an AI workspace",
+    );
+    expect(line).toHaveClass("settings__aiws-note--error");
+    expect(line).toHaveTextContent("It holds your SSH keys");
+    // TASK-000089: a settings line, no card.
+    expect(section().querySelector(".dialog-card")).toBeNull();
     expect(buttons()).toEqual(["Check again"]);
   });
 
-  it("a sensitive folder that is used (D-143): a warning card, the actions as for ok", () => {
+  it("a sensitive folder that is used (D-143): a warning line, the actions as for ok", () => {
     const { section, buttons } = setup(
       status({
         path: "/home/u/.config/ai",
         caution: "it is a hidden folder in your home folder",
       }),
     );
-    const card = within(section()).getByRole("group", {
-      name: "This AI workspace is a sensitive folder",
-    });
-    expect(card).toHaveClass("dialog-card--warning");
-    expect(card).toHaveTextContent("/home/u/.config/ai: it is a hidden folder in your home folder");
+    const line = within(section()).getByLabelText("This AI workspace is a sensitive folder");
+    expect(line).toHaveClass("settings__aiws-note--warning");
+    expect(line).toHaveTextContent(
+      "It is a hidden folder in your home folder. Choose another folder",
+    );
     expect(buttons()).toEqual(["Initialize structure", "Show in Files"]);
   });
 
@@ -184,7 +189,8 @@ describe("the AI workspace section", () => {
     expect(section()).toHaveTextContent("Its owner record names the project q (/w/q)");
     expect(buttons()).toEqual(["Take ownership…", "Show in Files"]);
     fireEvent.click(within(section()).getByRole("button", { name: "Take ownership…" }));
-    const confirm = within(section()).getByRole("group", { name: "Take ownership" });
+    // A modal question (TASK-000085).
+    const confirm = screen.getByRole("alertdialog", { name: "Take ownership" });
     expect(confirm).toHaveTextContent("Take ownership of /home/u/ai/proj?");
     expect(confirm).toHaveTextContent("q will then be refused there");
     fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
@@ -192,10 +198,9 @@ describe("the AI workspace section", () => {
     fireEvent.click(within(section()).getByRole("button", { name: "Take ownership…" }));
     await act(async () =>
       fireEvent.click(
-        within(within(section()).getByRole("group", { name: "Take ownership" })).getByRole(
-          "button",
-          { name: "Take ownership" },
-        ),
+        within(screen.getByRole("alertdialog", { name: "Take ownership" })).getByRole("button", {
+          name: "Take ownership",
+        }),
       ),
     );
     expect(aiws.takeOwnership).toHaveBeenCalledWith("p1", "/home/u/ai/proj");

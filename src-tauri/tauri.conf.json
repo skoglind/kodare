@@ -3,7 +3,7 @@
   "productName": "Kodare",
   "mainBinaryName": "kodare",
   "version": "0.1.0",
-  "identifier": "se.kodare.app",
+  "identifier": "app.kodare.Kodare",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -20,6 +20,7 @@
         "minWidth": 800,
         "minHeight": 500,
         "visible": false,
+        "create": false,
         "backgroundColor": "#0b1017"
       }
     ],
@@ -57,20 +58,28 @@
     "linux": {
       "rpm": {
         "desktopTemplate": "desktop/kodare.desktop",
-        "depends": ["curl", "dbus-libs"],
+        "depends": ["curl", "libdbus-1.so.3()(64bit)", "libc.so.6(GLIBC_2.34)(64bit)"],
         "files": {
           "/usr/share/licenses/kodare/LICENSE": "../LICENSE",
-          "/usr/share/licenses/kodare/third-party-licenses.txt": "../dist/third-party-licenses.txt"
+          "/usr/share/licenses/kodare/third-party-licenses.txt": "../dist/third-party-licenses.txt",
+          "/usr/share/man/man1/kodare.1": "man/kodare.1",
+          "/usr/share/man/man1/kodare-decision.1": "man/kodare-decision.1",
+          "/usr/share/man/man1/kodare-task.1": "man/kodare-task.1",
+          "/usr/share/man/man1/kodare-statusline.1": "man/kodare-statusline.1"
         }
       },
       "deb": {
         "desktopTemplate": "desktop/kodare.desktop",
-        "depends": ["curl", "libdbus-1-3"],
+        "depends": ["curl", "libdbus-1-3", "libc6 (>= 2.34)"],
         "section": "devel",
         "priority": "optional",
         "files": {
           "/usr/share/doc/kodare/LICENSE": "../LICENSE",
-          "/usr/share/doc/kodare/third-party-licenses.txt": "../dist/third-party-licenses.txt"
+          "/usr/share/doc/kodare/third-party-licenses.txt": "../dist/third-party-licenses.txt",
+          "/usr/share/man/man1/kodare.1": "man/kodare.1",
+          "/usr/share/man/man1/kodare-decision.1": "man/kodare-decision.1",
+          "/usr/share/man/man1/kodare-task.1": "man/kodare-task.1",
+          "/usr/share/man/man1/kodare-statusline.1": "man/kodare-statusline.1"
         }
       },
       "appimage": {

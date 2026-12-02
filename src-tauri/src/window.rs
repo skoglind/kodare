@@ -23,8 +23,9 @@
 //! Session end (S-B5, T-P10-02): logout, shutdown or a signal ([`crate::session_end`]) cannot wait for answers. The
 //! frontend is told [`CloseReason::SessionEnd`] (it asks nothing, types nothing into Claude Code and flushes its state),
 //! a hold is refused and a cancel ignored, and the window closes at `window_close_ready` or after
-//! [`SESSION_END_DEADLINE`] at the latest — the forced-close path: `app.json` is written, unsaved document text is
-//! lost (no drafts yet, J12).
+//! [`SESSION_END_DEADLINE`] at the latest — the forced-close path: `app.json` is written. Unsaved document text is
+//! kept as drafts when the user turned them on (J12, D-144: the page writes them before it answers), else lost; the
+//! page then reports how many documents were lost, and the next start says so ([`crate::crash`], T-INV-16).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -34,7 +35,8 @@ use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, LogicalSize, Manager, Runtime, WebviewWindow, Window, WindowEvent};
 
-use crate::app_state::{AppStateStore, WindowState};
+use crate::app_state::{AppStateStore, WindowState, WINDOW_MIN};
+use crate::inbox::MonitorArea;
 
 pub const MAIN_WINDOW: &str = "main";
 /// How long a close waits for the frontend to flush before closing anyway.
@@ -72,17 +74,52 @@ pub enum SessionEndStep {
     Again,
 }
 
+/// The main window's title without an open project (also its title in `tauri.conf.json`).
+pub const MAIN_TITLE: &str = "Kodare";
+
+/// The main window's title: the active project's folder name first ("my-project — Kodare", T-INV-57, UX-17), so the
+/// task switcher and the taskbar show which project it is; [`MAIN_TITLE`] without one.
+pub fn main_title(projects: &[crate::inbox::InboxProject], active: Option<&str>) -> String {
+    match active.and_then(|id| projects.iter().find(|p| p.id == id)) {
+        Some(p) => format!("{} — {MAIN_TITLE}", crate::inbox::visible_name(&p.name)),
+        None => MAIN_TITLE.to_owned(),
+    }
+}
+
+/// The saved logical size, shrunk to fit `area` (a monitor's work area in physical pixels) at its scale: a size saved
+/// on a large external monitor is not applied as is on a smaller laptop screen (T-INV-57, UX-20). Never below
+/// [`WINDOW_MIN`]; without an area (the window system reports none) the saved size as it is.
+pub fn fitted_size(state: &WindowState, area: Option<&MonitorArea>) -> (f64, f64) {
+    let Some(area) = area.filter(|a| a.scale.is_finite() && a.scale > 0.0) else {
+        return (state.width, state.height);
+    };
+    let fit = |saved: f64, physical: u32| {
+        let available = (f64::from(physical) / area.scale).floor();
+        if available >= WINDOW_MIN && saved > available {
+            available
+        } else {
+            saved
+        }
+    };
+    (fit(state.width, area.width), fit(state.height, area.height))
+}
+
 /// Applies the saved geometry, then shows the window (also when applying failed, so the app is never invisible).
 pub fn restore<R: Runtime>(window: &WebviewWindow<R>, state: &WindowState) {
     let report = |what: &str, r: tauri::Result<()>| {
         if let Err(e) = r {
-            eprintln!("kodare: could not restore window {what}: {e}");
+            crate::diag_warn!("window", "kodare: could not restore window {what}: {e}");
         }
     };
-    report(
-        "size",
-        window.set_size(LogicalSize::new(state.width, state.height)),
-    );
+    // The monitor the window opens on (the window system's choice; the primary one when it names none).
+    let area = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten())
+        .map(|m| MonitorArea::from_monitor(&m));
+    let (width, height) = fitted_size(state, area.as_ref());
+    report("size", window.set_size(LogicalSize::new(width, height)));
     if state.maximized {
         report("maximized state", window.maximize());
     }
@@ -174,21 +211,33 @@ impl CloseCoordinator {
 
     /// [`Self::listen`] at `now`: registering counts as a sign of life.
     pub fn listen_at(&self, channel: Channel<CloseReason>, now: Instant) {
-        *self.listener.lock().expect("close listener poisoned") = Some(channel);
+        *self
+            .listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(channel);
         self.heartbeat_at(now);
     }
 
     /// The page is alive (`window_heartbeat`). It also ends the force-close latch (RV-10): while the page responds no
     /// force is offered anyway, and should it fall silent again a further request may ask once more.
     pub fn heartbeat_at(&self, now: Instant) {
-        *self.last_beat.lock().expect("heartbeat poisoned") = Some(now);
-        *self.confirming.lock().expect("confirming poisoned") = None;
+        *self
+            .last_beat
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
+        *self
+            .confirming
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Takes the force-close latch at `now`: false while a confirmation shown less than [`CONFIRM_DEADLINE`] ago is
     /// still unanswered.
     fn start_confirming(&self, now: Instant) -> bool {
-        let mut confirming = self.confirming.lock().expect("confirming poisoned");
+        let mut confirming = self
+            .confirming
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if confirming.is_some_and(|since| now.saturating_duration_since(since) < CONFIRM_DEADLINE) {
             return false;
         }
@@ -200,14 +249,17 @@ impl CloseCoordinator {
     pub fn responding_at(&self, now: Instant) -> bool {
         self.last_beat
             .lock()
-            .expect("heartbeat poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some_and(|beat| now.saturating_duration_since(beat) < HEARTBEAT_STALE)
     }
 
     /// The page is (re)loading: its channel is gone (a send would still succeed as a script evaluated in the new
     /// page). Until the new page listens, a close request closes at once (F-T-M1-08-01).
     pub fn page_loading(&self) {
-        *self.listener.lock().expect("close listener poisoned") = None;
+        *self
+            .listener
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // A close the old page was asking about is over.
         self.cancel();
     }
@@ -275,7 +327,7 @@ impl CloseCoordinator {
         let notified = self
             .listener
             .lock()
-            .expect("close listener poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .is_some_and(|channel| channel.send(CloseReason::User).is_ok());
         if notified {
@@ -299,7 +351,7 @@ impl CloseCoordinator {
         let notified = self
             .listener
             .lock()
-            .expect("close listener poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .is_some_and(|channel| channel.send(CloseReason::SessionEnd).is_ok());
         if notified {
@@ -317,7 +369,10 @@ impl CloseCoordinator {
     /// True when the window is to close now: the same close is still requested (the page did not cancel it
     /// meanwhile) and not finished.
     pub fn force_answered(&self, round: u64, close: bool) -> bool {
-        *self.confirming.lock().expect("confirming poisoned") = None;
+        *self
+            .confirming
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         close
             && !self.is_finished()
             && self.requested.load(Ordering::SeqCst)
@@ -343,6 +398,14 @@ impl CloseCoordinator {
 pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     if window.label() == crate::inbox::INBOX_WINDOW {
         crate::inbox::on_window_event(window, event);
+        return;
+    }
+    if window.label() == crate::tasks_window::TASKS_WINDOW {
+        crate::tasks_window::on_window_event(window, event);
+        return;
+    }
+    if window.label() == crate::documents_window::DOCUMENTS_WINDOW {
+        crate::documents_window::on_window_event(window, event);
         return;
     }
     if window.label() != MAIN_WINDOW {
@@ -381,7 +444,10 @@ fn start_timeout<R: Runtime>(app: &AppHandle<R>) {
     std::thread::spawn(move || {
         std::thread::sleep(CLOSE_TIMEOUT);
         if app.state::<CloseCoordinator>().timeout_closes(round) {
-            eprintln!("kodare: the frontend did not finish saving in time; closing anyway");
+            crate::diag_warn!(
+                "window",
+                "kodare: the frontend did not finish saving in time; closing anyway"
+            );
             finish(&app);
         }
     });
@@ -395,7 +461,7 @@ fn confirm_force<R: Runtime>(app: &AppHandle<R>) {
     let round = coordinator.round();
     if app.try_state::<tauri_plugin_dialog::Dialog<R>>().is_none() {
         coordinator.force_answered(round, false);
-        eprintln!("kodare: Kodare is not responding, but no native dialog is available to confirm closing without saving; not forcing the close");
+        crate::diag_warn!("window", "kodare: Kodare is not responding, but no native dialog is available to confirm closing without saving; not forcing the close");
         return;
     }
     let seconds = HEARTBEAT_STALE.as_secs();
@@ -416,7 +482,7 @@ fn confirm_force<R: Runtime>(app: &AppHandle<R>) {
                 .state::<CloseCoordinator>()
                 .force_answered(round, close)
             {
-                eprintln!("kodare: the page stopped responding; closing without saving (confirmed by the user)");
+                crate::diag_warn!("window", "kodare: the page stopped responding; closing without saving (confirmed by the user)");
                 finish(&handle);
             }
         });
@@ -428,18 +494,23 @@ fn confirm_force<R: Runtime>(app: &AppHandle<R>) {
 /// exits.
 pub fn session_end<R: Runtime>(app: &AppHandle<R>, why: &str) {
     let step = app.state::<CloseCoordinator>().on_session_end();
-    eprintln!("kodare: {why}: saving the state and closing");
+    crate::diag_warn!("window", "kodare: {why}: saving the state and closing");
     let watchdog = |app: &AppHandle<R>, wait: Duration| {
         let app = app.clone();
         std::thread::spawn(move || {
             std::thread::sleep(wait);
             if !app.state::<CloseCoordinator>().is_finished() {
-                eprintln!("kodare: the frontend did not finish saving in time; closing anyway");
+                crate::diag_warn!(
+                    "window",
+                    "kodare: the frontend did not finish saving in time; closing anyway"
+                );
                 finish(&app);
             }
             std::thread::sleep(SESSION_END_EXIT_GRACE);
-            eprintln!("kodare: still running after the close; exiting");
+            crate::diag_warn!("window", "kodare: still running after the close; exiting");
             app.state::<crate::pty::manager::PtyManager>().kill_all();
+            // `RunEvent::Exit` does not run on this path: the running marker is settled here (T-INV-16).
+            app.state::<crate::crash::RunState>().at_exit();
             std::process::exit(0);
         });
     };
@@ -462,13 +533,20 @@ fn finish<R: Runtime>(app: &AppHandle<R>) {
     let saved =
         crate::paths::ensure_config_dir().and_then(|dir| app.state::<AppStateStore>().save(&dir));
     if let Err(e) = saved {
-        eprintln!("kodare: could not save the application state at exit: {e}");
+        crate::diag_warn!(
+            "window",
+            "kodare: could not save the application state at exit: {e}"
+        );
     }
     // The Decision Inbox window closes with Kodare (T-M7-06), keeping its "open" state for "Open at start".
     crate::inbox::close_at_exit(app);
+    // The Tasks window likewise (T-TASK-e).
+    crate::tasks_window::close_at_exit(app);
+    // The Documents window likewise (TASK-000090).
+    crate::documents_window::close_at_exit(app);
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
         if let Err(e) = window.destroy() {
-            eprintln!("kodare: could not close the window: {e}");
+            crate::diag_warn!("window", "kodare: could not close the window: {e}");
         }
     }
 }
@@ -482,10 +560,12 @@ pub fn window_close_listen(
     coordinator.listen(on_close);
 }
 
-/// The page is alive (sent about once a second, J2): a held close is never forced while these arrive.
+/// The page is alive (sent about once a second, J2): a held close is never forced while these arrive. The first one
+/// comes after the main window's first paint: the start-up time is taken from it (T-INV-71, STAB-21).
 #[tauri::command]
 pub fn window_heartbeat(coordinator: tauri::State<'_, CloseCoordinator>) {
     coordinator.heartbeat_at(Instant::now());
+    crate::diagnostics::note_ready();
 }
 
 /// `hold`: the frontend asks the user before closing (unsaved documents, running jobs): the close waits without a

@@ -194,7 +194,7 @@ describe("close flow", () => {
     // The untitled one: shown, its save dialog open.
     expect(t.show).toHaveBeenCalledWith("p1", untitled);
     expect(t.docs("p1").getState().saveAs).toBe(untitled);
-    expect(await t.docs("p1").getState().saveUntitledAs(untitled, "fresh.txt")).toBe("saved");
+    expect(await t.docs("p1").getState().saveAsPath(untitled, "fresh.txt")).toBe("saved");
     expect(await closing).toBe(true);
     expect(t.disk["fresh.txt"]).toBe("fresh");
   });

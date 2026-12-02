@@ -1,0 +1,27 @@
+{
+  "terminal": {
+    "fontSize": 15,
+    "scrollback": 20000
+  },
+  "explorer": {
+    "showExcluded": true
+  },
+  "claude": {
+    "autoStart": false,
+    "pollSeconds": 10
+  },
+  "workspace": {
+    "agents": {
+      "max": 5,
+      "showCompleted": false
+    }
+  },
+  "jira": {
+    "url": "https://example.atlassian.net",
+    "email": "user@example.com",
+    "refreshMinutes": 10
+  },
+  "documents": {
+    "keepDrafts": true
+  }
+}

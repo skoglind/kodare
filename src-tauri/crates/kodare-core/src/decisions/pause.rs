@@ -137,7 +137,7 @@ pub fn add(
         .to_str()
         .ok_or_else(|| AppError::Invalid(format!("{} is not a UTF-8 path", root.display())))?;
     let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    std::fs::create_dir_all(config_dir).map_err(|e| AppError::io_at(config_dir, e))?;
+    crate::paths::create_private_dir(config_dir).map_err(|e| AppError::io_at(config_dir, e))?;
     let file = pause_path(config_dir);
     let loaded = persist::load_app_state::<PauseFile>(&file, Source::Config);
     if !loaded.writable {
@@ -176,7 +176,7 @@ pub fn add(
     });
     let excess = entry.paused.len().saturating_sub(MAX_PER_PROJECT);
     entry.paused.drain(..excess);
-    persist::save_versioned(&file, &store)
+    persist::save_versioned_private(&file, &store)
 }
 
 #[cfg(test)]

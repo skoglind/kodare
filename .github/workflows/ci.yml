@@ -1,6 +1,12 @@
 # The quality gate on every push and pull request (REQ-CI-01, AC-M0-09). Only the public repository runs it: every
 # job is guarded with `github.repository == 'skoglind/kodare'`, so copies of the workflow elsewhere stay idle.
 # Third-party actions are pinned to full commit SHAs (the release in a comment); .github/dependabot.yml updates them.
+# The runners are Ubuntu 24.04 (GitHub removes the 22.04 images on 2027-04-17); the Rust job compiles and tests in the
+# same pinned ubuntu:22.04 container as the release build (release.yml, T-INV-22, PLAT-02, DEC-000016), so CI checks
+# the libraries the packages are built against.
+# The unit tests run on x86_64 and on aarch64 (the owner's main machine, 16 KiB pages; the release builds both), the
+# end-to-end smoke and M1-M4 specs on a virtual X display, and a coverage report is published as an artifact
+# (T-INV-70, STAB-07, STAB-24).
 name: CI
 
 on:
@@ -18,7 +24,11 @@ concurrency:
 jobs:
   frontend:
     if: github.repository == 'skoglind/kodare'
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,44 +39,198 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: npm run typecheck
-      - run: npm run lint
-      - run: npm run format:check
+      # The checks that do not depend on the architecture run once.
+      - if: runner.arch == 'X64'
+        run: npm run typecheck
+      - if: runner.arch == 'X64'
+        run: npm run lint
+      - if: runner.arch == 'X64'
+        run: npm run format:check
       - run: npx vitest run --maxWorkers=4
+      # The wall-clock budgets (`*.perf.test.ts`, STAB-05): one file at a time, after the parallel run.
+      - if: runner.arch == 'X64'
+        run: npm run test:perf
+
+  # The AppStream MetaInfo every package carries (T-PUB-07g, PLAT-07): build/metainfo-check.sh writes it for this
+  # commit's version, as build/release.sh does, and validates it with appstreamcli (and the desktop entry beside it
+  # with desktop-file-validate). The release commit's run validates the file its tag's packages will carry.
+  metainfo:
+    if: github.repository == 'skoglind/kodare'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # build/metainfo.ts runs as it is (Node.js type stripping, 22.18 or newer), with no npm packages.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: appstreamcli and desktop-file-validate
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y appstream desktop-file-utils
+      - run: build/metainfo-check.sh
 
   backend:
     if: github.repository == 'skoglind/kodare'
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    # The image release.yml builds the packages in (pinned by the digest of its multi-architecture index; keep the
+    # two in step, tests/config.test.ts checks it). The container runs as root: no sudo.
+    container:
+      image: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+    env:
+      DEBIAN_FRONTEND: noninteractive
     steps:
+      # Before the checkout: without git in the container, actions/checkout downloads a tarball instead. zsh and fish:
+      # tests/login_shells.rs runs the Claude launcher and "Open in terminal" through them (TASK-000066).
+      - name: System libraries (Tauri 2 on Ubuntu 22.04), git, zsh and fish
+        run: |
+          apt-get update
+          apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libdbus-1-dev pkg-config \
+            build-essential ca-certificates curl file git xz-utils zstd zsh fish
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # No token left in .git/config for the steps after (npm ci runs dependencies' install scripts).
           persist-credentials: false
-      - name: System libraries (Tauri 2 on Ubuntu 22.04)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libdbus-1-dev pkg-config \
-            build-essential curl file
+      - name: Git trusts the checkout (root in the container, the workspace belongs to the runner's user)
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: npm
+      - name: The Rust version pinned in rust-toolchain.toml
+        id: rust
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust.outputs.channel }}
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
+          # Not the caches of the builds on the runner itself (other paths, other libraries).
+          key: ubuntu-22.04-container-${{ runner.arch }}
       # The app embeds the built frontend (frontendDist), so it is built before the Rust crate compiles.
       - run: npm ci
       - run: npm run build
       - name: cargo fmt
+        if: runner.arch == 'X64'
         working-directory: src-tauri
         run: cargo fmt --all --check
       - name: cargo clippy
+        if: runner.arch == 'X64'
         working-directory: src-tauri
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: cargo test
+      - name: cargo test (as a plain user)
+        # Root ignores file permissions, which some tests rely on (an unreadable file, a folder that refuses a move):
+        # the tests run as a plain user (uid 1001, the runner's own user outside the container), who then owns the
+        # checkout, the build and the Rust and Cargo homes ($HOME).
         working-directory: src-tauri
-        run: cargo test --workspace --no-fail-fast
+        run: |
+          useradd --uid 1001 --no-create-home --home-dir "$HOME" tester
+          chown -R tester: "$GITHUB_WORKSPACE" "$HOME"
+          setpriv --reuid=tester --regid=tester --clear-groups -- cargo test --workspace --no-fail-fast
+
+  e2e:
+    # J11 (b): the end-to-end tests in CI (STAB-07), starting with the smoke and M1-M4 specs. Locally they run on a
+    # headless KWin (D-156); the runner has no KWin, so the app runs on a virtual X display (`E2E_DISPLAY=host`
+    # with xvfb-run: the "host" is Xvfb). Not required yet: it becomes a gate once it has passed on a few runs.
+    if: github.repository == 'skoglind/kodare'
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: System libraries (Tauri 2), WebKitWebDriver, Xvfb and a D-Bus session
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libdbus-1-dev pkg-config \
+            build-essential webkit2gtk-driver xvfb dbus
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: The Rust version pinned in rust-toolchain.toml
+        id: rust
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri -> target/e2e
+          key: e2e
+      - name: tauri-driver
+        run: cargo install tauri-driver --version 2.1.0 --locked
+      - run: npm ci
+      - name: E2E (smoke, M1-M4)
+        env:
+          E2E_DISPLAY: host
+          # No logind session on the runner to ask about a lock screen; Xvfb has none.
+          E2E_ALLOW_LOCKED: "1"
+        run: |
+          xvfb-run -a --server-args="-screen 0 1600x1000x24" npm run e2e -- \
+            --spec e2e/specs/smoke.e2e.ts --spec e2e/specs/m1.e2e.ts --spec e2e/specs/m2.e2e.ts \
+            --spec e2e/specs/m3.e2e.ts --spec e2e/specs/m4.e2e.ts --spec e2e/specs/m4-close.e2e.ts \
+            --spec e2e/specs/m4-html.e2e.ts --spec e2e/specs/m4-views.e2e.ts
+
+  coverage:
+    # What the unit and integration tests run (STAB-07), as a report without a threshold: lcov and HTML for Vitest
+    # and for the Rust workspace (cargo-llvm-cov), in the artifact `coverage`. The tests themselves are gated by the
+    # jobs above; here they run on the runner (not the container), as its plain user.
+    if: github.repository == 'skoglind/kodare'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: System libraries (Tauri 2)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libdbus-1-dev pkg-config \
+            build-essential
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Vitest coverage
+        run: npx vitest run --maxWorkers=4 --coverage
+      - name: The Rust version pinned in rust-toolchain.toml
+        id: rust
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+          key: coverage
+      # A released binary, checked against the checksum in the action's manifest.
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-llvm-cov
+      - run: npm run build
+      - name: cargo llvm-cov
+        working-directory: src-tauri
+        run: |
+          cargo llvm-cov --workspace --no-fail-fast --no-report
+          cargo llvm-cov report --summary-only
+          # --output-path does not create its folder.
+          mkdir -p ../coverage/rust
+          cargo llvm-cov report --lcov --output-path ../coverage/rust/lcov.info
+          cargo llvm-cov report --html --output-dir ../coverage/rust
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: coverage
+          path: coverage/
+          if-no-files-found: warn

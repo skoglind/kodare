@@ -1,4 +1,4 @@
-<!-- Kodare template aiws-README v1. Kodare creates this file when it is missing and never changes it. -->
+<!-- Kodare template aiws-README v2. Kodare creates this file when it is missing and never changes it. -->
 
 # AI workspace
 
@@ -22,11 +22,14 @@ Kodare's Claude terminal) read and write them alike.
 | `quality/findings/`                 | review findings                                                    |
 | `worklog/`                          | the rolling worklog; its `README.md` holds the rules for AI agents |
 | `changelog/`                        | user-facing changes                                                |
+| `decisions/`                        | questions for the user and their answers; its `README.md` explains |
 
 ## Working method
 
 - Write the documents in plain Markdown. Keep each one current rather than appending contradictions to it.
 - Plans, requirements and decisions live here, not in the source tree.
+- When Claude Code needs the user to decide something, it creates a decision with `kodare-decision` (see
+  `decisions/README.md`); the user answers it in Kodare's Decision Inbox.
 - Record every significant step in the worklog as `worklog/README.md` describes, so that work can be resumed after
   a restart or a crash.
 

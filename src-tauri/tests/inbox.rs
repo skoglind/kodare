@@ -142,18 +142,9 @@ fn options_reach_the_window() {
 }
 
 #[test]
-fn the_title_names_the_open_project() {
-    let hub = InboxHub::default();
-    hub.sync(vec![project("s1", "my-project")], Some("s1".into()));
-    assert_eq!(hub.title(Some("s1")), "Decisions — my-project");
-    assert_eq!(hub.title(Some("gone")), TITLE);
-    assert_eq!(hub.title(None), TITLE);
-    hub.sync(vec![project("s2", "a\u{7}\nb")], None);
-    assert_eq!(
-        hub.title(Some("s2")),
-        "Decisions — ab",
-        "control characters dropped"
-    );
+fn the_title_is_kodares_not_the_projects() {
+    // TASK-000053: the user wants "Kodare" in the header, not the project folder's name.
+    assert_eq!(TITLE, "Decisions — Kodare");
 }
 
 // ---- Unsent answers and file links (T-M7-07) ----------------------------------------------------------------------
@@ -295,6 +286,25 @@ fn a_file_link_goes_to_the_main_window_only_inside_an_open_project() {
         serde_json::json!({ "kind": "openFile", "projectId": "s1", "path": "src/main.rs", "line": 3 })
     );
     assert_eq!(seen[2]["line"], serde_json::Value::Null, "line 0 is none");
+}
+
+#[test]
+fn the_auto_mode_chip_opens_settings_in_the_main_window_for_an_open_project_only() {
+    let hub = InboxHub::default();
+    hub.sync(vec![project("s1", "a")], Some("s1".into()));
+    // No main window listening yet: said.
+    assert!(hub.open_settings("s1").is_err());
+    let (channel, seen) = main_events();
+    hub.listen_main(channel);
+    hub.open_settings("s1").unwrap();
+    assert!(hub.open_settings("gone").is_err());
+    assert!(hub.open_settings("").is_err());
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(
+        seen[1],
+        serde_json::json!({ "kind": "openSettings", "projectId": "s1" })
+    );
 }
 
 #[test]

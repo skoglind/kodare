@@ -6,8 +6,8 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 
 use kodare_lib::persist::{
-    atomic_write, load_app_state, load_user_json, read_json_file, save_versioned, Source,
-    Versioned, MAX_JSON_BYTES,
+    atomic_write, atomic_write_private, load_app_state, load_user_json, read_json_file,
+    save_versioned, save_versioned_private, Source, Versioned, MAX_JSON_BYTES,
 };
 use serde::{Deserialize, Serialize};
 
@@ -116,6 +116,23 @@ fn atomic_write_preserves_permission_bits() {
 }
 
 #[test]
+fn private_writes_create_0600_files_and_keep_an_existing_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    // SEC-09: a new state file in the config folder is the user's only, whatever the umask.
+    let new = dir.path().join("app.json");
+    save_versioned_private(&new, &Doc::default()).unwrap();
+    assert_eq!(mode(&new), 0o600);
+    let raw = dir.path().join("settings.json");
+    atomic_write_private(&raw, b"{}").unwrap();
+    assert_eq!(mode(&raw), 0o600);
+    // An existing file keeps the mode its owner gave it (tightened once at start, not on every write).
+    fs::set_permissions(&raw, fs::Permissions::from_mode(0o640)).unwrap();
+    atomic_write_private(&raw, b"{\"a\":1}").unwrap();
+    assert_eq!(mode(&raw), 0o640);
+}
+
+#[test]
 fn atomic_write_replaces_a_symlink_instead_of_writing_through_it() {
     // Documented behaviour: writes never follow a symlink at the target path.
     let dir = tempfile::tempdir().unwrap();
@@ -193,11 +210,8 @@ fn unusable_files_are_preserved_and_defaults_used_with_notice() {
     let cases: &[(&str, &str)] = &[
         ("{ not json", "not valid JSON"),
         (r#"{"name":"x"}"#, "no version"),
-        (r#"{"version":2,"name":"x"}"#, "unsupported version 2"),
-        (
-            r#"{"version":2,"name":{"changed":"schema"}}"#,
-            "unsupported version 2",
-        ),
+        // An older version without a migration (T-INV-21); a newer one is kept in place (below).
+        (r#"{"version":0,"name":"x"}"#, "unsupported version 0"),
         (r#"{"version":1,"name":42}"#, "does not match"),
     ];
     for (content, expected) in cases {
@@ -225,6 +239,118 @@ fn unusable_files_are_preserved_and_defaults_used_with_notice() {
             *content
         );
     }
+}
+
+// ---- versions: migration forward, a newer file kept (T-INV-21, STAB-06, D-199) ----
+
+/// Version 2 of [`Doc`]: `name` became `title`; version 1 is migrated, version 0 is not.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct Doc2 {
+    version: u32,
+    #[serde(default)]
+    title: String,
+}
+impl Default for Doc2 {
+    fn default() -> Self {
+        Doc2 {
+            version: 2,
+            title: String::new(),
+        }
+    }
+}
+impl Versioned for Doc2 {
+    const VERSION: u32 = 2;
+    fn version(&self) -> u32 {
+        self.version
+    }
+    fn migrate(from: u32, mut value: serde_json::Value) -> Option<serde_json::Value> {
+        (from == 1).then(|| {
+            let name = value["name"].take();
+            serde_json::json!({ "version": 1, "title": name })
+        })
+    }
+}
+
+/// [`Doc`] that reads a newer file as far as it goes.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Lenient(Doc);
+impl Versioned for Lenient {
+    const VERSION: u32 = 1;
+    const READ_NEWER: bool = true;
+    fn version(&self) -> u32 {
+        self.0.version
+    }
+}
+
+#[test]
+fn an_older_version_is_migrated_forward_and_saved_as_the_current_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("d.json");
+    fs::write(&path, r#"{"version":1,"name":"kept"}"#).unwrap();
+    let loaded = load_app_state::<Doc2>(&path, Source::Config);
+    assert_eq!(loaded.notice, None);
+    assert!(loaded.writable);
+    assert_eq!(
+        loaded.value,
+        Doc2 {
+            version: 2,
+            title: "kept".into()
+        }
+    );
+    // Nothing moved; the next save writes the current version.
+    assert_eq!(names(dir.path()), vec!["d.json"]);
+    save_versioned(&path, &loaded.value).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved, serde_json::json!({"version": 2, "title": "kept"}));
+}
+
+#[test]
+fn a_newer_file_is_kept_in_place_and_never_overwritten() {
+    for content in [
+        r#"{"version":2,"name":"x"}"#,
+        r#"{"version":2,"name":{"changed":"schema"}}"#,
+        r#"{"version":99}"#,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.json");
+        fs::write(&path, content).unwrap();
+        let loaded = load_app_state::<Doc>(&path, Source::Config);
+        // Not READ_NEWER: the defaults.
+        assert_eq!(loaded.value, Doc::default());
+        assert!(!loaded.writable, "{content}");
+        let notice = loaded.notice.unwrap();
+        assert!(notice.contains("newer Kodare"), "{content}: {notice}");
+        assert!(notice.contains("kept"), "{content}: {notice}");
+        assert!(loaded.salvage.is_some());
+        // A save — even of a current value, by a caller that did not look — leaves it as it is.
+        for save in [save_versioned::<Doc>, save_versioned_private::<Doc>] {
+            let err = save(&path, &Doc::default()).unwrap_err();
+            assert!(err.to_string().contains("newer Kodare"), "{err}");
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        assert_eq!(names(dir.path()), vec!["d.json"], "nothing moved aside");
+    }
+}
+
+#[test]
+fn a_newer_file_is_read_as_far_as_it_goes_when_the_type_allows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("d.json");
+    fs::write(&path, r#"{"version":2,"name":"x","added":[1]}"#).unwrap();
+    let loaded = load_app_state::<Lenient>(&path, Source::Config);
+    assert_eq!(loaded.value.0.name, "x");
+    assert!(!loaded.writable);
+    assert!(loaded
+        .notice
+        .unwrap()
+        .contains("what this Kodare understands of it is used"));
+    // Its value carries the newer version: a save of it is refused as well.
+    assert!(save_versioned(&path, &loaded.value).is_err());
+    // A newer file that does not deserialize: the defaults.
+    fs::write(&path, r#"{"version":2,"name":{"changed":"schema"}}"#).unwrap();
+    let loaded = load_app_state::<Lenient>(&path, Source::Config);
+    assert_eq!(loaded.value, Lenient::default());
+    assert!(loaded.notice.unwrap().contains("defaults are used"));
 }
 
 #[test]

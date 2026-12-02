@@ -30,6 +30,7 @@ describe("tauriIpc", () => {
     await tauriIpc.appStateLoad();
     await tauriIpc.projectSave("id1", projectState());
     await tauriIpc.appStateSave(session);
+    await tauriIpc.recentProjects();
     await tauriIpc.windowCloseReady();
     expect(invoke.mock.calls).toEqual([
       ["project_open", { path: "/a" }],
@@ -39,6 +40,7 @@ describe("tauriIpc", () => {
       ["app_state_load", undefined],
       ["project_save", { id: "id1", state: projectState() }],
       ["app_state_save", { session }],
+      ["recent_projects", undefined],
       ["window_close_ready", undefined],
     ]);
   });
@@ -86,6 +88,41 @@ describe("tauriIpc", () => {
       id: "p1",
       current: "*\n",
     });
+    await tauriIpc.projectLayoutShare("p1", ["decisions"], "*\n");
+    expect(invoke).toHaveBeenLastCalledWith("project_layout_share", {
+      id: "p1",
+      shared: ["decisions"],
+      current: "*\n",
+    });
+  });
+
+  it("asks where the settings files are and shows one of them (SET-05)", async () => {
+    invoke.mockResolvedValue({ global: null, project: null, shared: null });
+    await tauriIpc.settingsFiles("p1");
+    expect(invoke).toHaveBeenLastCalledWith("settings_files", { id: "p1" });
+    await tauriIpc.settingsFiles();
+    expect(invoke).toHaveBeenLastCalledWith("settings_files", { id: null });
+    invoke.mockResolvedValue(undefined);
+    await tauriIpc.settingsReveal("global");
+    expect(invoke).toHaveBeenLastCalledWith("settings_reveal", { which: "global", id: null });
+    await tauriIpc.settingsReveal("shared", "p1");
+    expect(invoke).toHaveBeenLastCalledWith("settings_reveal", { which: "shared", id: "p1" });
+  });
+
+  it("reads, customizes, resets, shows and renders the initialization prompt (TASK-000072)", async () => {
+    invoke.mockResolvedValue(undefined);
+    await tauriIpc.initPromptStatus();
+    await tauriIpc.initPromptCustomize();
+    await tauriIpc.initPromptReset();
+    await tauriIpc.initPromptReveal();
+    await tauriIpc.initPromptRender("p1");
+    expect(invoke.mock.calls).toEqual([
+      ["init_prompt_status", undefined],
+      ["init_prompt_customize", undefined],
+      ["init_prompt_reset", undefined],
+      ["init_prompt_reveal", undefined],
+      ["init_prompt_render", { id: "p1" }],
+    ]);
   });
 
   it("asks for, confirms, takes ownership of, creates the project's AI workspace, dismisses its previous location and initializes its structure (T-M5-01, T-M5-03, T-M5-04, T-M5-05)", async () => {
@@ -159,17 +196,35 @@ describe("tauriIpc", () => {
     const onUpdate = vi.fn();
     await tauriIpc.decisionsListen(onUpdate);
     await tauriIpc.decisionsList("p1");
+    await tauriIpc.decisionsList("p1", true);
     await tauriIpc.decisionShow("p1", "DEC-000012");
+    await tauriIpc.decisionsArchived("p1");
     const [cmd, args] = invoke.mock.calls[0] as [string, { onChange: FakeChannel }];
     expect(cmd).toBe("decisions_listen");
     expect(args.onChange).toBeInstanceOf(FakeChannel);
     expect(invoke.mock.calls.slice(1)).toEqual([
       ["decisions_list", { id: "p1" }],
+      ["decisions_list", { id: "p1", fresh: true }],
       ["decision_show", { id: "p1", decisionId: "DEC-000012" }],
+      ["decisions_archived", { id: "p1" }],
     ]);
     const update = { id: "p1", summary: { revision: 2, unavailable: null, entries: [] } };
     args.onChange.onmessage(update);
     expect(onUpdate).toHaveBeenCalledWith(update);
+  });
+
+  it("passes the task archive and delete commands' names and arguments (TASK-000050)", async () => {
+    invoke.mockResolvedValue(undefined);
+    await tauriIpc.taskArchive("p1", "TASK-000001");
+    await tauriIpc.taskDelete("p1", "TASK-000002", "abc");
+    await tauriIpc.taskDelete("p1", "TASK-000003");
+    await tauriIpc.tasksArchived("p1");
+    expect(invoke.mock.calls).toEqual([
+      ["task_archive", { id: "p1", taskId: "TASK-000001" }],
+      ["task_delete", { id: "p1", taskId: "TASK-000002", expectedSha256: "abc" }],
+      ["task_delete", { id: "p1", taskId: "TASK-000003", expectedSha256: undefined }],
+      ["tasks_archived", { id: "p1" }],
+    ]);
   });
 
   it("passes the Decision Inbox window's commands and routes its snapshots (T-M7-06)", async () => {
@@ -180,7 +235,6 @@ describe("tauriIpc", () => {
     await tauriIpc.inboxOpen(null);
     await tauriIpc.inboxSync(projects, "s1");
     await tauriIpc.inboxListen(onChange);
-    await tauriIpc.inboxShowing("s1");
     await tauriIpc.inboxOptionsSet(true, false);
     await tauriIpc.inboxClose();
     const calls = invoke.mock.calls as [string, Record<string, unknown> | undefined][];
@@ -189,16 +243,14 @@ describe("tauriIpc", () => {
       "inbox_open",
       "inbox_sync",
       "inbox_listen",
-      "inbox_showing",
       "inbox_options_set",
       "inbox_close",
     ]);
     expect(calls[0]![1]).toEqual({ projectId: "s1", decisionId: null });
     expect(calls[1]![1]).toEqual({ projectId: null, decisionId: null });
     expect(calls[2]![1]).toEqual({ projects, active: "s1" });
-    expect(calls[4]![1]).toEqual({ projectId: "s1" });
-    expect(calls[5]![1]).toEqual({ alwaysOnTop: true, reopenAtStart: false });
-    expect(calls[6]![1]).toBeUndefined();
+    expect(calls[4]![1]).toEqual({ alwaysOnTop: true, reopenAtStart: false });
+    expect(calls[5]![1]).toBeUndefined();
     const channel = (calls[3]![1] as { onChange: FakeChannel }).onChange;
     expect(channel).toBeInstanceOf(FakeChannel);
     const snapshot = {
@@ -213,6 +265,42 @@ describe("tauriIpc", () => {
     expect(onChange).toHaveBeenCalledWith(snapshot);
   });
 
+  it("passes the Tasks window's commands and routes its snapshots (T-TASK-e)", async () => {
+    invoke.mockResolvedValue(undefined);
+    const onChange = vi.fn();
+    await tauriIpc.tasksWindowOpen("s1");
+    await tauriIpc.tasksWindowOpen(null);
+    await tauriIpc.tasksWindowListen(onChange);
+    await tauriIpc.tasksWindowOptionsSet(false, true);
+    await tauriIpc.tasksWindowClose();
+    await tauriIpc.tasksWindowOpenTask("s1", "TASK-000003");
+    const calls = invoke.mock.calls as [string, Record<string, unknown> | undefined][];
+    expect(calls.map(([c]) => c)).toEqual([
+      "tasks_window_open",
+      "tasks_window_open",
+      "tasks_window_listen",
+      "tasks_window_options_set",
+      "tasks_window_close",
+      "tasks_window_open_task",
+    ]);
+    expect(calls[0]![1]).toEqual({ projectId: "s1" });
+    expect(calls[1]![1]).toEqual({ projectId: null });
+    expect(calls[3]![1]).toEqual({ alwaysOnTop: false, reopenAtStart: true });
+    expect(calls[4]![1]).toBeUndefined();
+    expect(calls[5]![1]).toEqual({ projectId: "s1", taskId: "TASK-000003" });
+    const channel = (calls[2]![1] as { onChange: FakeChannel }).onChange;
+    expect(channel).toBeInstanceOf(FakeChannel);
+    const snapshot = {
+      projects: [{ id: "s1", name: "p", root: "/p" }],
+      active: "s1",
+      request: { seq: 1, projectId: "s1", root: null },
+      alwaysOnTop: false,
+      reopenAtStart: false,
+    };
+    channel.onmessage(snapshot);
+    expect(onChange).toHaveBeenCalledWith(snapshot);
+  });
+
   it("passes the unsent answers and file links between the two windows (T-M7-07)", async () => {
     invoke.mockResolvedValue(undefined);
     const onEvent = vi.fn();
@@ -221,16 +309,19 @@ describe("tauriIpc", () => {
     await tauriIpc.inboxMainListen(onEvent);
     await tauriIpc.inboxDrafts(drafts);
     await tauriIpc.inboxOpenFile("s1", "src/a.rs", 12);
+    await tauriIpc.inboxOpenSettings("s1");
     const calls = invoke.mock.calls as [string, Record<string, unknown> | undefined][];
     expect(calls.map(([c]) => c)).toEqual([
       "inbox_open",
       "inbox_main_listen",
       "inbox_drafts",
       "inbox_open_file",
+      "inbox_open_settings",
     ]);
     expect(calls[0]![1]).toEqual({ projectId: "s1", decisionId: "DEC-000003" });
     expect(calls[2]![1]).toEqual({ drafts });
     expect(calls[3]![1]).toEqual({ projectId: "s1", path: "src/a.rs", line: 12 });
+    expect(calls[4]![1]).toEqual({ projectId: "s1" });
     const channel = (calls[1]![1] as { onEvent: FakeChannel }).onEvent;
     expect(channel).toBeInstanceOf(FakeChannel);
     channel.onmessage({ kind: "drafts", drafts });
@@ -417,6 +508,10 @@ describe("tauriIpc", () => {
       cwd: "src",
       cols: 100,
       rows: 30,
+      // Never an installer unless the user chose one (T-INV-11).
+      install: null,
+      // No first prompt unless the user started Claude Code with the initialization line (TASK-000073).
+      prompt: null,
       onOutput: undefined,
     });
     const channel = args.onOutput as FakeChannel;

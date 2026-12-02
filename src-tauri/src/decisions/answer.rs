@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use tauri::State;
 
-pub use kodare_core::decisions::auto::{AutoLevel, AutoSetting};
+pub use kodare_core::decisions::auto::{AutoLevel, AutoSetting, IneligibleReason};
 pub use kodare_core::decisions::submit::{AnswerForm, AnswerOutcome, Expected, Written};
 
 use super::Decisions;
@@ -112,6 +112,7 @@ pub fn commit_proposal_at(
     ) {
         return (
             AnswerOutcome::NotEligible {
+                reason: auto::IneligibleReason::Paused,
                 message: format!(
                     "the user paused {decision_id}'s proposal; it stays a suggestion and nothing was written"
                 ),
@@ -124,6 +125,7 @@ pub fn commit_proposal_at(
     if settings.level != AutoLevel::Off && shown_for.is_none_or(|shown| shown < countdown) {
         return (
             AnswerOutcome::NotEligible {
+                reason: auto::IneligibleReason::NotYet,
                 message: format!(
                     "{decision_id}'s proposal has not been shown for the whole countdown ({} s) yet; nothing was \
                      written",

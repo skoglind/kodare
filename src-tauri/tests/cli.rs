@@ -158,19 +158,76 @@ fn folders_arriving_while_the_page_reloads_wait_for_the_new_page() {
 fn the_single_instance_name_depends_on_the_build() {
     let id = kodare_lib::cli::dbus_id();
     if cfg!(debug_assertions) {
-        assert_ne!(id, "se.kodare.app");
+        assert_ne!(id, "app.kodare.Kodare");
+        assert_eq!(kodare_lib::cli::legacy_dbus_id(), None);
     } else {
-        assert_eq!(id, "se.kodare.app");
+        assert_eq!(id, "app.kodare.Kodare");
+        // TASK-000043: a release build also hands over to a running Kodare of the old identity.
+        assert_eq!(kodare_lib::cli::legacy_dbus_id(), Some("se.kodare.app"));
     }
 }
 
 #[test]
 fn debug_builds_accept_only_valid_dbus_names_as_override() {
-    assert_eq!(debug_dbus_id(None), "se.kodare.app.dev");
-    assert_eq!(debug_dbus_id(Some("se.kodare.e2e_1")), "se.kodare.e2e_1");
+    assert_eq!(debug_dbus_id(None), "app.kodare.Kodare.dev");
+    assert_eq!(debug_dbus_id(Some("app.kodare.e2e_1")), "app.kodare.e2e_1");
     for bad in [
         "", "nodots", "a..b", "a.1b", "a.b-c", "a.b/c", "a.b c", ".a.b",
     ] {
-        assert_eq!(debug_dbus_id(Some(bad)), "se.kodare.app.dev", "{bad:?}");
+        assert_eq!(debug_dbus_id(Some(bad)), "app.kodare.Kodare.dev", "{bad:?}");
     }
+}
+
+#[test]
+fn version_help_and_unknown_options_are_answered_before_any_window() {
+    // STAB-09.
+    use kodare_lib::cli::{early_answer, HELP};
+    let ask = |args: &[&str]| early_answer(args, "26.4.700");
+    assert_eq!(
+        ask(&["kodare", "--version"]),
+        Some(("kodare 26.4.700\n".into(), 0))
+    );
+    assert_eq!(
+        ask(&["kodare", "-V"]),
+        Some(("kodare 26.4.700\n".into(), 0))
+    );
+    assert_eq!(ask(&["kodare", "-h"]), Some((HELP.to_owned(), 0)));
+    assert_eq!(ask(&["kodare", "/p", "--help"]), Some((HELP.to_owned(), 0)));
+    let (text, code) = ask(&["kodare", "--new-window", "/p"]).unwrap();
+    assert_eq!(code, 2);
+    assert!(text.starts_with("kodare: unknown option '--new-window'\n\nusage: kodare"));
+    // Folders, the known options, and anything after `--` start Kodare.
+    assert_eq!(ask(&["kodare"]), None);
+    assert_eq!(ask(&["kodare", "/p", "rel"]), None);
+    assert_eq!(ask(&["kodare", "--decisions", "/p"]), None);
+    assert_eq!(ask(&["kodare", "--tasks"]), None);
+    // T-INV-72: the rendering workaround's switch, named in the help.
+    assert_eq!(ask(&["kodare", "--safe-rendering", "/p"]), None);
+    assert!(HELP.contains("--safe-rendering"));
+    assert_eq!(ask(&["kodare", "--", "--version", "-x"]), None);
+    // A lone "-" is a folder name, not an option.
+    assert_eq!(ask(&["kodare", "-"]), None);
+}
+
+#[test]
+fn the_built_binary_answers_version_and_help() {
+    // STAB-09, through the real entry point (the package smoke test runs the same).
+    let exe = env!("CARGO_BIN_EXE_kodare");
+    let run = |arg: &str| {
+        std::process::Command::new(exe)
+            .arg(arg)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .unwrap()
+    };
+    let v = run("--version");
+    assert!(v.status.success());
+    assert!(String::from_utf8_lossy(&v.stdout).starts_with("kodare "));
+    let h = run("--help");
+    assert!(h.status.success());
+    assert!(String::from_utf8_lossy(&h.stdout).contains("usage: kodare"));
+    let bad = run("--bogus");
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unknown option '--bogus'"));
 }

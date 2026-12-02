@@ -3,7 +3,8 @@
 use std::os::unix::fs::symlink;
 use std::path::Path;
 
-use kodare_lib::fs::reveal::{file_uri, locate, show_items_body};
+use kodare_lib::fs::reveal::{file_uri, locate};
+use kodare_lib::platform::desktop::show_items_body;
 
 #[test]
 fn uris_are_percent_encoded() {

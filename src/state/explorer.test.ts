@@ -115,6 +115,16 @@ describe("keyAction (AC-M3-10)", () => {
     expect(keyAction(rows, "src", "End")).toEqual({ kind: "select", path: "a.md" });
   });
 
+  it("PageUp / PageDown move by a page, stopping at the ends (UX-14)", () => {
+    expect(keyAction(rows, "src", "PageDown", 2)).toEqual({ kind: "select", path: "src/main.rs" });
+    expect(keyAction(rows, "src", "PageDown", 99)).toEqual({ kind: "select", path: "a.md" });
+    expect(keyAction(rows, "a.md", "PageUp", 2)).toEqual({ kind: "select", path: "src/main.rs" });
+    expect(keyAction(rows, "src/lib", "PageUp", 99)).toEqual({ kind: "select", path: "src" });
+    expect(keyAction(rows, null, "PageDown", 2)).toEqual({ kind: "select", path: "src" });
+    // A page is at least one row.
+    expect(keyAction(rows, "src", "PageDown", 0)).toEqual({ kind: "select", path: "src/lib" });
+  });
+
   it("Right expands, then enters; Left collapses, then goes to the parent", () => {
     expect(keyAction(rows, "src/lib", "ArrowRight")).toEqual({ kind: "expand", path: "src/lib" });
     expect(keyAction(rows, "src", "ArrowRight")).toEqual({ kind: "select", path: "src/lib" });

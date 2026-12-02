@@ -2,12 +2,13 @@
 // answer the project's decisions itself — Off (the default), Normal (non-blocking decisions), All except locked — and
 // the countdown before Kodare saves its proposal (3–120 s, 10 by default). Kept in Kodare's own config, keyed by the
 // project's UUID and folder, so nothing in the project can raise it; changed only here.
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId } from "react";
 import { useStore } from "zustand";
 import { toIpcError } from "../../ipc/errors";
 import type { DecisionAutoLevel } from "../../ipc/types";
 import type { DecisionAutoStore } from "../../state/decisionAuto";
 import { Field, Row } from "./GeneralSettings";
+import { useStatusNote } from "./statusNote";
 
 const LEVELS: { level: DecisionAutoLevel; label: string; hint: string }[] = [
   { level: "off", label: "Off", hint: "Only you answer decisions (the default)." },
@@ -34,7 +35,7 @@ export function DecisionAutoSection({
   auto: DecisionAutoStore;
 }) {
   const entry = useStore(auto, (s) => s.byProject[projectId]);
-  const [status, setStatus] = useState<{ error: boolean; text: string } | null>(null);
+  const [status, setStatus] = useStatusNote<{ error: boolean; text: string }>();
   const hintId = useId();
   useEffect(() => {
     if (!auto.getState().byProject[projectId]) auto.getState().reload(projectId);
@@ -61,12 +62,15 @@ export function DecisionAutoSection({
   const current = LEVELS.find((l) => l.level === level) ?? LEVELS[0]!;
   return (
     <div className="settings__project settings__decision-auto" aria-label="Decision auto mode">
-      <p className="settings__note">
-        Auto mode: Claude Code may propose an answer to a decision, and Kodare saves it after a
-        countdown unless you step in (click, type or Pause). Stored in Kodare&apos;s own settings on
-        this machine — files in the project cannot change it.
-      </p>
-      <Row label="Claude Code may answer" hint={current.hint}>
+      <Row
+        label="Claude Code may answer"
+        hint={current.hint}
+        more={
+          "Auto mode: Claude Code may propose an answer to a decision, and Kodare saves it after a countdown " +
+          "unless you step in (click, type or Pause). Stored in Kodare's own settings on this machine — files in " +
+          "the project cannot change it."
+        }
+      >
         <select
           aria-label="Claude Code may answer"
           aria-describedby={hintId}

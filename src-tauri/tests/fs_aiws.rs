@@ -21,9 +21,9 @@ use kodare_lib::fs::list::list_dir;
 use kodare_lib::fs::ops;
 use kodare_lib::fs::read::{read_file, read_image, stat, FileContent};
 use kodare_lib::fs::relpath;
-use kodare_lib::fs::trash::{trash_to, Target};
 use kodare_lib::fs::watch::{resolve_watch_set, WatchBatch, WatchCore};
 use kodare_lib::fs::write::write_file_backed_up;
+use kodare_lib::platform::trash::{trash_to, Target};
 
 const KINDS: [RootKind; 2] = [RootKind::Project, RootKind::AiWorkspace];
 
@@ -109,7 +109,7 @@ impl Fixture {
     fn other(&self, kind: RootKind) -> &Path {
         match kind {
             RootKind::Project => &self.ai,
-            RootKind::AiWorkspace => &self.root,
+            RootKind::AiWorkspace | RootKind::Prompts => &self.root,
         }
     }
 }
@@ -504,4 +504,41 @@ fn watch_sets_are_kept_per_root() {
     core.remove("p1");
     assert!(!core.watched().contains(&f.ai.join("sub")));
     assert!(!core.watched().contains(&f.root.join("sub")));
+}
+
+// F-M9-Q-02: the "still current" checks run under the core's own lock; a set, a removal or a held folder the check
+// refuses changes nothing.
+#[test]
+fn refused_checks_change_no_watches() {
+    let f = Fixture::new();
+    let core = WatchCore::new(|_| {}).unwrap();
+    let wires = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let set = |dirs: &[&str]| resolve_watch_set(&f.ai, &wires(dirs), &[]);
+    assert_eq!(
+        core.set_root_if("p1", RootKind::AiWorkspace, &f.ai, set(&["sub"]), || true),
+        Some(0)
+    );
+    assert_eq!(
+        core.set_root_if("p1", RootKind::AiWorkspace, &f.ai, set(&[]), || false),
+        None
+    );
+    assert!(core.watched().contains(&f.ai.join("sub")));
+    core.remove_root_if("p1", RootKind::AiWorkspace, || false);
+    assert!(core.watched().contains(&f.ai.join("sub")));
+    core.remove_root_if("p1", RootKind::AiWorkspace, || true);
+    assert!(!core.watched().contains(&f.ai.join("sub")));
+    fs::create_dir_all(f.root.join("held/decisions")).unwrap();
+    let place = kodare_lib::fs::watch::DecisionsPlace {
+        kind: RootKind::Project,
+        root: f.root.clone(),
+        aiws: PathBuf::from("held"),
+    };
+    let resolve: kodare_lib::fs::watch::DecisionsResolver = Arc::new(move || Some(place.clone()));
+    core.hold_folder_if("p1", "decisions", Arc::clone(&resolve), || false);
+    assert!(core.decisions_folder("p1").is_none());
+    core.hold_folder_if("p1", "decisions", resolve, || true);
+    assert_eq!(
+        core.decisions_folder("p1"),
+        Some(f.root.join("held/decisions"))
+    );
 }

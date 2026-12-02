@@ -16,5 +16,18 @@ fn main() {
             }
         }
     }
+    // `--version`, `--help` and unknown options are answered before any window (STAB-09); the answer goes to stdout,
+    // a refusal (exit 2) to stderr.
+    let all: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if let Some((text, code)) = kodare_lib::cli::early_answer(&all, kodare_lib::KODARE_VERSION) {
+        if code == 0 {
+            print!("{text}");
+        } else {
+            eprint!("{text}");
+        }
+        std::process::exit(code);
+    }
     kodare_lib::run();
 }

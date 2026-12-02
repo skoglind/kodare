@@ -183,6 +183,8 @@ export const detailOf = (extra: Partial<DecisionDetail> = {}): DecisionDetail =>
     answers: [],
     proposal: null,
     closure: null,
+    used: null,
+    archived: false,
     supersededBy: [],
     supersedes: [],
     related: decision?.related ?? [],
@@ -237,6 +239,8 @@ export const entryOf = (d: DecisionDetail, extra: Partial<DecisionEntry> = {}): 
   reasons: d.reasons.map((r) => r.code),
   warnings: d.warnings.length,
   recordedAnswersLost: d.recordedAnswersLost.length,
+  used: d.used?.current ?? false,
+  archived: d.archived,
   ...extra,
 });
 
@@ -255,6 +259,7 @@ export const summaryOf = (
     withdrawn: entries.filter((e) => e.status === "withdrawn").length,
     invalid: entries.filter((e) => e.status === "invalid").length,
     incomplete: 0,
+    archived: 0,
   },
   entries,
 });
@@ -264,16 +269,23 @@ export function storeWith(
   details: DecisionDetail[],
   entries: DecisionEntry[] = details.map((d) => entryOf(d)),
   unavailable: DecisionsSummary["unavailable"] = null,
+  /** Archived decisions (T-INV-50): counted in the summary, listed by `archived`, shown by `show`. */
+  archived: DecisionDetail[] = [],
 ): { store: DecisionsStore; show: ReturnType<typeof vi.fn> } {
   const show = vi.fn(async (_p: string, id: string) => {
-    const d = details.find((x) => x.id === id);
+    const d = details.find((x) => x.id === id) ?? archived.find((x) => x.id === id);
     if (!d) throw new IpcError("NotFound", `${id} does not exist`);
     return d;
   });
+  const withArchived = (s: DecisionsSummary): DecisionsSummary => ({
+    ...s,
+    counts: { ...s.counts, archived: archived.length },
+  });
   const store = createDecisionsStore({
     listen: async (_cb: (u: DecisionsUpdate) => void) => undefined,
-    list: async () => summaryOf(entries, unavailable),
+    list: async () => withArchived(summaryOf(entries, unavailable)),
     show,
+    archived: async () => withArchived(summaryOf(archived.map((d) => entryOf(d)))),
   });
   store.getState().track("p1");
   return { store, show };

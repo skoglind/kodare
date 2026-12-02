@@ -11,7 +11,22 @@
 // input is kept and Reload takes the decision as it is now.
 //
 // Drafts live in the drafts store (drafts.ts): a tab switch keeps them.
-import { useEffect, useId, useMemo, useRef, type KeyboardEvent, type ReactNode } from "react";
+//
+// T-INV-48: "Use Claude's recommendations for the unanswered questions" above the first card (WB-43, DEC-000014
+// `use_rec`) fills only the questions with nothing chosen yet, on the user's click — nothing is chosen before it
+// (REQ-DEC-05) — and the answer still goes through Review and the confirmation. "Review answer…" stays operable while
+// questions are missing (`aria-disabled`): a click marks them and focuses the first, and the status line names them as
+// buttons that focus each (WB-42). The key hint folds behind "?" in a narrow form (WB-45). After a save the focus goes
+// to the view's "Next waiting decision" when there is one (WB-25, DecisionView.tsx).
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import { useStore } from "zustand";
 import type { DecisionDetail, DecisionProblem } from "../../../ipc/types";
 import { detailKey } from "../../../state/decisions";
@@ -20,8 +35,12 @@ import {
   answerWords,
   checkForm,
   checkNote,
+  idRecord,
+  own,
+  recommendable,
   toAnswers,
   valueOf,
+  withRecommendations,
   type QuestionValue,
 } from "./answerRules";
 import { DecisionMarkdown } from "./DecisionMarkdown";
@@ -51,6 +70,8 @@ export function AnswerForm({ projectId, detail, drafts, mode, links, reload }: A
   const draft = stored ?? fresh;
   const root = useRef<HTMLDivElement>(null);
   const noteId = useId();
+  /** The key hint unfolded ("?", narrow forms). */
+  const [keysShown, setKeysShown] = useState(false);
   const saved = draft?.saved ?? null;
   // A saved answer the decision now shows (its version is the active one): the draft is done.
   const activeNow = activeVersion(detail)?.version ?? null;
@@ -73,7 +94,11 @@ export function AnswerForm({ projectId, detail, drafts, mode, links, reload }: A
   const begin = () => st().start(projectId, detail, draft.mode);
   const change = (qid: string, value: QuestionValue) => {
     begin();
-    st().update(projectId, detail.id, (d) => ({ values: { ...d.values, [qid]: value } }));
+    st().update(projectId, detail.id, (d) => {
+      const values = idRecord(d.values);
+      values[qid] = value;
+      return { values };
+    });
   };
   const focusQuestion = (i: number) => {
     const s = root.current?.querySelectorAll<HTMLElement>(".decision-q")[i];
@@ -106,6 +131,25 @@ export function AnswerForm({ projectId, detail, drafts, mode, links, reload }: A
     }
   };
   const remaining = form.missing + form.errors + (noteProblem ? 1 : 0);
+  // The questions still to answer or fix, named in the status line (WB-42).
+  const open = f.questions
+    .map((q, i) => ({ q, i, check: form.checks[i]! }))
+    .filter(({ check }) => check.missing !== null || check.error !== null);
+  // "Use Claude's recommendations" (WB-43): the questions with nothing chosen whose recommendation fits.
+  const fillable = locked || f.questions.length < 2 ? [] : recommendable(f, draft.values);
+  const useRecommendations = () => {
+    if (locked) return;
+    begin();
+    st().update(projectId, detail.id, (d) => ({ values: withRecommendations(f, d.values) }));
+    // On to what is left: the first question still missing, else Review.
+    setTimeout(() => {
+      const d = st().drafts[key];
+      const checks = d ? checkForm(f, d.values).checks : [];
+      const i = checks.findIndex((c) => c.missing !== null || c.error !== null);
+      if (i >= 0) focusQuestion(i);
+      else focusReview();
+    }, 0);
+  };
   const correcting = draft.mode === "correct";
   const active = activeVersion(detail);
   const changedSince =
@@ -155,6 +199,18 @@ export function AnswerForm({ projectId, detail, drafts, mode, links, reload }: A
           </DialogButton>
         </div>
       )}
+      {fillable.length > 0 && (
+        <div className="decision-form__use-all">
+          <DialogButton
+            onClick={useRecommendations}
+            title="Choose what Claude recommends where you have not chosen anything yet; you still review the answer before it is saved"
+          >
+            {fillable.length === 1
+              ? "Use Claude's recommendation for the unanswered question"
+              : `Use Claude's recommendations for the ${fillable.length} unanswered questions`}
+          </DialogButton>
+        </div>
+      )}
       {f.questions.map((q, i) => (
         <QuestionCard
           key={q.id}
@@ -171,7 +227,7 @@ export function AnswerForm({ projectId, detail, drafts, mode, links, reload }: A
             locked,
             onChange: (v) => change(q.id, v),
             onNext: (how) => next(i, how),
-            problems: problems?.byQuestion[q.id],
+            problems: own(problems?.byQuestion, q.id),
           }}
         />
       ))}
@@ -227,10 +283,12 @@ export function AnswerForm({ projectId, detail, drafts, mode, links, reload }: A
         </div>
       ) : (
         <div className="decision-form__footer">
+          {/* Operable while questions are missing (WB-42): a click marks them and focuses the first. */}
           <DialogButton
             kind="accent"
-            className="decision-form__review"
-            disabled={remaining > 0 || locked}
+            className={`decision-form__review${remaining > 0 ? " decision-form__review--incomplete" : ""}`}
+            disabled={locked}
+            aria-disabled={remaining > 0 || undefined}
             aria-describedby={`${noteId}-status`}
             onClick={review}
           >
@@ -240,14 +298,50 @@ export function AnswerForm({ projectId, detail, drafts, mode, links, reload }: A
                 ? "Review correction…"
                 : "Review answer…"}
           </DialogButton>
-          <span id={`${noteId}-status`} className="decision-form__status" role="status">
-            {remaining > 0
-              ? leftText(form.missing, form.errors + (noteProblem ? 1 : 0))
-              : "Ready — review it before it is saved."}
+          <span className="decision-form__state">
+            <span id={`${noteId}-status`} className="decision-form__status" role="status">
+              {remaining > 0
+                ? leftText(form.missing, form.errors + (noteProblem ? 1 : 0))
+                : "Ready — review it before it is saved."}
+            </span>
+            {open.length > 0 && !locked && (
+              <span className="decision-form__missing">
+                {open.slice(0, MISSING_NAMED).map(({ q, i }) => (
+                  <button
+                    key={q.id}
+                    type="button"
+                    className="decision-form__missing-link"
+                    title={`Go to question ${i + 1}`}
+                    onClick={() => focusQuestion(i)}
+                  >
+                    {visible(q.header)}
+                  </button>
+                ))}
+                {open.length > MISSING_NAMED && (
+                  <span className="decision-form__missing-more">
+                    +{open.length - MISSING_NAMED}
+                  </span>
+                )}
+              </span>
+            )}
           </span>
-          <span className="decision-form__keys" aria-hidden="true">
-            ↑↓ choose · 1–9 pick · Enter next · Tab question · Ctrl+Enter review · Esc back
+          <span
+            className={`decision-form__keys${keysShown ? " decision-form__keys--shown" : ""}`}
+            id={`${noteId}-keys`}
+            aria-hidden="true"
+          >
+            {KEY_HINT}
           </span>
+          <button
+            type="button"
+            className="decision-form__keys-toggle"
+            aria-label="Keyboard keys"
+            aria-expanded={keysShown}
+            title={KEY_HINT}
+            onClick={() => setKeysShown((x) => !x)}
+          >
+            ?
+          </button>
         </div>
       )}
       {(draft.phase === "confirm" || draft.phase === "saving") && (
@@ -263,12 +357,14 @@ export function AnswerForm({ projectId, detail, drafts, mode, links, reload }: A
               .save(projectId, detail)
               .then((outcome) => {
                 if (outcome?.kind !== "answered") return;
-                // After the dialog has gone (it gives the focus back to what is no longer there).
+                // After the dialog has gone (it gives the focus back to what is no longer there): to "Next waiting
+                // decision" when there is one (WB-25), else the view.
                 setTimeout(() => {
                   if (!view?.isConnected) return;
                   const at = document.activeElement;
-                  if (!at || at === document.body || !view.contains(at))
-                    view.focus({ preventScroll: true });
+                  if (at && at !== document.body && view.contains(at)) return;
+                  const next = view.querySelector<HTMLElement>(".decision__next-button");
+                  (next ?? view).focus({ preventScroll: true });
                 }, 0);
               });
           }}
@@ -299,6 +395,11 @@ export function AnswerForm({ projectId, detail, drafts, mode, links, reload }: A
     </div>
   );
 }
+
+/** How many missing questions the status line names (the rest as "+N"). */
+const MISSING_NAMED = 5;
+
+const KEY_HINT = "↑↓ choose · 1–9 pick · Enter next · Tab question · Ctrl+Enter review · Esc back";
 
 function leftText(missing: number, errors: number): string {
   const parts: string[] = [];
@@ -469,12 +570,12 @@ function FailureDialog({
 /** The backend's problems of an invalid answer, per question (by the answer entry the path names) and the rest. */
 function problemsByQuestion(detail: DecisionDetail, draft: Draft, problems: DecisionProblem[]) {
   const sent = toAnswers(detail.decision!, draft.values);
-  const byQuestion: Record<string, string[]> = {};
+  const byQuestion: Record<string, string[]> = idRecord();
   const general: string[] = [];
   for (const p of problems) {
     const m = /^answers\[(\d+)\]/.exec(p.path);
     const qid = m ? sent[Number(m[1])]?.question_id : undefined;
-    if (qid) (byQuestion[qid] ??= []).push(p.message);
+    if (qid) (own(byQuestion, qid) ?? (byQuestion[qid] = [])).push(p.message);
     else general.push(p.path ? `${p.path}: ${p.message}` : p.message);
   }
   return { byQuestion, general };

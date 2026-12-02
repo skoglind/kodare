@@ -4,7 +4,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
-use kodare_lib::jira::{Client, CommentOutcome, JiraError, MAX_ISSUES, MAX_RESPONSE};
+use kodare_lib::jira::{
+    Client, CommentOutcome, JiraError, TransitionOutcome, MAX_ISSUES, MAX_RESPONSE,
+};
 use kodare_lib::secrets::Secret;
 
 const CANARY: &str = "CANARY-jira-token-0b5e";
@@ -19,8 +21,16 @@ struct Seen {
 
 /// Answers each request with the next of `answers` (status, extra header lines, body); records what it saw.
 fn server(answers: Vec<(u16, &'static str, String)>) -> (String, Arc<Mutex<Vec<Seen>>>) {
+    server_for(|_| answers)
+}
+
+/// [`server`] with answers that may name the server's own address.
+fn server_for(
+    answers: impl FnOnce(&str) -> Vec<(u16, &'static str, String)>,
+) -> (String, Arc<Mutex<Vec<Seen>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let answers = answers(&url);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&seen);
     std::thread::spawn(move || {
@@ -95,6 +105,31 @@ fn block<T>(f: impl std::future::Future<Output = T>) -> T {
 }
 
 #[test]
+fn a_projects_own_jql_replaces_the_built_query_and_keeps_the_newest_first() {
+    // TASK-000004 (WA-25, DEC-000014 `jira_jql`).
+    let mut settings = kodare_lib::settings::JiraSettings::default();
+    assert!(Client::effective_jql(&settings).starts_with("assignee = currentUser()"));
+    settings.jql = Some("sprint in openSprints() AND project = ABC".into());
+    assert_eq!(
+        Client::effective_jql(&settings),
+        "sprint in openSprints() AND project = ABC ORDER BY updated DESC"
+    );
+    // Its own order stays; "order by" inside quotes is not an ORDER BY clause.
+    settings.jql = Some("filter = 10001 order BY priority DESC".into());
+    assert_eq!(
+        Client::effective_jql(&settings),
+        "filter = 10001 order BY priority DESC"
+    );
+    settings.jql = Some("text ~ \"order by\"".into());
+    assert_eq!(
+        Client::effective_jql(&settings),
+        "text ~ \"order by\" ORDER BY updated DESC"
+    );
+    settings.jql = Some("  ".into());
+    assert!(Client::effective_jql(&settings).starts_with("assignee = currentUser()"));
+}
+
+#[test]
 fn search_posts_the_jql_follows_page_tokens_and_sends_basic_auth() {
     let (url, seen) = server(vec![
         (200, "", page(0..100, Some("p2"))),
@@ -116,14 +151,44 @@ fn search_posts_the_jql_follows_page_tokens_and_sends_basic_auth() {
     );
     let body: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
     assert_eq!(body["jql"], jql);
-    assert_eq!(body["fields"], serde_json::json!(["summary", "status"]));
+    assert_eq!(
+        body["fields"],
+        serde_json::json!(["summary", "status", "issuetype", "priority", "updated"])
+    );
     assert!(body.get("nextPageToken").is_none());
     let body2: serde_json::Value = serde_json::from_str(&seen[1].body).unwrap();
     assert_eq!(body2["nextPageToken"], "p2");
-    // HTTP Basic email:token (base64), the token never in plain text anywhere else.
-    assert!(seen[0].auth.starts_with("Basic "));
-    assert!(!seen[0].auth.contains(CANARY));
-    assert!(!seen[0].body.contains(CANARY));
+    // HTTP Basic email:token (base64), decoded and compared (F-M11-Q-05); the token never in plain text anywhere
+    // else.
+    for s in seen.iter() {
+        let encoded = s.auth.strip_prefix("Basic ").expect("Basic auth");
+        assert_eq!(
+            base64_decode(encoded),
+            format!("me@example.com:{CANARY}").into_bytes()
+        );
+        assert!(!s.auth.contains(CANARY));
+        assert!(!s.body.contains(CANARY));
+    }
+}
+
+/// Standard base64 with padding (RFC 4648), for the Basic header; panics on anything else.
+fn base64_decode(s: &str) -> Vec<u8> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    assert_eq!(s.len() % 4, 0, "{s}");
+    let mut out = Vec::new();
+    for chunk in s.as_bytes().chunks(4) {
+        let pad = chunk.iter().filter(|&&c| c == b'=').count();
+        let mut n = 0u32;
+        for &c in chunk {
+            let v = match c {
+                b'=' => 0,
+                c => ALPHABET.iter().position(|&a| a == c).expect("base64") as u32,
+            };
+            n = n << 6 | v;
+        }
+        out.extend_from_slice(&n.to_be_bytes()[1..4 - pad]);
+    }
+    out
 }
 
 #[test]
@@ -193,9 +258,13 @@ fn a_redirect_to_another_host_is_not_followed() {
     let (other, other_seen) = server(vec![(200, "", page(0..1, None))]);
     let location: &'static str = Box::leak(format!("Location: {other}/steal\r\n").into_boxed_str());
     let (url, _) = server(vec![(307, location, String::new())]);
-    // The other "host" differs by port: same-origin only.
+    // The other "host" differs by port: same-origin only. The redirect is not followed: its 307 is the answer
+    // (F-M11-Q-05).
     let err = block(client(&url).search("x")).unwrap_err();
-    assert!(!matches!(err, JiraError::Unauthorized), "{err:?}");
+    assert!(
+        matches!(err, JiraError::Rejected { status: 307, .. }),
+        "{err:?}"
+    );
     assert!(
         other_seen.lock().unwrap().is_empty(),
         "credentials went to another host"
@@ -217,7 +286,10 @@ fn an_issue_comes_with_its_description_as_safe_markdown_and_a_browse_link() {
         "description": { "type": "doc", "version": 1, "content": [
             { "type": "paragraph", "content": [{ "type": "text", "text": "<img src=x onerror=alert(1)>" }] } ] } } })
     .to_string();
-    let (url, seen) = server(vec![(200, "", body)]);
+    let (url, seen) = server(vec![
+        (200, "", body),
+        (200, "", r#"{"comments":[],"total":0}"#.into()),
+    ]);
     let issue = block(client(&url).issue("ABC-7")).unwrap();
     assert_eq!(issue.summary, "Fix <b>it</b>"); // plain text, shown as text by the frontend
     assert!(
@@ -228,10 +300,18 @@ fn an_issue_comes_with_its_description_as_safe_markdown_and_a_browse_link() {
         issue.description
     );
     assert_eq!(issue.url, format!("{url}/browse/ABC-7"));
+    let seen = seen.lock().unwrap();
     assert_eq!(
-        seen.lock().unwrap()[0].path,
-        "/rest/api/3/issue/ABC-7?fields=summary,status,description,comment"
+        seen[0].path,
+        "/rest/api/3/issue/ABC-7?fields=summary,status,description,issuetype,priority,assignee,reporter,labels,\
+parent,subtasks,issuelinks,attachment,duedate,created,updated"
     );
+    // The comments from their own endpoint, newest first (WA-40).
+    assert_eq!(
+        seen[1].path,
+        "/rest/api/3/issue/ABC-7/comment?orderBy=-created&startAt=0&maxResults=100"
+    );
+    drop(seen);
     // Keys are checked before any request.
     for bad in ["abc-1", "ABC", "ABC-", "ABC-1/../../x", "A-1"] {
         assert!(block(client(&url).issue(bad)).is_err(), "{bad}");
@@ -267,8 +347,11 @@ fn transitions_list_required_fields_and_a_transition_posts_its_id() {
     );
     assert!(t[0].required_fields.is_empty());
     assert_eq!(t[1].required_fields, ["Resolution"]);
-    block(c.transition("ABC-7", "21")).unwrap();
-    let err = block(c.transition("ABC-7", "31")).unwrap_err();
+    assert_eq!(
+        block(c.transition("ABC-7", "21", Some("In Progress"))).unwrap(),
+        TransitionOutcome::Moved
+    );
+    let err = block(c.transition("ABC-7", "31", Some("Done"))).unwrap_err();
     assert_eq!(
         err,
         JiraError::Rejected {
@@ -287,31 +370,195 @@ fn transitions_list_required_fields_and_a_transition_posts_its_id() {
     );
     assert_eq!(seen[1].body, r#"{"transition":{"id":"21"}}"#);
     // Ids are numbers; nothing is sent for another.
-    assert!(block(c.transition("ABC-7", "1;x")).is_err());
+    assert!(block(c.transition("ABC-7", "1;x", None)).is_err());
 }
 
 // --- T-CHG-14: comments ---
 
-#[test]
-fn an_issue_brings_its_newest_comments_as_safe_markdown() {
-    let comments: Vec<_> = (0..105)
-        .map(|i| serde_json::json!({ "author": { "displayName": format!("P{i}") }, "created": "2026-11-27T10:00:00.000+0100",
+/// Comments `range` as Jira's comment endpoint lists them with `orderBy=-created`: the highest number (the newest)
+/// first.
+fn comments_newest_first(range: std::ops::Range<usize>, total: usize) -> String {
+    let comments: Vec<_> = range
+        .rev()
+        .map(|i| serde_json::json!({ "id": format!("{}", 1000 + i), "author": { "displayName": format!("P{i}") },
+            "created": "2026-11-27T10:00:00.000+0100",
             "body": { "type": "doc", "version": 1, "content": [
                 { "type": "paragraph", "content": [{ "type": "text", "text": format!("<b>c{i}</b>") }] } ] } }))
         .collect();
+    serde_json::json!({ "comments": comments, "total": total, "maxResults": 100 }).to_string()
+}
+
+#[test]
+fn an_issue_brings_its_newest_comments_as_safe_markdown() {
+    // 240 comments: the issue's embedded field (which Jira pages from the oldest) is not read; the comment endpoint
+    // gives the newest 100, newest first (WA-40).
     let body = serde_json::json!({ "key": "ABC-7", "fields": {
         "summary": "S", "status": { "name": "To Do", "statusCategory": { "key": "new" } },
-        "comment": { "comments": comments, "total": 105 } } })
+        "comment": { "comments": [], "total": 240 } } })
     .to_string();
-    let (url, _) = server(vec![(200, "", body)]);
-    let issue = block(client(&url).issue("ABC-7")).unwrap();
+    let (url, seen) = server(vec![
+        (200, "", body),
+        (200, "", comments_newest_first(140..240, 240)),
+        (200, "", comments_newest_first(40..140, 240)),
+        (200, "", comments_newest_first(0..40, 240)),
+    ]);
+    let c = client(&url);
+    let issue = block(c.issue("ABC-7")).unwrap();
     assert_eq!(issue.comments.len(), kodare_lib::jira::MAX_COMMENTS);
     assert!(issue.more_comments);
-    assert_eq!(issue.comments[0].author, "P5");
+    assert_eq!(issue.comments_total, 240);
+    assert_eq!(issue.comments_failed, None);
+    // Oldest first within the newest 100: comment 140 … comment 239.
+    assert_eq!(issue.comments[0].author, "P140");
+    assert_eq!(issue.comments[0].id, "1140");
     assert!(
-        issue.comments[99].body.contains("&lt;b&gt;c104&lt;/b&gt;"),
+        issue.comments[99].body.contains("&lt;b&gt;c239&lt;/b&gt;"),
         "{}",
         issue.comments[99].body
+    );
+    // "Load older comments": the next pages, counted from the newest.
+    let older = block(c.comments("ABC-7", 100)).unwrap();
+    assert_eq!(
+        (older.comments[0].author.as_str(), older.more),
+        ("P40", true)
+    );
+    let oldest = block(c.comments("ABC-7", 200)).unwrap();
+    assert_eq!(oldest.comments.len(), 40);
+    assert_eq!(
+        (oldest.comments[0].author.as_str(), oldest.more),
+        ("P0", false)
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen[2].path,
+        "/rest/api/3/issue/ABC-7/comment?orderBy=-created&startAt=100&maxResults=100"
+    );
+    assert!(seen.iter().all(|s| s.method == "GET"));
+    drop(seen);
+    assert!(block(c.comments("abc-1", 0)).is_err(), "keys checked first");
+}
+
+#[test]
+fn an_issue_whose_comments_cannot_be_read_is_shown_without_them() {
+    let body = serde_json::json!({ "key": "ABC-7", "fields": {
+        "summary": "S", "status": { "name": "To Do", "statusCategory": { "key": "new" } } } })
+    .to_string();
+    let (url, _) = server(vec![(200, "", body), (502, "", String::new())]);
+    let issue = block(client(&url).issue("ABC-7")).unwrap();
+    assert!(issue.comments.is_empty());
+    assert_eq!(
+        issue.comments_failed.as_deref(),
+        Some("Jira had a server error (502)")
+    );
+}
+
+#[test]
+fn an_issue_brings_its_details_and_links_that_stay_on_the_site() {
+    let (url, _) = server_for(|site| {
+        let body = serde_json::json!({ "key": "ABC-7", "fields": {
+            "summary": "S", "status": { "name": "In Progress", "statusCategory": { "key": "indeterminate" } },
+            "issuetype": { "name": "Bug" }, "priority": { "name": "High" },
+            "assignee": { "displayName": "Ada" }, "reporter": null,
+            "labels": ["backend", "", "ui"],
+            "parent": { "key": "ABC-1", "fields": { "summary": "Epic <b>",
+                "status": { "name": "To Do", "statusCategory": { "key": "new" } } } },
+            "subtasks": [
+                { "key": "ABC-8", "fields": { "summary": "Sub",
+                    "status": { "name": "Done", "statusCategory": { "key": "done" } } } },
+                { "key": "../x", "fields": {} } ],
+            "issuelinks": [
+                { "type": { "name": "Blocks", "inward": "is blocked by", "outward": "blocks" },
+                  "outwardIssue": { "key": "XY-2", "fields": { "summary": "Other" } } },
+                { "type": { "name": "Blocks", "inward": "is blocked by", "outward": "blocks" },
+                  "inwardIssue": { "key": "XY-3", "fields": { "summary": "Third" } } },
+                { "type": { "name": "Odd" }, "inwardIssue": { "key": "nope" } } ],
+            "attachment": [
+                { "filename": "log.txt", "size": 1234, "content": format!("{site}/rest/api/3/attachment/content/1") },
+                { "filename": "evil.png", "size": 1, "content": "https://evil.example/x.png" },
+                { "filename": "creds.txt", "content": format!("http://u:p@{}/x", &site["http://".len()..]) } ],
+            "duedate": "2026-12-24", "created": "2026-11-01T10:00:00.000+0100",
+            "updated": "2026-11-28T10:00:00.000+0100" } })
+        .to_string();
+        vec![
+            (200, "", body),
+            (200, "", r#"{"comments":[],"total":0}"#.into()),
+        ]
+    });
+    let issue = block(client(&url).issue("ABC-7")).unwrap();
+    assert_eq!(
+        (issue.issue_type.as_str(), issue.priority.as_str()),
+        ("Bug", "High")
+    );
+    assert_eq!(
+        (issue.assignee.as_str(), issue.reporter.as_str()),
+        ("Ada", "")
+    );
+    assert_eq!(issue.labels, ["backend", "ui"]);
+    let parent = issue.parent.unwrap();
+    assert_eq!(
+        (parent.key.as_str(), parent.summary.as_str()),
+        ("ABC-1", "Epic <b>")
+    );
+    assert_eq!(issue.subtasks.len(), 1, "an invalid key is left out");
+    assert_eq!(issue.subtasks[0].category, "done");
+    assert_eq!(issue.links.len(), 2);
+    assert_eq!(
+        (
+            issue.links[0].relation.as_str(),
+            issue.links[0].issue.key.as_str()
+        ),
+        ("blocks", "XY-2")
+    );
+    assert_eq!(
+        (
+            issue.links[1].relation.as_str(),
+            issue.links[1].issue.key.as_str()
+        ),
+        ("is blocked by", "XY-3")
+    );
+    // Only an attachment on the site itself gets a link: not another server, not one with credentials in it.
+    let links: Vec<_> = issue.attachments.iter().map(|a| a.url.clone()).collect();
+    assert_eq!(
+        links,
+        [
+            format!("{url}/rest/api/3/attachment/content/1"),
+            String::new(),
+            String::new()
+        ]
+    );
+    assert_eq!(issue.attachments[0].size, 1234);
+    assert_eq!(issue.due, "2026-12-24");
+    assert_eq!(issue.created, "2026-11-01T10:00:00.000+0100");
+    assert_eq!(issue.updated, "2026-11-28T10:00:00.000+0100");
+}
+
+#[test]
+fn the_list_brings_type_priority_updated_and_the_browse_link() {
+    let (url, seen) = server(vec![(
+        200,
+        "",
+        serde_json::json!({ "isLast": true, "issues": [
+            { "key": "ABC-1", "fields": { "summary": "S", "status": { "name": "To Do" },
+              "issuetype": { "name": "Story" }, "priority": { "name": "Low" },
+              "updated": "2026-11-28T10:00:00.000+0100" } },
+            { "key": "bad key", "fields": { "summary": "S" } } ] })
+        .to_string(),
+    )]);
+    let (issues, _) = block(client(&url).search("x")).unwrap();
+    assert_eq!(
+        (
+            issues[0].issue_type.as_str(),
+            issues[0].priority.as_str(),
+            issues[0].updated.as_str()
+        ),
+        ("Story", "Low", "2026-11-28T10:00:00.000+0100")
+    );
+    assert_eq!(issues[0].url, format!("{url}/browse/ABC-1"));
+    assert_eq!(issues[1].url, "", "no link for a key that is not one");
+    let body: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[0].body).unwrap();
+    assert_eq!(
+        body["fields"],
+        serde_json::json!(["summary", "status", "issuetype", "priority", "updated"])
     );
 }
 
@@ -455,7 +702,7 @@ fn a_comment_after_a_429_is_not_sent_again() {
     assert_eq!(posts(&seen), 1, "exactly one POST");
     // A transition is a write too.
     let (url, seen) = server(vec![(429, "Retry-After: 1\r\n", "{}".into())]);
-    assert!(block(client(&url).transition("ABC-7", "21")).is_err());
+    assert!(block(client(&url).transition("ABC-7", "21", Some("Done"))).is_err());
     assert_eq!(posts(&seen), 1);
 }
 
@@ -554,6 +801,113 @@ fn a_refused_comment_is_not_looked_for() {
     let err = block(client(&url).comment("ABC-7", "Hi")).unwrap_err();
     assert!(matches!(err, JiraError::Rejected { status: 400, .. }));
     assert_eq!(seen.lock().unwrap().len(), 1, "no check after a refusal");
+}
+
+// --- T-INV-42 (WA-26): a status change whose answer did not come back is checked, never sent again ---
+
+/// The issue as `GET /issue/{key}?fields=status` answers it, in status `status`.
+fn status_answer(status: &str) -> String {
+    serde_json::json!({ "key": "ABC-7", "fields": {
+        "status": { "name": status, "statusCategory": { "key": "done" } } } })
+    .to_string()
+}
+
+#[test]
+fn a_transition_that_timed_out_and_shows_the_target_status_moved() {
+    let (url, seen) = routing_server(|method, path| match (method, path) {
+        ("POST", _) => Answer::Hang,
+        ("GET", "/rest/api/3/issue/ABC-7?fields=status") => {
+            Answer::Reply(200, "", status_answer("Done"))
+        }
+        _ => Answer::Reply(404, "", "{}".into()),
+    });
+    let out = block(short_client(&url).transition("ABC-7", "31", Some("Done"))).unwrap();
+    assert!(
+        matches!(
+            out,
+            TransitionOutcome::MovedAfterFailure(JiraError::Offline { .. })
+        ),
+        "{out:?}"
+    );
+    assert_eq!(posts(&seen), 1, "exactly one POST");
+}
+
+#[test]
+fn a_transition_after_a_server_error_that_left_the_status_did_not_move() {
+    let (url, seen) = routing_server(|method, _| match method {
+        "POST" => Answer::Reply(504, "", "{}".into()),
+        _ => Answer::Reply(200, "", status_answer("In Progress")),
+    });
+    let out = block(short_client(&url).transition("ABC-7", "31", Some("Done"))).unwrap();
+    assert_eq!(
+        out,
+        TransitionOutcome::NotMoved {
+            error: JiraError::Server { status: 504 },
+            status: "In Progress".into()
+        }
+    );
+    assert_eq!(posts(&seen), 1);
+    let gets: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.method == "GET")
+        .map(|s| s.path.clone())
+        .collect();
+    assert_eq!(gets, ["/rest/api/3/issue/ABC-7?fields=status"]);
+}
+
+#[test]
+fn a_transition_whose_check_fails_or_has_no_target_is_unknown() {
+    // The read after the failure fails as well.
+    let (url, seen) = routing_server(|method, _| match method {
+        "POST" => Answer::Reply(502, "", "{}".into()),
+        _ => Answer::Reply(500, "", "{}".into()),
+    });
+    let out = block(short_client(&url).transition("ABC-7", "31", Some("Done"))).unwrap();
+    assert_eq!(
+        out,
+        TransitionOutcome::Unknown(JiraError::Server { status: 502 })
+    );
+    assert_eq!(posts(&seen), 1);
+    // No target status named: nothing to compare with, so not read.
+    let (url, seen) = routing_server(|method, _| match method {
+        "POST" => Answer::Reply(503, "", "{}".into()),
+        _ => Answer::Reply(200, "", status_answer("Done")),
+    });
+    let out = block(short_client(&url).transition("ABC-7", "31", None)).unwrap();
+    assert_eq!(
+        out,
+        TransitionOutcome::Unknown(JiraError::Server { status: 503 })
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_refused_transition_is_not_checked_or_sent_again() {
+    // A 401 (an expired token) and a refusal: nothing moved; one request each, no read afterwards.
+    for (status, want) in [
+        (401, JiraError::Unauthorized),
+        (403, JiraError::Forbidden),
+        (
+            409,
+            JiraError::Rejected {
+                status: 409,
+                message: "no reason given".into(),
+            },
+        ),
+    ] {
+        let (url, seen) = server(vec![(status, "", "{}".into())]);
+        let err = block(client(&url).transition("ABC-7", "31", Some("Done"))).unwrap_err();
+        assert_eq!(err, want);
+        assert_eq!(seen.lock().unwrap().len(), 1, "{status}: one request");
+    }
+    // A rate limit: refused before anything changed, never waited out and resent (H5).
+    let (url, seen) = server(vec![(429, "Retry-After: 1\r\n", "{}".into())]);
+    let err = block(client(&url).transition("ABC-7", "31", Some("Done"))).unwrap_err();
+    assert_eq!(err, JiraError::RateLimited { seconds: 1 });
+    assert_eq!(err.to_string(), "Jira asks to wait 1 s (rate limit)");
+    assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
 #[test]

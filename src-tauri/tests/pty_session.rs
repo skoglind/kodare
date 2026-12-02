@@ -89,8 +89,16 @@ fn spawn(spec: SpawnSpec) -> (Session, Collector) {
     (s, c)
 }
 
+/// Running, not a zombie: in a container without an init (CI's), nothing reaps the killed jobs, which then stay in
+/// /proc as zombies (state Z) — ended all the same.
 fn alive(pid: i32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // The state follows the command name in parentheses, which may itself hold spaces and parentheses.
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .is_none_or(|(_, rest)| !rest.trim_start().starts_with('Z')),
+        Err(_) => false,
+    }
 }
 
 // AC-M2-01

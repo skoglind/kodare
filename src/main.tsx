@@ -1,79 +1,42 @@
-import { WorkspaceHost } from "./widgets/WorkspaceHost";
-import { StrictMode } from "react";
-import { createRoot } from "react-dom/client";
+// The page's entry (T-INV-71, STAB-21): the styles, the theme and the guards every window shares, then the window's
+// own composition root as its own chunk, so the Decision Inbox and the Tasks window never parse the main window's
+// terminals and editors, nor the main window theirs. The stylesheets stay here, in their order (xterm's first, so
+// Kodare's rules win).
 import "@xterm/xterm/css/xterm.css";
 import "./styles/theme.css";
 import "./styles/base.css";
 import "./styles/shell.css";
 import "./styles/inbox.css";
-import { App } from "./App";
-import { bootstrap } from "./bootstrap";
-import { installErrorReporting } from "./diagnostics";
+import "./styles/tasks.css";
 import { installContextMenuGuard, installDropGuard } from "./dropGuard";
-import { startHeartbeat } from "./heartbeat";
 import { tauriIpc } from "./ipc/commands";
-import { pickDirectory, toggleFullscreen } from "./ipc/window";
-import { TerminalHost } from "./terminal/TerminalHost";
-import { DocumentsHost } from "./ui/documents/DocumentsHost";
-import { ExplorerHost } from "./ui/explorer/ExplorerHost";
-import { bootstrapInbox } from "./inbox/bootstrapInbox";
-import { InboxApp } from "./inbox/InboxApp";
-import { isInboxPage } from "./inbox/mode";
+import { isDocumentsPage, isInboxPage, isTasksPage } from "./inbox/mode";
+import { followAppearance } from "./ui/appearance";
 
 const container = document.getElementById("root");
 if (!container) throw new Error("#root element missing from index.html");
 
+// The light/dark theme (T-THEME-c): the backend's initialization script set it before this ran; follow it from here.
+void followAppearance(tauriIpc);
 // A dropped link must never navigate the window (F-T-M4-12-01).
 installDropGuard(window);
 // No WebKit menu (Reload, …) outside text (F14-01).
 installContextMenuGuard(window);
 
-if (isInboxPage(window.location.search)) renderInbox(container);
-else renderMain(container);
-
-/** The Decision Inbox window (T-M7-06): its own composition root, only the decision commands its capability grants. */
-function renderInbox(container: HTMLElement) {
-  const inbox = bootstrapInbox(tauriIpc);
-  installErrorReporting(window, tauriIpc.diagnosticsLog, (text) => console.error(text));
-  document.title = "Decisions — Kodare";
-  createRoot(container).render(
-    <StrictMode>
-      <InboxApp
-        inbox={inbox.inbox}
-        decisions={inbox.decisions}
-        answering={inbox.answering}
-        auto={inbox.auto}
-      />
-    </StrictMode>,
-  );
-}
-
-function renderMain(container: HTMLElement) {
-  // All stores, services and start-up side effects are created in src/bootstrap.ts (tested there).
-  const app = bootstrap(tauriIpc, { pickDirectory, toggleFullscreen });
-  // Unhandled errors go to the local diagnostics log, with a notice (REQ-DIAG-01).
-  installErrorReporting(window, tauriIpc.diagnosticsLog, (text) =>
-    app.store.getState().notify(text),
-  );
-  // The backend forces a held close only after these stop (J2): extra ✕ presses never close a page that responds.
-  startHeartbeat(tauriIpc);
-
-  createRoot(container).render(
-    <StrictMode>
-      <TerminalHost.Provider value={app.renderTerminal}>
-        <ExplorerHost.Provider value={app.explorer}>
-          <DocumentsHost.Provider value={app.documents}>
-            <WorkspaceHost.Provider value={app.workspace}>
-              <App
-                store={app.store}
-                services={app.services}
-                activity={app.activity}
-                closeFlow={app.closeFlow.store}
-              />
-            </WorkspaceHost.Provider>
-          </DocumentsHost.Provider>
-        </ExplorerHost.Provider>
-      </TerminalHost.Provider>
-    </StrictMode>,
-  );
-}
+const search = window.location.search;
+const shown = isInboxPage(search)
+  ? import("./windows/inboxWindow").then((m) => m.renderInbox(container))
+  : isTasksPage(search)
+    ? import("./windows/tasksWindow").then((m) => m.renderTasksWindow(container))
+    : isDocumentsPage(search)
+      ? import("./windows/documentsWindow").then((m) => m.renderDocumentsWindow(container))
+      : import("./windows/mainWindow").then((m) => m.renderMain(container));
+// A chunk that cannot load (a broken install) says so instead of a blank window, and is logged (T-INV-08).
+shown.catch((e: unknown) => {
+  const message = `Kodare could not start this window: ${e instanceof Error ? e.message : String(e)}`;
+  void tauriIpc.diagnosticsLog(message).catch(() => undefined);
+  const p = document.createElement("p");
+  p.className = "crash-window";
+  p.textContent = message;
+  container.replaceChildren(p);
+});

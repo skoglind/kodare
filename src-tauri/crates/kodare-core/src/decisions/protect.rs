@@ -5,6 +5,10 @@
 //! Claude Code (`kodare-decision` or by hand, as the README says) and by Kodare's decision view, each one created
 //! exclusively and never changed (§2). `README.md`, `schema/` and any other file in the folder stay editable.
 //!
+//! The archive (`decisions/archive/`, §6a, T-INV-50) is Kodare's own: nothing in it — the folder itself, a year,
+//! a decision's folder or a file — is changed, created, renamed, moved or trashed by these commands; only Kodare's
+//! archive pass moves decisions into it.
+//!
 //! [`Protected`] names the folder for one guard root: the project's root when the AI workspace is a folder of the
 //! project, else the AI workspace's own root (D-114). The checks compare canonical locations, so a link to the folder
 //! or to a file in it does not get around them. They guard against the user's own accidental edits through Kodare
@@ -13,6 +17,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+use super::archive::ARCHIVE_DIR;
 use super::gate::DECISIONS_DIR;
 use super::model::FileName;
 use crate::aiws::context::Context;
@@ -81,9 +86,18 @@ impl Protected {
         self.folder.as_deref()
     }
 
-    /// Whether `name` in the canonical folder `dir` is a protocol file of the protected folder.
+    /// Whether `name` in the canonical folder `dir` is a protocol file of the protected folder, or anything in its
+    /// archive.
     pub fn is_protocol_in(&self, dir: &Path, name: &OsStr) -> bool {
-        self.folder.as_deref() == Some(dir) && is_protocol_name(name)
+        self.folder.as_deref() == Some(dir) && (is_protocol_name(name) || name == ARCHIVE_DIR)
+            || self.in_archive(dir)
+    }
+
+    /// Whether the canonical `path` is the archive folder or inside it.
+    fn in_archive(&self, path: &Path) -> bool {
+        self.folder
+            .as_deref()
+            .is_some_and(|f| path.starts_with(f.join(ARCHIVE_DIR)))
     }
 
     /// Refuses changing the existing entry `rel` of `root` itself (rename, move, trash): a protocol file of the
@@ -100,6 +114,8 @@ impl Protected {
         }
         if self.entry.as_deref() == Some(entry.path.as_path())
             || self.folder.as_deref() == Some(entry.path.as_path())
+            || self.in_archive(&entry.path)
+            || self.in_archive(&entry.parent)
         {
             return Err(AppError::NotWritable(format!(
                 "{} holds the decisions and their answers; it cannot be renamed, moved or trashed from Kodare. \
@@ -133,7 +149,7 @@ impl Protected {
     /// Refuses creating the entry `name` in the folder `dir` of `root` (new file or folder, the target of a rename,
     /// move, copy or drop) when it would be a protocol file of the folder.
     pub fn check_new(&self, root: &Path, dir: &Path, name: &OsStr) -> AppResult<()> {
-        if self.folder.is_none() || !is_protocol_name(name) {
+        if self.folder.is_none() {
             return Ok(());
         }
         match resolve_in_root(root, dir) {

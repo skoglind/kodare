@@ -305,52 +305,48 @@ fn the_view_has_events_commits_and_the_worklog_when_it_exists() {
 }
 
 #[test]
-fn the_changelog_view_has_the_file_only_when_it_exists() {
+fn the_changelog_view_outside_a_repository_has_no_commits_and_no_tags() {
+    // WA-32: the curated changelog is no longer looked up; outside a repository the view says so (not an error).
     let (_d, root) = project();
-    let v = kodare_lib::changelog::view(&root, "ai", Some(&inside(&root)));
-    assert_eq!(v.changelog, None);
-    assert_eq!(v.aiws, "ai");
-    fs::create_dir_all(root.join("ai/changelog")).unwrap();
-    fs::write(root.join("ai/changelog/changelog.md"), "# Changes\n").unwrap();
-    let v2 = kodare_lib::changelog::view(&root, "ai", Some(&inside(&root)));
-    assert_eq!(
-        v2.changelog,
-        file(RootKind::Project, "ai/changelog/changelog.md")
-    );
+    let v = kodare_lib::changelog::view(&root, None, None).unwrap();
+    assert_eq!(v.git, kodare_lib::git::GitLog::NotRepository);
+    assert!(v.tags.is_empty());
+    assert_eq!((v.release, v.github), (None, None));
 }
 
 #[test]
-fn a_linked_changelog_outside_the_project_is_not_offered() {
-    let (_d, root) = project();
-    let outside = tempfile::tempdir().unwrap();
-    fs::write(outside.path().join("changelog.md"), "x").unwrap();
-    fs::create_dir_all(root.join("ai")).unwrap();
-    std::os::unix::fs::symlink(outside.path(), root.join("ai/changelog")).unwrap();
+fn a_changelog_failure_says_it_comes_from_git() {
+    use kodare_lib::changelog::readable;
     assert_eq!(
-        kodare_lib::changelog::view(&root, "ai", Some(&inside(&root))).changelog,
-        None
+        readable("git log failed: fatal: bad object"),
+        "Git log failed: fatal: bad object"
     );
+    assert_eq!(
+        readable("git did not finish within 5 s"),
+        "Git did not finish within 5 s"
+    );
+    assert_eq!(
+        readable("Git 2.25.0 or newer is needed, found 2.20.1"),
+        "Git 2.25.0 or newer is needed, found 2.20.1"
+    );
+    assert_eq!(
+        readable("the tag v9 was not found"),
+        "Git: the tag v9 was not found"
+    );
+    assert_eq!(readable("github"), "Git: github");
 }
 
 #[test]
 fn the_links_of_an_ai_workspace_outside_the_project_name_its_root() {
-    // T-M5-06: the worklog and the changelog of an outside AI workspace are addressed under its own root.
+    // T-M5-06: the worklog of an outside AI workspace is addressed under its own root.
     let (_d, root) = project();
     let ai = tempfile::tempdir().unwrap();
     let ai = ai.path().canonicalize().unwrap();
     fs::create_dir_all(ai.join("worklog")).unwrap();
-    fs::create_dir_all(ai.join("changelog")).unwrap();
     fs::write(ai.join("worklog/worklog.md"), "# Worklog\n").unwrap();
-    fs::write(ai.join("changelog/changelog.md"), "# Changes\n").unwrap();
     let base = Base::outside(&ai);
     let v = kodare_lib::activity::view(&root, Some(&base), k());
     assert_eq!(v.worklog, file(RootKind::AiWorkspace, "worklog/worklog.md"));
-    let c = kodare_lib::changelog::view(&root, ai.to_str().unwrap(), Some(&base));
-    assert_eq!(
-        c.changelog,
-        file(RootKind::AiWorkspace, "changelog/changelog.md")
-    );
-    assert_eq!(c.aiws, ai.to_str().unwrap());
     // A link inside it that leads out of it is not offered.
     let elsewhere = tempfile::tempdir().unwrap();
     fs::write(elsewhere.path().join("worklog.md"), "x").unwrap();
@@ -473,6 +469,22 @@ fn the_key_file_is_created_private_and_reused() {
     assert_eq!(a.line(&fixed).unwrap(), b.line(&fixed).unwrap());
     fs::write(dir.path().join("activity.key"), "short").unwrap();
     assert!(Key::load_or_create(dir.path()).is_err());
+}
+
+#[test]
+fn a_key_readable_by_others_is_made_private_on_load_and_a_new_folder_is_0700() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("kodare");
+    let a = Key::load_or_create(&dir).unwrap();
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dir), 0o700);
+    let key = dir.join("activity.key");
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+    let b = Key::load_or_create(&dir).unwrap();
+    assert_eq!(mode(&key), 0o600, "SEC-09");
+    let fixed = Event { ts: 7, ..event(1) };
+    assert_eq!(a.line(&fixed).unwrap(), b.line(&fixed).unwrap());
 }
 
 #[test]

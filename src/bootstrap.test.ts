@@ -1,18 +1,28 @@
 // F-M2-A-06 / F-M2-T-04 — the composition root: start-up order and the close flush.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { USAGE_HOOK_MOVED } from "./widgets/claude/ClaudeWidget";
 import { bootstrap } from "./bootstrap";
+import { REFRESH_HINT } from "./session/watching";
 import * as D from "./state/documents";
 import type { Ipc } from "./ipc/commands";
-import type { AppState, EffectiveSettings, ProjectState } from "./ipc/types";
+import type { AppState, EffectiveSettings, InboxMainEvent, ProjectState } from "./ipc/types";
 import { opened, projectState } from "./test/fixtures";
 import { INBOX_WINDOW_DEFAULT } from "./test/inboxFixtures";
 
 const SETTINGS: EffectiveSettings = {
-  terminal: { fontSize: 20, scrollback: 5000, shell: null, prompt: "> " },
-  explorer: { exclude: [], showExcluded: false },
+  terminal: {
+    fontSize: 20,
+    scrollback: 5000,
+    shell: null,
+    prompt: "> ",
+    focusReturn: true,
+    fontFamily: "",
+    cursorStyle: "block",
+    cursorBlink: true,
+  },
+  explorer: { exclude: [], showExcluded: false, showKodareFolder: false },
   search: { includeIgnored: false },
   aiWorkspace: { defaultDirectory: "workspace", projectDirectory: null },
-  integration: { autoInstall: false },
   claude: {
     autoStart: true,
     autoInstall: true,
@@ -20,11 +30,15 @@ const SETTINGS: EffectiveSettings = {
     resumeFromWorklog: true,
     pollSeconds: 15,
     pollUnfocusedSeconds: 60,
+    notifyWaiting: false,
+    followTheme: true,
+    models: ["default", "opus", "sonnet", "haiku", "fable"],
+    efforts: ["low", "medium", "high", "xhigh", "max", "auto"],
   },
   workspace: {
     widgets: [],
     agents: { max: 10, showCompleted: false },
-    github: { notifications: true, showOwner: true },
+    github: { notifications: true, showOwner: true, repos: null },
   },
   jira: {
     url: null,
@@ -34,7 +48,20 @@ const SETTINGS: EffectiveSettings = {
     refreshMinutes: 5,
   },
   keyboard: { shortcuts: {} },
-  documents: { keepDrafts: false },
+  documents: {
+    keepDrafts: false,
+    fontFamily: "",
+    fontSize: 13,
+    defaultMode: "view",
+    tabWidth: 4,
+    inlineBlame: true,
+  },
+  appearance: { theme: "dark", zoom: 100 },
+  updates: { check: false },
+  integration: { autoInstall: false },
+  rendering: { safe: false },
+  decisions: { archiveAfterDays: 30, tellClaude: true },
+  tasks: { archiveAfterDays: 30 },
 };
 const APP: AppState = {
   version: 1,
@@ -43,6 +70,9 @@ const APP: AppState = {
   window: { width: 1400, height: 900, maximized: false, fullscreen: false },
   recent: [],
   inbox: INBOX_WINDOW_DEFAULT,
+  tasksWindow: INBOX_WINDOW_DEFAULT,
+  documentsWindow: INBOX_WINDOW_DEFAULT,
+  guideSeen: true,
 };
 
 /** A fake backend; `calls` records the order of the calls that matter here. */
@@ -55,7 +85,7 @@ function fakeIpc() {
     projectOpen: vi.fn(async (path: string) => opened("p1", path)),
     projectSave: vi.fn(async () => void calls.push("projectSave")),
     projectClose: vi.fn(async () => undefined),
-    appStateLoad: vi.fn(async () => ({ state: APP, notices: [] })),
+    appStateLoad: vi.fn(async () => ({ state: APP, notices: [], homes: [] })),
     appStateSave: vi.fn(async () => void calls.push("appStateSave")),
     settingsLoad: vi.fn(
       () =>
@@ -65,6 +95,12 @@ function fakeIpc() {
     windowCloseListen: vi.fn(async (cb: typeof onClose) => void (onClose = cb)),
     dropListen: vi.fn(async () => undefined),
     watchListen: vi.fn(async () => undefined),
+    // The Documents window (TASK-000090): none open here.
+    documentsWindowMainListen: vi.fn(async () => undefined),
+    documentsWindowPanelTabs: vi.fn(async () => undefined),
+    documentsWindowReturn: vi.fn(async () => []),
+    documentsWindowSend: vi.fn(async () => undefined),
+    documentsWindowOpen: vi.fn(async () => undefined),
     watchSet: vi.fn(async () => undefined),
     windowCloseReady: vi.fn(async () => void calls.push("closeReady")),
     windowCloseHold: vi.fn(async (hold: boolean) => (calls.push(hold ? "hold" : "release"), true)),
@@ -89,6 +125,7 @@ function fakeIpc() {
     draftsList: vi.fn(async () => []),
     draftsDelete: vi.fn(async (_id: string, key: string) => void calls.push(`draft gone ${key}`)),
     draftsClear: vi.fn(async () => void calls.push("drafts cleared")),
+    runUnsavedLost: vi.fn(async (n: number) => void calls.push(`lost ${n}`)),
   } as unknown as Ipc;
   return {
     ipc,
@@ -170,6 +207,46 @@ describe("bootstrap", () => {
   });
 });
 
+describe("bootstrap usage hook check (WB-05, TASK-000003)", () => {
+  const status = (over: Record<string, unknown>) => ({
+    path: "/h/.claude/settings.json",
+    note: null,
+    backupDir: null,
+    installed: false,
+    otherPath: false,
+    restores: null,
+    recordMissing: false,
+    current: null,
+    proposed: "{}",
+    version: null,
+    problem: null,
+    ...over,
+  });
+
+  it("warns once at start when the hook names a Kodare that is no longer there", async () => {
+    const f = fakeIpc();
+    const statuslineStatus = vi.fn(async () => status({ otherPath: true }));
+    const app = bootstrap({ ...f.ipc, statuslineStatus } as never, native);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(statuslineStatus).toHaveBeenCalledTimes(1);
+    const notice = app.store.getState().notices.find((n) => n.text === USAGE_HOOK_MOVED);
+    expect(notice?.level).toBe("warning");
+  });
+
+  it("says nothing when the hook is this Kodare's, not installed, or the check fails", async () => {
+    for (const statuslineStatus of [
+      vi.fn(async () => status({ installed: true })),
+      vi.fn(async () => status({})),
+      vi.fn(async () => Promise.reject(new Error("no"))),
+    ]) {
+      const f = fakeIpc();
+      const app = bootstrap({ ...f.ipc, statuslineStatus } as never, native);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(app.store.getState().notices.map((n) => n.text)).not.toContain(USAGE_HOOK_MOVED);
+    }
+  });
+});
+
 describe("bootstrap drops (F-T-M3-03-04)", () => {
   it("discards a drop no Explorer takes and says where to drop", async () => {
     const f = fakeIpc();
@@ -245,6 +322,30 @@ describe("bootstrap search hits (AC-M3-39)", () => {
   });
 });
 
+describe("bootstrap task documents (T-TASK-e)", () => {
+  it("a card of the Tasks window opens the task's document in its project and shows Documents", async () => {
+    const f = fakeIpc();
+    let push: (e: InboxMainEvent) => void = () => undefined;
+    const ipc = {
+      ...f.ipc,
+      inboxMainListen: vi.fn(async (on: (e: InboxMainEvent) => void) => void (push = on)),
+    };
+    const app = bootstrap(ipc as never, native);
+    await vi.advanceTimersByTimeAsync(0);
+    await app.store.getState().open("/p");
+    app.store.getState().updateLayout("p1", (l) => ({ ...l, documentsVisible: false }));
+    push({ kind: "openTask", projectId: "p1", taskId: "TASK-000002" });
+    // Not a task ID, or not an open project: nothing.
+    push({ kind: "openTask", projectId: "p1", taskId: "../x" });
+    push({ kind: "openTask", projectId: "gone", taskId: "TASK-000003" });
+    const docs = app.documents.storeFor("p1").getState();
+    expect(docs.docs.map((d) => d.id)).toEqual([D.viewTabId(D.taskViewOf("TASK-000002"))]);
+    expect(docs.activeId).toBe(D.viewTabId("task:TASK-000002"));
+    const project = app.store.getState().projects.find((p) => p.id === "p1")!;
+    expect(project.state.layout.documentsVisible).toBe(true);
+  });
+});
+
 describe("bootstrap quick open (AC-M3-42, D-038)", () => {
   const setup = async () => {
     const f = fakeIpc();
@@ -274,11 +375,17 @@ describe("bootstrap quick open (AC-M3-42, D-038)", () => {
 
   it("lists files with the Explorer filter and keeps the last list", async () => {
     const { app, ipc } = await setup();
+    // SET-01: the global "Show excluded files", not a stale project.json field.
     app.store.getState().updateExplorer("p1", (e) => ({ ...e, showExcluded: true }));
     const q = app.services.quickOpen!;
     expect(q.last("p1")).toBeNull();
     await q.refresh("p1");
-    expect(ipc.fsListFiles).toHaveBeenCalledWith("p1", true);
+    expect(ipc.fsListFiles).toHaveBeenLastCalledWith("p1", false);
+    app.globalSettings.setState({
+      settings: { ...SETTINGS, explorer: { ...SETTINGS.explorer, showExcluded: true } },
+    });
+    await q.refresh("p1");
+    expect(ipc.fsListFiles).toHaveBeenLastCalledWith("p1", true);
     expect(q.last("p1")?.files).toEqual(["a.md", "src/b.rs"]);
   });
 
@@ -762,9 +869,7 @@ describe("bootstrap watching review fixes (F-T-M4-03-02, -03)", () => {
     });
     await vi.advanceTimersByTimeAsync(1600);
     expect(ipc.watchSet).toHaveBeenCalledTimes(2);
-    expect(notices()).toEqual([
-      "Changes on disk in p may not show: busy. Use Refresh in the Explorer.",
-    ]);
+    expect(notices()).toEqual([`Changes on disk in p may not show: busy. ${REFRESH_HINT}`]);
   });
 
   it("watching unavailable: one notice; another failure is tried again once", async () => {
@@ -778,7 +883,7 @@ describe("bootstrap watching review fixes (F-T-M4-03-02, -03)", () => {
     expect(notices()).toEqual([]); // the first failure is retried silently
     await vi.advanceTimersByTimeAsync(1600);
     expect(ipc.watchSet).toHaveBeenCalledTimes(2);
-    expect(notices()).toContain("Changes on disk will not be noticed: no inotify");
+    expect(notices()).toContain(`Changes on disk will not be noticed: no inotify. ${REFRESH_HINT}`);
   });
 
   it("a project closing while its set is sent shows nothing", async () => {
@@ -811,7 +916,7 @@ describe("settings live reload (T-M4-05, AC-M4-08)", () => {
     settings: {
       ...SETTINGS,
       terminal: { ...SETTINGS.terminal, ...terminal },
-      explorer: { exclude, showExcluded: false },
+      explorer: { exclude, showExcluded: false, showKodareFolder: false },
     },
     notices,
   });
@@ -906,7 +1011,10 @@ describe("settings live reload (T-M4-05, AC-M4-08)", () => {
       ...loaded(),
       settings: {
         ...loaded().settings,
-        workspace: { ...SETTINGS.workspace, github: { notifications: true, showOwner } },
+        workspace: {
+          ...SETTINGS.workspace,
+          github: { notifications: true, showOwner, repos: null },
+        },
       },
       projectVersion,
     });
@@ -1009,6 +1117,9 @@ describe("window close questions (T-M4-06, AC-M4-09, -12)", () => {
     expect(f.calls).toContain("projectSave");
     expect(f.calls.at(-1)).toBe("closeReady");
     expect(ipc.ptyWrite).not.toHaveBeenCalled();
+    // Drafts are off: the lost document is counted for the next start before the backend closes (T-INV-16).
+    expect(f.calls).toContain("lost 1");
+    expect(f.calls.indexOf("lost 1")).toBeLessThan(f.calls.indexOf("closeReady"));
   });
 
   it("with drafts on, a session end writes the unsaved text as a draft before it closes (J12, D-144)", async () => {
@@ -1019,7 +1130,7 @@ describe("window close questions (T-M4-06, AC-M4-09, -12)", () => {
       watchSet: vi.fn(async () => 0),
     };
     const app = bootstrap(ipc as never, native);
-    f.loadSettings([], { ...SETTINGS, documents: { keepDrafts: true } });
+    f.loadSettings([], { ...SETTINGS, documents: { ...SETTINGS.documents, keepDrafts: true } });
     await vi.advanceTimersByTimeAsync(0);
     await app.store.getState().open("/p");
     // The project's drafts of an earlier session were asked for when it opened.
@@ -1035,6 +1146,41 @@ describe("window close questions (T-M4-06, AC-M4-09, -12)", () => {
     expect(f.calls).toContain("draft file:project:a.md");
     expect(f.calls.indexOf("draft file:project:a.md")).toBeLessThan(f.calls.indexOf("closeReady"));
     expect(vi.mocked(ipc.draftsWrite).mock.calls[0]![1]).toMatchObject({ text: "changed" });
+    // Kept as a draft: nothing is reported as lost (T-INV-16).
+    expect(ipc.runUnsavedLost).not.toHaveBeenCalled();
+  });
+
+  it("shows how the last run ended once the settings are loaded, and Keep drafts turns them on (T-INV-16)", async () => {
+    const f = fakeIpc();
+    const ipc = {
+      ...f.ipc,
+      runStatus: vi.fn(async () => ({
+        previous: { end: "unclean", startedMs: 1, version: "1", lostUnsaved: 0 },
+        pageEnd: null,
+        draftsOffered: false,
+      })),
+      runDraftsOffered: vi.fn(async () => undefined),
+      settingsWriteGlobal: vi.fn(async () => "v2"),
+    };
+    const app = bootstrap(ipc as never, native);
+    const notice = app.services.runNotice!;
+    await vi.advanceTimersByTimeAsync(0);
+    // Asked at once (told once per run), shown only when drafts are known to be on or off.
+    expect(ipc.runStatus).toHaveBeenCalledTimes(1);
+    expect(notice.getState().notice).toBeNull();
+    f.loadSettings();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(notice.getState().notice).toMatchObject({ kind: "unclean", offerDrafts: true });
+    expect(ipc.runDraftsOffered).toHaveBeenCalledTimes(1);
+    const kept = notice.getState().keepDrafts();
+    await vi.advanceTimersByTimeAsync(0);
+    expect((vi.mocked(ipc.settingsWriteGlobal).mock.calls[0] as unknown[])[0]).toEqual([
+      { key: "documents.keepDrafts", value: true },
+    ]);
+    // The file is read again after the write.
+    f.loadSettings([], { ...SETTINGS, documents: { ...SETTINGS.documents, keepDrafts: true } });
+    await kept;
+    expect(notice.getState().drafts.kind).toBe("on");
   });
 
   it("a confirmed close without saving deletes the drafts; turning drafts off deletes them all (J12)", async () => {
@@ -1045,7 +1191,7 @@ describe("window close questions (T-M4-06, AC-M4-09, -12)", () => {
       watchSet: vi.fn(async () => 0),
     };
     const app = bootstrap(ipc as never, native);
-    f.loadSettings([], { ...SETTINGS, documents: { keepDrafts: true } });
+    f.loadSettings([], { ...SETTINGS, documents: { ...SETTINGS.documents, keepDrafts: true } });
     await vi.advanceTimersByTimeAsync(0);
     await app.store.getState().open("/p");
     const docs = app.documents.storeFor("p1");
@@ -1064,7 +1210,7 @@ describe("window close questions (T-M4-06, AC-M4-09, -12)", () => {
     );
     // The setting turned off: every draft on disk is deleted.
     app.globalSettings.setState({
-      settings: { ...SETTINGS, documents: { keepDrafts: false } },
+      settings: { ...SETTINGS, documents: { ...SETTINGS.documents, keepDrafts: false } },
     });
     expect(f.calls.at(-1)).toBe("drafts cleared");
   });

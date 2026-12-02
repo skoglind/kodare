@@ -1,0 +1,23 @@
+{
+  "jira": {
+    "projects": [
+      "KOD"
+    ]
+  },
+  "workspace": {
+    "widgets": [
+      {
+        "id": "decisions",
+        "visible": true
+      },
+      {
+        "id": "git",
+        "visible": true
+      },
+      {
+        "id": "jira",
+        "visible": false
+      }
+    ]
+  }
+}

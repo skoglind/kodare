@@ -124,6 +124,9 @@ pub struct Site {
     pub unconfirmed: bool,
     /// The environment's token may go to this host: it is the global file's (D-111).
     pub env_ok: bool,
+    /// `jira.url` / `jira.email` values the settings reader refused, with nothing else in effect: each with the
+    /// reader's notice (F-M11-R-08).
+    pub refused: Vec<crate::jira::RefusedSetting>,
 }
 
 impl Site {
@@ -158,12 +161,43 @@ pub fn site_at(config_dir: Option<&Path>, project: Option<ProjectKey<'_>>) -> Si
         }
         _ => false,
     };
+    let refused = refused_settings(&notices, &settings);
     Site {
         settings,
         host,
         unconfirmed,
         env_ok: is_global,
+        refused,
     }
+}
+
+/// The reader's notices about a `jira.url` or `jira.email` that is not set because its value was refused
+/// (F-M11-R-08): the widget and Test connection name it as refused, with the reason, not as missing. A refused value
+/// that left an earlier good one in effect (live reload) is not reported here: the site works.
+fn refused_settings(
+    notices: &[String],
+    settings: &JiraSettings,
+) -> Vec<crate::jira::RefusedSetting> {
+    let unset = [
+        ("jira.url", settings.url.is_none()),
+        ("jira.email", settings.email.is_none()),
+    ];
+    let mut out = Vec::new();
+    for (key, _) in unset.into_iter().filter(|(_, unset)| *unset) {
+        for notice in notices.iter().filter(|n| is_about(n, key)) {
+            out.push(crate::jira::RefusedSetting {
+                key: key.to_owned(),
+                reason: notice.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// Whether a reader's notice is about the value of `key`: "<file>: <key> must be …; using the default."
+/// (`Reader::reject`), or its section is not an object ("<file>: jira must be an object; …").
+fn is_about(notice: &str, key: &str) -> bool {
+    notice.contains(&format!(": {key} ")) || notice.contains(": jira must be an object")
 }
 
 /// [`site_at`] for an open project (`project`: its session id) with Kodare's config directory.

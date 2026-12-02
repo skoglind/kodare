@@ -2,13 +2,15 @@
 //!
 //! - **The log** is `$XDG_STATE_HOME/kodare/kodare.log` (absolute only), else `$HOME/.local/state/kodare/kodare.log`;
 //!   the folder is created private (0700) and the file 0600. Only unexpected errors are written: a Rust panic (the
-//!   hook from [`install_panic_hook`]) and an unhandled error or rejected promise in the window (`diagnostics_log`).
+//!   hook from [`install_panic_hook`]), an unhandled error or rejected promise in the window (`diagnostics_log`), and
+//!   a problem the backend handled but a bug report needs ([`warn`], `backend/<source>`, STAB-04).
 //!   One entry is one line (`<UTC time> <source>: <message>`), at most [`MAX_ENTRY_CHARS`] characters, redacted
 //!   ([`redact`]) before it is written. When the file has reached [`MAX_LOG_BYTES`] it becomes `kodare.log.1` (the
 //!   previous one is dropped), so the log never takes more than twice that.
 //! - **The report** (`diagnostics_report`) is plain text the user sees in full before anything is copied: Kodare's
-//!   version, the system (distribution, kernel, architecture, desktop session) and the last [`REPORT_ENTRIES`] log
-//!   entries — redacted once more. No project file contents, no settings, no environment dump.
+//!   version, the system (distribution, kernel, architecture, desktop session), how long the last start took and how
+//!   much memory Kodare's processes hold (T-INV-71, STAB-19, STAB-21) and the last [`REPORT_ENTRIES`] log entries —
+//!   redacted once more. No project file contents, no settings, no environment dump.
 //! - **Nothing is sent anywhere:** there is no telemetry and no upload; the user copies the text and decides where it
 //!   goes.
 
@@ -226,30 +228,116 @@ pub struct System {
     pub kernel: String,
     pub arch: String,
     pub desktop: String,
+    /// WebKit's web-process sandbox (T-INV-29): on, off and why.
+    pub web_sandbox: String,
+    /// WebKit's rendering (T-INV-72): the workaround in force and the rendering variables the environment sets.
+    pub rendering: String,
+    /// How long this start took to the main window's first paint ([`startup_line`], T-INV-71, STAB-21).
+    pub startup: String,
+    /// The resident memory of Kodare's processes ([`memory_line`], T-INV-71, STAB-19).
+    pub memory: String,
 }
 
 impl System {
     pub fn read() -> Self {
-        let os = fs::read_to_string("/etc/os-release")
-            .ok()
+        use crate::platform::system;
+        let os = system::os_release()
             .and_then(|t| os_name(&t))
             .unwrap_or_else(|| "unknown".into());
-        let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
-            .map(|k| k.trim().to_owned())
-            .unwrap_or_else(|_| "unknown".into());
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let desktop = format!(
-            "{} ({})",
-            var("XDG_CURRENT_DESKTOP").unwrap_or_else(|| "unknown desktop".into()),
-            var("XDG_SESSION_TYPE").unwrap_or_else(|| "unknown session".into())
-        );
+        let kernel = system::kernel_release().unwrap_or_else(|| "unknown".into());
+        let desktop = system::desktop();
         System {
             os,
             kernel,
             arch: std::env::consts::ARCH.into(),
             desktop,
+            web_sandbox: crate::platform::web_sandbox::state()
+                .map(crate::platform::web_sandbox::State::describe)
+                .unwrap_or_else(|| "not decided".into()),
+            rendering: crate::platform::rendering::report_line(),
+            startup: startup_line(READY_MS.get().copied()),
+            memory: memory_line(),
         }
     }
+}
+
+/// Process start to the main window's first paint, in milliseconds: set by its first heartbeat ([`note_ready`]).
+static READY_MS: OnceLock<u64> = OnceLock::new();
+/// A start slower than this is written to the log (T-INV-71, STAB-21).
+pub const SLOW_START_MS: u64 = 5_000;
+
+/// The main window's first heartbeat, sent after its first paint (T-INV-71, STAB-21): the time since the process
+/// started is kept for the report, and written to the log when it is over [`SLOW_START_MS`]. Later calls do nothing.
+pub fn note_ready() {
+    if READY_MS.get().is_some() {
+        return;
+    }
+    let Some(ms) = process_age_ms() else { return };
+    if READY_MS.set(ms).is_ok() && ms > SLOW_START_MS {
+        warn(
+            "startup",
+            &format!("kodare: a slow start: ready in {ms} ms"),
+        );
+    }
+}
+
+/// How long ago this process started, in milliseconds, to the clock tick (10 ms; [`crate::platform::process`]).
+pub fn process_age_ms() -> Option<u64> {
+    crate::platform::process::own_age_ms()
+}
+
+/// "ready in 840 ms (process start to the main window's first paint)", or why there is no number.
+pub fn startup_line(ready_ms: Option<u64>) -> String {
+    match ready_ms {
+        Some(ms) => format!("ready in {ms} ms (process start to the main window's first paint)"),
+        None => "not measured (the main window has not painted yet)".into(),
+    }
+}
+
+/// The resident memory of this process and of the WebKit processes below it (the web page, network, GPU; a sandboxed
+/// one under its `bwrap`), from `/proc` ([`crate::platform::process`]).
+pub fn memory_line() -> String {
+    use crate::platform::process;
+    let Some(backend) = process::resident_kib(None) else {
+        return "unknown (no /proc)".into();
+    };
+    let processes = process::table();
+    let (mut web, mut count) = (0u64, 0usize);
+    for pid in webkit_below(&processes, std::process::id()) {
+        if let Some(kib) = process::resident_kib(Some(pid)) {
+            web += kib;
+            count += 1;
+        }
+    }
+    let mib = |kib: u64| kib.div_ceil(1024);
+    format!(
+        "Kodare {} MB, {count} WebKit process{} {} MB (resident)",
+        mib(backend),
+        if count == 1 { "" } else { "es" },
+        mib(web)
+    )
+}
+
+/// The WebKit processes (`WebKitWebProces`, `WebKitNetworkP`, …) among `processes` that descend from `root`.
+pub fn webkit_below(processes: &[(u32, u32, String)], root: u32) -> Vec<u32> {
+    let parent = |pid: u32| processes.iter().find(|p| p.0 == pid).map(|p| p.1);
+    processes
+        .iter()
+        .filter(|(_, _, comm)| comm.starts_with("WebKit"))
+        .filter(|(pid, _, _)| {
+            // Up the parents, at most 16 steps (a loop in the table cannot hold it).
+            let mut at = *pid;
+            for _ in 0..16 {
+                match parent(at) {
+                    Some(p) if p == root => return true,
+                    Some(p) if p > 1 => at = p,
+                    _ => return false,
+                }
+            }
+            false
+        })
+        .map(|p| p.0)
+        .collect()
 }
 
 /// `PRETTY_NAME` (else `NAME` + `VERSION_ID`) from the text of `/etc/os-release`.
@@ -280,6 +368,10 @@ pub fn report(log: Option<&Log>, version: &str, system: &System) -> String {
     out.push_str(&format!("System: {}\n", system.os));
     out.push_str(&format!("Kernel: {} ({})\n", system.kernel, system.arch));
     out.push_str(&format!("Desktop: {}\n", system.desktop));
+    out.push_str(&format!("Web process sandbox: {}\n", system.web_sandbox));
+    out.push_str(&format!("Rendering: {}\n", system.rendering));
+    out.push_str(&format!("Start-up: {}\n", system.startup));
+    out.push_str(&format!("Memory: {}\n", system.memory));
     out.push_str(&format!("Tauri: {}\n", tauri::VERSION));
     match log {
         None => out.push_str("\nNo log: neither XDG_STATE_HOME nor HOME is set.\n"),
@@ -331,6 +423,65 @@ pub fn install_panic_hook(log: Option<Arc<Log>>) {
         let _ = log.append("panic", &format!("thread '{name}'{place}: {payload}"));
         previous(info);
     }));
+}
+
+/// Backend warnings written to the log per hour at most (STAB-04): a repeating failure cannot fill it; stderr still
+/// gets every one.
+pub const WARNINGS_PER_HOUR: u32 = 60;
+
+/// Counts warnings for [`WARNINGS_PER_HOUR`]: (the hour, warnings written in it).
+static WARNED: Mutex<(u64, u32)> = Mutex::new((0, 0));
+
+/// Whether a warning at `now` (seconds since the epoch) may still be written this hour; counts it when so.
+pub fn warning_allowed(state: &mut (u64, u32), now: u64) -> bool {
+    let hour = now / 3600;
+    if state.0 != hour {
+        *state = (hour, 0);
+    }
+    state.1 += 1;
+    match state.1.cmp(&WARNINGS_PER_HOUR) {
+        std::cmp::Ordering::Less | std::cmp::Ordering::Equal => true,
+        std::cmp::Ordering::Greater => false,
+    }
+}
+
+/// A problem the backend handled but the user may need to know about in a bug report (STAB-04): printed to stderr as
+/// before and written to the log as `backend/<source>` (redacted; a leading "kodare: " dropped), at most
+/// [`WARNINGS_PER_HOUR`] an hour. Never fails or panics. Use it through [`crate::diag_warn!`].
+pub fn warn(source: &str, message: &str) {
+    eprintln!("{message}");
+    if !logs_warnings() {
+        return;
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let allowed = WARNED
+        .lock()
+        .map(|mut s| warning_allowed(&mut s, now))
+        .unwrap_or(false);
+    if !allowed {
+        return;
+    }
+    if let Some(log) = log() {
+        let text = message.strip_prefix("kodare: ").unwrap_or(message);
+        let _ = log.append(&format!("backend/{source}"), text);
+    }
+}
+
+/// Whether [`warn`] writes to the log: not in a test build (`cargo test`, the `test-support` feature) unless it is the
+/// E2E app, which runs with its own `KODARE_DBUS_ID` and a state folder of the run. Otherwise the tests' expected
+/// failures (a record in a temporary folder, an invalid path) filled the developer's own `kodare.log` (2026-11-30).
+fn logs_warnings() -> bool {
+    !(cfg!(test) || cfg!(feature = "test-support")) || std::env::var_os("KODARE_DBUS_ID").is_some()
+}
+
+/// `diag_warn!("window", "kodare: could not … {e}")`: [`warn`] with `format!` arguments (STAB-04).
+#[macro_export]
+macro_rules! diag_warn {
+    ($source:expr, $($arg:tt)*) => {
+        $crate::diagnostics::warn($source, &format!($($arg)*))
+    };
 }
 
 /// An unhandled error or rejected promise in the window (REQ-DIAG-01): one entry from `window`. Failing to write is
@@ -510,6 +661,29 @@ mod tests {
     }
 
     #[test]
+    fn process_age_memory_and_webkit_children_from_proc_texts() {
+        // The `/proc` texts themselves are parsed in `platform::process` (its tests, T-INV-84).
+        // A direct child, one under its sandbox (bwrap), and neither a stranger's nor another program.
+        let p = |pid: u32, ppid: u32, comm: &str| (pid, ppid, comm.to_owned());
+        let procs = [
+            p(4242, 1, "kodare"),
+            p(777, 4242, "WebKitNetworkP"),
+            p(800, 4242, "bwrap"),
+            p(801, 800, "WebKitWebProces"),
+            p(900, 1, "WebKitWebProces"),
+            p(901, 4242, "bash"),
+        ];
+        assert_eq!(webkit_below(&procs, 4242), [777, 801]);
+        assert_eq!(
+            startup_line(None),
+            "not measured (the main window has not painted yet)"
+        );
+        // This process: a real age and a real line.
+        assert!(process_age_ms().is_some());
+        assert!(memory_line().starts_with("Kodare "));
+    }
+
+    #[test]
     fn a_report_holds_the_system_and_the_newest_entries_redacted() {
         let t = tempfile::tempdir().unwrap();
         let home = t.path().to_str().unwrap().to_owned();
@@ -519,11 +693,21 @@ mod tests {
             kernel: "6.1".into(),
             arch: "x86_64".into(),
             desktop: "KDE (wayland)".into(),
+            web_sandbox: "on (bubblewrap)".into(),
+            rendering: "default (GPU buffers)".into(),
+            startup: startup_line(Some(840)),
+            memory: "Kodare 80 MB, 3 WebKit processes 400 MB (resident)".into(),
         };
         let empty = report(Some(&log), "0.1.0 · build 1", &system);
         assert!(empty.contains("Version: 0.1.0 · build 1\n"));
         assert!(empty.contains("System: Fedora Linux 44\n"));
         assert!(empty.contains("Kernel: 6.1 (x86_64)\n"));
+        assert!(empty.contains("Web process sandbox: on (bubblewrap)\n"));
+        assert!(empty.contains("Rendering: default (GPU buffers)\n"));
+        assert!(empty.contains(
+            "Start-up: ready in 840 ms (process start to the main window's first paint)\n"
+        ));
+        assert!(empty.contains("Memory: Kodare 80 MB, 3 WebKit processes 400 MB (resident)\n"));
         assert!(empty.contains("Log: ~/.local/state/kodare/kodare.log — no errors recorded\n"));
         for i in 0..(REPORT_ENTRIES + 5) {
             log.append("window", &format!("error {i}")).unwrap();

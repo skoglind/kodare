@@ -41,3 +41,46 @@ describe("Mermaid under a frozen Object.prototype", () => {
     expect(output).toMatch(/read.only/i);
   }, 90_000);
 });
+
+describe("Editor grammars under a frozen Object.prototype (T-INV-62)", () => {
+  const probe = (hooks: boolean) => {
+    const out = execFileSync(
+      process.execPath,
+      [...(hooks ? ["--import", "./tests/frozen/register.mjs"] : []), "tests/frozen/grammars.mjs"],
+      { cwd: root, encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    return JSON.parse(out.trim().split("\n").at(-1)!) as {
+      keys: string[];
+      parsed: string[];
+      failures: { step: string; error: string; frozen: boolean }[];
+    };
+  };
+
+  it("loads every grammar, the lazily imported ones included, and parses with each", () => {
+    const result = probe(true);
+    expect(result.failures).toEqual([]);
+    expect(result.parsed).toEqual(result.keys);
+    expect(result.keys.length).toBeGreaterThan(30);
+  }, 90_000);
+
+  it("the check itself notices a missing rewrite (the C-family modes)", () => {
+    const result = probe(false);
+    expect(result.failures.filter((f) => f.frozen).map((f) => f.step)).toContain("java");
+  }, 90_000);
+});
+
+describe("Markdown plug-ins under a frozen Object.prototype (T-INV-66)", () => {
+  it("markdown-it-footnote and prosemirror-inputrules load; the editable preview parses, edits and writes", () => {
+    const out = execFileSync(
+      process.execPath,
+      ["--import", "./tests/frozen/register.mjs", "tests/frozen/markdown.mjs"],
+      { cwd: root, encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const result = JSON.parse(out.trim().split("\n").at(-1)!) as {
+      done: string[];
+      failures: { step: string; error: string }[];
+    };
+    expect(result.failures).toEqual([]);
+    expect(result.done).toEqual(["load model", "load structure", "round trip", "edit a table"]);
+  }, 90_000);
+});
