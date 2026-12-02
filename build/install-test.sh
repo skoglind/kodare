@@ -267,9 +267,16 @@ in_container() { # <kind> <package file, under /pkgs> <version from the file nam
     for size in 32x32 64x64 128x128 256x256@2 512x512; do
       [ -s "/usr/share/icons/hicolor/$size/apps/kodare.png" ] || fail "no $size icon"
     done
-    # The man pages of the four commands (TASK-000095).
+    # The man pages of the four commands (TASK-000095). The AUR package: makepkg gzips them, and the Arch image's
+    # pacman.conf has `NoExtract = usr/share/man/*` (pacman leaves them out of a slim container), so its file list is
+    # checked instead of the disk.
     for f in "${bins[@]}"; do
-      [ -s "/usr/share/man/man1/$f.1" ] || fail "no man page /usr/share/man/man1/$f.1"
+      if [ "$kind" = aur ]; then
+        pacman -Qlq kodare-bin | grep -qE "^/usr/share/man/man1/$f\.1(\.gz)?\$" ||
+          fail "kodare-bin lists no man page /usr/share/man/man1/$f.1[.gz]"
+      else
+        [ -s "/usr/share/man/man1/$f.1" ] || fail "no man page /usr/share/man/man1/$f.1"
+      fi
     done
     if [ "$kind" = rpm ]; then
       rpm -qf /usr/bin/kodare-decision | grep -q '^kodare-' || fail "rpm does not own /usr/bin/kodare-decision"

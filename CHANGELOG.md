@@ -3,7 +3,7 @@
 User-facing changes in each release of Kodare. Releases and their packages:
 <https://github.com/skoglind/kodare/releases>.
 
-## 26.4.0875 (beta, 2026-12-02)
+## 26.4.0881 (beta, 2026-12-02)
 
 ### Projects and the window
 
