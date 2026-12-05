@@ -63,7 +63,7 @@ gtk = "0.18"
 # The activation token's setters on GDK's Wayland and X11 displays (TASK-000056); already in the tree through Tao.
 gdkwayland-sys = "0.18"
 gdkx11-sys = "0.18"
-zbus = "5"
+zbus = "6"
 # The single-instance hand-over over D-Bus (macOS has its own socket, `platform/macos/instance.rs`; TASK-000122).
 tauri-plugin-single-instance = "2"
 # Already in the tree through tauri-plugin-dialog: the "Kodare is not responding" dialog of a second start, shown
