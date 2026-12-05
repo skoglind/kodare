@@ -3,10 +3,12 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::git::{self, DiffScope, GitStatus, Operation, RepoStatus};
 use kodare_lib::proc::{self, ProcError, Spec};
 
@@ -32,9 +34,20 @@ fn sh(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
 }
 
+/// `p` as a shell command that Git runs reads it: as it is on Unix; on Windows with `/` (Git for Windows runs such a
+/// command through its `sh`, where an unquoted `\` is an escape, and it takes `C:/…` as the same path).
+fn sh_path(p: &Path) -> String {
+    let shown = p.display().to_string();
+    if cfg!(windows) {
+        shown.replace('\\', "/")
+    } else {
+        shown
+    }
+}
+
 fn repo() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     sh(&root, &["init", "-q"]);
     (dir, root)
 }
@@ -121,7 +134,7 @@ fn ahead_and_behind_an_upstream() {
     let (_d, upstream) = repo();
     commit(&upstream, "a.txt", "a\n", "base");
     let clone_dir = tempfile::tempdir().unwrap();
-    let clone = clone_dir.path().canonicalize().unwrap().join("c");
+    let clone = clone_dir.path().canonical().unwrap().join("c");
     sh(
         clone_dir.path(),
         &[
@@ -195,16 +208,22 @@ fn the_path_list_is_bounded_and_odd_names_survive() {
     let (_d, root) = repo();
     commit(&root, "keep.txt", "k\n", "one");
     fs::write(root.join("with space.txt"), "x").unwrap();
+    // A newline and bytes that are not UTF-8 in a name: Unix only (Windows refuses control characters in names, and
+    // its names are UTF-16).
+    #[cfg(unix)]
     fs::write(root.join("new\nline.txt"), "x").unwrap();
-    let raw = OsStr::from_bytes(b"bad\xffname.txt");
     // APFS (macOS) refuses a name that is not UTF-8 (TASK-000023): that part is checked where it can exist.
-    let non_utf8 = match fs::write(root.join(raw), "x") {
+    #[cfg(unix)]
+    let non_utf8 = match fs::write(root.join(OsStr::from_bytes(b"bad\xffname.txt")), "x") {
         Err(e) if e.raw_os_error() == Some(libc::EILSEQ) => false,
         r => r.map(|()| true).unwrap(),
     };
+    #[cfg(windows)]
+    let non_utf8 = false;
     let s = status(&root);
     let names: Vec<&str> = s.paths.iter().map(|p| p.display.as_str()).collect();
     assert!(names.contains(&"with space.txt"), "{names:?}");
+    #[cfg(unix)]
     assert!(names.contains(&"new\nline.txt"), "{names:?}");
     // A name that is not UTF-8 keeps its bytes in the wire path (D-026), so it opens.
     if non_utf8 {
@@ -239,7 +258,7 @@ fn a_project_in_a_subfolder_gets_wire_paths_only_for_its_own_files() {
 #[test]
 fn not_a_repository_and_git_missing_are_states() {
     let dir = tempfile::tempdir().unwrap();
-    let plain = dir.path().canonicalize().unwrap();
+    let plain = dir.path().canonical().unwrap();
     // Not inside any repository (a ceiling would be needed if /tmp were in one; it is not on the test machines).
     assert_eq!(git::status(&plain).unwrap(), GitStatus::NotRepository);
     assert_eq!(
@@ -286,14 +305,18 @@ fn reading_never_changes_the_repository_and_a_hostile_config_runs_nothing() {
     let marker = elsewhere.path().join("pwned-marker");
     let hooks = root.join(".git/evil-hooks");
     fs::create_dir(&hooks).unwrap();
-    let script = format!("#!/bin/sh\ntouch {}\n", marker.display());
+    let script = format!("#!/bin/sh\ntouch {}\n", sh_path(&marker));
     for hook in [
         "post-index-change",
         "reference-transaction",
         "post-checkout",
     ] {
-        // Runnable at once: a hook that is "Text file busy" would not run either, and prove nothing.
+        // Runnable at once: a hook that is "Text file busy" would not run either, and prove nothing (Unix; Windows
+        // has no such race, and Git for Windows runs a hook through its `sh` whatever its mode).
+        #[cfg(unix)]
         support::write_program(&hooks.join(hook), &script);
+        #[cfg(windows)]
+        fs::write(hooks.join(hook), &script).unwrap();
     }
     let mut config = fs::read_to_string(root.join(".git/config")).unwrap();
     config.push_str(&format!(
@@ -301,9 +324,9 @@ fn reading_never_changes_the_repository_and_a_hostile_config_runs_nothing() {
          [log]\n\tshowSignature = true\n[gpg]\n\tprogram = {m}\n\
          [filter \"evil\"]\n\tclean = {m}; cat\n\tsmudge = cat\n\trequired = true\n\
          [filter \"other\"]\n\tprocess = {m}\n",
-        m = format!("touch {}", marker.display()),
-        h = hooks.display(),
-        mk = marker.display(),
+        m = format!("touch {}", sh_path(&marker)),
+        h = sh_path(&hooks),
+        mk = sh_path(&marker),
     ));
     fs::write(root.join(".git/config"), config).unwrap();
     let before = snapshot(&root.join(".git"));
@@ -366,11 +389,11 @@ fn posing_partial_clone(marker: &Path) -> (tempfile::TempDir, PathBuf) {
         ("protocol.ssh.allow", "always".to_owned()),
         (
             "core.sshCommand",
-            format!("sh -c 'touch {}' --", marker.display()),
+            format!("sh -c 'touch {}' --", sh_path(marker)),
         ),
         (
             "remote.origin.uploadpack",
-            format!("sh -c 'touch {}; exit 1' #", marker.display()),
+            format!("sh -c 'touch {}; exit 1' #", sh_path(marker)),
         ),
     ] {
         sh(&victim, &["config", k, &v]);
@@ -446,7 +469,7 @@ fn no_transport_runs_even_where_the_repository_allows_its_protocol() {
 fn a_bare_repository_inside_the_project_is_not_used() {
     // F-M9-S-02: a bare repository committed as plain files must not supply its configuration.
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     sh(&root, &["init", "-q", "--bare", "inner"]);
     assert_ne!(
         git::status(&root.join("inner")).map(|s| matches!(s, GitStatus::Repository(_))),
@@ -459,6 +482,7 @@ fn a_bare_repository_inside_the_project_is_not_used() {
 /// A stand-in for an old Git: `--version` names `version`, `--no-lazy-fetch` is refused as a Git before 2.45 refuses
 /// it, and everything else runs the real Git without the protections an old one lacks (`GIT_NO_LAZY_FETCH` unset,
 /// `safe.bareRepository` as if unknown).
+#[cfg(unix)] // a fake git: a `#!/bin/sh` script, which Windows cannot start as a program
 fn old_git(version: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("git");
@@ -567,6 +591,7 @@ fn the_old_git_check_by_version() {
     assert_eq!(check(Some(V(2, 34, 1)), true), Ok(()));
 }
 
+#[cfg(unix)] // a fake git: a `#!/bin/sh` script, which Windows cannot start as a program
 #[test]
 fn an_old_git_reads_a_repository_without_the_flag_it_lacks() {
     let (_g, old) = old_git("2.34.1");
@@ -593,11 +618,12 @@ fn an_old_git_reads_a_repository_without_the_flag_it_lacks() {
     ));
     let plain = tempfile::tempdir().unwrap();
     assert_eq!(
-        git::status_using(old.as_os_str(), &plain.path().canonicalize().unwrap()).unwrap(),
+        git::status_using(old.as_os_str(), &plain.path().canonical().unwrap()).unwrap(),
         GitStatus::NotRepository
     );
 }
 
+#[cfg(unix)] // a fake git: a `#!/bin/sh` script, which Windows cannot start as a program
 #[test]
 fn an_old_git_refuses_a_partial_clone_and_runs_no_transport() {
     let elsewhere = tempfile::tempdir().unwrap();
@@ -621,11 +647,12 @@ fn an_old_git_refuses_a_partial_clone_and_runs_no_transport() {
     assert!(marker.exists(), "the stand-in did not fetch");
 }
 
+#[cfg(unix)] // a fake git: a `#!/bin/sh` script, which Windows cannot start as a program
 #[test]
 fn an_old_git_refuses_a_bare_repository_found_by_discovery() {
     // F-M9-S-02 for a Git without `safe.bareRepository` (before 2.38).
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     sh(&root, &["init", "-q", "--bare", "inner"]);
     let inner = root.join("inner");
     assert_eq!(git::implicit_bare_repository(&inner), Some(inner.clone()));
@@ -657,6 +684,7 @@ fn an_old_git_refuses_a_bare_repository_found_by_discovery() {
     ));
 }
 
+#[cfg(unix)] // a fake git: a `#!/bin/sh` script, which Windows cannot start as a program
 #[test]
 fn too_old_a_git_gets_one_message_everywhere() {
     let (_g, old) = old_git("2.20.1");
@@ -776,7 +804,7 @@ fn without_a_tag_all_commits_up_to_the_bound() {
 #[test]
 fn the_log_of_no_repository_and_without_git() {
     let dir = tempfile::tempdir().unwrap();
-    let plain = dir.path().canonicalize().unwrap();
+    let plain = dir.path().canonical().unwrap();
     assert_eq!(
         git::log(&plain, git::LogRange::Last(10)).unwrap(),
         git::GitLog::NotRepository
@@ -879,7 +907,7 @@ fn no_tags_before_the_first_commit_or_without_a_repository() {
     let (_d, root) = repo();
     assert_eq!(git::tags(&root, 10).unwrap(), vec![]);
     let dir = tempfile::tempdir().unwrap();
-    let plain = dir.path().canonicalize().unwrap();
+    let plain = dir.path().canonical().unwrap();
     assert_eq!(git::tags(&plain, 10).unwrap(), vec![]);
     assert_eq!(
         git::tags_using(OsStr::new("/nonexistent/git"), &plain, 10).unwrap(),
@@ -1004,7 +1032,7 @@ fn a_commit_names_its_message_and_files_with_the_project_paths() {
     assert!(git::commit(&root, "HEAD").is_err());
     assert!(git::commit(&root, "--all").is_err());
     let dir = tempfile::tempdir().unwrap();
-    let plain = dir.path().canonicalize().unwrap();
+    let plain = dir.path().canonical().unwrap();
     assert_eq!(
         git::commit(&plain, "abcd").unwrap(),
         git::CommitDetail::NotRepository
@@ -1085,11 +1113,14 @@ fn a_commit_shows_each_files_change_against_its_first_parent() {
         text.contains("new file mode") && text.contains("+top\n"),
         "{text}"
     );
-    // A name that looks like a pathspec is taken literally.
-    commit(&root, "*.txt", "star\n", "star");
-    let star = sh(&root, &["rev-parse", "HEAD"]).trim().to_owned();
-    let text = commit_diff_text(&root, &star, "*.txt", None);
-    assert!(text.contains("+star") && !text.contains("top"), "{text}");
+    // A name that looks like a pathspec is taken literally (Unix: `*` cannot be in a Windows file name).
+    #[cfg(unix)]
+    {
+        commit(&root, "*.txt", "star\n", "star");
+        let star = sh(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+        let text = commit_diff_text(&root, &star, "*.txt", None);
+        assert!(text.contains("+star") && !text.contains("top"), "{text}");
+    }
 
     assert_eq!(
         git::commit_diff(&root, "deadbeefdeadbeef", Path::new("a"), None).unwrap(),
@@ -1112,7 +1143,7 @@ fn a_commit_shows_each_files_change_against_its_first_parent() {
         );
     }
     let dir = tempfile::tempdir().unwrap();
-    let plain = dir.path().canonicalize().unwrap();
+    let plain = dir.path().canonical().unwrap();
     assert_eq!(
         git::commit_diff(&plain, "abcd", Path::new("a"), None).unwrap(),
         git::CommitDiff::NotRepository
@@ -1197,22 +1228,25 @@ fn a_files_history_follows_renames_and_a_folders_lists_its_commits() {
     // A project in a subfolder: paths are the project's.
     assert_eq!(history_of(&root.join("src"), "b.txt").len(), 3);
     assert_eq!(history_of(&root.join("src"), "").len(), 3);
-    // A name that looks like a pathspec is taken literally.
-    commit(&root, "*.txt", "star\n", "star");
-    assert_eq!(history_of(&root, "*.txt"), vec!["star"]);
+    // A name that looks like a pathspec is taken literally (Unix: `*` cannot be in a Windows file name).
+    #[cfg(unix)]
+    {
+        commit(&root, "*.txt", "star\n", "star");
+        assert_eq!(history_of(&root, "*.txt"), vec!["star"]);
+    }
 
     // Only paths in the project.
     for bad in ["../x", "/etc", "a/../b"] {
         assert!(git::history(&root, Path::new(bad)).is_err(), "{bad}");
     }
     let outside = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink(outside.path(), root.join("out")).unwrap();
+    kodare_core::platform::os::symlink(outside.path(), root.join("out")).unwrap();
     assert!(git::history(&root, Path::new("out")).is_err());
     // Before the first commit, outside a repository, without Git.
     let (_e, empty) = repo();
     assert_eq!(history_of(&empty, ""), Vec::<String>::new());
     let dir = tempfile::tempdir().unwrap();
-    let plain = dir.path().canonicalize().unwrap();
+    let plain = dir.path().canonical().unwrap();
     assert_eq!(
         git::history(&plain, Path::new("")).unwrap(),
         git::GitLog::NotRepository
@@ -1228,7 +1262,7 @@ fn the_status_lists_the_unpushed_commits_and_the_stashes() {
     let (_d, upstream) = repo();
     commit(&upstream, "a.txt", "a\n", "base");
     let clone_dir = tempfile::tempdir().unwrap();
-    let clone = clone_dir.path().canonicalize().unwrap().join("c");
+    let clone = clone_dir.path().canonical().unwrap().join("c");
     sh(
         clone_dir.path(),
         &[
@@ -1454,7 +1488,7 @@ fn a_file_diff_runs_no_filter_or_external_program_and_takes_only_project_paths()
     let (_d, root) = repo();
     commit(&root, "a.txt", "a\n", "First");
     let marker = root.join("ran");
-    let cmd = format!("touch {}", marker.display());
+    let cmd = format!("touch {}", sh_path(&marker));
     sh(&root, &["config", "diff.external", &cmd]);
     sh(&root, &["config", "filter.evil.clean", &cmd]);
     fs::write(root.join(".gitattributes"), "*.txt filter=evil diff=evil\n").unwrap();
@@ -1469,13 +1503,16 @@ fn a_file_diff_runs_no_filter_or_external_program_and_takes_only_project_paths()
             "{bad}"
         );
     }
-    // A pathspec-looking name is taken literally.
-    fs::write(root.join("*.txt"), "star\n").unwrap();
-    assert!(diff_text(&root, "*.txt").0.contains("+star"));
+    // A pathspec-looking name is taken literally (Unix: `*` cannot be in a Windows file name).
+    #[cfg(unix)]
+    {
+        fs::write(root.join("*.txt"), "star\n").unwrap();
+        assert!(diff_text(&root, "*.txt").0.contains("+star"));
+    }
     let plain = tempfile::tempdir().unwrap();
     assert_eq!(
         git::diff(
-            &plain.path().canonicalize().unwrap(),
+            &plain.path().canonical().unwrap(),
             Path::new("x"),
             DiffScope::All
         )
@@ -1491,8 +1528,9 @@ fn a_file_diff_does_not_follow_links_out_of_the_project_or_open_a_fifo() {
     commit(&root, "a.txt", "a\n", "First");
     let outside = tempfile::tempdir().unwrap();
     fs::write(outside.path().join("secret"), "SECRET\n").unwrap();
-    std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
-    std::os::unix::fs::symlink(outside.path().join("secret"), root.join("file-link")).unwrap();
+    kodare_core::platform::os::symlink(outside.path(), root.join("link")).unwrap();
+    kodare_core::platform::os::symlink(outside.path().join("secret"), root.join("file-link"))
+        .unwrap();
     for bad in ["link/secret", "file-link", "link"] {
         match git::diff(&root, Path::new(bad), DiffScope::All) {
             Err(_) => {}
@@ -1502,17 +1540,21 @@ fn a_file_diff_does_not_follow_links_out_of_the_project_or_open_a_fifo() {
             Ok(other) => panic!("{bad}: {other:?}"),
         }
     }
-    let fifo = root.join("pipe");
-    assert!(Command::new("mkfifo")
-        .arg(&fifo)
-        .status()
-        .unwrap()
-        .success());
-    let started = std::time::Instant::now();
-    assert!(git::diff(&root, Path::new("pipe"), DiffScope::All).is_err());
-    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    // A FIFO (Unix: Windows has none in its file system; Git for Windows' `mkfifo` makes a plain file).
+    #[cfg(unix)]
+    {
+        let fifo = root.join("pipe");
+        assert!(Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let started = std::time::Instant::now();
+        assert!(git::diff(&root, Path::new("pipe"), DiffScope::All).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
     // A link to a file inside is diffed as that file.
-    std::os::unix::fs::symlink(root.join("a.txt"), root.join("inner")).unwrap();
+    kodare_core::platform::os::symlink(root.join("a.txt"), root.join("inner")).unwrap();
     fs::write(root.join("a.txt"), "b\n").unwrap();
     assert!(diff_text(&root, "inner").0.contains("+b"));
 }
@@ -1558,7 +1600,7 @@ fn blame_is_unavailable_for_untracked_files_and_outside_a_repository() {
         git::FileBlame::Unavailable
     );
     let plain = tempfile::tempdir().unwrap();
-    let plain = plain.path().canonicalize().unwrap();
+    let plain = plain.path().canonical().unwrap();
     fs::write(plain.join("a.txt"), "a\n").unwrap();
     assert_eq!(
         git::blame(&plain, Path::new("a.txt")).unwrap(),
@@ -1574,7 +1616,7 @@ fn blame_runs_no_filter_or_textconv_program() {
     let (_d, root) = repo();
     commit(&root, "a.txt", "a\n", "First");
     let marker = root.join("ran");
-    let cmd = format!("touch {}", marker.display());
+    let cmd = format!("touch {}", sh_path(&marker));
     sh(&root, &["config", "filter.evil.clean", &cmd]);
     sh(&root, &["config", "diff.evil.textconv", &cmd]);
     fs::write(root.join(".gitattributes"), "*.txt filter=evil diff=evil\n").unwrap();
@@ -1615,7 +1657,7 @@ fn no_call_rewrites_the_index_or_runs_a_configured_hook() {
             &[
                 "config",
                 &format!("hook.evil-{event}.command"),
-                &format!("touch {}", marker.display()),
+                &format!("touch {}", sh_path(&marker)),
             ],
         );
     }
@@ -1668,7 +1710,7 @@ fn a_commit_diff_runs_no_external_diff_or_textconv_program() {
     commit(&root, "a.txt", "a\n", "First");
     commit(&root, "a.txt", "b\n", "Second");
     let marker = root.join("ran");
-    let cmd = format!("touch {}", marker.display());
+    let cmd = format!("touch {}", sh_path(&marker));
     sh(&root, &["config", "diff.external", &cmd]);
     sh(&root, &["config", "diff.evil.textconv", &cmd]);
     sh(&root, &["config", "diff.evil.command", &cmd]);
@@ -1764,6 +1806,7 @@ fn the_repositorys_caches_are_used_without_starting_a_daemon_or_writing_the_repo
 }
 
 /// A git that takes `secs` seconds to list untracked files (`--untracked-files=normal`) and is the real one otherwise.
+#[cfg(unix)] // a fake git: a `#!/bin/sh` script, which Windows cannot start as a program
 fn slow_untracked_git(secs: u32) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("git");
@@ -1778,6 +1821,7 @@ fn slow_untracked_git(secs: u32) -> (tempfile::TempDir, PathBuf) {
     (dir, path)
 }
 
+#[cfg(unix)] // a fake git: a `#!/bin/sh` script, which Windows cannot start as a program
 #[test]
 fn a_status_out_of_time_listing_untracked_files_leaves_them_out_for_a_while() {
     let (_d, root) = repo();

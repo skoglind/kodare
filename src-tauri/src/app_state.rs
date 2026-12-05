@@ -261,7 +261,7 @@ pub fn home_folders(home: Option<&Path>) -> Vec<String> {
         }
     };
     push(home);
-    if let Ok(canonical) = std::fs::canonicalize(home) {
+    if let Ok(canonical) = kodare_core::platform::os::canonicalize(home) {
         push(&canonical);
     }
     homes
@@ -530,7 +530,7 @@ impl AppStateStore {
 #[tauri::command(async)]
 pub fn app_state_load(store: tauri::State<'_, AppStateStore>) -> AppResult<AppStateLoaded> {
     let mut loaded = store.load(crate::paths::config_dir().as_deref());
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::xdg::home();
     loaded.homes = home_folders(home.as_deref());
     Ok(loaded)
 }

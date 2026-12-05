@@ -2,7 +2,10 @@
 
 use std::path::PathBuf;
 
-use kodare_lib::agents::{list_at, match_projects, parse, AgentsList, Session};
+use kodare_core::platform::os::Canonical;
+#[cfg(unix)]
+use kodare_lib::agents::{list_at, AgentsList};
+use kodare_lib::agents::{match_projects, parse, Session};
 
 mod support;
 
@@ -81,6 +84,7 @@ fn output_that_is_not_understood_is_an_error_never_an_empty_list() {
 }
 
 #[test]
+#[cfg(unix)] // fake `claude` scripts for /bin/sh
 fn the_list_names_the_version_when_the_output_is_not_understood() {
     let tmp = tempfile::tempdir().unwrap();
     let fake = |name: &str, body: &str| support::write_script(&tmp.path().join(name), body);
@@ -118,28 +122,30 @@ fn the_list_names_the_version_when_the_output_is_not_understood() {
 #[test]
 fn sessions_match_projects_by_canonical_cwd_not_by_prefix() {
     let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path().canonicalize().unwrap();
+    let base = tmp.path().canonical().unwrap();
+    // Per component: the canonical folders have the platform's separators.
+    let join = |d: &str| d.split('/').fold(base.clone(), |p, c| p.join(c));
     for d in ["proj/sub", "proj-other"] {
-        std::fs::create_dir_all(base.join(d)).unwrap();
+        std::fs::create_dir_all(join(d)).unwrap();
     }
-    std::os::unix::fs::symlink(base.join("proj"), base.join("link")).unwrap();
+    kodare_core::platform::os::symlink(base.join("proj"), base.join("link")).unwrap();
     let roots = vec![("p1".to_owned(), base.join("proj"))];
     let at = |cwd: PathBuf| Session {
         cwd: Some(cwd.display().to_string()),
         ..Session::default()
     };
     let mut s = vec![
-        at(base.join("proj")),
-        at(base.join("proj/sub")),
-        at(base.join("proj-other")),
-        at(base.join("link/sub")),
+        at(join("proj")),
+        at(join("proj/sub")),
+        at(join("proj-other")),
+        at(join("link/sub")),
         Session::default(),
     ];
     match_projects(&mut s, &roots);
     let got: Vec<bool> = s.iter().map(|x| x.projects == ["p1"]).collect();
     assert_eq!(got, [true, true, false, true, false]);
     // The folder the match used (F-M10-A-04): through the link, the canonical one, so the widget shows it relative.
-    let shown = |d: &str| Some(base.join(d).display().to_string());
+    let shown = |d: &str| Some(join(d).display().to_string());
     let got: Vec<Option<String>> = s.iter().map(|x| x.canonical_cwd.clone()).collect();
     assert_eq!(
         got,
@@ -154,6 +160,7 @@ fn sessions_match_projects_by_canonical_cwd_not_by_prefix() {
 }
 
 #[test]
+#[cfg(unix)] // fake `claude` scripts for /bin/sh
 fn a_hung_claude_is_ended_after_the_time_limit_and_does_not_hold_up_another_call() {
     // BL-07 / F-M10-Q-01 (gap M10-04): `claude agents --json` that never answers. The command runs off the main thread
     // (`agents_list` uses spawn_blocking); here: the hung call ends with an error at the CLI's time limit, and a

@@ -32,7 +32,10 @@ const jobs = (
 ).jobs;
 const sumsStep = jobs.publish?.steps.find((s) => s.run?.includes("xargs sha256sum > SHA256SUMS"));
 
-describe("build/release.sh embeds the update information and writes the .zsync", () => {
+// Linux release tooling (bash, ELF files, symbolic links): not run on Windows (TASK-000132).
+const linuxTools = describe.skipIf(process.platform === "win32");
+
+linuxTools("build/release.sh embeds the update information and writes the .zsync", () => {
   it("passes gh-releases-zsync for the stable AppImage's .zsync to the AppImage plugin", () => {
     expect(releaseSh).toContain(
       'update_info="gh-releases-zsync|skoglind|kodare|latest|kodare-$arch.AppImage.zsync"',

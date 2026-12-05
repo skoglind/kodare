@@ -3,13 +3,15 @@
 // the lazily imported stream modes included; T-INV-62) and parses a sample with each. Prints JSON: the grammars that
 // parsed and the failures caused by the frozen prototype.
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+// A file URL for import(): Windows' absolute paths are no module specifiers ("d:" reads as a scheme).
+const url = (...parts) => pathToFileURL(join(...parts)).href;
 
 Object.freeze(Object.prototype); // exactly what Tauri injects
 
-const { GRAMMAR_KEYS, loadGrammar } = await import(join(root, "src/ui/documents/grammars.ts"));
+const { GRAMMAR_KEYS, loadGrammar } = await import(url(root, "src/ui/documents/grammars.ts"));
 // Something of every family: C-like, markup, CSS, shell, diff, INI; with names that are Object.prototype's own.
 const SAMPLE = [
   "package main // constructor toString",

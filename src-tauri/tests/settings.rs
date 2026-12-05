@@ -1,7 +1,7 @@
 //! T-M1-03 — global and project settings (AC-M1-19, AC-M1-26).
 
+use kodare_core::platform::os::symlink;
 use std::fs;
-use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use kodare_lib::settings;
@@ -22,7 +22,7 @@ fn fixture(global: Option<&str>, project: Option<&str>) -> Fixture {
         fs::write(config.join("settings.json"), g).unwrap();
     }
     if let Some(p) = project {
-        fs::write(root.join(".kodare/settings.json"), p).unwrap();
+        fs::write(root.join(".kodare").join("settings.json"), p).unwrap();
     }
     Fixture {
         _dir: dir,
@@ -203,12 +203,16 @@ fn claude_settings_are_global_only_and_validated() {
         "project key reported: {notices}"
     );
 
-    let f = fixture(
-        Some(r#"{"claude": {"path": "/opt/claude/bin/claude"}}"#),
-        None,
-    );
+    // An absolute path on this platform (`/opt/…` has no drive on Windows).
+    let path = if cfg!(windows) {
+        r"C:\opt\claude\claude.exe"
+    } else {
+        "/opt/claude/bin/claude"
+    };
+    let global = serde_json::json!({ "claude": { "path": path } }).to_string();
+    let f = fixture(Some(&global), None);
     let c = settings::load(Some(&f.config), None).settings.claude;
-    assert_eq!(c.path.as_deref(), Some("/opt/claude/bin/claude"));
+    assert_eq!(c.path.as_deref(), Some(path));
 }
 
 #[test]
@@ -262,7 +266,7 @@ fn invalid_json_falls_back_to_defaults_with_a_notice_naming_the_file_and_leaves_
     let loaded = settings::load(Some(&f.config), Some(&f.root));
     assert_eq!(loaded.notices.len(), 2, "{:?}", loaded.notices);
     let global = f.config.join("settings.json");
-    let project = f.root.join(".kodare/settings.json");
+    let project = f.root.join(".kodare").join("settings.json");
     assert!(loaded.notices[0].contains(&global.display().to_string()));
     assert!(loaded.notices[1].contains(&project.display().to_string()));
     assert_eq!(loaded.settings, defaults_failed_closed());
@@ -296,7 +300,12 @@ fn a_parent_that_is_not_an_object_is_reported_once_by_name() {
     let n = &loaded.notices;
     assert_eq!(n.len(), 5, "{n:?}"); // terminal reported once although three keys live under it
     let global = f.config.join("settings.json").display().to_string();
-    let project = f.root.join(".kodare/settings.json").display().to_string();
+    let project = f
+        .root
+        .join(".kodare")
+        .join("settings.json")
+        .display()
+        .to_string();
     for parent in ["explorer", "terminal", "documents", "aiWorkspace"] {
         assert!(
             n.iter()
@@ -323,7 +332,12 @@ fn project_settings_cannot_set_global_only_keys() {
     );
     let loaded = settings::load(Some(&f.config), Some(&f.root));
     assert_eq!(loaded.settings, defaults());
-    let project = f.root.join(".kodare/settings.json").display().to_string();
+    let project = f
+        .root
+        .join(".kodare")
+        .join("settings.json")
+        .display()
+        .to_string();
     for key in [
         "terminal.shell",
         "terminal.fontSize",
@@ -403,7 +417,7 @@ fn a_symlinked_project_settings_file_is_not_followed_but_a_global_one_is() {
     let f = fixture(None, None);
     let target = f.config.join("real.json");
     fs::write(&target, r#"{ "explorer": { "exclude": ["linked"] } }"#).unwrap();
-    symlink(&target, f.root.join(".kodare/settings.json")).unwrap();
+    symlink(&target, f.root.join(".kodare").join("settings.json")).unwrap();
     symlink(&target, f.config.join("settings.json")).unwrap();
 
     let global_only = settings::load(Some(&f.config), None);
@@ -414,10 +428,12 @@ fn a_symlinked_project_settings_file_is_not_followed_but_a_global_one_is() {
     assert_eq!(with_project.notices.len(), 1);
     assert!(with_project.notices[0].contains("symbolic link"));
     // Loading never touches the user's files: the project symlink is left in place.
-    assert!(fs::symlink_metadata(f.root.join(".kodare/settings.json"))
-        .unwrap()
-        .file_type()
-        .is_symlink());
+    assert!(
+        fs::symlink_metadata(f.root.join(".kodare").join("settings.json"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
 }
 
 #[test]
@@ -435,7 +451,12 @@ fn wrong_types_fall_back_per_key_with_notices_naming_file_and_key() {
     let n = &loaded.notices;
     assert_eq!(n.len(), 3, "{n:?}");
     let global = f.config.join("settings.json").display().to_string();
-    let project = f.root.join(".kodare/settings.json").display().to_string();
+    let project = f
+        .root
+        .join(".kodare")
+        .join("settings.json")
+        .display()
+        .to_string();
     assert!(n
         .iter()
         .any(|m| m.contains(&global) && m.contains("updates.check")));
@@ -466,7 +487,12 @@ fn out_of_range_and_empty_values_fall_back_with_notices() {
     let n = &loaded.notices;
     assert_eq!(n.len(), 6, "{n:?}");
     let global = f.config.join("settings.json").display().to_string();
-    let project = f.root.join(".kodare/settings.json").display().to_string();
+    let project = f
+        .root
+        .join(".kodare")
+        .join("settings.json")
+        .display()
+        .to_string();
     for key in [
         "terminal.fontSize",
         "terminal.scrollback",
@@ -578,7 +604,7 @@ mod write_global_key {
         let dotfiles = tempfile::tempdir().unwrap();
         let real = dotfiles.path().join("kodare-settings.json");
         std::fs::write(&real, "{}").unwrap();
-        std::os::unix::fs::symlink(&real, global_settings_path(dir.path())).unwrap();
+        kodare_core::platform::os::symlink(&real, global_settings_path(dir.path())).unwrap();
         write_global_key(dir.path(), "terminal.fontSize", json!(20.0)).unwrap();
         assert!(std::fs::symlink_metadata(global_settings_path(dir.path()))
             .unwrap()
@@ -626,7 +652,7 @@ mod write_global_key {
         // F-T-M2-06-04: writing would turn the dotfile link into a regular file.
         let dir = tempfile::tempdir().unwrap();
         let link = global_settings_path(dir.path());
-        std::os::unix::fs::symlink(dir.path().join("missing-target.json"), &link).unwrap();
+        kodare_core::platform::os::symlink(dir.path().join("missing-target.json"), &link).unwrap();
         let err = write_global_key(dir.path(), "terminal.fontSize", json!(14)).unwrap_err();
         assert_eq!(err.kind(), "Invalid");
         assert!(std::fs::symlink_metadata(&link)
@@ -707,7 +733,7 @@ fn a_broken_edit_keeps_the_previous_settings() {
         r#"{ "terminal": { "fontSize": 20 "#,
     )
     .unwrap();
-    fs::write(f.root.join(".kodare/settings.json"), "{ oops").unwrap();
+    fs::write(f.root.join(".kodare").join("settings.json"), "{ oops").unwrap();
     let broken = settings::load(Some(&f.config), Some(&f.root));
     assert_eq!(broken.settings.terminal.font_size, 18.0);
     assert!(broken
@@ -1030,7 +1056,12 @@ mod workspace_and_jira {
         assert_eq!(jira.email.as_deref(), Some("me@team.se"));
         assert_eq!(jira.refresh_minutes, 2);
         assert_eq!(loaded.settings.claude, defaults().claude);
-        let project = f.root.join(".kodare/settings.json").display().to_string();
+        let project = f
+            .root
+            .join(".kodare")
+            .join("settings.json")
+            .display()
+            .to_string();
         for key in ["claude.path", "claude.pollSeconds"] {
             assert!(
                 loaded.notices.iter().any(|m| m.contains(&project)
@@ -1249,11 +1280,9 @@ mod write_global {
             json!({ "claude": { "autoStart": false } })
         );
         // Created the user's only (SEC-09).
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(f.config.join("settings.json"))
-            .unwrap()
-            .permissions()
-            .mode();
+        let mode = kodare_core::platform::os::mode_of(
+            &fs::metadata(f.config.join("settings.json")).unwrap(),
+        );
         assert_eq!(mode & 0o777, 0o600);
     }
 
@@ -2038,7 +2067,7 @@ fn the_github_widget_repositories_are_ticked_per_project_and_checked() {
     // config.json does not hold it (it is this machine's choice): reported there, ignored.
     let f = fixture(None, Some("{}"));
     fs::write(
-        f.root.join(".kodare/config.json"),
+        f.root.join(".kodare").join("config.json"),
         r#"{ "workspace": { "github": { "repos": ["octo/hello"] } } }"#,
     )
     .unwrap();
@@ -2343,7 +2372,7 @@ mod write_project {
         fs::write(outside.join("target.json"), "{}").unwrap();
         symlink(
             outside.join("target.json"),
-            root2.join(".kodare/settings.json"),
+            root2.join(".kodare").join("settings.json"),
         )
         .unwrap();
         assert!(write_project(&root2, &patch, Expected::Any, None).is_err());
@@ -2786,9 +2815,10 @@ mod settings_fixes {
             None,
         )
         .unwrap();
-        let v: serde_json::Value =
-            serde_json::from_slice(&fs::read(f.root.join(".kodare/settings.json")).unwrap())
-                .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(
+            &fs::read(f.root.join(".kodare").join("settings.json")).unwrap(),
+        )
+        .unwrap();
         let top: Vec<&String> = v.as_object().unwrap().keys().collect();
         assert_eq!(top, ["search", "workspace", "x"]);
     }
@@ -2928,7 +2958,7 @@ mod settings_fixes {
             Some(r#"{ "search": { "includeIgnord": true } }"#),
         );
         fs::write(
-            f.root.join(".kodare/config.json"),
+            f.root.join(".kodare").join("config.json"),
             r#"{ "jira": { "urll": "https://a.atlassian.net" } }"#,
         )
         .unwrap();
@@ -2950,11 +2980,19 @@ mod settings_fixes {
             "appearance.colour is not a Kodare setting; ignored."
         ));
         assert!(has(
-            &f.root.join(".kodare/settings.json").display().to_string(),
+            &f.root
+                .join(".kodare")
+                .join("settings.json")
+                .display()
+                .to_string(),
             "search.includeIgnord is not a Kodare setting"
         ));
         assert!(has(
-            &f.root.join(".kodare/config.json").display().to_string(),
+            &f.root
+                .join(".kodare")
+                .join("config.json")
+                .display()
+                .to_string(),
             "jira.urll is not a Kodare setting"
         ));
         assert_eq!(n.len(), 6, "{n:?}");
@@ -2979,7 +3017,11 @@ mod settings_fixes {
         let project = files.project.unwrap();
         assert_eq!(
             project.path,
-            f.root.join(".kodare/settings.json").display().to_string()
+            f.root
+                .join(".kodare")
+                .join("settings.json")
+                .display()
+                .to_string()
         );
         assert!(!project.exists);
         assert!(!files.shared.unwrap().exists);
@@ -3060,7 +3102,7 @@ mod indentation {
     use serde_json::json;
 
     fn shared(f: &Fixture, text: &str) {
-        fs::write(f.root.join(".kodare/config.json"), text).unwrap();
+        fs::write(f.root.join(".kodare").join("config.json"), text).unwrap();
     }
 
     #[test]
@@ -3110,8 +3152,8 @@ mod indentation {
             assert_eq!(loaded.settings.documents.tab_width, 4, "{bad}");
             for file in [
                 f.config.join("settings.json"),
-                f.root.join(".kodare/settings.json"),
-                f.root.join(".kodare/config.json"),
+                f.root.join(".kodare").join("settings.json"),
+                f.root.join(".kodare").join("config.json"),
             ] {
                 let file = file.display().to_string();
                 for key in ["documents.indentWith", "documents.tabWidth"] {
@@ -3152,8 +3194,8 @@ mod indentation {
             None
         )
         .is_err());
-        assert!(!f.root.join(".kodare/config.json").exists());
-        assert!(!f.root.join(".kodare/settings.json").exists());
+        assert!(!f.root.join(".kodare").join("config.json").exists());
+        assert!(!f.root.join(".kodare").join("settings.json").exists());
     }
 
     #[test]
@@ -3180,7 +3222,7 @@ mod indentation {
         assert_eq!(sharing.sources.get("documents.tabWidth"), None);
         // The local file wins over config.json, key by key.
         fs::write(
-            f.root.join(".kodare/settings.json"),
+            f.root.join(".kodare").join("settings.json"),
             r#"{ "documents": { "indentWith": "auto", "tabWidth": 2 } }"#,
         )
         .unwrap();
@@ -3230,14 +3272,15 @@ mod indentation {
         )
         .unwrap();
         // Shared with the project: written to config.json, not the local file.
-        let written: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(f.root.join(".kodare/config.json")).unwrap())
-                .unwrap();
+        let written: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(f.root.join(".kodare").join("config.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             written,
             json!({ "documents": { "indentWith": "spaces", "tabWidth": 2 } })
         );
-        assert!(!f.root.join(".kodare/settings.json").exists());
+        assert!(!f.root.join(".kodare").join("settings.json").exists());
         let loaded = settings::load(Some(&f.config), Some(&f.root));
         assert_eq!(loaded.settings.documents.indent_with, IndentWith::Spaces);
         assert_eq!(loaded.settings.documents.tab_width, 2);
@@ -3263,7 +3306,7 @@ mod indentation {
         let first = settings::load(Some(&f.config), Some(&f.root));
         assert_eq!(first.settings.documents.indent_with, IndentWith::Tabs);
         fs::write(
-            f.root.join(".kodare/settings.json"),
+            f.root.join(".kodare").join("settings.json"),
             r#"{ "documents": { "indentWith": "tab", "tabWidth": 99 } }"#,
         )
         .unwrap();

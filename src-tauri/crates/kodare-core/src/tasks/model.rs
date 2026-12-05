@@ -249,6 +249,7 @@ impl Stamp {
 }
 
 /// The local time zone's offset from UTC at Unix time `secs`, in seconds (0 when it cannot be read).
+#[cfg(unix)]
 fn local_offset(secs: i64) -> i64 {
     // `time_t` and `c_long` are i64 on the 64-bit targets Kodare builds for.
     let t = secs as libc::time_t;
@@ -260,6 +261,36 @@ fn local_offset(secs: i64) -> i64 {
         tm.tm_gmtoff as i64
     } else {
         0
+    }
+}
+
+/// The local time zone's offset from UTC at Unix time `secs`, in seconds (0 when it cannot be read): the UTC time
+/// turned into local time by the system's own rules for that date (`SystemTimeToTzSpecificLocalTime`).
+#[cfg(windows)]
+fn local_offset(secs: i64) -> i64 {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{
+        FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+    };
+    const EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+    let ticks = secs.saturating_mul(10_000_000).saturating_add(EPOCH_TICKS);
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    // SAFETY: plain data, filled by the calls below; every pointer is valid for its call.
+    unsafe {
+        let mut utc: SYSTEMTIME = std::mem::zeroed();
+        let mut local: SYSTEMTIME = std::mem::zeroed();
+        let mut back: FILETIME = std::mem::zeroed();
+        if FileTimeToSystemTime(&ft, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) == 0
+            || SystemTimeToFileTime(&local, &mut back) == 0
+        {
+            return 0;
+        }
+        let local_ticks = (i64::from(back.dwHighDateTime) << 32) | i64::from(back.dwLowDateTime);
+        (local_ticks - ticks) / 10_000_000
     }
 }
 

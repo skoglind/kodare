@@ -23,7 +23,7 @@ import {
   terminalKeeps,
   type KeyLike,
 } from "./shortcuts";
-import { commandKey, detectMac, otherModifier } from "./platform";
+import { commandKey, detectMac, detectWindows, otherModifier } from "./platform";
 
 const key = (k: string, mods: Partial<KeyLike> = {}): KeyLike => ({
   key: k,
@@ -209,6 +209,11 @@ describe("macOS (TASK-000122)", () => {
     expect(detectMac(undefined, "MacIntel")).toBe(true);
     expect(detectMac(undefined, "Linux aarch64")).toBe(false);
     expect(detectMac(undefined, undefined)).toBe(false);
+    // Windows (TASK-000132): WebView2's navigator.platform is "Win32"; its shortcuts are Linux's.
+    expect(detectWindows("windows", "")).toBe(true);
+    expect(detectWindows(undefined, "Win32")).toBe(true);
+    expect(detectWindows(undefined, "Linux x86_64")).toBe(false);
+    expect(detectWindows("mac", "MacIntel")).toBe(false);
     expect(DEFAULT_SHORTCUTS).toBe(LINUX_SHORTCUTS);
     expect(commandKey({ ctrlKey: true, metaKey: false }, false)).toBe(true);
     expect(commandKey({ ctrlKey: true, metaKey: false }, true)).toBe(false);
@@ -288,5 +293,29 @@ describe("macOS (TASK-000122)", () => {
     expect(keysOf(cmd("¡", { altKey: true, code: "Digit1" }), true)).toBe("Alt+Meta+1");
     expect(keysOf(key("ß", { altKey: true, code: "KeyS" }), false)).toBe("Alt+ß");
     expect(keysOf(key("Dead", { altKey: true, code: "KeyE" }), false)).toBeNull();
+  });
+});
+
+describe("AltGr on Windows (TASK-000132)", () => {
+  const altGr = (k: string, code: string) => ({
+    key: k,
+    code,
+    ctrlKey: true,
+    altKey: true,
+    shiftKey: false,
+    metaKey: false,
+    getModifierState: (m: string) => m === "AltGraph",
+  });
+  it("a character typed with AltGr (Ctrl+Alt there) is text, not a Ctrl+Alt shortcut", () => {
+    expect(matchDocumentShortcut(altGr("ś", "KeyS"), LINUX_SHORTCUTS, false)).toBeNull();
+    expect(matchShortcut(altGr("}", "Digit0"), LINUX_SHORTCUTS, false)).toBeNull();
+    // The left Ctrl and Alt keys (no AltGraph) still reach the shortcut.
+    expect(
+      matchDocumentShortcut(
+        { ...altGr("s", "KeyS"), getModifierState: () => false },
+        LINUX_SHORTCUTS,
+        false,
+      ),
+    ).toBe("saveDocumentAs");
   });
 });

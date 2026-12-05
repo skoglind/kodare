@@ -11,11 +11,11 @@
 pub mod commands;
 
 use std::ffi::OsStr;
-use std::os::fd::BorrowedFd;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use kodare_core::platform::sys::{self, BorrowedFd};
 use regex::{Regex, RegexBuilder};
 use serde::Serialize;
 
@@ -303,7 +303,7 @@ fn line_bounds(text: &str, at: usize) -> (usize, usize) {
 /// never through a link, so a directory swapped meanwhile cannot hand search a file from outside the root.
 fn searchable_text(dir: BorrowedFd, name: &OsStr) -> Option<String> {
     let mut file = std::fs::File::from(
-        crate::fs::beneath::open_child(dir, name, libc::O_RDONLY | libc::O_NONBLOCK).ok()?,
+        crate::fs::beneath::open_child(dir, name, sys::O_RDONLY | sys::O_NONBLOCK).ok()?,
     );
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES {

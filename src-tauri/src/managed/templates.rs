@@ -15,9 +15,10 @@
 //!   (T-TASK-b).
 
 use std::io::{ErrorKind, Read, Write};
-use std::os::fd::AsFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+
+use kodare_core::platform::os::OpenOptionsExt;
+use kodare_core::platform::sys::{self, AsFd};
 
 use crate::error::{AppError, AppResult};
 use crate::fs::beneath::{self, Parent};
@@ -396,7 +397,7 @@ impl Template {
 pub fn read_for_compare(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(sys::O_NOFOLLOW | sys::O_NONBLOCK)
         .open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(
@@ -415,7 +416,7 @@ pub fn read_for_compare(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 /// this call's own file (F-M4-Q-10).
 pub fn create_new(root: &Path, path: &Path, content: &str) -> std::io::Result<bool> {
     let Parent { dir, name } = beneath::parent(root, path)?;
-    let mut file = match beneath::create_new(dir.as_fd(), &name, libc::O_WRONLY, 0o644) {
+    let mut file = match beneath::create_new(dir.as_fd(), &name, sys::O_WRONLY, 0o644) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
         Err(e) => return Err(e),
@@ -624,7 +625,7 @@ mod tests {
         assert!(!create_new(t.path(), &p, "two").unwrap());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "one");
         let link = t.path().join("l");
-        std::os::unix::fs::symlink(t.path().join("target"), &link).unwrap();
+        kodare_core::platform::os::symlink(t.path().join("target"), &link).unwrap();
         assert!(!create_new(t.path(), &link, "x").unwrap());
         assert!(!t.path().join("target").exists());
         assert_eq!(read_for_compare(&p).unwrap().unwrap(), b"one");

@@ -3,7 +3,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import * as D from "../../state/documents";
-import { pageChanged, pageKnown } from "./HtmlView";
+import { pageChanged, pageKnown, pageUrl } from "./HtmlView";
 import { createProjectTrust } from "../../state/projectTrust";
 import type { ProjectTrust } from "../../ipc/types";
 import { setup, text } from "./documentsPanel.testkit";
@@ -105,6 +105,15 @@ describe("HTML view (AC-M3-47', AC-M4-18)", () => {
     expect(screen.queryByTitle("Rendered p.html")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Run page" }));
     expect(await screen.findByTitle("Rendered p.html")).toBeInTheDocument();
+  });
+
+  it("the page protocol's address: WebKit's custom scheme, WebView2's http origin on Windows (TASK-000132)", () => {
+    expect(pageUrl("tok", "a b/c.html", "1", false)).toBe(
+      "kodare-page://localhost/tok/a%20b/c.html?v=1",
+    );
+    expect(pageUrl("tok", "a b/c.html", "1", true)).toBe(
+      "http://kodare-page.localhost/tok/a%20b/c.html?v=1",
+    );
   });
 
   it("HTML opens rendered in a sandboxed frame of the project's page protocol; links open outside; Edit stays (AC-M4-18)", async () => {

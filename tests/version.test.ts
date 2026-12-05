@@ -5,7 +5,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildInfo } from "../build/buildInfo";
+import { buildInfo, scriptCommand } from "../build/buildInfo";
 
 const root = join(import.meta.dirname, "..");
 const OFFSET = 255; // build/version.sh's HISTORY_OFFSET
@@ -37,7 +37,7 @@ const git = (cwd: string, args: string[], extra: Record<string, string> = {}) =>
     stdio: ["ignore", "pipe", "pipe"],
   }).trim();
 const version = (cwd: string, ...args: string[]) =>
-  execFileSync(join(cwd, "build", "version.sh"), args, {
+  execFileSync(...scriptCommand(join(cwd, "build", "version.sh"), args), {
     cwd,
     env,
     encoding: "utf8",
@@ -63,7 +63,10 @@ function project(plain = false): string {
   return d;
 }
 
-describe("build/version.sh (T-UI-03)", () => {
+// Each case runs git and bash a few times; on Windows a process start costs far more (TASK-000132: 5 s were not enough).
+const slow = { timeout: process.platform === "win32" ? 60_000 : 5_000 };
+
+describe("build/version.sh (T-UI-03)", slow, () => {
   it("YY.Q.BBBB: the commit count plus the squashed history, four digits shown, semver without zeros", () => {
     const d = project();
     expect(version(d)).toBe(`26.4.${1 + OFFSET}`);
@@ -115,7 +118,7 @@ describe("build/version.sh (T-UI-03)", () => {
   });
 });
 
-describe("build/buildInfo.ts (T-UI-03)", () => {
+describe("build/buildInfo.ts (T-UI-03)", slow, () => {
   const now = new Date("2026-11-28T10:00:00Z");
 
   it("a release build when KODARE_VERSION is the version, otherwise a development build", () => {
@@ -158,5 +161,17 @@ describe("build/buildInfo.ts (T-UI-03)", () => {
     expect(readFileSync(join(root, "build", "version.sh"), "utf8")).toContain(
       `HISTORY_OFFSET=${OFFSET}`,
     );
+  });
+});
+
+describe("build/buildInfo.ts on Windows (TASK-000132)", () => {
+  it("runs version.sh itself on Linux and macOS, through Git for Windows' bash on Windows", () => {
+    expect(scriptCommand("/r/build/version.sh", ["display"], "linux")).toEqual([
+      "/r/build/version.sh",
+      ["display"],
+    ]);
+    const [file, args] = scriptCommand("C:\\r\\build\\version.sh", ["display"], "win32");
+    expect(file).toMatch(/bash(\.exe)?$/);
+    expect(args).toEqual(["C:\\r\\build\\version.sh", "display"]);
   });
 });

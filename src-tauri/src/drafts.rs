@@ -21,10 +21,13 @@
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use kodare_core::platform::os::{self, DirBuilderExt, OpenOptionsExt};
+use kodare_core::platform::sys;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -89,10 +92,17 @@ fn key_hash(key: &str) -> String {
         .collect()
 }
 
+#[cfg(unix)]
 fn owned_private(meta: &fs::Metadata) -> bool {
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
     meta.uid() == uid && meta.mode() & 0o077 == 0
+}
+
+/// Windows (TASK-000132): the state folder is in the user's profile, private by its ACL ([`os::private_owner_ok`]).
+#[cfg(windows)]
+fn owned_private(meta: &fs::Metadata) -> bool {
+    os::private_owner_ok(meta) && os::mode_of(meta) & 0o077 == 0
 }
 
 /// An existing `dir`: a real folder (not a link) of this user, closed to others.
@@ -110,9 +120,7 @@ fn check_private(dir: &Path) -> AppResult<()> {
 /// Creates `dir` 0700 when missing (the mode set explicitly, whatever the umask) and checks it.
 fn private_dir(dir: &Path) -> AppResult<()> {
     match DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| io(dir, e))?
-        }
+        Ok(()) => os::set_mode(dir, 0o700).map_err(|e| io(dir, e))?,
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
         Err(e) => return Err(io(dir, e)),
     }
@@ -122,10 +130,7 @@ fn private_dir(dir: &Path) -> AppResult<()> {
 impl Store {
     /// `$XDG_STATE_HOME/kodare/drafts` (absolute only), else `$HOME/.local/state/kodare/drafts`; none without either.
     pub fn system() -> Option<Self> {
-        Self::from_env(
-            crate::xdg::base_var("XDG_STATE_HOME"),
-            std::env::var_os("HOME").map(PathBuf::from),
-        )
+        Self::from_env(crate::xdg::base_var("XDG_STATE_HOME"), crate::xdg::home())
     }
 
     pub fn from_env(state_home: Option<PathBuf>, home: Option<PathBuf>) -> Option<Self> {
@@ -193,9 +198,9 @@ impl Store {
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(sys::O_NOFOLLOW)
                 .open(&tmp)?;
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+            os::set_file_mode(&f, 0o600)?;
             f.write_all(&bytes)?;
             f.sync_all()?;
             drop(f);
@@ -310,7 +315,7 @@ fn read_draft(dir: &Path, name: &str) -> Option<Draft> {
     let path = dir.join(name);
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(sys::O_NOFOLLOW | sys::O_NONBLOCK)
         .open(&path)
         .ok()?;
     let meta = file.metadata().ok()?;
@@ -433,17 +438,22 @@ mod tests {
     }
 
     fn mode(p: &Path) -> u32 {
-        fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
+        kodare_core::platform::os::mode_of(&fs::symlink_metadata(p).unwrap()) & 0o777
     }
 
-    /// Runs `f` with umask 002 (as on Fedora desktops), then restores the old umask.
+    /// Runs `f` with umask 002 (as on Fedora desktops), then restores the old umask (Windows has none: `f` alone).
     fn with_umask<T>(f: impl FnOnce() -> T) -> T {
-        // SAFETY: umask has no preconditions.
-        let old = unsafe { libc::umask(0o002) };
-        let out = f();
-        // SAFETY: as above.
-        unsafe { libc::umask(old) };
-        out
+        #[cfg(unix)]
+        {
+            // SAFETY: umask has no preconditions.
+            let old = unsafe { libc::umask(0o002) };
+            let out = f();
+            // SAFETY: as above.
+            unsafe { libc::umask(old) };
+            out
+        }
+        #[cfg(windows)]
+        f()
     }
 
     #[test]
@@ -511,7 +521,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let elsewhere = t.path().join("elsewhere");
         fs::create_dir(&elsewhere).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, t.path().join("d")).unwrap();
+        kodare_core::platform::os::symlink(&elsewhere, t.path().join("d")).unwrap();
         let linked = Store::at(t.path().join("d"));
         assert!(linked.write("p", &draft("k", "x")).is_err());
         assert!(linked.list("p").is_err());
@@ -522,23 +532,27 @@ mod tests {
         // A draft file replaced by a link to another file is not read through.
         let secret = t.path().join("secret.json");
         fs::write(&secret, serde_json::to_vec(&draft("k", "stolen")).unwrap()).unwrap();
-        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(unix)]
+        kodare_core::platform::os::set_mode(&secret, 0o600).unwrap();
         let name = format!("{}{SUFFIX}", key_hash("k"));
         let at = s.base().join("p").join(&name);
         fs::remove_file(&at).unwrap();
-        std::os::unix::fs::symlink(&secret, &at).unwrap();
+        kodare_core::platform::os::symlink(&secret, &at).unwrap();
         assert!(s.list("p").unwrap().is_empty());
         // Writing again replaces the link with a file; the link's target is untouched.
         s.write("p", &draft("k", "mine")).unwrap();
         assert!(!fs::symlink_metadata(&at).unwrap().file_type().is_symlink());
         assert!(fs::read_to_string(&secret).unwrap().contains("stolen"));
         assert_eq!(s.list("p").unwrap()[0].text, "mine");
-        // A draft readable by others is not offered; a folder open to others is refused.
-        fs::set_permissions(&at, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(s.list("p").unwrap().is_empty());
-        fs::set_permissions(s.base().join("p"), fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(s.list("p").is_err());
-        assert!(s.write("p", &draft("k", "x")).is_err());
+        // A draft readable by others is not offered; a folder open to others is refused (Unix modes).
+        #[cfg(unix)]
+        {
+            kodare_core::platform::os::set_mode(&at, 0o644).unwrap();
+            assert!(s.list("p").unwrap().is_empty());
+            kodare_core::platform::os::set_mode(s.base().join("p"), 0o755).unwrap();
+            assert!(s.list("p").is_err());
+            assert!(s.write("p", &draft("k", "x")).is_err());
+        }
     }
 
     #[test]
@@ -578,8 +592,9 @@ mod tests {
 
     #[test]
     fn falls_back_to_home_and_needs_an_absolute_base() {
-        let s = Store::from_env(Some("rel".into()), Some("/home/u".into())).unwrap();
-        assert_eq!(s.base(), Path::new("/home/u/.local/state/kodare/drafts"));
+        let abs = crate::test_abs;
+        let s = Store::from_env(Some("rel".into()), Some(abs("/home/u"))).unwrap();
+        assert_eq!(s.base(), abs("/home/u/.local/state/kodare/drafts"));
         assert!(Store::from_env(None, Some("rel".into())).is_none());
     }
 

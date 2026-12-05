@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::activity::Key;
 use kodare_lib::activity::{
     append, file_of, observe, read, Activity, Event, EventSource, Observed, MAX_BYTES, ROTATED,
@@ -19,7 +20,7 @@ fn k() -> &'static Key {
 
 fn project() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     fs::create_dir(root.join(".kodare")).unwrap();
     (dir, root)
 }
@@ -139,13 +140,13 @@ fn a_linked_activity_file_or_kodare_folder_is_refused() {
     let outside = tempfile::tempdir().unwrap();
     let target = outside.path().join("victim");
     fs::write(&target, "keep\n").unwrap();
-    std::os::unix::fs::symlink(&target, file_of(&root)).unwrap();
+    kodare_core::platform::os::symlink(&target, file_of(&root)).unwrap();
     assert!(append(&root, k(), &event(1)).is_err());
     assert_eq!(fs::read_to_string(&target).unwrap(), "keep\n");
 
     let (_d2, root2) = project();
     fs::remove_dir(root2.join(".kodare")).unwrap();
-    std::os::unix::fs::symlink(outside.path(), root2.join(".kodare")).unwrap();
+    kodare_core::platform::os::symlink(outside.path(), root2.join(".kodare")).unwrap();
     assert!(append(&root2, k(), &event(1)).is_err());
     assert!(!outside.path().join("activity.jsonl").exists());
 }
@@ -341,7 +342,7 @@ fn the_links_of_an_ai_workspace_outside_the_project_name_its_root() {
     // T-M5-06: the worklog of an outside AI workspace is addressed under its own root.
     let (_d, root) = project();
     let ai = tempfile::tempdir().unwrap();
-    let ai = ai.path().canonicalize().unwrap();
+    let ai = ai.path().canonical().unwrap();
     fs::create_dir_all(ai.join("worklog")).unwrap();
     fs::write(ai.join("worklog/worklog.md"), "# Worklog\n").unwrap();
     let base = Base::outside(&ai);
@@ -351,7 +352,7 @@ fn the_links_of_an_ai_workspace_outside_the_project_name_its_root() {
     let elsewhere = tempfile::tempdir().unwrap();
     fs::write(elsewhere.path().join("worklog.md"), "x").unwrap();
     fs::remove_dir_all(ai.join("worklog")).unwrap();
-    std::os::unix::fs::symlink(elsewhere.path(), ai.join("worklog")).unwrap();
+    kodare_core::platform::os::symlink(elsewhere.path(), ai.join("worklog")).unwrap();
     assert_eq!(
         kodare_lib::activity::view(&root, Some(&base), k()).worklog,
         None
@@ -436,14 +437,18 @@ fn lines_without_this_kodares_key_are_not_shown() {
 
 #[test]
 fn a_fifo_or_a_hard_link_is_refused_without_blocking() {
-    let (_d, root) = project();
-    let fifo = std::ffi::CString::new(file_of(&root).to_str().unwrap()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-    // Neither call may block on the FIFO.
-    assert!(append(&root, k(), &event(1)).is_err());
-    let r = read(&root, k());
-    assert!(r.events.is_empty());
-    assert_eq!(r.skipped, 1);
+    // A FIFO (Unix; Windows has none in the file system).
+    #[cfg(unix)]
+    {
+        let (_d, root) = project();
+        let fifo = std::ffi::CString::new(file_of(&root).to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        // Neither call may block on the FIFO.
+        assert!(append(&root, k(), &event(1)).is_err());
+        let r = read(&root, k());
+        assert!(r.events.is_empty());
+        assert_eq!(r.skipped, 1);
+    }
 
     let (_d2, root2) = project();
     let outside = tempfile::tempdir().unwrap();
@@ -456,13 +461,10 @@ fn a_fifo_or_a_hard_link_is_refused_without_blocking() {
 
 #[test]
 fn the_key_file_is_created_private_and_reused() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let a = Key::load_or_create(dir.path()).unwrap();
-    let mode = fs::metadata(dir.path().join("activity.key"))
-        .unwrap()
-        .permissions()
-        .mode();
+    let mode =
+        kodare_core::platform::os::mode_of(&fs::metadata(dir.path().join("activity.key")).unwrap());
     assert_eq!(mode & 0o777, 0o600);
     let b = Key::load_or_create(dir.path()).unwrap();
     let fixed = Event { ts: 7, ..event(1) };
@@ -472,15 +474,15 @@ fn the_key_file_is_created_private_and_reused() {
 }
 
 #[test]
+#[cfg(unix)] // Unix modes
 fn a_key_readable_by_others_is_made_private_on_load_and_a_new_folder_is_0700() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("kodare");
     let a = Key::load_or_create(&dir).unwrap();
-    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let mode = |p: &Path| kodare_core::platform::os::mode_of(&fs::metadata(p).unwrap()) & 0o777;
     assert_eq!(mode(&dir), 0o700);
     let key = dir.join("activity.key");
-    fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+    kodare_core::platform::os::set_mode(&key, 0o644).unwrap();
     let b = Key::load_or_create(&dir).unwrap();
     assert_eq!(mode(&key), 0o600, "SEC-09");
     let fixed = Event { ts: 7, ..event(1) };
@@ -791,7 +793,7 @@ fn a_linked_answers_file_is_neither_written_nor_read() {
     // A valid line of this key, recorded in another project, offered through a link.
     activity.record_answer(&elsewhere.1, &answer(1, b"answer"));
     fs::copy(elsewhere.1.join(".kodare").join(ANSWERS_FILE), &target).unwrap();
-    std::os::unix::fs::symlink(&target, root.join(".kodare").join(ANSWERS_FILE)).unwrap();
+    kodare_core::platform::os::symlink(&target, root.join(".kodare").join(ANSWERS_FILE)).unwrap();
     assert!(activity.answer_records(&root).is_empty());
     let before = fs::read_to_string(&target).unwrap();
     activity.record_answer(&root, &answer(1, b"other"));

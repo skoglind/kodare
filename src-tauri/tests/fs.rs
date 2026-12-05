@@ -1,11 +1,14 @@
 //! Path guard, listing and reading on temporary trees (AC-M3-01, -02, -06, -07; D-026..D-028).
 
+use kodare_core::platform::os::symlink;
+#[cfg(unix)]
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::error::AppError;
 use kodare_lib::fs::exclude::{check_pattern, Exclude};
 use kodare_lib::fs::guard::{resolve_in_root, resolve_new, validate_name};
@@ -25,7 +28,7 @@ struct Tree {
 
 fn tree() -> Tree {
     let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path().canonicalize().unwrap();
+    let base = tmp.path().canonical().unwrap();
     let root = base.join("proj");
     std::fs::create_dir_all(root.join("sub/deep")).unwrap();
     std::fs::write(root.join("a.txt"), "a\n").unwrap();
@@ -132,14 +135,20 @@ fn links_out_of_the_root_are_rejected() {
             "{rel}"
         );
     }
-    // `..` after a link is resolved as the kernel does, not lexically (`dir-out/..` is outside/).
+    // `..` after a link is resolved as the kernel does, not lexically (`dir-out/..` is outside/). Windows itself reads
+    // `..` lexically, before any link is followed: there the path names `<root>/secret`, which does not exist.
+    let after_link = if cfg!(windows) {
+        "NotFound"
+    } else {
+        "OutsideRoot"
+    };
     assert_eq!(
         kind(resolve_in_root(&t.root, Path::new("dir-out/../secret"))),
-        "OutsideRoot"
+        after_link
     );
     assert_eq!(
         kind(read_file(&t.root, Path::new("dir-out/../secret"))),
-        "OutsideRoot"
+        after_link
     );
     // Every entry point refuses outside paths.
     assert_eq!(kind(stat(&t.root, Path::new("file-out"))), "OutsideRoot");
@@ -196,6 +205,7 @@ fn links_inside_loops_and_missing_paths() {
 
 // AC-M3-02: a non-UTF-8 name is listed with a lossy name and opened through its wire path.
 #[test]
+#[cfg(unix)] // byte names (Windows' names are UTF-16: `wire_paths_round_trip_and_reject_malformed_input`)
 fn non_utf8_names_are_listed_and_opened() {
     let t = tree();
     let raw = OsStr::from_bytes(b"caf\xe9.txt");
@@ -226,18 +236,30 @@ fn wire_paths_round_trip_and_reject_malformed_input() {
         assert_eq!(relpath::encode(Path::new(p)), p);
         assert_eq!(relpath::decode(p).unwrap(), PathBuf::from(p));
     }
-    let raw = Path::new(OsStr::from_bytes(b"x/\xff\xfe/y"));
-    // Per component: a directory's wire path stays a prefix of its children's (F-T-M3-01-02).
-    assert_eq!(relpath::encode(raw), "x/\0fffe/y");
-    assert_eq!(relpath::decode("x/\0fffe/y").unwrap(), raw);
-    let dir = relpath::encode(Path::new(OsStr::from_bytes(b"\xff")));
-    assert_eq!(
-        relpath::decode(&format!("{dir}/new.md"))
-            .unwrap()
-            .as_os_str()
-            .as_bytes(),
-        b"\xff/new.md"
-    );
+    #[cfg(unix)]
+    {
+        let raw = Path::new(OsStr::from_bytes(b"x/\xff\xfe/y"));
+        // Per component: a directory's wire path stays a prefix of its children's (F-T-M3-01-02).
+        assert_eq!(relpath::encode(raw), "x/\0fffe/y");
+        assert_eq!(relpath::decode("x/\0fffe/y").unwrap(), raw);
+        let dir = relpath::encode(Path::new(OsStr::from_bytes(b"\xff")));
+        assert_eq!(
+            relpath::decode(&format!("{dir}/new.md"))
+                .unwrap()
+                .as_os_str()
+                .as_bytes(),
+            b"\xff/new.md"
+        );
+    }
+    // Windows: a name that is not Unicode has an unpaired surrogate; it travels as its UTF-16 units, little-endian.
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let lone = std::ffi::OsString::from_wide(&[u16::from(b'x'), 0xD800]);
+        let raw = Path::new("x").join(&lone).join("y");
+        assert_eq!(relpath::encode(&raw), "x/\u{0}780000d8/y");
+        assert_eq!(relpath::decode("x/\u{0}780000d8/y").unwrap(), raw);
+    }
     // Only the canonical lower-case form decodes, so each name has one key.
     for bad in [
         "a\0b",
@@ -472,8 +494,18 @@ fn reading_text_with_a_baseline() {
                 "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
             );
             let meta = std::fs::metadata(t.root.join("hello.txt")).unwrap();
-            use std::os::unix::fs::MetadataExt;
-            let ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
+            #[cfg(unix)]
+            let ns = {
+                use std::os::unix::fs::MetadataExt;
+                i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec())
+            };
+            #[cfg(windows)]
+            let ns = meta
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as i128;
             assert_eq!(baseline.mtime_ns, ns.to_string());
         }
         other => panic!("{other:?}"),
@@ -604,7 +636,8 @@ fn binary_and_images() {
     let r = &t.root;
     let mut late_nul = vec![b'a'; 9000];
     late_nul[8500] = 0;
-    std::fs::write(r.join("nul.bin"), b"ab\0cd").unwrap();
+    // Not `nul.bin`: Windows reads that name as its NUL device.
+    std::fs::write(r.join("zero.bin"), b"ab\0cd").unwrap();
     std::fs::write(r.join("late-nul.txt"), &late_nul).unwrap();
     std::fs::write(r.join("latin1.txt"), b"caf\xe9\n").unwrap();
     std::fs::write(r.join("pic.PNG"), b"\x89PNG not really").unwrap();
@@ -616,7 +649,7 @@ fn binary_and_images() {
         FileContent::Image { .. } => "image",
         FileContent::TooLarge { .. } => "tooLarge",
     };
-    assert_eq!(k("nul.bin"), "binary");
+    assert_eq!(k("zero.bin"), "binary");
     // A NUL after the first 8 KiB is no binary marker, but it is not text either: NUL is valid UTF-8, so it stays text.
     assert_eq!(k("late-nul.txt"), "text");
     // Text in another encoding is text, read-only (T-INV-63; `the_encoding_of_text_that_is_not_utf8`).
@@ -654,17 +687,25 @@ fn binary_and_images() {
 #[test]
 fn fifos_and_directories_are_refused_without_hanging() {
     let t = tree();
-    let fifo = t.root.join("pipe");
-    let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-    // SAFETY: mkfifo with a valid NUL-terminated path.
-    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    // A FIFO (Unix; Windows has none in the file system).
+    #[cfg(unix)]
+    {
+        let fifo = t.root.join("pipe");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: mkfifo with a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
     let started = Instant::now();
+    #[cfg(unix)]
     assert_eq!(kind(read_file(&t.root, Path::new("pipe"))), "Invalid");
     assert_eq!(kind(read_file(&t.root, Path::new("sub"))), "Invalid");
     assert!(started.elapsed() < Duration::from_secs(2));
-    let listing = list_dir(&t.root, Path::new(""), &no_exclude(), false).unwrap();
-    let pipe = listing.entries.iter().find(|e| e.name == "pipe").unwrap();
-    assert_eq!(pipe.kind, EntryKind::Other);
+    #[cfg(unix)]
+    {
+        let listing = list_dir(&t.root, Path::new(""), &no_exclude(), false).unwrap();
+        let pipe = listing.entries.iter().find(|e| e.name == "pipe").unwrap();
+        assert_eq!(pipe.kind, EntryKind::Other);
+    }
 }
 
 // The root directory replaced by a link after the project was opened: nothing beneath the link is reachable.

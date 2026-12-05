@@ -164,6 +164,7 @@ describe("the look: zoom and fonts (T-INV-73)", () => {
     expect(fontFamilyOf("Iosevka")).toBe("Iosevka");
     // macOS (TASK-000122): WKWebView's `monospace` is Courier, so the system's monospace font comes first.
     expect(monoFont(true)).toBe("ui-monospace, Menlo, monospace");
+    expect(monoFont(false, true)).toBe('"Cascadia Mono", Consolas, monospace');
     expect(monoFont(false)).toBe("monospace");
   });
 

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::fs::watch::{resolve_watch_set, WatchBatch, WatchCore};
 
 struct Fixture {
@@ -37,7 +38,7 @@ fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("p");
     std::fs::create_dir_all(root.join("src")).unwrap();
-    let root = root.canonicalize().unwrap();
+    let root = root.canonical().unwrap();
     std::fs::create_dir(root.join(".kodare")).unwrap();
     std::fs::write(root.join("src/a.txt"), "a\n").unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -244,7 +245,8 @@ fn a_linked_global_settings_file_is_followed_to_its_target() {
     std::fs::create_dir(&global).unwrap();
     std::fs::create_dir(&dotfiles).unwrap();
     std::fs::write(dotfiles.join("kodare.json"), "{}").unwrap();
-    std::os::unix::fs::symlink(dotfiles.join("kodare.json"), global.join("settings.json")).unwrap();
+    kodare_core::platform::os::symlink(dotfiles.join("kodare.json"), global.join("settings.json"))
+        .unwrap();
     f.core.watch_global(&global);
     settle(&f);
     f.seen.lock().unwrap().clear();
@@ -262,9 +264,9 @@ fn a_linked_global_settings_file_is_followed_to_its_target() {
 fn a_folder_or_document_reached_through_a_link_is_reported_under_the_link() {
     let f = fixture();
     std::fs::create_dir(f.root.join("real")).unwrap();
-    std::os::unix::fs::symlink("real", f.root.join("link")).unwrap();
+    kodare_core::platform::os::symlink("real", f.root.join("link")).unwrap();
     std::fs::write(f.root.join("real/t.txt"), "").unwrap();
-    std::os::unix::fs::symlink("real/t.txt", f.root.join("doc.txt")).unwrap();
+    kodare_core::platform::os::symlink("real/t.txt", f.root.join("doc.txt")).unwrap();
     f.core.set(
         "p1",
         &f.root,
@@ -318,7 +320,7 @@ fn removed_projects_and_folders_stop_being_watched_and_shared_folders_stay() {
 #[test]
 fn the_requested_set_goes_through_the_guard() {
     let f = fixture();
-    std::os::unix::fs::symlink("/etc", f.root.join("out")).unwrap();
+    kodare_core::platform::os::symlink("/etc", f.root.join("out")).unwrap();
     let set = resolve_watch_set(
         &f.root,
         &wires(&["src", "../x", "/etc", "out", "missing", "a/../../x"]),
@@ -422,7 +424,7 @@ fn a_linked_git_refs_folder_is_not_watched() {
     let outside = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(outside.path().join("heads")).unwrap();
     std::fs::create_dir(f.root.join(".git")).unwrap();
-    std::os::unix::fs::symlink(outside.path(), f.root.join(".git/refs")).unwrap();
+    kodare_core::platform::os::symlink(outside.path(), f.root.join(".git/refs")).unwrap();
     f.core.set(
         "p1",
         &f.root,
@@ -438,7 +440,7 @@ fn git_dirs_are_found_above_the_root_for_worktrees_and_nested_refs() {
     // T-M9-08 (F-M9-R-04): a project in a repository subfolder, nested branch and remote refs, a `.git` file.
     use kodare_lib::fs::watch::git_watch_dirs;
     let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().canonicalize().unwrap().join("repo");
+    let repo = dir.path().canonical().unwrap().join("repo");
     for d in [
         ".git/refs/heads/feature/deep",
         ".git/refs/remotes/origin",

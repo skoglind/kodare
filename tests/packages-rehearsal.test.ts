@@ -116,5 +116,7 @@ describe("the Flatpak and Snap rehearsal (TASK-000047, TASK-000039)", () => {
     // The project is trusted first (an untrusted one shows the terminal gate, no shell), on macOS too.
     for (const f of ["build/linux-smoke.sh", "build/macos-smoke.sh"])
       expect(read(f), f).toContain('>"$cfg/project-trust.json"');
+    // Windows (TASK-000132): the same record, written by PowerShell.
+    expect(read("build/windows-smoke.ps1")).toContain('(Join-Path $cfg "project-trust.json")');
   });
 });

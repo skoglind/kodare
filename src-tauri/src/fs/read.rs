@@ -11,9 +11,11 @@
 
 use std::fs::{File, Metadata};
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use kodare_core::platform::sys;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -520,13 +522,28 @@ pub fn baseline_of(bytes: &[u8], meta: &Metadata) -> Baseline {
     }
 }
 
+#[cfg(unix)]
 fn mtime_ns(meta: &Metadata) -> String {
     (i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec())).to_string()
+}
+
+/// Windows: the last write time (100 ns steps) in nanoseconds since the Unix epoch, negative before it.
+#[cfg(windows)]
+fn mtime_ns(meta: &Metadata) -> String {
+    let ns = match meta.modified() {
+        Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_nanos() as i128,
+            Err(e) => -(e.duration().as_nanos() as i128),
+        },
+        Err(_) => 0,
+    };
+    ns.to_string()
 }
 
 /// Opens `rel` (after the guard) without blocking and requires a regular file.
 /// Whether this user may write a file with these metadata, from its mode bits as the kernel checks them (owner, then
 /// group — the effective and supplementary groups —, then others; root always). ACLs and attributes are not read.
+#[cfg(unix)]
 pub fn may_write(meta: &Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid / getegid have no preconditions.
@@ -544,7 +561,15 @@ pub fn may_write(meta: &Metadata) -> bool {
     mode & 0o002 != 0
 }
 
+/// Whether this user may write a file with these metadata (Windows, TASK-000132): its read-only attribute. ACLs are
+/// not read, as on Unix.
+#[cfg(windows)]
+pub fn may_write(meta: &Metadata) -> bool {
+    !meta.permissions().readonly()
+}
+
 /// Whether `gid` is one of this process's supplementary groups.
+#[cfg(unix)]
 fn in_groups(gid: u32) -> bool {
     // SAFETY: a first call with size 0 returns the count; the buffer is sized to it.
     let n = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
@@ -563,7 +588,7 @@ fn open_regular(root: &Path, rel: &Path) -> AppResult<(File, Metadata)> {
     let file = super::beneath::open_file(
         root,
         &path,
-        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW,
+        sys::O_RDONLY | sys::O_NONBLOCK | sys::O_NOFOLLOW,
     )
     .map_err(|e| beneath_error(rel, e))?;
     let meta = file.metadata().map_err(|e| io(rel, e))?;

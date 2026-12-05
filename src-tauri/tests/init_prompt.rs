@@ -1,10 +1,11 @@
 //! TASK-000072 — the workspace-initialization prompt (AC-M8-09..12): no private working method in it (H6), the user's
 //! copy (Customize, reset), only the bundle or the config folder as its source, and rendering into the project.
 
+use kodare_core::platform::os::symlink;
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::managed::init_prompt::{
     self, customize_at, render, render_at, reset_at, source_at, status_at, PromptSource, BUNDLED,
     BUNDLED_VERSION, RENDERED,
@@ -24,7 +25,7 @@ impl Fixture {
     /// A project `proj` whose AI workspace is its default folder `workspace`, created.
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let base = dir.path().canonical().unwrap();
         let config = base.join("config");
         let root = base.join("proj");
         let home = base.join("home");
@@ -148,7 +149,7 @@ fn customize_creates_the_copy_once_and_it_wins() {
     assert_eq!(s.copy_version, Some(BUNDLED_VERSION));
     assert_eq!(fs::read_to_string(f.copy()).unwrap(), BUNDLED);
     assert_eq!(
-        fs::metadata(f.copy()).unwrap().permissions().mode() & 0o777,
+        kodare_core::platform::os::mode_of(&fs::metadata(f.copy()).unwrap()) & 0o777,
         0o600
     );
 
@@ -352,14 +353,18 @@ fn refuses_without_a_usable_ai_workspace_or_with_an_unsafe_value() {
     assert!(e.contains("does not exist yet"), "{e}");
     assert!(!f.root.join(RENDERED).exists());
 
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap().join("evil\nproject");
-    fs::create_dir_all(root.join("workspace")).unwrap();
-    let e = render_at(&root, &f.id, Some(&f.config), Some(&f.home))
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("control character"), "{e}");
-    assert!(!root.join(RENDERED).exists());
+    // A folder name with a line break (Windows' names cannot hold control characters).
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonical().unwrap().join("evil\nproject");
+        fs::create_dir_all(root.join("workspace")).unwrap();
+        let e = render_at(&root, &f.id, Some(&f.config), Some(&f.home))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("control character"), "{e}");
+        assert!(!root.join(RENDERED).exists());
+    }
 
     // `.kodare/prompts` that is a link is not written through.
     let g = Fixture::new();

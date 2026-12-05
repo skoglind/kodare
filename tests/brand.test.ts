@@ -52,17 +52,21 @@ describe("theme tokens (AC-M0-05)", () => {
   );
 
   it('theme.css has exactly the two palettes: :root (dark) and :root[data-theme="light"]', () => {
-    // Besides them only macOS's fonts (TASK-000122), which define no colour.
+    // Besides them only macOS's and Windows's fonts (TASK-000122, TASK-000132), which define no colour.
     expect([...css.matchAll(/([^{}]+)\{/g)].map((m) => m[1]!.trim())).toEqual([
       ":root",
       ':root[data-platform="mac"]',
+      ':root[data-platform="windows"]',
       ':root[data-theme="light"]',
     ]);
-    const mac = /:root\[data-platform="mac"\] \{([^}]*)\}/.exec(css)?.[1] ?? "";
-    expect([...mac.matchAll(/(--[\w-]+):/g)].map((m) => m[1])).toEqual([
-      "--font-ui",
-      "--font-mono",
-    ]);
+    for (const platform of ["mac", "windows"]) {
+      const fonts =
+        new RegExp(`:root\\[data-platform="${platform}"\\] \\{([^}]*)\\}`).exec(css)?.[1] ?? "";
+      expect(
+        [...fonts.matchAll(/(--[\w-]+):/g)].map((m) => m[1]),
+        platform,
+      ).toEqual(["--font-ui", "--font-mono"]);
+    }
   });
 });
 

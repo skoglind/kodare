@@ -315,8 +315,7 @@ pub fn lock_file(state: &Path) -> Option<PathBuf> {
 /// Writes `record` to `path` unless the file already holds a newer one ([`replaces`]); read and write under an
 /// exclusive `flock` on a lock file beside it, so two hook processes cannot interleave the check and the rename.
 fn write_newest(path: &Path, record: &StateRecord) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
+    use kodare_core::platform::os::OpenOptionsExt;
     let dir = path
         .parent()
         .ok_or_else(|| std::io::Error::other("no folder"))?;
@@ -328,17 +327,49 @@ fn write_newest(path: &Path, record: &StateRecord) -> std::io::Result<()> {
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(kodare_core::platform::sys::O_NOFOLLOW)
         .open(lock_path)?;
-    // SAFETY: flock on a descriptor this function owns; released when `lock` is dropped (closed).
+    lock_exclusive(&lock)?;
+    let result = (|| {
+        if !replaces(read_state(path).as_ref(), record) {
+            return Ok(());
+        }
+        let bytes = serde_json::to_vec(&record_json(record)).map_err(std::io::Error::other)?;
+        write_private(path, &bytes)
+    })();
+    // Windows releases a closed handle's locks only "eventually": at once here, for the next hook process.
+    #[cfg(windows)]
+    kodare_core::platform::os::unlock(&lock);
+    result
+}
+
+/// Waits for the exclusive lock on `lock`, released when the file is closed: `flock(2)` on Unix.
+#[cfg(unix)]
+fn lock_exclusive(lock: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: flock on a descriptor the caller owns; released when `lock` is dropped (closed).
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    if !replaces(read_state(path).as_ref(), record) {
-        return Ok(());
+    Ok(())
+}
+
+/// [`lock_exclusive`] on Windows (TASK-000132): `LockFileEx` without waiting ([`kodare_core::platform::os::try_lock`]),
+/// tried again every 2 ms for at most the hook's own time limit; then the write is given up (an error), as Claude Code
+/// would end the hook there anyway.
+#[cfg(windows)]
+fn lock_exclusive(lock: &std::fs::File) -> std::io::Result<()> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(HOOK_TIMEOUT_SECS);
+    while !kodare_core::platform::os::try_lock(lock, true)? {
+        if std::time::Instant::now() >= until {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the state file's lock was held too long",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    let bytes = serde_json::to_vec(&record_json(record)).map_err(std::io::Error::other)?;
-    write_private(path, &bytes)
+    Ok(())
 }
 
 /// `kodare-statusline hook` / `kodare hook`: the process entry.

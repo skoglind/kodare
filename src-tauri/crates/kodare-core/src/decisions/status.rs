@@ -24,10 +24,11 @@
 //! Serialised camelCase for the IPC and `--json`; the embedded file models ([`Decision`], [`Answer`], …) keep the
 //! files' snake_case names (D-172).
 
+use crate::platform::sys;
+use crate::platform::sys::AsFd;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{self, Read};
-use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -96,25 +97,20 @@ pub fn read_folder(root: &Path, dir: &Path) -> io::Result<Vec<RawEntry>> {
 pub fn read_folder_within(root: &Path, dir: &Path, max_bytes: u64) -> io::Result<Vec<RawEntry>> {
     let rel: PathBuf = if dir.is_absolute() {
         dir.strip_prefix(root)
-            .map_err(|_| io::Error::from_raw_os_error(libc::EXDEV))?
+            .map_err(|_| io::Error::from_raw_os_error(sys::EXDEV))?
             .to_path_buf()
     } else {
         dir.to_path_buf()
     };
     let root_fd = beneath::open_root(root)?;
-    let dir_fd = beneath::open_at(
-        root_fd.as_fd(),
-        &rel,
-        beneath::O_PATH | libc::O_DIRECTORY,
-        0,
-    )?;
+    let dir_fd = beneath::open_at(root_fd.as_fd(), &rel, beneath::O_PATH | sys::O_DIRECTORY, 0)?;
     let mut listing = beneath::entries(dir_fd.as_fd(), usize::MAX, &|| false)?;
     listing.entries.sort_by(|a, b| a.name.cmp(&b.name));
     let mut left = max_bytes;
     let mut out = Vec::with_capacity(listing.entries.len());
     for entry in listing.entries {
         let kind = beneath::kind_at(dir_fd.as_fd(), &entry).ok();
-        let is_dir = kind == Some(libc::S_IFDIR);
+        let is_dir = kind == Some(sys::S_IFDIR);
         let protocol = matches!(
             entry.name.to_str().map(FileName::parse),
             Some(FileName::Protocol { .. })
@@ -142,7 +138,7 @@ pub fn read_folder_within(root: &Path, dir: &Path, max_bytes: u64) -> io::Result
 
 /// Reads one protocol file when its size fits in `left` of the folder's budget `budget`.
 fn read_file(
-    root: std::os::fd::BorrowedFd,
+    root: crate::platform::sys::BorrowedFd,
     rel: &Path,
     left: u64,
     budget: u64,
@@ -157,12 +153,12 @@ fn read_file(
     let fd = beneath::open_at(
         root,
         rel,
-        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY,
+        sys::O_RDONLY | sys::O_NONBLOCK | sys::O_NOCTTY,
         0,
     )
     .map_err(unreadable)?;
     let st = beneath::fstat(fd.as_fd()).map_err(unreadable)?;
-    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+    if st.st_mode & sys::S_IFMT != sys::S_IFREG {
         return Err(ReadError::NotRegular);
     }
     let size = u64::try_from(st.st_size)

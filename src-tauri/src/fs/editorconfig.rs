@@ -598,6 +598,7 @@ fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kodare_core::platform::os::Canonical;
     use std::path::PathBuf;
 
     fn write(root: &Path, rel: &str, text: &str) {
@@ -610,7 +611,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("project");
         std::fs::create_dir(&root).unwrap();
-        let root = root.canonicalize().unwrap();
+        let root = root.canonical().unwrap();
         (dir, root)
     }
 
@@ -802,8 +803,11 @@ mod tests {
     fn a_link_out_of_the_root_is_not_followed() {
         let (tmp, root) = project();
         write(tmp.path(), "outside.ini", "[*]\nindent_style = tab\n");
-        std::os::unix::fs::symlink(tmp.path().join("outside.ini"), root.join(".editorconfig"))
-            .unwrap();
+        kodare_core::platform::os::symlink(
+            tmp.path().join("outside.ini"),
+            root.join(".editorconfig"),
+        )
+        .unwrap();
         assert_eq!(rules(&root, "x.txt").indent_style, None);
     }
 

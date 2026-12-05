@@ -12,6 +12,7 @@ use kodare_core::decisions::auto::IneligibleReason as R;
 use kodare_core::decisions::model::QuestionAnswer;
 use kodare_core::decisions::status::{self, Status, VersionStatus};
 use kodare_core::decisions::validate::{sha256_hex, Code};
+use kodare_core::platform::os::Canonical;
 use kodare_lib::activity::{self, Activity, Key};
 use kodare_lib::aiws::lock::Locks;
 use kodare_lib::decisions::answer::{
@@ -43,7 +44,7 @@ impl Project {
     /// A project with `workspace/decisions/` holding `files` (name, bytes).
     fn new(files: &[(&str, Vec<u8>)]) -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path().canonicalize().unwrap();
+        let base = tmp.path().canonical().unwrap();
         let root = base.join("proj");
         let id = uuid::Uuid::new_v4();
         std::fs::create_dir_all(root.join(".kodare")).unwrap();
@@ -589,10 +590,12 @@ fn the_gate_refuses_another_projects_ai_workspace_and_a_missing_folder() {
     std::fs::create_dir_all(p.root.join("workspace/.kodare")).unwrap();
     std::fs::write(
         p.root.join("workspace/.kodare/owner.json"),
-        format!(
-            r#"{{"version":1,"projectId":"{other}","projectRoot":"{}"}}"#,
-            p.base.join("elsewhere").display()
-        ),
+        serde_json::json!({
+            "version": 1,
+            "projectId": other.to_string(),
+            "projectRoot": p.base.join("elsewhere"),
+        })
+        .to_string(),
     )
     .unwrap();
     match p.answer("DEC-000012", &form_12("json"), &first(&p, "DEC-000012")) {

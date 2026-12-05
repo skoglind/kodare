@@ -35,20 +35,30 @@ mod platform {
     }
     /// Where the chained statusline command runs: here, or on the host from the Flatpak (T-PUB-07a).
     pub(crate) use super::platform_host as host;
-    /// Starting the hook's command (`statusline.rs`): Linux's parent-death signal (nothing on macOS).
+    /// Starting the hook's command (`statusline.rs`): Linux's parent-death signal (nothing on macOS and Windows).
+    #[cfg(unix)] // Windows: a Job Object in `statusline.rs` instead
     pub(crate) use super::platform_process as process;
     /// Where the snapshot and the hook files go (`statusline.rs`, `claude_hooks.rs`).
     pub(crate) use super::platform_runtime::runtime_dir;
 }
 #[allow(dead_code)] // only `launch` is used here
-#[path = "../platform/host.rs"]
+#[cfg_attr(not(windows), path = "../platform/host.rs")]
+#[cfg_attr(windows, path = "../platform/windows/host.rs")]
 mod platform_host;
 #[allow(dead_code)] // only `die_with_parent` is used here
-#[cfg_attr(not(target_os = "macos"), path = "../platform/process.rs")]
+#[cfg_attr(
+    not(any(target_os = "macos", windows)),
+    path = "../platform/process.rs"
+)]
 #[cfg_attr(target_os = "macos", path = "../platform/macos/process.rs")]
+#[cfg_attr(windows, path = "../platform/windows/process.rs")]
 mod platform_process;
-#[cfg_attr(not(target_os = "macos"), path = "../platform/runtime.rs")]
+#[cfg_attr(
+    not(any(target_os = "macos", windows)),
+    path = "../platform/runtime.rs"
+)]
 #[cfg_attr(target_os = "macos", path = "../platform/macos/runtime.rs")]
+#[cfg_attr(windows, path = "../platform/windows/runtime.rs")]
 mod platform_runtime;
 #[path = "../platform/webkit_vars.rs"]
 mod platform_webkit_vars;

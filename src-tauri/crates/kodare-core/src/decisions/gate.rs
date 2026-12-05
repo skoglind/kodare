@@ -12,8 +12,9 @@
 //! The folder is opened beneath the AI workspace (`fs::beneath`): a `decisions` link is followed only while it stays
 //! inside the AI workspace, and the descriptor keeps naming the folder that was checked.
 
+use crate::platform::sys;
+use crate::platform::sys::{AsFd, OwnedFd};
 use std::ffi::OsStr;
-use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use super::create::{create_exclusive, CreateError};
@@ -46,7 +47,7 @@ impl Writable {
     }
 
     /// The folder's descriptor (Kodare's archive move, [`super::archive`]).
-    pub(crate) fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
+    pub(crate) fn fd(&self) -> crate::platform::sys::BorrowedFd<'_> {
         self.dir.as_fd()
     }
 
@@ -68,14 +69,14 @@ fn missing_text(path: &Path) -> String {
 /// Opens `name` in the AI workspace at `aiws` (canonical) beneath it, as a folder.
 fn open(aiws: &Path, name: &OsStr, hold: Option<ExternalHold>) -> Result<Writable, Refusal> {
     let path = aiws.join(name);
-    let flags = beneath::O_PATH | libc::O_DIRECTORY;
+    let flags = beneath::O_PATH | sys::O_DIRECTORY;
     let opened = beneath::open_root(aiws)
         .and_then(|root| beneath::open_at(root.as_fd(), Path::new(name), flags, 0));
     match opened {
         Ok(dir) => Ok(Writable { dir, path, hold }),
         Err(e) => Err(Refusal::State(match e.raw_os_error() {
-            Some(libc::ENOENT) => AppError::Unavailable(missing_text(&path)),
-            Some(libc::ENOTDIR) => AppError::NotADirectory(path.display().to_string()),
+            Some(sys::ENOENT) => AppError::Unavailable(missing_text(&path)),
+            Some(sys::ENOTDIR) => AppError::NotADirectory(path.display().to_string()),
             _ if beneath::is_escape(&e) => AppError::Unavailable(format!(
                 "the decisions folder {} leads outside its AI workspace; nothing was written",
                 path.display()
@@ -132,7 +133,7 @@ pub fn gate_external_folder(decisions: &Path) -> Result<Writable, Refusal> {
         aiws
     };
     // One canonical path for the lock's checks and the folder's open.
-    let canonical = aiws.canonicalize().map_err(|e| {
+    let canonical = crate::platform::os::canonicalize(aiws).map_err(|e| {
         Refusal::State(AppError::Unavailable(format!(
             "the AI workspace {} cannot be used ({e})",
             aiws.display()

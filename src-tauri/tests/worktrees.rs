@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::worktrees::{
     self, claims_worktree, describe, outside_worktree, parse_porcelain, Record, WorktreeList,
     MAX_WORKTREES,
@@ -104,7 +105,7 @@ fn porcelain_is_bounded() {
 #[test]
 fn described_relative_to_the_project_with_short_branches() {
     let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().canonicalize().unwrap();
+    let base = dir.path().canonical().unwrap();
     let project = base.join("project");
     let inner = project.join(".claude/worktrees/agent");
     let beside = base.join("beside");
@@ -166,7 +167,7 @@ fn a_worktree_in_the_projects_kodare_folder_is_browsed_as_its_own() {
     // TASK-000082: the Kodare layout's `.kodare/worktrees/<task>` is not an address under the project (`.kodare/` is
     // hidden there); it is listed and browsed like a worktree outside.
     let dir = tempfile::tempdir().unwrap();
-    let project = dir.path().canonicalize().unwrap().join("project");
+    let project = dir.path().canonical().unwrap().join("project");
     let agent = project.join(".kodare/worktrees/TASK-000001");
     fs::create_dir_all(&agent).unwrap();
     fs::create_dir_all(project.join(".git/worktrees/TASK-000001")).unwrap();
@@ -196,7 +197,7 @@ fn a_worktree_in_the_projects_kodare_folder_is_browsed_as_its_own() {
 #[test]
 fn a_folder_is_a_worktree_only_by_its_own_dot_git() {
     let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().canonicalize().unwrap();
+    let base = dir.path().canonical().unwrap();
     let common = base.join("repo/.git");
     fs::create_dir_all(common.join("worktrees/wt")).unwrap();
     let main = base.join("repo");
@@ -216,13 +217,13 @@ fn a_folder_is_a_worktree_only_by_its_own_dot_git() {
     // A link named `.git` is not followed for the main worktree.
     let linked = base.join("linked");
     fs::create_dir_all(&linked).unwrap();
-    std::os::unix::fs::symlink(&common, linked.join(".git")).unwrap();
+    kodare_core::platform::os::symlink(&common, linked.join(".git")).unwrap();
     assert!(!claims_worktree(&linked, &common, true));
 }
 
 fn repo() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().canonicalize().unwrap();
+    let base = dir.path().canonical().unwrap();
     let root = base.join("project");
     fs::create_dir(&root).unwrap();
     sh(&root, &["init", "-q"]);
@@ -275,7 +276,7 @@ fn the_repository_worktrees_through_git() {
     // The outside one can be listed; the inside one and any other folder cannot.
     assert_eq!(
         outside_worktree(&root, &feature.path).unwrap(),
-        beside.canonicalize().unwrap()
+        beside.canonical().unwrap()
     );
     assert!(outside_worktree(&root, &inner.path).is_err());
     assert!(outside_worktree(&root, "/tmp").is_err());
@@ -322,7 +323,7 @@ fn a_record_naming_another_folder_does_not_make_it_listable() {
 #[test]
 fn not_a_repository_is_a_state() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     assert_eq!(
         worktrees::worktrees(&root).unwrap(),
         WorktreeList::NotRepository

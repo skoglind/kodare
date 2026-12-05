@@ -25,6 +25,7 @@ use tauri::State;
 use crate::error::{AppError, AppResult};
 use crate::persist::{load_app_state, save_versioned, Source, Versioned};
 use crate::project::registry::Registry;
+use kodare_core::platform::os::Canonical;
 
 pub const KNOWN_FILE: &str = "known-folders.json";
 pub const KNOWN_VERSION: u32 = 1;
@@ -91,7 +92,7 @@ pub fn seed<'a>(config_dir: &Path, roots: impl IntoIterator<Item = &'a str>) -> 
             continue;
         }
         let canonical = path
-            .canonicalize()
+            .canonical()
             .ok()
             .and_then(|p| p.to_str().map(str::to_owned))
             .unwrap_or_else(|| root.to_owned());
@@ -187,7 +188,7 @@ pub fn check(
 
 fn canonical_root(registry: &Registry, id: &str) -> AppResult<(PathBuf, uuid::Uuid)> {
     let root = registry.root(id)?;
-    let root = root.canonicalize().map_err(|e| AppError::io_at(&root, e))?;
+    let root = root.canonical().map_err(|e| AppError::io_at(&root, e))?;
     Ok((root, registry.project_id(id)?))
 }
 
@@ -260,9 +261,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().to_path_buf();
         let gate = TerminalGate::default();
-        let (a, b, c) = (Path::new("/p/a"), Path::new("/p/b"), Path::new("/p/c"));
+        let abs = crate::test_abs;
+        let (a, b, c) = (&abs("/p/a"), &abs("/p/b"), &abs("/p/c"));
         crate::project_trust::set(&cfg, &uuid(1), a, true).unwrap();
-        seed(&cfg, ["/p/b"]).unwrap();
+        seed(&cfg, [b.to_str().unwrap()]).unwrap();
         gate.start(c);
         let trusted = status_at(Some(&cfg), &uuid(1), a, &gate);
         assert!(trusted.allowed && trusted.trusted);
@@ -293,17 +295,23 @@ mod tests {
         let real = dir.path().join("real");
         std::fs::create_dir(&real).unwrap();
         let link = dir.path().join("link");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let real_s = real.canonicalize().unwrap().to_string_lossy().into_owned();
+        kodare_core::platform::os::symlink(&real, &link).unwrap();
+        let real_s = real.canonical().unwrap().to_string_lossy().into_owned();
         let link_s = link.to_string_lossy().into_owned();
+        let gone = crate::test_abs("/gone/away").to_string_lossy().into_owned();
         seed(
             &cfg,
-            [link_s.as_str(), real_s.as_str(), "relative/x", "/gone/away"],
+            [
+                link_s.as_str(),
+                real_s.as_str(),
+                "relative/x",
+                gone.as_str(),
+            ],
         )
         .unwrap();
         let file: KnownFile =
             serde_json::from_slice(&std::fs::read(known_path(&cfg)).unwrap()).unwrap();
-        assert_eq!(file.roots, vec![real_s.clone(), "/gone/away".to_owned()]);
+        assert_eq!(file.roots, vec![real_s.clone(), gone]);
         assert!(is_known(Some(&cfg), Path::new(&real_s)));
         assert!(!is_known(None, Path::new(&real_s)));
     }
@@ -312,11 +320,13 @@ mod tests {
     fn forget_removes_only_that_folder() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().to_path_buf();
-        seed(&cfg, ["/p/a", "/p/b"]).unwrap();
-        forget(&cfg, Path::new("/p/a")).unwrap();
-        forget(&cfg, Path::new("/p/zzz")).unwrap();
-        assert!(!is_known(Some(&cfg), Path::new("/p/a")));
-        assert!(is_known(Some(&cfg), Path::new("/p/b")));
+        let abs = crate::test_abs;
+        let (a, b) = (abs("/p/a"), abs("/p/b"));
+        seed(&cfg, [a.to_str().unwrap(), b.to_str().unwrap()]).unwrap();
+        forget(&cfg, &a).unwrap();
+        forget(&cfg, &abs("/p/zzz")).unwrap();
+        assert!(!is_known(Some(&cfg), &a));
+        assert!(is_known(Some(&cfg), &b));
     }
 
     #[test]

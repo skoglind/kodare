@@ -3,14 +3,17 @@
 //! state (D-112, D-125); its `.kodare/` is refused like the project's; move / copy between the roots is refused
 //! (D-116); backups and watches are kept per root.
 
+use kodare_core::platform::os::symlink;
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::aiws::{confirm_at, resolve_at, AiwsStatus};
 use kodare_lib::error::AppError;
 use kodare_lib::fs::backup::{project_scope, Store};
@@ -20,6 +23,7 @@ use kodare_lib::fs::guard::{resolve_in_root, select_root, Access, RootKind};
 use kodare_lib::fs::list::list_dir;
 use kodare_lib::fs::ops;
 use kodare_lib::fs::read::{read_file, read_image, stat, FileContent};
+#[cfg(unix)]
 use kodare_lib::fs::relpath;
 use kodare_lib::fs::watch::{resolve_watch_set, WatchBatch, WatchCore};
 use kodare_lib::fs::write::write_file_backed_up;
@@ -50,13 +54,15 @@ impl Fixture {
 
     fn unconfirmed() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let base = dir.path().canonical().unwrap();
         let root = base.join("proj");
         let ai = base.join("ai");
         for r in [&root, &ai] {
             fs::create_dir_all(r.join("sub/deep")).unwrap();
             fs::create_dir_all(r.join(".kodare")).unwrap();
-            fs::write(r.join("a.txt"), format!("a in {}\n", r.display())).unwrap();
+            // The root's own name, not its path: the separators differ per platform.
+            let name = r.file_name().unwrap().to_str().unwrap();
+            fs::write(r.join("a.txt"), format!("a in {name}\n")).unwrap();
             fs::write(r.join("sub/b.txt"), "b\n").unwrap();
         }
         fs::create_dir_all(base.join("outside/dir")).unwrap();
@@ -143,8 +149,8 @@ fn each_root_kind_selects_its_own_root() {
         Ok(FileContent::Text { text, .. }) => text,
         other => panic!("{other:?}"),
     };
-    assert!(a(RootKind::Project).contains("/proj\n"));
-    assert!(a(RootKind::AiWorkspace).contains("/ai\n"));
+    assert!(a(RootKind::Project).contains(" proj\n"));
+    assert!(a(RootKind::AiWorkspace).contains(" ai\n"));
 }
 
 // AC-M3-01 per root: `..` out of either root (into the other one and beyond) and absolute paths are refused.
@@ -218,7 +224,6 @@ fn links_loops_and_odd_names_for_both_roots() {
             "dir-out",
             "dir-out/passwd",
             "dir-out/missing",
-            "dir-out/../secret",
             "sibling/x",
             "to-other",
             "to-other/a.txt",
@@ -234,6 +239,17 @@ fn links_loops_and_odd_names_for_both_roots() {
                 "{k:?}: {rel}"
             );
         }
+        // `..` after a link is resolved as the kernel does (`dir-out/..` is outside/); Windows reads `..` lexically,
+        // before any link is followed: there the path names `<root>/secret`, which does not exist.
+        assert_eq!(
+            kind(resolve_in_root(&root, Path::new("dir-out/../secret"))),
+            if cfg!(windows) {
+                "NotFound"
+            } else {
+                "OutsideRoot"
+            },
+            "{k:?}"
+        );
         assert_eq!(
             kind(read_file(&root, Path::new("other-file"))),
             "OutsideRoot"
@@ -270,22 +286,26 @@ fn links_loops_and_odd_names_for_both_roots() {
         assert_eq!(kind(resolve_in_root(&root, Path::new("loop-a"))), "Invalid");
         assert_eq!(kind(read_file(&root, Path::new("loop-a/x"))), "Invalid");
         assert!(started.elapsed() < Duration::from_secs(2));
-        let raw = OsStr::from_bytes(b"caf\xe9.txt");
-        match fs::write(root.join("sub").join(raw), "latin-1\n") {
-            // APFS (macOS) refuses a name that is not UTF-8: there is none to list (TASK-000023).
-            Err(e) if e.raw_os_error() == Some(libc::EILSEQ) => continue,
-            r => r.unwrap(),
-        }
-        let listing = list_dir(&root, Path::new("sub"), &no_exclude(), true).unwrap();
-        let e = listing
-            .entries
-            .iter()
-            .find(|e| e.name.starts_with("caf"))
-            .unwrap();
-        assert!(e.path.starts_with("sub/\0"));
-        match read_file(&root, &relpath::decode(&e.path).unwrap()).unwrap() {
-            FileContent::Text { text, .. } => assert_eq!(text, "latin-1\n"),
-            other => panic!("{other:?}"),
+        // A name that is not UTF-8 (Unix; Windows' names are UTF-16).
+        #[cfg(unix)]
+        {
+            let raw = OsStr::from_bytes(b"caf\xe9.txt");
+            match fs::write(root.join("sub").join(raw), "latin-1\n") {
+                // APFS (macOS) refuses a name that is not UTF-8: there is none to list (TASK-000023).
+                Err(e) if e.raw_os_error() == Some(libc::EILSEQ) => continue,
+                r => r.unwrap(),
+            }
+            let listing = list_dir(&root, Path::new("sub"), &no_exclude(), true).unwrap();
+            let e = listing
+                .entries
+                .iter()
+                .find(|e| e.name.starts_with("caf"))
+                .unwrap();
+            assert!(e.path.starts_with("sub/\0"));
+            match read_file(&root, &relpath::decode(&e.path).unwrap()).unwrap() {
+                FileContent::Text { text, .. } => assert_eq!(text, "latin-1\n"),
+                other => panic!("{other:?}"),
+            }
         }
     }
 }
@@ -311,8 +331,9 @@ fn the_kodare_folder_is_refused_under_both_roots() {
             );
             #[cfg(target_os = "linux")]
             let trashed = trash_to(&root, Path::new(rel), Target::Topdir(&f.base));
-            // macOS: the system's Trash; refused before it is touched (TASK-000023).
-            #[cfg(target_os = "macos")]
+            // macOS and Windows: the system's Trash or Recycle Bin; refused before it is touched (TASK-000023,
+            // TASK-000132).
+            #[cfg(any(target_os = "macos", windows))]
             let trashed = kodare_lib::platform::trash::trash(&root, Path::new(rel), &f.base);
             assert_eq!(kind(trashed), "Invalid", "{k:?}: {rel}");
         }
@@ -365,12 +386,16 @@ fn unusable_states_are_refused() {
         "Unavailable"
     );
     f.set_aiws("../ai");
-    // Permissions (as root, everything is accessible: skipped).
+    // Permissions (as root, everything is accessible: skipped; Windows has no permission bits).
     // SAFETY: geteuid has no preconditions.
-    if unsafe { libc::geteuid() } == 0 {
+    #[cfg(unix)]
+    let skip = unsafe { libc::geteuid() } == 0;
+    #[cfg(windows)]
+    let skip = true;
+    if skip {
         return;
     }
-    fs::set_permissions(&f.ai, fs::Permissions::from_mode(0o555)).unwrap();
+    kodare_core::platform::os::set_mode(&f.ai, 0o555).unwrap();
     assert_eq!(
         f.root_of(RootKind::AiWorkspace, Access::Read).unwrap(),
         f.ai
@@ -379,9 +404,9 @@ fn unusable_states_are_refused() {
         kind(f.root_of(RootKind::AiWorkspace, Access::Write)),
         "NotWritable"
     );
-    fs::set_permissions(&f.ai, fs::Permissions::from_mode(0o000)).unwrap();
+    kodare_core::platform::os::set_mode(&f.ai, 0o000).unwrap();
     let e = f.root_of(RootKind::AiWorkspace, Access::Read).unwrap_err();
-    fs::set_permissions(&f.ai, fs::Permissions::from_mode(0o755)).unwrap();
+    kodare_core::platform::os::set_mode(&f.ai, 0o755).unwrap();
     assert_eq!(e.kind(), "Unavailable");
     assert!(e.to_string().contains("cannot be opened"), "{e}");
 }
@@ -458,8 +483,8 @@ fn backups_are_kept_per_root() {
             .unwrap();
         String::from_utf8(bytes).unwrap()
     };
-    assert!(series(&f.root).contains("/proj\n"));
-    assert!(series(&f.ai).contains("/ai\n"));
+    assert!(series(&f.root).contains(" proj\n"));
+    assert!(series(&f.ai).contains(" ai\n"));
 }
 
 // The watcher keeps a set per root: changes under the AI workspace are reported with its root, relative to it, and

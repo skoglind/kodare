@@ -64,6 +64,8 @@ export interface KeyLike {
   shiftKey: boolean;
   altKey: boolean;
   metaKey: boolean;
+  /** KeyboardEvent's; "AltGraph" is what tells AltGr apart where it arrives as Ctrl+Alt (Windows). */
+  getModifierState?: (key: "AltGraph") => boolean;
 }
 
 /** Linux's defaults, in the order Settings lists them (also the Rust list `settings::SHORTCUT_IDS`). */
@@ -342,6 +344,9 @@ export function isLetter(e: KeyLike, letter: string): boolean {
  */
 function matches(e: KeyLike, c: Combo, mac = false): boolean {
   if (e.ctrlKey !== c.ctrl || e.altKey !== c.alt || e.metaKey !== c.meta) return false;
+  // Windows (TASK-000132): AltGr arrives as Ctrl+Alt. A character typed with it — "}" on a Nordic AltGr+0, "ś" on a
+  // Polish AltGr+S — is text, never a Ctrl+Alt shortcut (Linux's AltGr is no Ctrl+Alt; macOS has none).
+  if (c.ctrl && c.alt && e.getModifierState?.("AltGraph")) return false;
   const symbol = c.key.length === 1 && !/^[a-z0-9]$/i.test(c.key);
   if (e.shiftKey !== c.shift && !(symbol && !c.shift)) return false;
   if (/^[a-z]$/i.test(c.key)) return isLetter(e, c.key.toLowerCase());

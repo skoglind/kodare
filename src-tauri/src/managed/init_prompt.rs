@@ -24,9 +24,10 @@
 use std::borrow::Cow;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use kodare_core::platform::os::OpenOptionsExt;
+use kodare_core::platform::sys;
 use serde::Serialize;
 
 use super::templates::parse_stamp;
@@ -202,7 +203,7 @@ pub fn customize_at(config_dir: Option<&Path>) -> AppResult<InitPromptStatus> {
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(sys::O_NOFOLLOW)
         .open(&path)
     {
         Ok(mut file) => {
@@ -291,20 +292,20 @@ pub fn values(
     let under = |rel: &str| format!("{aiws}/{rel}");
     // The Kodare layout (TASK-000078): `.kodare/` keeps its records in itself, and holds KODARE.md (TASK-000080).
     let layout = status.inside_root && crate::project::registry::is_kodare_dir(&status.abs);
-    // Decided on the absolute path (`aiws` is relative inside the project).
-    let records = if layout {
-        Path::new("")
+    // Decided on the absolute path (`aiws` is relative inside the project). `/`-separated as the other values (a
+    // joined path has `\` on Windows, TASK-000132).
+    let status_file = if layout {
+        "init-status.json".to_owned()
     } else {
-        Path::new(crate::project::registry::KODARE_DIR)
+        format!("{}/init-status.json", crate::project::registry::KODARE_DIR)
     };
-    let status_file = records.join("init-status.json");
     let values = vec![
         ("project_name", name),
         ("project_root", root_text),
         ("decisions_dir", under("decisions")),
         ("tasks_dir", under("tasks")),
         ("worklog_dir", under("worklog")),
-        ("status_file", under(&status_file.to_string_lossy())),
+        ("status_file", under(&status_file)),
         ("documentation_dir", under("documentation")),
         (
             "kodare_md",

@@ -273,10 +273,7 @@ pub struct Gate {
 impl Gate {
     /// For this user (`$XDG_STATE_HOME/kodare`, else `$HOME/.local/state/kodare`); none without either.
     pub fn system() -> Option<Self> {
-        Self::from_env(
-            crate::xdg::base_var("XDG_STATE_HOME"),
-            std::env::var_os("HOME").map(PathBuf::from),
-        )
+        Self::from_env(crate::xdg::base_var("XDG_STATE_HOME"), crate::xdg::home())
     }
 
     pub fn from_env(state_home: Option<PathBuf>, home: Option<PathBuf>) -> Option<Self> {
@@ -593,9 +590,11 @@ mod tests {
         std::fs::create_dir_all(r.join("var/lib/dpkg/info")).unwrap();
         std::fs::write(r.join("var/lib/dpkg/info/kodare.list"), "/usr/bin/kodare\n").unwrap();
         assert_eq!(install_kind_at(pkg, None, None, r), InstallKind::Deb);
-        // The AppImage: the binary inside the AppImage's own mount.
+        // The AppImage: the binary inside the AppImage's own mount (Linux's; the mount's path is not absolute on
+        // Windows).
         let image = r.join("Kodare.AppImage");
         std::fs::write(&image, "").unwrap();
+        #[cfg(unix)]
         assert_eq!(
             install_kind_at(
                 Path::new("/tmp/.mount_KodareX/usr/bin/kodare"),
@@ -639,8 +638,8 @@ mod tests {
         let text = std::fs::read_to_string(gate.path()).unwrap();
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(json, serde_json::json!({ "version": 1, "checkedMs": t }));
-        use std::os::unix::fs::PermissionsExt;
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let mode =
+            |p: &Path| kodare_core::platform::os::mode_of(&std::fs::metadata(p).unwrap()) & 0o777;
         assert_eq!(mode(&gate.path()), 0o600);
         assert_eq!(mode(&state.path().join("kodare")), 0o700);
     }

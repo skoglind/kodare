@@ -4,7 +4,6 @@
 //! Every test here runs under umask 002 (the umask is per process; all tests in this binary set the same one).
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use kodare_lib::statusline_install::{
@@ -14,14 +13,15 @@ use kodare_lib::statusline_install::{
 const EXE: &str = "/home/u/.local/opt/kodare/kodare";
 
 fn umask_002() {
-    // SAFETY: umask only sets the process's file mode creation mask.
+    // SAFETY: umask only sets the process's file mode creation mask. Windows has none.
+    #[cfg(unix)]
     unsafe {
         libc::umask(0o002);
     }
 }
 
 fn mode(p: &Path) -> u32 {
-    fs::metadata(p).unwrap().permissions().mode() & 0o777
+    kodare_core::platform::os::mode_of(&fs::metadata(p).unwrap()) & 0o777
 }
 
 struct Setup {
@@ -38,7 +38,7 @@ fn setup(settings: Option<&str>) -> Setup {
     fs::create_dir(&claude).unwrap();
     let config = t.path().join("config");
     fs::create_dir(&config).unwrap();
-    fs::set_permissions(&config, fs::Permissions::from_mode(0o700)).unwrap();
+    kodare_core::platform::os::set_mode(&config, 0o700).unwrap();
     let file = claude.join("settings.json");
     if let Some(s) = settings {
         fs::write(&file, s).unwrap();
@@ -128,7 +128,7 @@ fn only_the_newest_backups_are_kept() {
 fn modes_are_explicit_under_umask_002() {
     // A private file stays private; a new file is 0600, its new folder 0700 — never the umask's 0664 / 0775.
     let s = setup(Some("{}"));
-    fs::set_permissions(&s.file, fs::Permissions::from_mode(0o600)).unwrap();
+    kodare_core::platform::os::set_mode(&s.file, 0o600).unwrap();
     install(&s.file, &s.config, Path::new(EXE), version(&s).as_deref()).unwrap();
     assert_eq!(mode(&s.file), 0o600);
     assert!(
@@ -146,17 +146,20 @@ fn modes_are_explicit_under_umask_002() {
     // Nothing to copy for a file that did not exist; its removal is copied.
     assert!(backups(&backup_dir(&fresh.config)).is_empty());
 
-    // A shared file keeps its own mode (0644), not the umask's.
-    let shared = setup(Some("{}"));
-    fs::set_permissions(&shared.file, fs::Permissions::from_mode(0o644)).unwrap();
-    install(
-        &shared.file,
-        &shared.config,
-        Path::new(EXE),
-        version(&shared).as_deref(),
-    )
-    .unwrap();
-    assert_eq!(mode(&shared.file), 0o644);
+    // A shared file keeps its own mode (0644), not the umask's (Unix modes).
+    #[cfg(unix)]
+    {
+        let shared = setup(Some("{}"));
+        kodare_core::platform::os::set_mode(&shared.file, 0o644).unwrap();
+        install(
+            &shared.file,
+            &shared.config,
+            Path::new(EXE),
+            version(&shared).as_deref(),
+        )
+        .unwrap();
+        assert_eq!(mode(&shared.file), 0o644);
+    }
 }
 
 #[test]
@@ -193,7 +196,7 @@ fn no_backup_no_write() {
 fn a_dangling_link_is_never_replaced_by_a_file() {
     let s = setup(None);
     let target = s.claude.join("dotfiles-settings.json");
-    std::os::unix::fs::symlink(&target, &s.file).unwrap();
+    kodare_core::platform::os::symlink(&target, &s.file).unwrap();
     let st = status(&s.file, Some(&s.config), Path::new(EXE));
     assert!(st.problem.unwrap().contains("does not exist"));
     assert!(install(&s.file, &s.config, Path::new(EXE), None).is_err());

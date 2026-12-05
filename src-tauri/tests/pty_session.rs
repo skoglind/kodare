@@ -1,9 +1,14 @@
 //! PTY sessions with a real PTY and `/bin/sh` (AC-M2-01, -03, -04, -05, -07, -08, -10, -11).
+//!
+//! Unix: `/bin/sh`, signals, sessions and controlling terminals. The ConPTY session on Windows (TASK-000132) is
+//! covered by the unit tests of `pty::session` and `pty::claude`.
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::pty::session::{
     claude_session_vars, session_members, terminal_env, terminal_members, ExitInfo, Session,
     SessionEvent, SpawnSpec,
@@ -105,7 +110,7 @@ fn alive(pid: i32) -> bool {
 #[test]
 fn a_session_starts_in_the_given_directory() {
     let dir = tempfile::tempdir().unwrap();
-    let canonical = dir.path().canonicalize().unwrap();
+    let canonical = dir.path().canonical().unwrap();
     let (s, c) = spawn(sh_spec(&canonical));
     s.write(b"echo \"[$(pwd)]\"\n").unwrap();
     c.wait_output(&format!("[{}]", canonical.display()));

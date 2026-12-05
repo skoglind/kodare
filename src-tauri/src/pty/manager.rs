@@ -319,7 +319,11 @@ impl PtyManager {
                 return Ok(cwd.clone());
             }
         }
-        let cwd = crate::platform::process::cwd(entry.session.pid());
+        // Windows: what the shell reported first (TASK-000132; see `session`), then what the platform can read.
+        let cwd = entry
+            .session
+            .reported_cwd()
+            .or_else(|| crate::platform::process::cwd(entry.session.pid()));
         *cache = Some((Instant::now(), cwd.clone()));
         Ok(cwd)
     }
@@ -327,6 +331,15 @@ impl PtyManager {
     /// The shell's process id (tests and diagnostics).
     pub fn pid(&self, id: &str) -> AppResult<i32> {
         Ok(self.get(id)?.session.pid())
+    }
+
+    /// The shell's working directory now, not from [`Self::cwd`]'s cache: on Windows what the shell reported last
+    /// (TASK-000132), else what the platform reads (`/proc/<pid>/cwd`).
+    pub fn cwd_now(&self, id: &str) -> AppResult<Option<PathBuf>> {
+        let session = &self.get(id)?.session;
+        Ok(session
+            .reported_cwd()
+            .or_else(|| crate::platform::process::cwd(session.pid())))
     }
 
     /// Kills one session and forgets it.

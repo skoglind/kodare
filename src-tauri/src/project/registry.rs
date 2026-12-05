@@ -249,7 +249,7 @@ fn load_project(root: &Path, config_dir: Option<&Path>) -> (ProjectFile, bool, V
 }
 
 fn canonical_dir(path: &Path) -> AppResult<PathBuf> {
-    let root = fs::canonicalize(path).map_err(|e| match e.kind() {
+    let root = kodare_core::platform::os::canonicalize(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => AppError::NotFound(path.display().to_string()),
         _ => AppError::io_at(path, e),
     })?;

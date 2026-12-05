@@ -1,0 +1,19 @@
+# The winget installer manifest of Kodare (TASK-000132; build/winget-manifest.sh): the signed NSIS installer of the
+# release, per user (no administrator), silent with NSIS's /S.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+PackageIdentifier: Kodare.Kodare
+PackageVersion: "{{VERSION}}"
+MinimumOSVersion: 10.0.19045.0
+InstallerType: nullsoft
+Scope: user
+InstallModes:
+  - interactive
+  - silent
+UpgradeBehavior: install
+ReleaseDate: "{{DATE}}"
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/skoglind/kodare/releases/download/v{{VERSION}}/kodare-{{VERSION}}-windows-x64-setup.exe
+    InstallerSha256: "{{SHA256_X64}}"
+ManifestType: installer
+ManifestVersion: 1.10.0

@@ -4,14 +4,35 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use kodare_lib::claude_cli::{self, AiToolState, Discovery, Source};
+#[cfg(unix)]
 use kodare_lib::proc::{self, ProcError, Spec};
 use kodare_lib::settings::ClaudeSettings;
 
 mod support;
 
 /// A fake `claude` script in `dir` with `body` (sh), safe to run at once (see `support`).
+#[cfg(unix)]
 fn fake(dir: &Path, name: &str, body: &str) -> PathBuf {
     support::write_script(&dir.join(name), body)
+}
+
+/// A program `name` in `dir` that discovery takes as executable: a script (Unix), a batch file `name.cmd` (Windows).
+/// Only for finding; it prints `word` when run.
+fn program(dir: &Path, name: &str, word: &str) -> PathBuf {
+    if cfg!(windows) {
+        support::write_cmd(&dir.join(format!("{name}.cmd")), &format!("echo {word}"))
+    } else {
+        support::write_script(&dir.join(name), &format!("echo {word}"))
+    }
+}
+
+/// The login shell the upper terminal starts Claude Code in: bash (Unix); PowerShell (Windows, TASK-000132).
+fn login_shell() -> &'static Path {
+    Path::new(if cfg!(windows) {
+        "pwsh.exe"
+    } else {
+        "/bin/bash"
+    })
 }
 
 #[test]
@@ -21,9 +42,9 @@ fn discovery_order_setting_then_path_then_installer() {
     let local = tmp.path().join("local");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir_all(&local).unwrap();
-    let on_path = fake(&bin, "claude", "echo path");
-    let installed = fake(&local, "claude", "echo installed");
-    let configured = fake(tmp.path(), "my-claude", "echo mine");
+    let on_path = program(&bin, "claude", "path");
+    let installed = program(&local, "claude", "installed");
+    let configured = program(tmp.path(), "my-claude", "mine");
     let search = std::env::join_paths(["relative/bin".as_ref(), bin.as_path()]).unwrap();
     assert_eq!(
         claude_cli::discover_in(configured.to_str(), &search, Some(&installed)),
@@ -64,6 +85,7 @@ fn discovery_order_setting_then_path_then_installer() {
 }
 
 #[test]
+#[cfg(unix)] // a /bin/sh fake; Windows' twin is a batch file (below)
 fn version_and_test_with_a_fake_cli() {
     let tmp = tempfile::tempdir().unwrap();
     let good = fake(
@@ -115,7 +137,60 @@ fn version_and_test_with_a_fake_cli() {
     assert_eq!(claude_cli::parse_version("no version"), None);
 }
 
+/// [`version_and_test_with_a_fake_cli`] on Windows (TASK-000132), with a `claude.cmd` as npm installs one.
 #[test]
+#[cfg(windows)]
+fn version_and_test_with_a_fake_cmd_cli() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = |name: &str, version: &str, agents: &str| {
+        support::write_cmd(
+            &tmp.path().join(format!("{name}.cmd")),
+            &format!(
+                "if \"%~1\"==\"--version\" goto version\nif \"%~1\"==\"agents\" goto agents\nexit /b 0\n\
+                 :version\n{version}\nexit /b 0\n:agents\n{agents}\nexit /b 0"
+            ),
+        )
+    };
+    let good = fake(
+        "good",
+        "echo 2.1.332 (Claude Code)",
+        r#"echo [{"id":"a"},{"id":"b"}]"#,
+    );
+    assert_eq!(
+        claude_cli::version_at(&good),
+        (Some("2.1.332".into()), None)
+    );
+    let t = claude_cli::test_at(&good);
+    assert!(t.ok, "{t:?}");
+    assert!(t.message.contains("2 sessions"), "{t:?}");
+    let failing = "echo unknown command: %~1 1>&2\nexit /b 2";
+    let old = fake("old", failing, failing);
+    let t = claude_cli::test_at(&old);
+    assert!(
+        !t.ok
+            && t.message
+                .contains("exited with code 2: unknown command: agents"),
+        "{t:?}"
+    );
+    let (v, problem) = claude_cli::version_at(&old);
+    assert_eq!(v, None);
+    assert!(problem.unwrap().contains("code 2"));
+    let renamed = fake(
+        "renamed",
+        "echo 9.0.1 (Claude Code)",
+        r#"echo [{"session_id":"a"}]"#,
+    );
+    let t = claude_cli::test_at(&renamed);
+    assert!(!t.ok, "{t:?}");
+    assert!(
+        t.message
+            .contains("The output of Claude Code 9.0.1 (claude agents --json) was not understood"),
+        "{t:?}"
+    );
+}
+
+#[test]
+#[cfg(unix)] // /bin/sh fakes
 fn arguments_reach_the_cli_verbatim_without_a_shell() {
     // AC-M10-02.
     let tmp = tempfile::tempdir().unwrap();
@@ -162,6 +237,7 @@ fn arguments_reach_the_cli_verbatim_without_a_shell() {
     ));
 }
 
+#[cfg(unix)]
 fn spec<'a>(p: &'a Path, cwd: &'a Path, cap: usize) -> Spec<'a> {
     Spec {
         program: p.as_os_str(),
@@ -175,6 +251,7 @@ fn spec<'a>(p: &'a Path, cwd: &'a Path, cap: usize) -> Spec<'a> {
 }
 
 #[test]
+#[cfg(unix)] // /bin/sh fakes
 fn a_long_or_unfinished_output_keeps_its_end() {
     // F-M10-R-01: `claude logs` longer than the cap, or still writing at the timeout.
     let tmp = tempfile::tempdir().unwrap();
@@ -192,6 +269,7 @@ fn a_long_or_unfinished_output_keeps_its_end() {
 }
 
 #[test]
+#[cfg(unix)] // /bin/sh fakes and `setsid`
 fn a_process_that_left_the_group_cannot_hold_a_call_open() {
     // F-M10-S-02: a `setsid` child keeps the pipes; the call still returns.
     let tmp = tempfile::tempdir().unwrap();
@@ -229,7 +307,7 @@ fn claude_settings(auto_start: bool, auto_install: bool, path: Option<&str>) -> 
 
 #[test]
 fn a_missing_claude_shows_the_chooser_and_a_found_one_starts() {
-    let bash = Path::new("/bin/bash");
+    let bash = login_shell();
     let not_found = || Discovery::NotFound { configured: None };
     let s = claude_cli::ai_tool_status_with(&claude_settings(true, true, None), bash, not_found);
     assert_eq!(s.state, AiToolState::Missing);
@@ -239,10 +317,12 @@ fn a_missing_claude_shows_the_chooser_and_a_found_one_starts() {
         (tool.id.as_str(), tool.installed, tool.can_install),
         ("claude", false, true)
     );
-    assert_eq!(
-        tool.install_command,
+    let command = if cfg!(windows) {
+        "irm https://claude.ai/install.ps1 | iex"
+    } else {
         "curl -fsSL https://claude.ai/install.sh | bash"
-    );
+    };
+    assert_eq!(tool.install_command, command);
     // Kodare's installer turned off: the chooser only shows the command.
     let off = claude_cli::ai_tool_status_with(&claude_settings(true, false, None), bash, not_found);
     assert!(!off.tools[0].can_install);
@@ -259,9 +339,9 @@ fn a_missing_claude_shows_the_chooser_and_a_found_one_starts() {
 #[test]
 fn a_plain_upper_shell_or_a_configured_path_never_asks_for_a_tool() {
     let tmp = tempfile::tempdir().unwrap();
-    let mine = fake(tmp.path(), "my-claude", "echo mine");
+    let mine = program(tmp.path(), "my-claude", "mine");
     let never = || -> Discovery { panic!("no discovery needed") };
-    let bash = Path::new("/bin/bash");
+    let bash = login_shell();
     // claude.autoStart off: a plain shell.
     let s = claude_cli::ai_tool_status_with(&claude_settings(false, true, None), bash, never);
     assert_eq!(s.state, AiToolState::Off);

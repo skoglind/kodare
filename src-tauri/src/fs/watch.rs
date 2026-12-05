@@ -25,6 +25,13 @@
 //!
 //! A lost event queue, a watcher error or a storm of more than [`MAX_BATCH`] paths sets `rescan` instead
 //! (F-T-M4-02-04, -10): the frontend then re-lists and re-checks everything it shows.
+//!
+//! Windows (TASK-000132): `ReadDirectoryChangesW` watches a folder through a handle, which follows the folder when it
+//! is moved away, and says nothing of the move to that watch. Each watched folder's identity (volume and file ID) is
+//! kept from when its watch began; an event from a folder that no longer has it at its path drops the watch (as a
+//! deletion or move does on Linux) and is not reported, so nothing from the folder's new place outside the project
+//! is. A folder's own "modified" event (its last-write time, which changes with its contents) is not a change of its
+//! parent's listing and is not reported either: its contents are reported by its own watch.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -41,6 +48,7 @@ use crate::error::{AppError, AppResult};
 use crate::fs::guard::{self, Access, RootKind};
 use crate::fs::relpath;
 use crate::project::registry::{Registry, KODARE_DIR};
+use kodare_core::platform::os::Canonical;
 
 /// How long events are collected before they are sent.
 pub const DEBOUNCE: Duration = Duration::from_millis(150);
@@ -176,6 +184,9 @@ struct Inner {
     counts: HashMap<PathBuf, usize>,
     /// Counted directories whose watch the kernel dropped (deleted, moved away), watched again when they reappear.
     dead: HashSet<PathBuf>,
+    /// Windows: each watched directory's identity when its watch began (see the module's description).
+    #[cfg(windows)]
+    ids: HashMap<PathBuf, (u64, u64)>,
     global_dir: Option<PathBuf>,
     /// The global settings file's target when it is a link (a dotfiles repository): its folder is watched too, and
     /// changes to it count as global settings changes (F-T-M4-05-02).
@@ -277,9 +288,7 @@ impl WatchCore {
         for dir in &wanted {
             let ok = if old.contains(dir) {
                 // Still held: renew it if the kernel dropped it (a recreated directory, F-T-M4-02-02).
-                if inner.dead.contains(dir)
-                    && watcher.watch(dir, RecursiveMode::NonRecursive).is_ok()
-                {
+                if inner.dead.contains(dir) && start_watch(&mut inner, &mut watcher, dir) {
                     inner.dead.remove(dir);
                 }
                 true
@@ -463,7 +472,7 @@ impl WatchCore {
         if inner.global_dir.is_some() {
             return;
         }
-        let Ok(dir) = dir.canonicalize() else {
+        let Ok(dir) = dir.canonical() else {
             return;
         };
         let mut watcher = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
@@ -485,6 +494,29 @@ impl WatchCore {
     }
 }
 
+/// Starts watching `dir`; false when it cannot be watched. Windows: its identity is taken first and kept (see the
+/// module's description) — before the watch, so a folder replaced in between is found out, never taken for the one
+/// watched.
+fn start_watch(inner: &mut Inner, watcher: &mut RecommendedWatcher, dir: &Path) -> bool {
+    #[cfg(windows)]
+    let id = kodare_core::platform::os::identity(dir);
+    if watcher.watch(dir, RecursiveMode::NonRecursive).is_err() {
+        return false;
+    }
+    #[cfg(windows)]
+    match id {
+        Some(id) => {
+            inner.ids.insert(dir.to_owned(), id);
+        }
+        None => {
+            inner.ids.remove(dir);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = inner;
+    true
+}
+
 fn add(inner: &mut Inner, watcher: &mut RecommendedWatcher, dir: &Path) -> bool {
     match inner.counts.get_mut(dir) {
         Some(count) => {
@@ -492,7 +524,7 @@ fn add(inner: &mut Inner, watcher: &mut RecommendedWatcher, dir: &Path) -> bool 
             true
         }
         None => {
-            if watcher.watch(dir, RecursiveMode::NonRecursive).is_err() {
+            if !start_watch(inner, watcher, dir) {
                 return false;
             }
             inner.counts.insert(dir.to_owned(), 1);
@@ -506,6 +538,8 @@ fn remove(inner: &mut Inner, watcher: &mut RecommendedWatcher, dir: &Path) {
         *count -= 1;
         if *count == 0 {
             inner.counts.remove(dir);
+            #[cfg(windows)]
+            inner.ids.remove(dir);
             if !inner.dead.remove(dir) {
                 let _ = watcher.unwatch(dir);
             }
@@ -538,10 +572,7 @@ fn add_live(inner: &mut Inner, watcher: &mut RecommendedWatcher, dir: &Path) -> 
     if !add(inner, watcher, dir) {
         return false;
     }
-    if inner.dead.contains(dir)
-        && dir.is_dir()
-        && watcher.watch(dir, RecursiveMode::NonRecursive).is_ok()
-    {
+    if inner.dead.contains(dir) && dir.is_dir() && start_watch(inner, watcher, dir) {
         inner.dead.remove(dir);
     }
     true
@@ -608,7 +639,9 @@ fn follow_global_target(inner: &mut Inner, watcher: &mut RecommendedWatcher) {
         return;
     };
     let file = dir.join("settings.json");
-    let target = std::fs::canonicalize(&file).ok().filter(|t| *t != file);
+    let target = kodare_core::platform::os::canonicalize(&file)
+        .ok()
+        .filter(|t| *t != file);
     if target == inner.global_target {
         return;
     }
@@ -767,12 +800,49 @@ fn follow_watched_dirs(inner: &mut Inner, watcher: &Mutex<RecommendedWatcher>, s
             } else if arriving
                 && inner.dead.contains(path)
                 && path.is_dir()
-                && watcher.watch(path, RecursiveMode::NonRecursive).is_ok()
+                && start_watch(inner, &mut watcher, path)
             {
                 inner.dead.remove(path);
             }
         }
     }
+    // Windows: a watched folder that is no longer the one at its path was moved away (or replaced); its watch
+    // followed it, so it is dropped, and the batch leaves out its events (`batch_of`).
+    #[cfg(windows)]
+    {
+        let dirs: BTreeSet<&Path> = signals
+            .iter()
+            .filter_map(|s| match s {
+                Signal::Event(e) => Some(e),
+                Signal::Lost => None,
+            })
+            .flat_map(|e| e.paths.iter().filter_map(|p| p.parent()))
+            .filter(|d| inner.counts.contains_key(*d) && !inner.dead.contains(*d))
+            .collect();
+        let moved: Vec<PathBuf> = dirs
+            .into_iter()
+            .filter(|d| kodare_core::platform::os::identity(d).as_ref() != inner.ids.get(*d))
+            .map(Path::to_path_buf)
+            .collect();
+        for dir in moved {
+            let _ = watcher.unwatch(&dir);
+            inner.ids.remove(&dir);
+            inner.dead.insert(dir);
+        }
+    }
+}
+
+/// Windows: an event path that is not reported (see the module's description) — from a watched folder that was moved
+/// away, or a folder's own modification.
+#[cfg(windows)]
+fn windows_noise(inner: &Inner, kind: &EventKind, path: &Path) -> bool {
+    if path.parent().is_some_and(|d| inner.dead.contains(d)) {
+        return true;
+    }
+    matches!(
+        kind,
+        EventKind::Modify(ModifyKind::Any | ModifyKind::Data(_))
+    ) && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
 fn batch_of(inner: &Inner, signals: &[Signal]) -> (WatchBatch, DecisionsEffects) {
@@ -796,6 +866,10 @@ fn batch_of(inner: &Inner, signals: &[Signal]) -> (WatchBatch, DecisionsEffects)
             continue;
         }
         for path in &event.paths {
+            #[cfg(windows)]
+            if windows_noise(inner, &event.kind, path) {
+                continue;
+            }
             if let Some(dir) = &inner.global_dir {
                 if path.parent() == Some(dir.as_path())
                     && path.file_name() == Some("settings.json".as_ref())
@@ -965,11 +1039,19 @@ fn real_dir(p: &Path) -> bool {
 
 /// A real folder owned by the user Kodare runs as: a `.git` another local user placed above the project (`/tmp/.git`,
 /// as in CVE-2022-24765) is not used (F-M10-S-03).
+#[cfg(unix)]
 fn own_dir(p: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && m.uid() == uid)
+}
+
+/// [`own_dir`] on Windows (TASK-000132), where CVE-2022-24765's `C:\.git` is the classic case: owned by this user's
+/// SID (or the Administrators group while Kodare runs elevated), as Git's own check.
+#[cfg(windows)]
+fn own_dir(p: &Path) -> bool {
+    real_dir(p) && kodare_core::platform::os::owned_by_me(p)
 }
 
 /// Entries read per ref folder at most.
@@ -986,7 +1068,7 @@ pub fn git_watch_dirs(root: &Path) -> Vec<(PathBuf, String)> {
     };
     let common = std::fs::read_to_string(git_dir.join("commondir"))
         .ok()
-        .and_then(|c| std::fs::canonicalize(git_dir.join(c.trim())).ok())
+        .and_then(|c| kodare_core::platform::os::canonicalize(git_dir.join(c.trim())).ok())
         .filter(|c| own_dir(c) && c.join("refs").is_dir())
         .unwrap_or_else(|| git_dir.clone());
     let mut out = vec![(git_dir.clone(), GIT_DIR.to_owned())];
@@ -1047,7 +1129,7 @@ fn find_git_dir(root: &Path) -> Option<PathBuf> {
             Ok(m) if m.is_file() && m.len() <= 4096 => {
                 let text = std::fs::read_to_string(&dot).ok()?;
                 let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
-                let git_dir = std::fs::canonicalize(d.join(target)).ok()?;
+                let git_dir = kodare_core::platform::os::canonicalize(d.join(target)).ok()?;
                 return (own_dir(&git_dir) && git_dir.join("HEAD").is_file()).then_some(git_dir);
             }
             _ => {}

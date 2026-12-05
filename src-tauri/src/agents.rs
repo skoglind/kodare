@@ -106,7 +106,8 @@ pub fn match_projects(sessions: &mut [Session], roots: &[(String, PathBuf)]) {
         let Some(cwd) = s.cwd.as_deref().filter(|c| Path::new(c).is_absolute()) else {
             continue;
         };
-        let cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
+        let cwd =
+            kodare_core::platform::os::canonicalize(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
         s.canonical_cwd = Some(cwd.to_string_lossy().into_owned());
         s.projects = roots
             .iter()

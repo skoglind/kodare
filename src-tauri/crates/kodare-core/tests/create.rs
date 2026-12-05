@@ -3,8 +3,6 @@
 //! descriptor — not its path — decides where the file lands. Both resolvers of `fs::beneath`.
 
 use std::ffi::OsStr;
-use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use kodare_core::decisions::create::{create_exclusive, is_temp_name, CreateError};
 use kodare_core::fs::beneath::{self, Resolver};
+use kodare_core::platform::os::symlink;
+use kodare_core::platform::sys::{self, AsFd, OwnedFd};
 
 const NAME: &str = "DEC-000012.answer.2.yaml";
 /// Large enough that a partial file would be seen as one.
@@ -39,7 +39,7 @@ struct Setup {
 
 fn setup() -> Setup {
     let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path().canonicalize().unwrap();
+    let base = kodare_core::platform::os::canonicalize(tmp.path()).unwrap();
     let aiws = base.join("ai");
     let decisions = aiws.join("decisions");
     let outside = base.join("outside");
@@ -88,8 +88,12 @@ fn creates_the_complete_file_with_mode_0644() {
         assert_eq!(std::fs::read(&path).unwrap(), b"answer: 1\n");
         let meta = std::fs::symlink_metadata(&path).unwrap();
         assert!(meta.is_file());
-        assert_eq!(meta.permissions().mode() & 0o7777, 0o644);
-        assert_eq!(std::os::unix::fs::MetadataExt::nlink(&meta), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(meta.permissions().mode() & 0o7777, 0o644);
+            assert_eq!(std::os::unix::fs::MetadataExt::nlink(&meta), 1);
+        }
         assert_eq!(names(&s.decisions), vec![NAME.to_owned()]);
     });
 }
@@ -239,7 +243,7 @@ fn child_creator() {
     let decisions = PathBuf::from(decisions);
     let i: usize = i.parse().unwrap();
     let go = decisions.parent().unwrap().join("go");
-    let dir = beneath::open_path(&decisions, beneath::O_PATH | libc::O_DIRECTORY).unwrap();
+    let dir = beneath::open_path(&decisions, beneath::O_PATH | sys::O_DIRECTORY).unwrap();
     let start = Instant::now();
     while !go.exists() {
         assert!(start.elapsed() < Duration::from_secs(30), "never started");

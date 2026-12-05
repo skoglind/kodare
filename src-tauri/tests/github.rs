@@ -1,20 +1,25 @@
 //! T-CHG-13 — GitHub through `gh` (D-098): parsing, checks on what reaches `gh`, and a fake `gh` for the runs.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)] // used by the fake-program tests only
+use std::{fs, path::PathBuf};
 
-use kodare_lib::github::{self, GithubInbox, MarkReadResult, PullRequestResult, WriteResult};
+use kodare_lib::github;
+#[cfg(unix)] // used by the fake-program tests only
+use kodare_lib::github::{GithubInbox, MarkReadResult, PullRequestResult, WriteResult};
 use serde_json::json;
 
 mod support;
 
 /// A fake `gh` that records its arguments (one per line, then a `--` line) and answers by the first two.
+#[cfg(unix)] // used by the fake-program tests only (Unix)
 fn fake_gh(dir: &Path, script: &str) -> PathBuf {
     fake_program(dir, "gh", script)
 }
 
 /// Runs `f` again while the fake script is "Text file busy": another test thread forked while it was being written and
 /// its child still holds the write handle until it execs (ETXTBSY, a race of tests only — Kodare never writes `gh`).
+#[cfg(unix)] // used by the fake-program tests only (Unix)
 fn settled<T, E: std::fmt::Debug>(f: impl Fn() -> Result<T, E>) -> Result<T, E> {
     for _ in 0..50 {
         match f() {
@@ -28,6 +33,7 @@ fn settled<T, E: std::fmt::Debug>(f: impl Fn() -> Result<T, E>) -> Result<T, E> 
 }
 
 /// A write with the fake `gh`, again while the script is busy (see [`settled`]).
+#[cfg(unix)] // used by the fake-program tests only (Unix)
 fn write(f: impl Fn() -> WriteResult) -> WriteResult {
     settled(|| match f() {
         WriteResult::Failed { message } if message.contains("busy") => Err(message),
@@ -37,10 +43,12 @@ fn write(f: impl Fn() -> WriteResult) -> WriteResult {
 }
 
 /// The mutations `gh` was run with (the writes sent).
+#[cfg(unix)] // used by the fake-program tests only (Unix)
 fn mutations(dir: &Path) -> usize {
     args(dir).matches("query=mutation").count()
 }
 
+#[cfg(unix)] // used by the fake-program tests only (Unix)
 fn args(dir: &Path) -> String {
     fs::read_to_string(dir.join("args")).unwrap_or_default()
 }
@@ -235,6 +243,7 @@ fn the_project_repositories_come_from_its_remotes_origin_first() {
     );
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn without_a_github_remote_nothing_is_asked() {
     let dir = tempfile::tempdir().unwrap();
@@ -254,6 +263,7 @@ fn without_a_github_remote_nothing_is_asked() {
     assert_eq!(args(dir.path()), "", "gh never ran: no global feed");
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn without_gh_or_a_login_the_widget_says_so() {
     let repos = ["octo/hello".to_owned()];
@@ -277,6 +287,7 @@ fn without_gh_or_a_login_the_widget_says_so() {
 }
 
 /// A search hit in the REST form (`pr`: a pull request, else an issue).
+#[cfg(unix)] // used by the fake-program tests only (Unix)
 fn hit(repo: &str, number: u64, pr: bool) -> serde_json::Value {
     let mut v = json!({
         "repository_url": format!("https://api.github.com/repos/{repo}"),
@@ -292,6 +303,7 @@ fn hit(repo: &str, number: u64, pr: bool) -> serde_json::Value {
     v
 }
 
+#[cfg(unix)] // used by the fake-program tests only (Unix)
 fn note(repo: &str, reason: &str, updated: &str, title: &str) -> serde_json::Value {
     json!({"repository": {"full_name": repo}, "reason": reason, "updated_at": updated,
            "subject": {"title": title, "type": "PullRequest",
@@ -299,6 +311,7 @@ fn note(repo: &str, reason: &str, updated: &str, title: &str) -> serde_json::Val
 }
 
 /// AC-M11-13: only the project's repositories, review requests and mentions first, nothing global.
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn the_inbox_lists_only_the_project_repositories_review_requests_first() {
     let dir = tempfile::tempdir().unwrap();
@@ -406,6 +419,7 @@ fn the_inbox_lists_only_the_project_repositories_review_requests_first() {
     );
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn a_full_page_of_notifications_says_there_may_be_more() {
     let dir = tempfile::tempdir().unwrap();
@@ -448,6 +462,7 @@ fn a_full_page_of_notifications_says_there_may_be_more() {
     }
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn a_reply_goes_as_a_raw_field_and_bad_ids_never_reach_gh() {
     let dir = tempfile::tempdir().unwrap();
@@ -480,6 +495,7 @@ fn a_reply_goes_as_a_raw_field_and_bad_ids_never_reach_gh() {
     assert_eq!(args(dir.path()), "", "nothing ran");
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn a_graphql_error_on_a_mutation_is_reported() {
     let dir = tempfile::tempdir().unwrap();
@@ -499,6 +515,7 @@ fn a_graphql_error_on_a_mutation_is_reported() {
 // --- T-SAFE-04: one write, and a check of the thread when the outcome is unclear ---
 
 /// A fake `gh` whose mutation does `on_mutation` and whose thread query answers `thread` (the viewer is `me`).
+#[cfg(unix)] // used by the fake-program tests only (Unix)
 fn unclear_gh(dir: &Path, on_mutation: &str, thread: &str) -> PathBuf {
     fake_gh(
         dir,
@@ -510,6 +527,7 @@ fn unclear_gh(dir: &Path, on_mutation: &str, thread: &str) -> PathBuf {
     )
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn a_reply_that_timed_out_is_looked_for_and_never_sent_twice() {
     // A reply created now (in the far future, as the fake's clock goes) is the one sent.
@@ -533,6 +551,7 @@ fn a_reply_that_timed_out_is_looked_for_and_never_sent_twice() {
     }
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn a_server_error_on_a_write_is_unclear_and_a_refusal_is_not() {
     let dir = tempfile::tempdir().unwrap();
@@ -595,6 +614,7 @@ fn a_pull_request_says_how_many_items_github_has() {
     );
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn the_pull_request_query_asks_for_totals_and_next_pages() {
     let dir = tempfile::tempdir().unwrap();
@@ -616,6 +636,7 @@ fn the_pull_request_query_asks_for_totals_and_next_pages() {
 
 // --- T-SAFE-06 ---
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn an_older_identical_reply_does_not_count_as_found() {
     // RV-06: the same text by the same user from before the request (an earlier "LGTM") is not this reply; nor is one
@@ -633,6 +654,7 @@ fn an_older_identical_reply_does_not_count_as_found() {
     }
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn an_unclear_gh_failure_on_a_write_is_maybe_applied() {
     // RV-11: a wording Kodare does not know is not "failed" (which invites a second send): the thread is read again.
@@ -654,6 +676,7 @@ fn an_unclear_gh_failure_on_a_write_is_maybe_applied() {
     assert!(args(dir.path()).contains("viewer{login}"));
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn clear_refusals_on_a_write_are_failed_without_a_check() {
     // GraphQL errors printed by a `gh` that exits 1, a 422 validation, a 401, a host not found: nothing was done.
@@ -691,6 +714,7 @@ fn clear_refusals_on_a_write_are_failed_without_a_check() {
 // --- T-INV-37: GitHub correctness (WA-19, WA-22, BUG-05) ---
 
 /// A fake executable `name` in `dir` running `script` (recording its arguments like [`fake_gh`]).
+#[cfg(unix)] // used by the fake-program tests only (Unix)
 fn fake_program(dir: &Path, name: &str, script: &str) -> PathBuf {
     // Written from a child process, so it never is "Text file busy" (see `support`).
     support::write_script(
@@ -784,6 +808,7 @@ fn a_shorthand_remote_through_insteadof_is_a_github_repository() {
 }
 
 /// BUG-05 (2): an SSH host alias whose `ssh -G` reports `hostname github.com` (a fake `ssh`).
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn an_ssh_host_alias_of_github_is_resolved_with_ssh_g() {
     let dir = tempfile::tempdir().unwrap();
@@ -846,6 +871,7 @@ fn an_ssh_host_alias_of_github_is_resolved_with_ssh_g() {
 }
 
 /// WA-19 (1): no Git, no repository and a Git failure are not "no GitHub repository", and `gh` is not run for them.
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn without_git_or_a_repository_the_widget_says_so() {
     use kodare_lib::git::{self, GitError, RemoteList};
@@ -906,6 +932,7 @@ fn without_git_or_a_repository_the_widget_says_so() {
 }
 
 /// WA-19 (2): an expired or revoked token (HTTP 401, "Bad credentials", exit 1) is "not logged in".
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn an_expired_token_is_not_logged_in() {
     for script in [
@@ -928,6 +955,7 @@ fn an_expired_token_is_not_logged_in() {
 }
 
 /// WA-19 (2): a rate limit is its own state, with the time GitHub's own count gives.
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn a_rate_limit_says_until_when() {
     let dir = tempfile::tempdir().unwrap();
@@ -999,6 +1027,7 @@ esac"#,
 }
 
 /// WA-22: a pull request or issue that is listed above is not listed again as a notification; its row is unread.
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn a_pull_request_is_listed_and_counted_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -1067,6 +1096,7 @@ fn a_pull_request_is_listed_and_counted_once() {
 // --- T-INV-39 (WA-16, DEC-000014 `gh_mark_read`): marking notifications as read, one request each, never resent ---
 
 /// A mark with the fake `gh`, again while the script is busy (see [`settled`]).
+#[cfg(unix)] // used by the fake-program tests only (Unix)
 fn mark(f: impl Fn() -> MarkReadResult) -> MarkReadResult {
     settled(|| match f() {
         MarkReadResult::Failed { message } if message.contains("busy") => Err(message),
@@ -1076,6 +1106,7 @@ fn mark(f: impl Fn() -> MarkReadResult) -> MarkReadResult {
 }
 
 /// The `gh` runs that were writes (PATCH or PUT).
+#[cfg(unix)] // used by the fake-program tests only (Unix)
 fn writes(dir: &Path) -> usize {
     args(dir)
         .lines()
@@ -1083,6 +1114,7 @@ fn writes(dir: &Path) -> usize {
         .count()
 }
 
+#[cfg(unix)] // used by the fake-program tests only (Unix)
 fn ids(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| (*s).to_owned()).collect()
 }
@@ -1109,6 +1141,7 @@ fn thread_ids_and_times_are_checked() {
     }
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn a_notification_carries_its_thread_and_an_item_the_threads_it_is_unread_by() {
     let list = github::parse_notifications(&json!([
@@ -1184,6 +1217,7 @@ fn a_notification_carries_its_thread_and_an_item_the_threads_it_is_unread_by() {
     assert_eq!(writes(dir.path()), 0, "reading marks nothing read");
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn a_notification_is_marked_read_with_one_patch() {
     let dir = tempfile::tempdir().unwrap();
@@ -1202,6 +1236,7 @@ fn a_notification_is_marked_read_with_one_patch() {
     );
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn bad_thread_ids_never_reach_gh() {
     let dir = tempfile::tempdir().unwrap();
@@ -1225,6 +1260,7 @@ fn bad_thread_ids_never_reach_gh() {
     assert_eq!(args(dir.path()), "", "nothing was sent");
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn a_failure_stops_the_rest_and_nothing_is_sent_again() {
     // The second thread is refused (404): failed, the first said as marked, the third not sent.
@@ -1251,6 +1287,7 @@ fn a_failure_stops_the_rest_and_nothing_is_sent_again() {
     assert_eq!(args(dir.path()).matches("--\n").count(), 1);
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn an_expired_login_or_a_rate_limit_on_a_mark_is_a_state() {
     let dir = tempfile::tempdir().unwrap();
@@ -1288,6 +1325,7 @@ esac"#,
     assert_eq!(writes(dir.path()), 1, "refused, not sent again");
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn mark_all_puts_each_project_repository_up_to_the_newest_notification_seen() {
     let dir = tempfile::tempdir().unwrap();
@@ -1318,6 +1356,7 @@ fn mark_all_puts_each_project_repository_up_to_the_newest_notification_seen() {
     );
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn mark_all_never_reaches_another_repository() {
     let dir = tempfile::tempdir().unwrap();
@@ -1489,6 +1528,7 @@ fn changed_files_are_parsed_with_their_patch_cut() {
 }
 
 /// A fake `gh` answering the pull request's GraphQL query with `pr.json` and anything else (the files) by `files`.
+#[cfg(unix)] // used by the fake-program tests only (Unix)
 fn pr_gh(dir: &Path, files: &str) -> PathBuf {
     fs::write(dir.join("pr.json"), pr_with_facts().to_string()).unwrap();
     fake_gh(
@@ -1500,6 +1540,7 @@ fn pr_gh(dir: &Path, files: &str) -> PathBuf {
     )
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn the_pull_request_reads_its_facts_and_files_and_runs_nothing_but_gh_api() {
     let dir = tempfile::tempdir().unwrap();
@@ -1545,6 +1586,7 @@ fn the_pull_request_reads_its_facts_and_files_and_runs_nothing_but_gh_api() {
     }
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn changed_files_that_cannot_be_read_leave_the_rest_of_the_document() {
     let dir = tempfile::tempdir().unwrap();
@@ -1563,6 +1605,7 @@ fn changed_files_that_cannot_be_read_leave_the_rest_of_the_document() {
     assert_eq!(pr.mergeable, "CONFLICTING");
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn a_comment_goes_as_a_raw_field_and_bad_ids_never_reach_gh() {
     let dir = tempfile::tempdir().unwrap();
@@ -1604,6 +1647,7 @@ fn a_comment_goes_as_a_raw_field_and_bad_ids_never_reach_gh() {
     ));
 }
 
+#[cfg(unix)] // fake `gh`/`git`/`ssh`: `#!/bin/sh` scripts, which Windows cannot start as programs
 #[test]
 fn a_comment_that_timed_out_is_looked_for_and_never_sent_twice() {
     let found = r#"{"comments":{"nodes":[{"author":{"login":"me"},"body":"Ship it.\r\n","createdAt":"2999-01-01T00:00:00Z"}]}}"#;

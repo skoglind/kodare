@@ -10,9 +10,9 @@
 //! migrations").
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::persist::{load_app_state, Source, Versioned};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
@@ -31,7 +31,7 @@ fn pid() -> uuid::Uuid {
 /// Copies `from` into `to` (created 0700) with every file 0600, as Kodare leaves them (Git keeps no modes).
 fn copy_private(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
-    fs::set_permissions(to, fs::Permissions::from_mode(0o700)).unwrap();
+    kodare_core::platform::os::set_mode(to, 0o700).unwrap();
     for e in fs::read_dir(from).unwrap() {
         let e = e.unwrap();
         let dest = to.join(e.file_name());
@@ -39,7 +39,7 @@ fn copy_private(from: &Path, to: &Path) {
             copy_private(&e.path(), &dest);
         } else {
             fs::copy(e.path(), &dest).unwrap();
-            fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
+            kodare_core::platform::os::set_mode(&dest, 0o600).unwrap();
         }
     }
 }
@@ -277,14 +277,18 @@ fn activity_files_of_26_4_0373_read_with_their_key() {
 
 #[test]
 fn owner_record_statusline_record_and_usage_snapshot_of_26_4_0373_are_read() {
-    use kodare_core::aiws::marker;
-
     let c = Copy::new();
-    let owner = marker::read_record(&c.base.join("aiws")).unwrap().unwrap();
-    assert_eq!(
-        (owner.project_id, owner.project_root.as_str()),
-        (pid(), PROJECT)
-    );
+    // The owner record names the project by a Linux path (`/home/…`), which is no absolute folder on Windows: there
+    // it is refused, as any record naming a relative one.
+    #[cfg(unix)]
+    {
+        use kodare_core::aiws::marker;
+        let owner = marker::read_record(&c.base.join("aiws")).unwrap().unwrap();
+        assert_eq!(
+            (owner.project_id, owner.project_root.as_str()),
+            (pid(), PROJECT)
+        );
+    }
 
     assert_eq!(
         kodare_lib::statusline::previous_command(Some(&c.config())).as_deref(),
@@ -306,11 +310,11 @@ fn drafts_of_26_4_0373_are_offered_again() {
     let base = dir.path().join("drafts");
     let project = dir.path().join("project");
     fs::create_dir(&project).unwrap();
-    let scope = scope_of(&project.canonicalize().unwrap());
+    let scope = scope_of(&project.canonical().unwrap());
     let folder = base.join(&scope);
     for d in [&base, &folder] {
         fs::create_dir_all(d).unwrap();
-        fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+        kodare_core::platform::os::set_mode(d, 0o700).unwrap();
     }
     let mut released = Vec::new();
     for name in ["file", "untitled"] {
@@ -322,7 +326,7 @@ fn drafts_of_26_4_0373_are_offered_again() {
             kodare_lib::activity::sha256_hex(key.as_bytes())
         ));
         fs::write(&at, &bytes).unwrap();
-        fs::set_permissions(&at, fs::Permissions::from_mode(0o600)).unwrap();
+        kodare_core::platform::os::set_mode(&at, 0o600).unwrap();
         released.push(value);
     }
     let listed: Vec<Draft> = Store::at(base).list(&scope).unwrap();
@@ -464,11 +468,17 @@ fn a_newer_statusline_record_is_neither_replaced_nor_removed() {
     let cfg = c.config();
     let record = cfg.join("statusline.json");
     let newer = make_newer(&record);
-    fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+    kodare_core::platform::os::set_mode(&record, 0o600).unwrap();
     let claude = c.base.join("claude-settings.json");
+    // Kodare's hook as this platform writes it (Windows: a double-quoted path with `/`, the binary's `.exe`).
+    let command = if cfg!(windows) {
+        r#""C:/Kodare/kodare-statusline.exe""#
+    } else {
+        "'/usr/bin/kodare-statusline'"
+    };
     let hooked =
-        r#"{"statusLine": {"type": "command", "command": "'/usr/bin/kodare-statusline'"}}"#;
-    fs::write(&claude, hooked).unwrap();
+        serde_json::json!({ "statusLine": { "type": "command", "command": command } }).to_string();
+    fs::write(&claude, &hooked).unwrap();
 
     // A repair for another path, and a removal: both refused, both files as they were.
     let exe = Path::new("/opt/kodare/kodare");

@@ -74,9 +74,12 @@ impl Theme {
     /// document start `<html>` may not exist yet; it is then set as soon as the parser adds it.
     pub fn init_script(self) -> String {
         // macOS (TASK-000122): `<html data-platform="mac">` too, before the first paint — the stylesheet's macOS
-        // fonts (`ui-monospace, Menlo`, the system UI font) key on it. Linux's script is unchanged.
+        // fonts (`ui-monospace, Menlo`, the system UI font) key on it; Windows (TASK-000132) `data-platform="windows"`
+        // (its fonts, the page protocol's address). Linux's script is unchanged.
         let platform = if cfg!(target_os = "macos") {
             "r.dataset.platform=\"mac\";"
+        } else if cfg!(windows) {
+            "r.dataset.platform=\"windows\";"
         } else {
             ""
         };

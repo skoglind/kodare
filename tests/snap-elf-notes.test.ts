@@ -111,7 +111,10 @@ const property = { name: ".note.gnu.property", size: 0x20, align: 8 };
 const buildId = { name: ".note.gnu.build-id", size: 0x24, align: 4 };
 const abiTag = { name: ".note.ABI-tag", size: 0x20, align: 4 };
 
-describe("snap/fix-elf-notes.py", () => {
+// Linux release tooling (bash, ELF files, symbolic links): not run on Windows (TASK-000132).
+const linuxTools = describe.skipIf(process.platform === "win32");
+
+linuxTools("snap/fix-elf-notes.py", () => {
   let dir: string;
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "kodare-elf-notes-"));

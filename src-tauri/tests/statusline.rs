@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::io::Cursor;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Instant;
 
@@ -23,7 +22,7 @@ fn dirs() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     let runtime = t.path().join("run");
     let config = t.path().join("config");
     fs::create_dir(&runtime).unwrap();
-    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    kodare_core::platform::os::set_mode(&runtime, 0o700).unwrap();
     fs::create_dir(&config).unwrap();
     (t, runtime, config)
 }
@@ -66,15 +65,11 @@ fn the_limits_are_written_as_a_private_snapshot() {
     );
     let path = snapshot_path(Some(&runtime)).unwrap();
     assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        kodare_core::platform::os::mode_of(&fs::metadata(&path).unwrap()) & 0o777,
         0o600
     );
     assert_eq!(
-        fs::metadata(path.parent().unwrap())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
+        kodare_core::platform::os::mode_of(&fs::metadata(path.parent().unwrap()).unwrap()) & 0o777,
         0o700
     );
     // No temporary files are left.
@@ -119,7 +114,7 @@ fn parse_is_defensive() {
 fn a_linked_snapshot_folder_is_not_written_through() {
     let (_t, runtime, config) = dirs();
     let elsewhere = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink(elsewhere.path(), runtime.join("kodare")).unwrap();
+    kodare_core::platform::os::symlink(elsewhere.path(), runtime.join("kodare")).unwrap();
     assert_eq!(go(WITH_LIMITS, &runtime, &config).0, 0);
     assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
 }
@@ -321,38 +316,32 @@ fn a_chain_that_leads_back_to_the_hook_stops_there() {
 }
 
 #[test]
+#[cfg(unix)] // folders open to others by their mode
 fn a_runtime_or_snapshot_folder_open_to_others_is_not_used() {
     let (_t, runtime, config) = dirs();
-    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
+    kodare_core::platform::os::set_mode(&runtime, 0o755).unwrap();
     go(WITH_LIMITS, &runtime, &config);
     assert_eq!(snapshot(&runtime), None);
-    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    kodare_core::platform::os::set_mode(&runtime, 0o700).unwrap();
     fs::create_dir(runtime.join("kodare")).unwrap();
-    fs::set_permissions(runtime.join("kodare"), fs::Permissions::from_mode(0o777)).unwrap();
+    kodare_core::platform::os::set_mode(runtime.join("kodare"), 0o777).unwrap();
     go(WITH_LIMITS, &runtime, &config);
     assert_eq!(snapshot(&runtime), None);
 }
 
 #[test]
+#[cfg(unix)] // a file others can write by its mode
 fn a_previous_command_file_others_can_write_or_a_link_is_not_run() {
     let (_t, runtime, config) = dirs();
     previous(&config, "echo ran");
-    fs::set_permissions(
-        config.join("statusline.json"),
-        fs::Permissions::from_mode(0o666),
-    )
-    .unwrap();
+    kodare_core::platform::os::set_mode(config.join("statusline.json"), 0o666).unwrap();
     assert_eq!(go(WITH_LIMITS, &runtime, &config), (0, String::new()));
-    fs::set_permissions(
-        config.join("statusline.json"),
-        fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
+    kodare_core::platform::os::set_mode(config.join("statusline.json"), 0o600).unwrap();
     assert_eq!(go(WITH_LIMITS, &runtime, &config).1, "ran\n");
     // Through a link: not followed.
     let elsewhere = config.parent().unwrap().join("other.json");
     fs::rename(config.join("statusline.json"), &elsewhere).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, config.join("statusline.json")).unwrap();
+    kodare_core::platform::os::symlink(&elsewhere, config.join("statusline.json")).unwrap();
     assert_eq!(go(WITH_LIMITS, &runtime, &config), (0, String::new()));
 }
 
@@ -394,6 +383,22 @@ mod install {
     }
     const EXE: &str = "/home/u/.local/opt/kodare/kodare";
 
+    /// The shell word Kodare writes for the path `p`: single-quoted on Unix; double-quoted with `/` on Windows (Claude
+    /// Code runs the command with Git Bash there).
+    fn word(p: &str) -> String {
+        if cfg!(windows) {
+            format!("\"{}\"", p.replace('\\', "/"))
+        } else {
+            format!("'{p}'")
+        }
+    }
+
+    /// `text` as it reads inside a JSON string (the proposal is JSON text: a `"` there is `\"`).
+    fn in_json(text: &str) -> String {
+        let quoted = serde_json::to_string(text).unwrap();
+        quoted[1..quoted.len() - 1].to_owned()
+    }
+
     #[test]
     fn install_writes_only_statusline_and_uninstall_restores_exactly() {
         let before = r#"{"model": "opus", "statusLine": {"type": "command", "command": "~/bin/my line", "padding": 2}, "z": [1, 2]}"#;
@@ -401,30 +406,24 @@ mod install {
         let s = status(&file, Some(&config), Path::new(EXE));
         assert!(!s.installed);
         assert!(s.current.as_deref().unwrap().contains("~/bin/my line"));
-        assert!(s
-            .proposed
-            .contains("'/home/u/.local/opt/kodare/kodare' statusline"));
+        let hook = format!("{} statusline", word(EXE));
+        assert!(s.proposed.contains(&in_json(&hook)), "{}", s.proposed);
         install(&file, &config, Path::new(EXE), s.version.as_deref()).unwrap();
         let now: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         let keys: Vec<&String> = now.as_object().unwrap().keys().collect();
         assert_eq!(keys, ["model", "statusLine", "z"]); // order and other keys kept
         assert_eq!(now["model"], "opus");
         assert_eq!(now["z"], serde_json::json!([1, 2]));
-        assert_eq!(
-            now["statusLine"]["command"],
-            "'/home/u/.local/opt/kodare/kodare' statusline"
-        );
+        assert_eq!(now["statusLine"]["command"], hook.as_str());
         // The hook finds the previous command; the record is private.
         assert_eq!(
             kodare_lib::statusline::previous_command(Some(&config)).as_deref(),
             Some("~/bin/my line")
         );
         assert_eq!(
-            fs::metadata(config.join("statusline.json"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
+            kodare_core::platform::os::mode_of(
+                &fs::metadata(config.join("statusline.json")).unwrap()
+            ) & 0o777,
             0o600
         );
         let s = status(&file, Some(&config), Path::new(EXE));
@@ -509,6 +508,7 @@ mod install {
     }
 
     #[test]
+    #[cfg(unix)] // a record others can write by its mode, a FIFO
     fn a_record_others_can_write_a_link_or_a_fifo_is_not_trusted_at_removal() {
         // F-M13-S-07: Install / Remove read the record with the hook's checks.
         let before = r#"{"statusLine": {"type": "command", "command": "mine"}, "a": 1}"#;
@@ -521,13 +521,13 @@ mod install {
             match case {
                 "writable" => {
                     fs::write(&record, planted).unwrap();
-                    fs::set_permissions(&record, fs::Permissions::from_mode(0o666)).unwrap();
+                    kodare_core::platform::os::set_mode(&record, 0o666).unwrap();
                 }
                 "link" => {
                     let elsewhere = t.path().join("elsewhere.json");
                     fs::write(&elsewhere, planted).unwrap();
                     fs::remove_file(&record).unwrap();
-                    std::os::unix::fs::symlink(&elsewhere, &record).unwrap();
+                    kodare_core::platform::os::symlink(&elsewhere, &record).unwrap();
                 }
                 _ => {
                     fs::remove_file(&record).unwrap();
@@ -552,11 +552,20 @@ mod install {
         let (t, file, config) = setup(None);
         let dir = t.path().join("opt");
         fs::create_dir(&dir).unwrap();
-        fs::write(dir.join("kodare"), "").unwrap();
-        fs::write(dir.join("kodare-statusline"), "").unwrap();
-        let exe = dir.join("kodare");
+        // The binaries' own names (`kodare.exe` and `kodare-statusline.exe` on Windows).
+        let exe_name = format!("kodare{}", std::env::consts::EXE_SUFFIX);
+        let small = format!("kodare-statusline{}", std::env::consts::EXE_SUFFIX);
+        fs::write(dir.join(&exe_name), "").unwrap();
+        fs::write(dir.join(&small), "").unwrap();
+        let exe = dir.join(&exe_name);
         let s = status(&file, Some(&config), &exe);
-        assert!(s.proposed.contains("/opt/kodare-statusline'"));
+        let quote = if cfg!(windows) { '"' } else { '\'' };
+        assert!(
+            s.proposed
+                .contains(&in_json(&format!("/opt/{small}{quote}"))),
+            "{}",
+            s.proposed
+        );
         assert!(!s.proposed.contains(" statusline\""));
         install(&file, &config, &exe, None).unwrap();
         assert!(status(&file, Some(&config), &exe).installed);
@@ -615,7 +624,10 @@ fn the_statusbar_reads_back_what_the_hook_wrote_and_nothing_else() {
     // F14-18: the model's display name for the Claude widget.
     assert_eq!(s.model.as_deref(), Some("X"));
     assert_eq!(s.effort, None);
-    // Readable by others: not trusted.
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(read_snapshot(&path), None);
+    // Readable by others: not trusted (Unix modes).
+    #[cfg(unix)]
+    {
+        kodare_core::platform::os::set_mode(&path, 0o644).unwrap();
+        assert_eq!(read_snapshot(&path), None);
+    }
 }

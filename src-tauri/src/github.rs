@@ -65,7 +65,8 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = crate::child_env::var_os("PATH")?;
     std::env::split_paths(&path)
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(name))
+        // Windows: `gh.exe`, `ssh.exe` (no execute bit: `PATHEXT` decides; TASK-000132).
+        .map(|dir| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
         .find(|p| crate::platform::host::is_executable(p))
 }
 
@@ -130,7 +131,7 @@ fn rate_limited(stderr: &str, body: &str, answer: Option<&Value>) -> bool {
 }
 
 fn run_for(gh: &Path, args: &[&OsStr], timeout: Duration) -> Result<proc::Output, GhError> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::xdg::home();
     let cwd = home.as_deref().unwrap_or(Path::new("/"));
     let out = proc::run(&Spec {
         program: gh.as_os_str(),

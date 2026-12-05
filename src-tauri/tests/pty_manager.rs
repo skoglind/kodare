@@ -1,9 +1,14 @@
 //! PTY manager: isolation, per-project kill, busy, cwd capture, shutdown (AC-M2-02, -06, -08, -09, -12).
+//!
+//! Unix: the sessions run `/bin/sh` and its scripts, `PATH` is `:`-separated and the CLI shims are links. The Windows
+//! counterparts (TASK-000132) are unit tests in `pty::session`, `pty::claude` and `pty::cd`.
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::pty::manager::{PtyManager, Role, Slot};
 use kodare_lib::pty::session::{session_members, SessionEvent, SpawnSpec};
 
@@ -74,7 +79,7 @@ fn gone(sid: i32) -> bool {
 #[test]
 fn two_sessions_are_isolated() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     std::fs::create_dir(root.join("sub")).unwrap();
     let m = PtyManager::default();
     let (out_a, sink_a) = sink();
@@ -174,7 +179,7 @@ fn busy_is_true_only_while_a_foreground_job_runs() {
 #[test]
 fn the_captured_cwd_follows_cd_within_two_seconds() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     std::fs::create_dir(root.join("deeper")).unwrap();
     let m = PtyManager::default();
     let id = m.spawn("p", Role::Personal, sh(&root), sink().1).unwrap();
@@ -238,13 +243,14 @@ fn unknown_sessions_are_reported() {
 }
 
 mod start_dir {
+    use kodare_core::platform::os::Canonical;
     use kodare_lib::pty::commands::{relative_to, start_dir};
 
     // AC-M2-25
     #[test]
     fn uses_a_recorded_directory_inside_the_root() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dir.path().canonical().unwrap();
         std::fs::create_dir_all(root.join("a/b")).unwrap();
         assert_eq!(start_dir(&root, Some("a/b")), (root.join("a/b"), None));
         assert_eq!(start_dir(&root, None), (root.clone(), None));
@@ -255,10 +261,10 @@ mod start_dir {
     #[test]
     fn falls_back_to_the_root_with_a_notice() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dir.path().canonical().unwrap();
         std::fs::write(root.join("file"), "").unwrap();
         let outside = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(outside.path(), root.join("link-out")).unwrap();
+        kodare_core::platform::os::symlink(outside.path(), root.join("link-out")).unwrap();
         for (requested, why) in [
             ("gone", "no longer exists"),
             ("file", "is not a directory"),
@@ -289,7 +295,6 @@ mod start_dir {
 // order — only a private folder holding the CLI's link is put first.
 mod decision_env {
     use std::ffi::OsString;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     use kodare_lib::pty::commands::{
@@ -363,14 +368,14 @@ mod decision_env {
     #[test]
     fn the_private_folder_holds_a_link_to_the_cli_found_by_a_shell() {
         let runtime = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        kodare_core::platform::os::set_mode(runtime.path(), 0o700).unwrap();
         let install = tempfile::tempdir().unwrap();
         let program = install.path().join(DECISION_BIN);
         crate::support::write_script(&program, "echo kodare-decision-here");
 
         let bin = decision_bin_dir(Some(runtime.path()), &program).expect("private folder");
         assert_eq!(bin, runtime.path().join("kodare/bin"));
-        let mode = std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777;
+        let mode = kodare_core::platform::os::mode_of(&std::fs::metadata(&bin).unwrap()) & 0o777;
         assert_eq!(mode, 0o700);
         let entries: Vec<_> = std::fs::read_dir(&bin)
             .unwrap()
@@ -426,7 +431,7 @@ mod decision_env {
     fn kodare_task_is_linked_beside_kodare_decision() {
         use kodare_lib::pty::commands::{task_env, ENV_TASK, TASK_BIN};
         let runtime = tempfile::tempdir().unwrap();
-        std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        kodare_core::platform::os::set_mode(runtime.path(), 0o700).unwrap();
         let install = tempfile::tempdir().unwrap();
         let decision = install.path().join(DECISION_BIN);
         let task = install.path().join(TASK_BIN);
@@ -474,7 +479,7 @@ mod decision_env {
         let text = std::fs::read_to_string(&ran).unwrap();
         assert_eq!(text, flatpak_wrapper(DECISION_BIN, "app.kodare.Kodare"));
         assert_eq!(
-            std::fs::metadata(&ran).unwrap().permissions().mode() & 0o777,
+            kodare_core::platform::os::mode_of(&std::fs::metadata(&ran).unwrap()) & 0o777,
             0o700
         );
         let path = std::env::join_paths([
@@ -586,6 +591,7 @@ fn output_waits_for_acknowledgements_and_resumes_after_them() {
 #[test]
 fn cd_command_quoting_and_refusals() {
     use kodare_lib::pty::cd::cd_command;
+    #[cfg(unix)]
     use std::os::unix::ffi::OsStrExt;
     assert_eq!(
         cd_command(Path::new("/home/u/it's here")).unwrap(),
@@ -612,15 +618,18 @@ fn cd_command_quoting_and_refusals() {
             "{bad:?}"
         );
     }
-    let raw = Path::new(std::ffi::OsStr::from_bytes(b"/x/\xff"));
-    assert_eq!(cd_command(raw).unwrap_err().kind(), "Invalid");
+    #[cfg(unix)]
+    {
+        let raw = Path::new(std::ffi::OsStr::from_bytes(b"/x/\xff"));
+        assert_eq!(cd_command(raw).unwrap_err().kind(), "Invalid");
+    }
 }
 
 #[test]
 fn cd_in_terminal_types_only_into_an_idle_lower_shell() {
     use kodare_lib::pty::cd::cd_in_terminal;
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     std::fs::create_dir(root.join("it's dir")).unwrap();
     let m = PtyManager::default();
     // No lower terminal yet.
@@ -690,7 +699,7 @@ fn kodare_writes_reach_claude_code_only_while_it_is_the_foreground_program() {
     // S-A2, AC-M2-28 (T-SAFE-02): the foreground check and the write are one backend call.
     use kodare_lib::pty::manager::Foreground;
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     let bin = root.join("bin");
     std::fs::create_dir(&bin).unwrap();
     // A fake Claude Code: reads one line, echoes it, exits.
@@ -739,7 +748,7 @@ fn cwd_of(m: &PtyManager, id: &str) -> Option<PathBuf> {
 fn the_documents_windows_terminal_is_a_slot_of_its_own_and_ends_with_the_window() {
     // TASK-000100: one per project beside the main window's two; closing the window ends only its shells.
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     let m = PtyManager::default();
     let (_o1, s1) = sink();
     let (_o2, s2) = sink();
@@ -779,7 +788,7 @@ fn the_documents_windows_terminal_is_a_slot_of_its_own_and_ends_with_the_window(
 fn a_command_in_the_documents_windows_terminal_counts_as_busy_for_its_close() {
     // TASK-000117: the window's close asks while a command runs there; the main window's terminals do not count.
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     let m = PtyManager::default();
     let (out, s) = sink();
     let (_po, ps) = sink();
@@ -824,7 +833,7 @@ fn following_a_document_types_the_cd_only_at_an_idle_prompt() {
     // TASK-000100, DEC-000049: idle → typed; there already → nothing; a command runs → busy, nothing typed.
     use kodare_lib::pty::documents::{follow, Follow};
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     std::fs::create_dir_all(root.join("src/it's here")).unwrap();
     std::fs::write(root.join("file"), "").unwrap();
     let m = PtyManager::default();

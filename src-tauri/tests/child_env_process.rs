@@ -1,5 +1,8 @@
 //! What `proc::run` children and terminals really get when Kodare runs from an AppImage (T-INV-12, PLAT-03). One test
 //! only: it changes this test binary's own environment.
+//!
+//! Unix only: the AppImage is a Linux package (its `:`-separated `PATH`), and the children here are `/bin/sh`.
+#![cfg(unix)]
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};

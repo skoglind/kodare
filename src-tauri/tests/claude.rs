@@ -1,11 +1,16 @@
 //! T-M2-09 — Claude Code in the upper terminal (AC-M2-27, AC-M2-28; D-023). Fake `claude`, `curl` and installer
 //! scripts stand in for the real ones; nothing is downloaded. The integration tests run bash as a login shell with an
 //! empty HOME and a PATH of fakes plus /usr/bin:/bin.
+//!
+//! Unix only: the POSIX launcher in bash, zsh and fish. The Windows launcher (PowerShell, TASK-000132) is tested in
+//! `pty::claude`'s unit tests.
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::pty::claude::{
     launch, launch_with_prompt, quote, session_spec, session_spec_with_hooks,
     session_spec_with_prompt, with_first_command, Hooks, Launch, LAUNCHER,
@@ -224,7 +229,7 @@ impl World {
     fn project(&self) -> PathBuf {
         let p = self.dir.path().join("project/sub");
         std::fs::create_dir_all(&p).unwrap();
-        p.canonicalize().unwrap()
+        p.canonical().unwrap()
     }
     /// The upper terminal's spec with the given settings.
     fn upper(&self, s: &ClaudeSettings) -> SpawnSpec {
@@ -574,7 +579,7 @@ impl World {
                 .map(|d| Path::new(d).join(tool))
                 .find(|p| p.exists())
                 .unwrap_or_else(|| panic!("{tool} not found"));
-            std::os::unix::fs::symlink(found, tools.join(tool)).unwrap();
+            kodare_core::platform::os::symlink(found, tools.join(tool)).unwrap();
         }
         format!("{}:{}", self.bin().display(), tools.display())
     }

@@ -21,11 +21,11 @@
 //! project also passes. Tauri-free: [`Locks::global`] is the process's set, tests make
 //! their own (each one acts like another Kodare process).
 
+use crate::platform::os;
+use crate::platform::sys::{self, AsFd};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
@@ -85,8 +85,7 @@ impl Drop for Held {
     /// held for that moment, and a project reopened at once would find its own AI workspace busy. `LOCK_UN` frees
     /// it for every copy at once.
     fn drop(&mut self) {
-        // SAFETY: the descriptor is open and owned by `self.file` for the call.
-        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        os::unlock(&self.file);
     }
 }
 
@@ -139,10 +138,7 @@ fn holder_of(file: &mut File) -> Option<Holder> {
         && holder.project_root.len() <= 4096
         && !holder.project_root.chars().any(char::is_control);
     // A record whose process is gone is left from an earlier holder: whoever holds the lock now did not write it.
-    let pid = libc::pid_t::try_from(holder.pid).ok().filter(|p| *p > 0)?;
-    // SAFETY: signal 0 only checks that the process exists.
-    let alive = unsafe { libc::kill(pid, 0) } == 0
-        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    let alive = os::process_alive(holder.pid);
     (usable && alive).then_some(holder)
 }
 
@@ -185,9 +181,7 @@ impl Locks {
             });
         }
         let path = lock_path(aiws);
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        let mut file = os::nofollow(OpenOptions::new().read(true), 0o644)
             .open(&path)
             .ok()?;
         if !file.metadata().ok()?.is_file() {
@@ -196,14 +190,14 @@ impl Locks {
         // Only a record naming a living process is worth the probe (a lock is held only by a living process; this
         // process's own holders were found in the set above, so the probe never races its own `acquire`).
         let holder = holder_of(&mut file)?;
-        // SAFETY: the descriptor is open and owned by `file` for the call.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
-            // SAFETY: as above; the probe's shared lock is dropped at once (closing the file would drop it too).
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-            return None;
-        }
-        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EWOULDBLOCK) {
-            return None;
+        match os::try_lock(&file, false) {
+            // Free: the probe's shared lock is dropped at once (closing the file would drop it too).
+            Ok(true) => {
+                os::unlock(&file);
+                return None;
+            }
+            Ok(false) => {}
+            Err(_) => return None,
         }
         Some(HeldBy {
             name: Some(last_name(&holder.project_root)),
@@ -239,16 +233,17 @@ impl Locks {
         held.remove(root);
         prepare_records_dir(aiws)?;
         let path = records_dir(aiws).join(LOCK_FILE);
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o644)
-            // A link in its place is refused; std opens close-on-exec.
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
-            .map_err(|e| AppError::io_at(&path, e))?;
+        // A link in its place is refused.
+        let mut file = os::nofollow(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false),
+            0o644,
+        )
+        .open(&path)
+        .map_err(|e| AppError::io_at(&path, e))?;
         let meta = file.metadata().map_err(|e| AppError::io_at(&path, e))?;
         if !meta.is_file() {
             return Err(AppError::NotWritable(format!(
@@ -257,19 +252,17 @@ impl Locks {
             )));
         }
         // The holder record truncates the file: a hard link there would truncate another file too (F-M5-03).
-        if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+        let links = crate::fs::beneath::fstat(file.as_fd())
+            .map_err(|e| AppError::io_at(&path, e))?
+            .st_nlink;
+        if links != 1 {
             return Err(AppError::NotWritable(format!(
                 "{} has other hard links; it is not used as the lock",
                 path.display()
             )));
         }
-        // SAFETY: the descriptor is open and owned by `file` for the call.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                return Ok(Taken::Busy(holder_of(&mut file)));
-            }
-            return Err(AppError::io_at(&path, e));
+        if !os::try_lock(&file, true).map_err(|e| AppError::io_at(&path, e))? {
+            return Ok(Taken::Busy(holder_of(&mut file)));
         }
         let me = Holder {
             project_id: *project_id,
@@ -369,7 +362,7 @@ fn state_allows(status: &AiwsStatus) -> Result<(), Refusal> {
 
 /// The AI workspace's path must still lead where it was resolved (and confirmed, D-112) before anything is written.
 fn unchanged(status: &AiwsStatus) -> Result<(), Refusal> {
-    match status.abs.canonicalize() {
+    match crate::platform::os::canonicalize(&status.abs) {
         Ok(c) if c == status.canonical => Ok(()),
         _ => Err(Refusal::State(AppError::Unavailable(format!(
             "the AI workspace {} changed while it was opened; try again",
@@ -506,8 +499,7 @@ pub struct ExternalHold {
 impl Drop for ExternalHold {
     fn drop(&mut self) {
         if let Some(file) = &self.file {
-            // SAFETY: the descriptor is open and owned by `file` for the call.
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            os::unlock(file);
         }
     }
 }
@@ -554,10 +546,10 @@ fn take_external(
     project: Option<&uuid::Uuid>,
 ) -> Result<ExternalHold, Refusal> {
     let rel = records_rel(aiws).join(LOCK_FILE);
-    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let flags = sys::O_RDONLY | sys::O_NOFOLLOW | sys::O_NONBLOCK;
     let mut file = match crate::fs::beneath::open(aiws, &rel, flags, 0) {
         Ok(fd) => File::from(fd),
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+        Err(e) if e.raw_os_error() == Some(sys::ENOENT) => {
             return Ok(ExternalHold {
                 file: None,
                 access: ExternalAccess::NoLockFile,
@@ -577,16 +569,15 @@ fn take_external(
     }
     let mut tries = 0;
     loop {
-        // SAFETY: the descriptor is open and owned by `file` for the call.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
-            return Ok(ExternalHold {
-                file: Some(file),
-                access: ExternalAccess::Taken,
-            });
-        }
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::EWOULDBLOCK) {
-            return Err(Refusal::State(AppError::io_at(&aiws.join(&rel), e)));
+        match os::try_lock(&file, false) {
+            Ok(true) => {
+                return Ok(ExternalHold {
+                    file: Some(file),
+                    access: ExternalAccess::Taken,
+                })
+            }
+            Ok(false) => {}
+            Err(e) => return Err(Refusal::State(AppError::io_at(&aiws.join(&rel), e))),
         }
         let holder = std::io::Seek::rewind(&mut file)
             .ok()
@@ -665,7 +656,7 @@ pub fn gate_external(
 /// passes. Creates and writes nothing.
 pub fn gate_external_folder(aiws: &Path) -> Result<ExternalHold, Refusal> {
     let shown = aiws.display().to_string();
-    let canonical = match aiws.canonicalize() {
+    let canonical = match crate::platform::os::canonicalize(aiws) {
         Ok(c) if c.is_dir() => c,
         Ok(_) => {
             return Err(Refusal::State(AppError::Unavailable(format!(
@@ -702,7 +693,7 @@ mod tests {
     #[test]
     fn a_released_lock_is_free_although_a_copy_of_its_descriptor_lives() {
         let t = tempfile::tempdir().unwrap();
-        let base = t.path().canonicalize().unwrap();
+        let base = crate::platform::os::canonicalize(t.path()).unwrap();
         let (root, aiws) = (base.join("proj"), base.join("ai"));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&aiws).unwrap();
@@ -711,15 +702,12 @@ mod tests {
         assert!(matches!(locks.acquire(&root, &id, &aiws), Ok(Taken::Now)));
         let copy = {
             let held = locks.held.lock().unwrap();
-            // SAFETY: duplicates an open descriptor; the copy is closed below.
-            unsafe { libc::dup(held[&root].file.as_raw_fd()) }
+            held[&root].file.try_clone().unwrap()
         };
-        assert!(copy >= 0);
         locks.release(&root);
         let again = Locks::default();
         let taken = again.acquire(&root, &uuid::Uuid::new_v4(), &aiws);
-        // SAFETY: the copy made above, closed once.
-        unsafe { libc::close(copy) };
+        drop(copy);
         assert!(matches!(taken, Ok(Taken::Now)), "the copy kept the lock");
     }
 }

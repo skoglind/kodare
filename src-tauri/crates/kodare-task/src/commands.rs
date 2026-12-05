@@ -44,7 +44,7 @@ impl Ctx {
                 dir.display()
             ));
         };
-        let aiws = parent.canonicalize().map_err(|e| {
+        let aiws = kodare_core::platform::os::canonicalize(parent).map_err(|e| {
             format!(
                 "the AI workspace {} of the tasks folder cannot be read ({e}; {})",
                 parent.display(),

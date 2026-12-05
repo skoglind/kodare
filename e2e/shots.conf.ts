@@ -1,16 +1,21 @@
-// Website and manual screenshots (T-PUB-09, DEC-000011): the RELEASED Kodare (an RPM unpacked by
-// build/site-screenshots.sh, passed as SHOTS_APP) on the hidden KWin display, with the demo projects of
-// e2e/shots/demo.ts and the real Claude Code logged in with the user's account. Not part of `npm run e2e`.
+// Website and manual screenshots (T-PUB-09, DEC-000011, TASK-000133): a Kodare binary passed as SHOTS_APP — the
+// RELEASED one (an RPM unpacked by build/site-screenshots.sh) or a local build (`--app`) — on the hidden KWin display,
+// with the demo projects of e2e/shots/demo.ts and the real Claude Code logged in with the user's account. Not part of
+// `npm run e2e`.
+//
+// SHOTS_JIRA=1 (a test-support build only, which build/site-screenshots.sh passes with `--app`): the app gets the Jira
+// switch of the E2E build and a demo token, and the spec serves made-up issues to the real Jira tab
+// (e2e/shots/jiraDemo.ts). Without it there is no Jira picture.
 //
 // HOME is the real one (E2E_HOME): Claude Code then uses the user's login, and Kodare and Claude Code both show the
 // demo projects as ~/projects/… (Kodare shortens /home/<name>, whatever HOME is). Kodare's own state still goes to
 // the temporary XDG folders. The demo projects are created in ~/projects, which must not exist yet (or be one this
 // run made: the marker file); build/site-screenshots.sh removes them afterwards.
 //
-//   E2E_HOME=$HOME E2E_TMP_DIR=… SHOTS_APP=<…/usr/bin/kodare> SHOTS_OUT=<dir> npx wdio run e2e/shots.conf.ts
+//   E2E_HOME=$HOME E2E_TMP_DIR=… SHOTS_APP=<…/kodare> SHOTS_OUT=<dir> [SHOTS_JIRA=1] npx wdio run e2e/shots.conf.ts
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import {
   config as base,
@@ -19,16 +24,18 @@ import {
   writeKnownFolders,
 } from "./wdio.conf";
 import { E2E_TMP } from "./paths";
-import { makeDemoProjects } from "./shots/demo";
+import { DEMO_ENTRIES, makeDemoProjects } from "./shots/demo";
+import { JIRA_DEMO_BASE, JIRA_DEMO_EMAIL, JIRA_DEMO_SITE, JIRA_DEMO_TOKEN } from "./shots/jiraDemo";
 
 const app = process.env.SHOTS_APP;
-if (!app || !existsSync(app)) throw new Error("SHOTS_APP must name the released kodare binary");
+if (!app || !existsSync(app)) throw new Error("SHOTS_APP must name a kodare binary");
 if (process.env.E2E_HOME !== homedir())
   throw new Error("E2E_HOME must be the real HOME for the screenshots");
 export const DEMO_ROOT = join(homedir(), "projects");
 export const DEMO_MARKER = join(DEMO_ROOT, ".kodare-screenshots");
 const AURORA = join(DEMO_ROOT, "aurora");
 const NIMBUS = join(DEMO_ROOT, "nimbus");
+const CIRRUS = join(DEMO_ROOT, "cirrus");
 const claude = spawnSync("sh", ["-c", "command -v claude"], { encoding: "utf8" }).stdout.trim();
 
 export const config: WebdriverIO.Config = {
@@ -37,7 +44,7 @@ export const config: WebdriverIO.Config = {
   capabilities: [
     {
       // @ts-expect-error tauri-specific capability understood by tauri-driver
-      "tauri:options": { application: app, args: [AURORA, NIMBUS] },
+      "tauri:options": { application: app, args: [AURORA, CIRRUS, NIMBUS] },
     },
   ],
   mochaOpts: { ui: "bdd", timeout: 300_000, bail: true },
@@ -64,19 +71,29 @@ export const config: WebdriverIO.Config = {
     // Never let Claude Code's updater run here: with the temporary XDG_DATA_HOME it re-pointed the user's
     // ~/.local/bin/claude at a copy in the temporary folder, which is then deleted (2026-11-28).
     process.env.DISABLE_AUTOUPDATER = "1";
+    // The Jira picture (a test-support build only): the switch to the spec's fake and its demo token, given the way
+    // jira.e2e.ts gives them (wdio.conf.ts removes every KODARE_ variable when it loads; this hook runs after).
+    if (process.env.SHOTS_JIRA === "1") {
+      process.env.KODARE_E2E_JIRA_BASE = JIRA_DEMO_BASE;
+      process.env.KODARE_JIRA_TOKEN = JIRA_DEMO_TOKEN;
+    }
     await (base.beforeSession as (...a: unknown[]) => Promise<void>)(...args);
     if (existsSync(DEMO_ROOT) && !existsSync(DEMO_MARKER))
       throw new Error(`${DEMO_ROOT} was not made by the screenshot run; nothing is removed`);
-    rmSync(AURORA, { recursive: true, force: true });
-    rmSync(NIMBUS, { recursive: true, force: true });
+    for (const name of DEMO_ENTRIES)
+      rmSync(join(DEMO_ROOT, name), { recursive: true, force: true });
     mkdirSync(DEMO_ROOT, { recursive: true });
     writeFileSync(
       DEMO_MARKER,
       "Demo projects of Kodare's screenshot run (build/site-screenshots.sh); safe to delete.\n",
     );
-    makeDemoProjects(DEMO_ROOT);
+    // The tasks and decisions are made with the CLIs beside the app, as Claude Code makes them.
+    makeDemoProjects(DEMO_ROOT, {
+      decision: join(dirname(app), "kodare-decision"),
+      task: join(dirname(app), "kodare-task"),
+    });
     // The demo projects were "opened before" (T-INV-11): their terminals start without the gate's question.
-    writeKnownFolders([AURORA, NIMBUS]);
+    writeKnownFolders([AURORA, CIRRUS, NIMBUS]);
     // No account usage in the screenshots (DEC-000012): the statusline cannot write Kodare's account-wide usage
     // snapshot when a folder stands in its place, so the statusbar shows "Usage N/A". The per-terminal snapshot
     // (model, effort, context in the Claude widget) is a different file and still works.
@@ -97,6 +114,27 @@ export const config: WebdriverIO.Config = {
           resumeFromWorklog: false,
           // HOME is the real one here: the switch to light must not change the user's own Claude Code theme.
           followTheme: false,
+          // Claude Code's own permission mode, whatever the user's settings say (no "auto mode" line, no tool run
+          // without a question).
+          args: ["--permission-mode", "default"],
+        },
+        // No "Kodare: DEC-… answered" line: the run answers a decision, and Claude Code would take a turn on it.
+        decisions: { tellClaude: false },
+        // The Jira picture: the site and e-mail (the token comes from the environment; the requests go to the fake).
+        ...(process.env.SHOTS_JIRA === "1"
+          ? { jira: { url: JIRA_DEMO_SITE, email: JIRA_DEMO_EMAIL } }
+          : {}),
+        // The widgets of the pictures: no GitHub widget (the demo has no GitHub remote) and no Agents widget (it
+        // counts the user's own Claude Code sessions of other folders).
+        workspace: {
+          widgets: [
+            { id: "decisions", visible: true },
+            { id: "tasks", visible: true },
+            { id: "git", visible: true },
+            { id: "claude", visible: true },
+            { id: "github", visible: false },
+            { id: "agents", visible: false },
+          ],
         },
       }),
     );

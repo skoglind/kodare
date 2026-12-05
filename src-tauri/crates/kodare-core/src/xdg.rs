@@ -14,10 +14,19 @@ use std::path::PathBuf;
 /// `$XDG_CONFIG_HOME/kodare`, falling back to `$HOME/.config/kodare` (XDG Base Directory spec:
 /// an unset or relative `XDG_CONFIG_HOME` is ignored); the host's folder in a Flatpak ([`base_var`]).
 pub fn config_dir() -> Option<PathBuf> {
-    config_dir_from(
-        base_var("XDG_CONFIG_HOME"),
-        std::env::var_os("HOME").map(PathBuf::from),
-    )
+    config_dir_from(base_var("XDG_CONFIG_HOME"), home())
+}
+
+/// The user's home folder: `$HOME`; on Windows, where it is usually unset, `%USERPROFILE%` (TASK-000132: Kodare's
+/// folders are the same dot folders there — `~/.config/kodare`, `~/.local/state/kodare` — as Claude Code keeps
+/// `~/.claude` on Windows too).
+pub fn home() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME");
+    #[cfg(windows)]
+    let home = home
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE"));
+    home.filter(|h| !h.is_empty()).map(PathBuf::from)
 }
 
 /// Whether this process runs in a Flatpak sandbox (TASK-000046, T-PUB-07): `/.flatpak-info`, which Flatpak puts at the
@@ -56,6 +65,7 @@ pub const FLATPAK_RUNTIME_SHARES: [&str; 2] = ["kodare", "kodare-backups"];
 /// and the backups would stop working on a fresh system). Makes each of [`FLATPAK_RUNTIME_SHARES`] under `runtime`
 /// 0700 again when it is a plain folder of this user's inside a private `runtime` (no one else can have put it
 /// there). Anything else is left alone for those checks to refuse. Called at start in a Flatpak only.
+#[cfg(unix)]
 pub fn tighten_runtime_shares(runtime: &std::path::Path) {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     // SAFETY: geteuid has no preconditions.
@@ -101,6 +111,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_shared_runtime_folders_are_made_private_only_inside_a_private_runtime_folder() {
         use std::os::unix::fs::PermissionsExt;
@@ -148,6 +159,7 @@ mod tests {
         assert_eq!(base_var_from("XDG_STATE_HOME", false, &e), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn in_a_flatpak_the_hosts_value_never_the_sandboxs() {
         let sandbox = env(&[

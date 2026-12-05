@@ -34,8 +34,24 @@
 //! the foreground, the members and the signals go through `platform::process`, which asks the host. When the pid
 //! cannot be learnt the session works as a plain terminal (no foreground, no members); `flatpak-spawn` itself is
 //! signalled then (it forwards SIGHUP and SIGTERM), and closing the master hangs the host session up anyway.
+//!
+//! **Windows** (TASK-000132): the PTY is a ConPTY (portable-pty's `ConPtySystem`), whose master is two pipes, not a
+//! descriptor to `poll`: the reader thread blocks in `read` on the output pipe (it ends when the pseudo console closes
+//! and the pipe breaks) and the writer thread in `write` on the input pipe, so input that the program does not read
+//! fills the bounded queue and `write` refuses more, as on Unix. There are no sessions, process groups or signals:
+//! - a kill closes the pseudo console (`ClosePseudoConsole`, on a thread of its own: it may wait for the last output),
+//!   which ends every console program attached to it as SIGHUP ends a session's members (they get
+//!   `CTRL_CLOSE_EVENT`, and Windows ends them when the handler returns or after its time limit); after
+//!   [`KILL_GRACE`] the shell itself is ended (`TerminateProcess`) if it still runs. Programs not attached to the
+//!   console (a GUI program it started, a detached one) live on, as programs that left the session do on Unix;
+//! - the "foreground program" is the newest process the shell started that still runs (its direct child; a console
+//!   host is skipped), the shell when there is none; [`Session::members`] are the shell and its descendants;
+//! - the working folder: what the shell reports in its output (`OSC 9;9` or `OSC 7`; Kodare's PowerShell prompt
+//!   hook reports it at every prompt, `with_prompt_hook` in `claude.rs`), else what the platform can read
+//!   ([`crate::platform::process::cwd`]).
 
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -158,14 +174,34 @@ impl SpawnSpec {
     /// The user's login shell as a login shell in `cwd`, with the terminal environment of REQ-TERM-02 / AC-M2-10.
     pub fn login_shell(shell: PathBuf, cwd: PathBuf, cols: u16, rows: u16) -> Self {
         SpawnSpec {
+            args: login_args(&shell),
             program: shell,
-            args: vec!["-l".into()],
             cwd,
             env: terminal_env(),
             env_remove: claude_session_vars(host::env_vars()),
             cols,
             rows,
         }
+    }
+}
+
+/// The arguments that start `shell` as a login shell: `-l` (Unix).
+#[cfg(unix)]
+fn login_args(_shell: &std::path::Path) -> Vec<OsString> {
+    vec!["-l".into()]
+}
+
+/// [`login_args`] on Windows: PowerShell (`pwsh`, `powershell`) without its banner and with Kodare's prompt hook
+/// (the working folder, [`super::claude::PROMPT_HOOK`]) run after the profile, staying interactive (`-NoExit`); Git
+/// Bash and other POSIX shells `-l`; `cmd.exe` and anything else nothing.
+#[cfg(windows)]
+fn login_args(shell: &std::path::Path) -> Vec<OsString> {
+    match super::claude::windows_shell(shell) {
+        super::claude::WindowsShell::PowerShell => {
+            super::claude::powershell_args(super::claude::PROMPT_HOOK)
+        }
+        super::claude::WindowsShell::Posix => vec!["-l".into()],
+        super::claude::WindowsShell::Other => Vec::new(),
     }
 }
 
@@ -222,6 +258,7 @@ pub fn claude_session_vars(env: impl IntoIterator<Item = (OsString, OsString)>) 
 /// The login shell from the passwd database (`getpwuid_r`; the host's from the Flatpak), else `$SHELL`, else
 /// `/bin/sh`. A passwd shell that refuses logins (`nologin`, `false`) is skipped, since it would end every terminal at
 /// once (F-T-M2-01-07).
+#[cfg(unix)]
 pub fn passwd_shell() -> PathBuf {
     let usable = |p: &PathBuf| {
         !matches!(
@@ -247,6 +284,51 @@ pub fn passwd_shell() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/bin/sh"))
 }
 
+/// The user's shell on Windows (TASK-000132, DEC-000056 provisional): PowerShell 7 (`pwsh.exe` on `PATH`), else
+/// Windows PowerShell (`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`), else `%ComSpec%` (`cmd.exe`).
+/// Another shell (Git Bash's `bash.exe`, `cmd.exe`) is chosen with the `terminal.shell` setting.
+#[cfg(windows)]
+pub fn passwd_shell() -> PathBuf {
+    default_windows_shell(
+        crate::child_env::var_os("PATH"),
+        std::env::var_os("SystemRoot"),
+        std::env::var_os("ComSpec"),
+        |p| p.is_file(),
+    )
+}
+
+/// [`passwd_shell`] on Windows over the given variables and file test (tests).
+#[cfg_attr(unix, allow(dead_code))]
+pub fn default_windows_shell(
+    path: Option<OsString>,
+    system_root: Option<OsString>,
+    comspec: Option<OsString>,
+    is_file: impl Fn(&std::path::Path) -> bool,
+) -> PathBuf {
+    let path = path.unwrap_or_default();
+    let pwsh = path
+        .to_string_lossy()
+        .split(';')
+        .map(|d| std::path::Path::new(d.trim().trim_matches('"')).to_path_buf())
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join("pwsh.exe"))
+        .find(|p| is_file(p));
+    pwsh.or_else(|| {
+        system_root
+            .map(|r| {
+                PathBuf::from(r)
+                    .join("System32")
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe")
+            })
+            .filter(|p| is_file(p))
+    })
+    .or_else(|| comspec.map(PathBuf::from).filter(|p| is_file(p)))
+    .unwrap_or_else(|| PathBuf::from("powershell.exe"))
+}
+
+#[cfg(unix)]
 fn passwd_entry_shell() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let mut buf = vec![0 as libc::c_char; 4096];
@@ -284,11 +366,13 @@ enum Msg {
 }
 
 /// A pipe whose read end becomes readable (and stays readable) once fired. Wakes `poll` in the reader and writer.
+#[cfg(unix)]
 struct Wake {
     read: OwnedFd,
     write: OwnedFd,
 }
 
+#[cfg(unix)]
 impl Wake {
     fn new() -> AppResult<Wake> {
         let (read, write) = crate::platform::pipe::cloexec_pipe(true)
@@ -305,6 +389,7 @@ impl Wake {
 }
 
 /// Duplicates `fd` (close-on-exec).
+#[cfg(unix)]
 fn dup(fd: RawFd) -> AppResult<OwnedFd> {
     // SAFETY: F_DUPFD_CLOEXEC returns a new descriptor we own, or -1.
     let new = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
@@ -318,6 +403,7 @@ fn dup(fd: RawFd) -> AppResult<OwnedFd> {
 }
 
 /// Waits until `fd` has any of `events` or `wake` fired. Returns false when woken.
+#[cfg(unix)]
 fn wait_for(fd: RawFd, events: libc::c_short, wake: RawFd) -> bool {
     loop {
         let mut fds = [
@@ -352,11 +438,16 @@ fn wait_for(fd: RawFd, events: libc::c_short, wake: RawFd) -> bool {
 /// A PTY's master: one opened here (portable-pty), or the host's (a Flatpak terminal on the host's PTY, TASK-000124).
 enum Master {
     Local(Box<dyn MasterPty + Send>),
+    #[cfg(unix)]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Host(OwnedFd),
+    /// Windows: the pseudo console was closed by a kill (the session lives on until it is dropped).
+    #[cfg(windows)]
+    Closed,
 }
 
 impl Master {
+    #[cfg(unix)]
     fn raw_fd(&self) -> Option<RawFd> {
         match self {
             Master::Local(m) => m.as_raw_fd(),
@@ -377,12 +468,15 @@ impl Master {
             #[cfg(target_os = "linux")]
             Master::Host(fd) => super::host_pty::resize(fd, rows, cols)
                 .map_err(|e| AppError::Io(format!("could not resize the terminal: {e}"))),
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
             Master::Host(_) => Ok(()),
+            #[cfg(windows)]
+            Master::Closed => Ok(()),
         }
     }
 
     /// The foreground process group as seen here (a host group: none).
+    #[cfg(unix)]
     fn process_group_leader(&self) -> Option<i32> {
         match self {
             Master::Local(m) => m.process_group_leader(),
@@ -501,13 +595,22 @@ fn spawn_on_local_pty(
 pub struct Session {
     /// Output pacing (None: unpaced, tests); closed when the session is killed.
     flow: Option<Arc<FlowControl>>,
-    master: Mutex<Master>,
+    master: Arc<Mutex<Master>>,
     input: SyncSender<Vec<u8>>,
+    #[cfg(unix)]
     wake: Arc<Wake>,
+    /// Windows: ends the shell (`TerminateProcess`), the last step of a kill.
+    #[cfg(windows)]
+    killer: Arc<Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>>,
+    /// Windows: the working folder the shell last reported in its output (`OSC 9;9`, `OSC 7`).
+    #[cfg(windows)]
+    reported_cwd: Arc<Mutex<Option<PathBuf>>>,
     pid: i32,
     /// On the host (Flatpak): `flatpak-spawn`'s pid here, the child that is waited for.
     local: Option<i32>,
-    /// `tty_nr` of the PTY (from `/proc/<pid>/stat`); identifies the processes that belong to this terminal.
+    /// `tty_nr` of the PTY (from `/proc/<pid>/stat`); identifies the processes that belong to this terminal (none on
+    /// Windows).
+    #[cfg_attr(windows, allow(dead_code))]
     tty: i32,
     exited: Arc<AtomicBool>,
     killed: AtomicBool,
@@ -541,6 +644,7 @@ impl Session {
         // Here, or on the host from the Flatpak (T-PUB-07a): the one place that decides. On the host the PTY is the
         // host's when the host can open one (TASK-000124), else the sandbox's.
         let on_host = host::sandboxed();
+        #[cfg(unix)]
         let wake = Arc::new(Wake::new()?);
         let hosted = if on_host {
             on_host_pty(&spec, &env)
@@ -556,43 +660,85 @@ impl Session {
             Some(started) => started,
             None => spawn_on_local_pty(&spec, env, on_host)?,
         };
-        let fds = master
-            .raw_fd()
-            .ok_or_else(|| AppError::Io("the terminal has no descriptor".into()));
-        let fds = fds.and_then(|fd| Ok((fd, dup(fd)?, dup(fd)?)));
-        let (master_fd, read_fd, write_fd) = match fds {
-            Ok(fds) => fds,
-            Err(e) => {
-                // Never leave an unreachable, unreaped shell behind (F-M2-Q-04).
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
+        #[cfg(unix)]
+        let (read_fd, write_fd) = {
+            let fds = master
+                .raw_fd()
+                .ok_or_else(|| AppError::Io("the terminal has no descriptor".into()));
+            let fds = fds.and_then(|fd| Ok((fd, dup(fd)?, dup(fd)?)));
+            let (master_fd, read_fd, write_fd) = match fds {
+                Ok(fds) => fds,
+                Err(e) => {
+                    // Never leave an unreachable, unreaped shell behind (F-M2-Q-04).
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e);
+                }
+            };
+            // O_NONBLOCK applies to the shared open file description (all duplicates): reads and writes then never
+            // block in the kernel; the threads wait in poll instead.
+            // SAFETY: fcntl on a valid descriptor.
+            unsafe {
+                let flags = libc::fcntl(master_fd, libc::F_GETFL);
+                libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
             }
+            (read_fd, write_fd)
         };
-        // O_NONBLOCK applies to the shared open file description (all duplicates): reads and writes then never block
-        // in the kernel; the threads wait in poll instead.
-        // SAFETY: fcntl on a valid descriptor.
-        unsafe {
-            let flags = libc::fcntl(master_fd, libc::F_GETFL);
-            libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
+        #[cfg(unix)]
         let tty = if pid > 0 {
             process::session_tty(pid).map(|f| f.tty).unwrap_or(0)
         } else {
             0
         };
+        // Windows: the ConPTY's two pipes; no terminal number (no sessions there).
+        #[cfg(windows)]
+        let (reader, writer) = {
+            let pipes: Result<_, String> = match &master {
+                Master::Local(m) => m
+                    .try_clone_reader()
+                    .and_then(|r| Ok((r, m.take_writer()?)))
+                    .map_err(|e| e.to_string()),
+                Master::Closed => Err("the terminal is closed".to_owned()),
+            };
+            match pipes {
+                Ok(pipes) => pipes,
+                Err(e) => {
+                    // Never leave an unreachable, unreaped shell behind (F-M2-Q-04).
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(AppError::Io(format!(
+                        "could not open the terminal's pipes: {e}"
+                    )));
+                }
+            }
+        };
+        #[cfg(windows)]
+        let tty = 0;
+        #[cfg(windows)]
+        let killer = Arc::new(Mutex::new(child.clone_killer()));
+        #[cfg(windows)]
+        let reported_cwd: Arc<Mutex<Option<PathBuf>>> = Arc::default();
 
         let (tx, rx) = mpsc::sync_channel::<Msg>(QUEUE_CHUNKS);
         let exit_tx = tx.clone();
         let (input_tx, input_rx) = mpsc::sync_channel::<Vec<u8>>(INPUT_QUEUE);
         let exited = Arc::new(AtomicBool::new(false));
 
-        let w = wake.clone();
-        spawn_named("kodare-pty-reader", move || read_loop(read_fd, tx, &w))?;
-        let w = wake.clone();
-        spawn_named("kodare-pty-writer", move || {
-            write_loop(write_fd, input_rx, &w)
-        })?;
+        #[cfg(unix)]
+        {
+            let w = wake.clone();
+            spawn_named("kodare-pty-reader", move || read_loop(read_fd, tx, &w))?;
+            let w = wake.clone();
+            spawn_named("kodare-pty-writer", move || {
+                write_loop(write_fd, input_rx, &w)
+            })?;
+        }
+        #[cfg(windows)]
+        {
+            let cwd = reported_cwd.clone();
+            spawn_named("kodare-pty-reader", move || read_pipe(reader, tx, &cwd))?;
+            spawn_named("kodare-pty-writer", move || write_pipe(writer, input_rx))?;
+        }
         let exited_flag = exited.clone();
         let waiter_flow = flow.clone();
         let forward_flow = flow.clone();
@@ -619,18 +765,26 @@ impl Session {
             }
             let _ = exit_tx.send(Msg::Exit(info));
         })?;
+        #[cfg(unix)]
         let w = wake.clone();
         spawn_named("kodare-pty-forwarder", move || {
             forward_loop(rx, sink, forward_flow.as_deref());
-            // Output is over (or abandoned after the exit drain): let the reader and writer go.
+            // Output is over (or abandoned after the exit drain): let the reader and writer go (Windows: they end
+            // when the pseudo console closes).
+            #[cfg(unix)]
             w.fire();
         })?;
 
         Ok(Session {
             flow,
-            master: Mutex::new(master),
+            master: Arc::new(Mutex::new(master)),
             input: input_tx,
+            #[cfg(unix)]
             wake,
+            #[cfg(windows)]
+            killer,
+            #[cfg(windows)]
+            reported_cwd,
             pid,
             local,
             tty,
@@ -671,21 +825,42 @@ impl Session {
             .resize(cols, rows)
     }
 
-    /// The process group in the foreground of the terminal, while the shell runs.
+    /// The process group in the foreground of the terminal, while the shell runs (Windows: the foreground program's
+    /// pid, see the module's notes).
     pub fn foreground_group(&self) -> Option<i32> {
         if self.has_exited() {
             return None;
         }
-        if self.local.is_some() {
-            // On the host: the shell's `tpgid`, asked of the host (the master's answer is 0 for a host group).
-            return (self.pid > 0)
-                .then(|| process::foreground_group(self.pid))
-                .flatten();
+        #[cfg(windows)]
+        {
+            Some(foreground_child(&process::table(), self.pid).unwrap_or(self.pid))
         }
-        self.master
+        #[cfg(unix)]
+        {
+            if self.local.is_some() {
+                // On the host: the shell's `tpgid`, asked of the host (the master's answer is 0 for a host group).
+                return (self.pid > 0)
+                    .then(|| process::foreground_group(self.pid))
+                    .flatten();
+            }
+            self.master
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .process_group_leader()
+        }
+    }
+
+    /// The working folder the shell last reported in its output (Windows; see the module's notes). None on Unix,
+    /// where the platform reads the shell's own.
+    pub fn reported_cwd(&self) -> Option<PathBuf> {
+        #[cfg(windows)]
+        return self
+            .reported_cwd
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .process_group_leader()
+            .clone();
+        #[cfg(unix)]
+        None
     }
 
     /// Whether a program other than the shell runs in the foreground (REQ-PRJ-06/07).
@@ -693,8 +868,12 @@ impl Session {
         self.foreground_group().is_some_and(|pg| pg != self.pid)
     }
 
-    /// Processes that belong to this terminal: session id = the shell's pid and controlling terminal = this PTY.
+    /// Processes that belong to this terminal: session id = the shell's pid and controlling terminal = this PTY
+    /// (Windows: the shell and its descendants).
     pub fn members(&self) -> Vec<i32> {
+        #[cfg(windows)]
+        return descendants(&process::table(), self.pid);
+        #[cfg(unix)]
         terminal_members(self.pid, self.tty)
     }
 
@@ -730,6 +909,10 @@ impl Session {
             pids,
             local: self.local,
             shell_exited: self.exited.clone(),
+            #[cfg(windows)]
+            master: self.master.clone(),
+            #[cfg(windows)]
+            killer: self.killer.clone(),
         }
     }
 }
@@ -739,34 +922,75 @@ pub struct KillPlan {
     sid: i32,
     pids: Vec<i32>,
     /// On the host (Flatpak): `flatpak-spawn` here, signalled too while it is not reaped (it forwards SIGHUP; when it
-    /// is killed the session helper sends SIGINT to the host group).
+    /// is killed the session helper sends SIGINT to the host group). Never on Windows.
+    #[cfg_attr(windows, allow(dead_code))]
     local: Option<i32>,
     shell_exited: Arc<AtomicBool>,
+    /// Windows: the pseudo console, closed by the hang-up.
+    #[cfg(windows)]
+    master: Arc<Mutex<Master>>,
+    /// Windows: ends the shell, the last step.
+    #[cfg(windows)]
+    killer: Arc<Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>>,
 }
 
 impl KillPlan {
     /// Recorded processes that may still be signalled: still in the session (a reused pid cannot join it, since only
-    /// its members can fork into it), and the shell's own pid only while the shell has not been reaped.
+    /// its members can fork into it), and the shell's own pid only while the shell has not been reaped. Windows: still
+    /// running (a pid is reused only after its last handle closes, rarely within the grace).
     pub fn remaining(&self) -> Vec<i32> {
         let exited = self.shell_exited.load(Ordering::SeqCst);
+        // Windows: recorded processes that still run (a pid is reused only after its last handle closes, rarely
+        // within the grace; the shell only while it is not reaped).
+        #[cfg(windows)]
+        let still_ours =
+            |pid: i32| u32::try_from(pid).is_ok_and(kodare_core::platform::os::process_alive);
+        #[cfg(unix)]
+        let still_ours = |pid: i32| {
+            process::session_tty(pid).is_some_and(|f| f.session == self.sid && !f.zombie)
+        };
         self.pids
             .iter()
             .copied()
             .filter(|&pid| pid > 0 && (pid != self.sid || !exited))
-            .filter(|&pid| {
-                process::session_tty(pid).is_some_and(|f| f.session == self.sid && !f.zombie)
-            })
+            .filter(|&pid| still_ours(pid))
             .collect()
     }
 
     pub fn hangup(&self) {
+        #[cfg(unix)]
         self.signal(libc::SIGHUP);
+        // Windows: close the pseudo console (its console programs end), on a thread: ClosePseudoConsole may wait.
+        #[cfg(windows)]
+        {
+            let old = std::mem::replace(
+                &mut *self
+                    .master
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                Master::Closed,
+            );
+            let _ = thread::Builder::new()
+                .name("kodare-pty-close".into())
+                .spawn(move || drop(old));
+        }
     }
 
     pub fn finish(&self) {
+        #[cfg(unix)]
         self.signal(libc::SIGKILL);
+        // Windows: the shell, while it is not reaped (its handle is held: the pid cannot be reused meanwhile).
+        #[cfg(windows)]
+        if !self.shell_exited.load(Ordering::SeqCst) {
+            let _ = self
+                .killer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .kill();
+        }
     }
 
+    #[cfg(unix)]
     fn signal(&self, sig: libc::c_int) {
         for pid in self.remaining() {
             process::signal(pid, sig);
@@ -788,6 +1012,7 @@ impl Drop for Session {
         if !self.killed.load(Ordering::SeqCst) && !self.has_exited() {
             self.kill();
         }
+        #[cfg(unix)]
         self.wake.fire();
     }
 }
@@ -800,6 +1025,7 @@ fn spawn_named(name: &str, f: impl FnOnce() + Send + 'static) -> AppResult<()> {
         .map_err(|e| AppError::Io(format!("could not start a terminal thread: {e}")))
 }
 
+#[cfg(unix)]
 fn read_loop(fd: OwnedFd, out: SyncSender<Msg>, wake: &Wake) {
     let raw = fd.as_raw_fd();
     let mut buf = vec![0u8; BATCH_BYTES];
@@ -825,6 +1051,7 @@ fn read_loop(fd: OwnedFd, out: SyncSender<Msg>, wake: &Wake) {
     }
 }
 
+#[cfg(unix)]
 fn write_loop(fd: OwnedFd, input: Receiver<Vec<u8>>, wake: &Wake) {
     let raw = fd.as_raw_fd();
     while let Ok(data) = input.recv() {
@@ -847,6 +1074,171 @@ fn write_loop(fd: OwnedFd, input: Receiver<Vec<u8>>, wake: &Wake) {
             }
         }
     }
+}
+
+/// The reader on Windows: blocking reads of the ConPTY's output pipe into the bounded queue, each chunk also scanned
+/// for the working folder the shell reports. Ends when the pipe breaks (the pseudo console closed) or the queue is gone.
+#[cfg(windows)]
+fn read_pipe(
+    mut pipe: Box<dyn std::io::Read + Send>,
+    out: SyncSender<Msg>,
+    cwd: &Mutex<Option<PathBuf>>,
+) {
+    let mut buf = vec![0u8; BATCH_BYTES];
+    let mut scanner = CwdScanner::default();
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(dir) = scanner.feed(&buf[..n]) {
+                    *cwd.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(dir);
+                }
+                if out.send(Msg::Chunk(buf[..n].to_vec())).is_err() {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// The writer on Windows: blocking writes to the ConPTY's input pipe (a program that does not read its input blocks
+/// this thread, and the bounded queue then refuses more). Ends when the session is gone or the pipe breaks.
+#[cfg(windows)]
+fn write_pipe(mut pipe: Box<dyn std::io::Write + Send>, input: Receiver<Vec<u8>>) {
+    while let Ok(data) = input.recv() {
+        if pipe.write_all(&data).and_then(|()| pipe.flush()).is_err() {
+            return;
+        }
+    }
+}
+
+/// The newest process `shell` started that still runs, in `table` (pid, parent pid, name): the terminal's foreground
+/// program on Windows. Console hosts (`conhost.exe`, `OpenConsole.exe`) are skipped. The newest is the one started
+/// last (by start time, else the highest pid).
+#[cfg_attr(unix, allow(dead_code))]
+pub fn foreground_child(table: &[(u32, u32, String)], shell: i32) -> Option<i32> {
+    let shell = u32::try_from(shell).ok()?;
+    table
+        .iter()
+        .filter(|(pid, ppid, name)| {
+            *ppid == shell
+                && *pid != shell
+                && !name.eq_ignore_ascii_case("conhost.exe")
+                && !name.eq_ignore_ascii_case("OpenConsole.exe")
+        })
+        .max_by_key(|(pid, _, _)| (process::started_at_ms(*pid).unwrap_or(0), *pid))
+        .and_then(|(pid, _, _)| i32::try_from(*pid).ok())
+}
+
+/// `root` and every process below it in `table` (pid, parent pid, name), `root` first.
+#[cfg_attr(unix, allow(dead_code))]
+pub fn descendants(table: &[(u32, u32, String)], root: i32) -> Vec<i32> {
+    let Ok(root) = u32::try_from(root) else {
+        return Vec::new();
+    };
+    let mut out = vec![root];
+    let mut i = 0;
+    while i < out.len() {
+        let parent = out[i];
+        for (pid, ppid, _) in table {
+            if *ppid == parent && *pid != parent && !out.contains(pid) {
+                out.push(*pid);
+            }
+        }
+        i += 1;
+    }
+    out.into_iter()
+        .filter_map(|p| i32::try_from(p).ok())
+        .collect()
+}
+
+/// Finds the working folder a shell reports in its output: `OSC 9;9;<path>` (ConEmu's, which Windows Terminal and
+/// ConPTY pass on; the path may be in double quotes) or `OSC 7;file://<host>/<path>` (percent-encoded), ended by BEL
+/// or ST. A sequence split across reads is kept (at most 4 KiB) until its end arrives.
+#[derive(Default)]
+#[cfg_attr(unix, allow(dead_code))]
+pub struct CwdScanner {
+    /// The bytes of an unfinished OSC after its `ESC ]`.
+    pending: Option<Vec<u8>>,
+    /// The previous chunk ended in ESC.
+    esc: bool,
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+impl CwdScanner {
+    const MAX: usize = 4096;
+
+    /// The last folder reported in `bytes` (with what came before), if any.
+    pub fn feed(&mut self, bytes: &[u8]) -> Option<PathBuf> {
+        let mut found = None;
+        for &b in bytes {
+            if let Some(osc) = self.pending.as_mut() {
+                let st = self.esc && b == b'\\';
+                if b == 0x07 || st {
+                    if st {
+                        osc.pop();
+                    }
+                    let osc = self.pending.take().unwrap_or_default();
+                    found = reported_dir(&osc).or(found);
+                } else if osc.len() >= Self::MAX {
+                    self.pending = None;
+                } else {
+                    osc.push(b);
+                }
+            } else if self.esc && b == b']' {
+                self.pending = Some(Vec::new());
+            }
+            self.esc = b == 0x1b;
+        }
+        found
+    }
+}
+
+/// The folder in one OSC's text (after `ESC ]`, before its end).
+#[cfg_attr(unix, allow(dead_code))]
+fn reported_dir(osc: &[u8]) -> Option<PathBuf> {
+    let text = std::str::from_utf8(osc).ok()?;
+    let path = if let Some(p) = text.strip_prefix("9;9;") {
+        p.trim_matches('"').to_owned()
+    } else {
+        let uri = text.strip_prefix("7;file://")?;
+        let encoded = &uri[uri.find('/')?..];
+        let decoded = percent_decode(encoded)?;
+        // `/C:/x` names `C:/x`; `///server/share` a UNC path (`//server/share`).
+        let b = decoded.as_bytes();
+        let drive = b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':';
+        if drive || decoded.starts_with("///") {
+            decoded[1..].to_owned()
+        } else {
+            decoded
+        }
+    };
+    #[cfg(windows)]
+    let path = path.replace('/', "\\");
+    let path = PathBuf::from(path);
+    path.is_absolute().then_some(path)
+}
+
+/// `%XX` escapes decoded (None when the result is not UTF-8 or an escape is broken).
+#[cfg_attr(unix, allow(dead_code))]
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Batches output and delivers it in order; delivers the exit last, once. Ends when the queue disconnects (reader
@@ -919,4 +1311,88 @@ pub fn terminal_members(sid: i32, tty: i32) -> Vec<i32> {
 /// Process ids whose session id is `sid`, whatever their terminal (tests and diagnostics).
 pub fn session_members(sid: i32) -> Vec<i32> {
     process::members(sid, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_working_folder_is_found_in_osc_9_9_and_osc_7_also_across_reads() {
+        // (OSC 9;9 path, OSC 7 path, the folder OSC 7 names)
+        let (nine, seven, decoded) = if cfg!(windows) {
+            (r"C:\Users\u\p", "/C:/Users/u/my%20p", r"C:\Users\u\my p")
+        } else {
+            ("/home/u/p", "/home/u/my%20p", "/home/u/my p")
+        };
+        let mut s = CwdScanner::default();
+        let osc = format!("text\x1b]9;9;\"{nine}\"\x07more");
+        assert_eq!(s.feed(osc.as_bytes()), Some(PathBuf::from(nine)));
+        // Split across reads (also right after the ESC), ended by ST.
+        let osc = format!("\x1b]7;file://host{seven}\x1b\\");
+        let (a, b) = osc.as_bytes().split_at(5);
+        assert_eq!(s.feed(a), None);
+        assert_eq!(s.feed(b), Some(PathBuf::from(decoded)));
+        assert_eq!(s.feed(b"\x1b"), None);
+        assert_eq!(
+            s.feed(format!("]9;9;{nine}\x07").as_bytes()),
+            Some(PathBuf::from(nine))
+        );
+        // A relative path, another OSC, a broken escape: nothing.
+        assert_eq!(s.feed(b"\x1b]9;9;relative\x07"), None);
+        assert_eq!(s.feed(b"\x1b]0;title\x07"), None);
+        assert_eq!(s.feed(b"\x1b]7;file://h/x%zz\x07"), None);
+        // An unfinished sequence longer than the limit is dropped.
+        let mut long = b"\x1b]9;9;/".to_vec();
+        long.extend(vec![b'a'; 5000]);
+        long.push(0x07);
+        assert_eq!(s.feed(&long), None);
+    }
+
+    #[test]
+    fn the_foreground_is_the_newest_child_and_the_members_are_the_whole_tree() {
+        // Pids no system has (Windows' are multiples of 4; Linux's stay below 2^22), so no start time is known and
+        // the highest pid is the newest.
+        let table: Vec<(u32, u32, String)> = [
+            (9_000_001, 1, "pwsh.exe"),
+            (9_000_003, 9_000_001, "conhost.exe"),
+            (9_000_005, 9_000_001, "git.exe"),
+            (9_000_007, 9_000_005, "less.exe"),
+            (9_000_009, 9_000_001, "node.exe"),
+            (9_000_011, 2, "other.exe"),
+        ]
+        .into_iter()
+        .map(|(p, pp, n)| (p, pp, n.to_owned()))
+        .collect();
+        assert_eq!(foreground_child(&table, 9_000_001), Some(9_000_009));
+        assert_eq!(foreground_child(&table, 9_000_005), Some(9_000_007));
+        assert_eq!(foreground_child(&table, 9_000_009), None);
+        assert_eq!(
+            descendants(&table, 9_000_001),
+            [9_000_001, 9_000_003, 9_000_005, 9_000_009, 9_000_007]
+        );
+        assert_eq!(descendants(&table, -1), Vec::<i32>::new());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_default_windows_shell_is_powershell_7_then_windows_powershell_then_comspec() {
+        use std::path::Path;
+        let pwsh = r"C:\Program Files\PowerShell\7\pwsh.exe";
+        let classic = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+        let cmd = r"C:\Windows\system32\cmd.exe";
+        let shell = |files: &[&str]| {
+            let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+            default_windows_shell(
+                Some(r#"relative;"C:\Program Files\PowerShell\7";C:\Windows"#.into()),
+                Some(r"C:\Windows".into()),
+                Some(cmd.into()),
+                |p: &Path| files.iter().any(|f| f == p),
+            )
+        };
+        assert_eq!(shell(&[pwsh, classic, cmd]), PathBuf::from(pwsh));
+        assert_eq!(shell(&[classic, cmd]), PathBuf::from(classic));
+        assert_eq!(shell(&[cmd]), PathBuf::from(cmd));
+        assert_eq!(shell(&[]), PathBuf::from("powershell.exe"));
+    }
 }

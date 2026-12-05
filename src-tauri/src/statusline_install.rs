@@ -71,7 +71,7 @@ pub fn settings_location_from(
 pub fn settings_location() -> SettingsLocation {
     settings_location_from(
         std::env::var_os("CLAUDE_CONFIG_DIR"),
-        std::env::var_os("HOME"),
+        crate::xdg::home().map(PathBuf::into_os_string),
     )
 }
 
@@ -124,12 +124,39 @@ fn version_of(bytes: &[u8]) -> String {
 }
 
 /// The shell word for `path` (single quotes).
-fn quoted(path: &Path) -> String {
+#[cfg(unix)]
+pub(crate) fn quoted(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
+}
+
+/// The shell word for `path` on Windows (TASK-000132), where Claude Code runs a hook's or the statusline's command
+/// with Git Bash: double quotes around the path with `/` for `\` (no backslash for Bash to read), and `$`, `` ` ``
+/// and `"` escaped (they can be in a Windows file name, but `"` cannot). The same word also runs in `cmd.exe`, which
+/// takes `/` in a quoted program path, as long as the path holds no `$` or `` ` ``.
+#[cfg(windows)]
+pub(crate) fn quoted(path: &Path) -> String {
+    let mut word = String::from("\"");
+    for c in path.to_string_lossy().chars() {
+        match c {
+            '\\' => word.push('/'),
+            '$' | '`' | '"' => {
+                word.push('\\');
+                word.push(c);
+            }
+            c => word.push(c),
+        }
+    }
+    word.push('"');
+    word
 }
 
 /// The small hook binary installed next to Kodare (D-090).
 pub const HOOK_BINARY: &str = "kodare-statusline";
+
+/// [`HOOK_BINARY`]'s file name (`kodare-statusline.exe` on Windows).
+pub fn hook_binary_file() -> String {
+    format!("{HOOK_BINARY}{}", std::env::consts::EXE_SUFFIX)
+}
 
 /// The binary path without the " (deleted)" Linux appends to a running binary that was replaced (an upgrade while
 /// Kodare runs): the new file is at the plain path (F-M13-R-07).
@@ -159,7 +186,7 @@ pub fn hook_value(exe: &Path) -> Value {
 /// [`hook_value`] for the Flatpak `app_id` (None: not in a Flatpak).
 pub fn hook_value_for(exe: &Path, app_id: Option<&str>) -> Value {
     let exe = live_path(exe);
-    let small = exe.with_file_name(HOOK_BINARY);
+    let small = exe.with_file_name(hook_binary_file());
     let command = if let Some(app_id) = app_id {
         flatpak_helper(app_id)
     } else if small.is_file() {
@@ -194,15 +221,18 @@ fn is_hook(v: &Value) -> bool {
     if is_flatpak_helper(c) {
         return true;
     }
+    #[cfg(unix)]
+    let (q, small_end) = ('\'', format!("/{HOOK_BINARY}'"));
+    // Windows: the double-quoted word of `quoted`, the binary with its `.exe`.
+    #[cfg(windows)]
+    let (q, small_end) = ('"', format!("/{}\"", hook_binary_file()));
     let path = c
         .strip_suffix(" statusline")
-        .filter(|p| p.starts_with('\'') && p.ends_with('\''))
+        .filter(|p| p.starts_with(q) && p.ends_with(q))
         .map(|p| (p, false))
-        .or_else(|| {
-            (c.starts_with('\'') && c.ends_with(&format!("/{HOOK_BINARY}'"))).then_some((c, true))
-        });
+        .or_else(|| (c.starts_with(q) && c.ends_with(&small_end)).then_some((c, true)));
     path.is_some_and(|(p, small)| {
-        let name = p.trim_matches('\'').rsplit('/').next().unwrap_or("");
+        let name = p.trim_matches(q).rsplit('/').next().unwrap_or("");
         // Case-insensitive: Tauri names the AppImage `Kodare_<version>_<arch>.AppImage`.
         small || name.to_ascii_lowercase().starts_with("kodare")
     })
@@ -230,8 +260,7 @@ fn read_bytes(path: &Path) -> AppResult<Option<Vec<u8>>> {
 /// Reads the Claude settings (through a link, as Claude Code does). A missing file is `{}` with no version. A link
 /// whose target is missing is refused: writing would replace the user's link with a file (PR-A-06).
 pub(crate) fn read(link: &Path) -> AppResult<Read> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = match std::fs::canonicalize(link) {
+    let path = match kodare_core::platform::os::canonicalize(link) {
         Ok(path) => path,
         Err(_) if std::fs::symlink_metadata(link).is_ok_and(|m| m.file_type().is_symlink()) => {
             return Err(AppError::Invalid(format!(
@@ -250,7 +279,7 @@ pub(crate) fn read(link: &Path) -> AppResult<Read> {
             (Ok(root @ Value::Object(_)), Ok(text)) => Ok(Read {
                 mode: std::fs::metadata(&path)
                     .ok()
-                    .map(|m| m.permissions().mode() & 0o7777),
+                    .map(|m| kodare_core::platform::os::mode_of(&m)),
                 path,
                 root,
                 text: Some(text),
@@ -350,20 +379,20 @@ fn refuse_newer_record(config_dir: &Path) -> AppResult<()> {
 /// Opens a new file `path` (no link followed, never an existing one) with exactly `mode`: the mode at creation is
 /// narrowed by the umask, so it is set again on the open file (S-D3).
 fn create_with_mode(path: &Path, mode: u32) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use kodare_core::platform::os::{self, OpenOptionsExt};
     let f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(mode)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(kodare_core::platform::sys::O_NOFOLLOW)
         .open(path)?;
-    f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    os::set_file_mode(&f, mode)?;
     Ok(f)
 }
 
 /// Creates `dir` (and missing parents) with mode 0700 when it is missing.
 fn ensure_private_dir(dir: &Path) -> AppResult<()> {
-    use std::os::unix::fs::DirBuilderExt;
+    use kodare_core::platform::os::DirBuilderExt;
     if dir.is_dir() {
         return Ok(());
     }
@@ -427,7 +456,6 @@ const BACKUP_SUFFIX: &str = ".bak";
 /// all but the newest [`BACKUPS_KEPT`]. The path of the copy.
 pub fn backup(dir: &Path, bytes: &[u8]) -> AppResult<PathBuf> {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     ensure_private_dir(dir)?;
     let meta = std::fs::symlink_metadata(dir).map_err(|e| AppError::io_at(dir, e))?;
     if !meta.is_dir() {
@@ -436,8 +464,7 @@ pub fn backup(dir: &Path, bytes: &[u8]) -> AppResult<PathBuf> {
             dir.display()
         )));
     }
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| AppError::io_at(dir, e))?;
+    kodare_core::platform::os::set_mode(dir, 0o700).map_err(|e| AppError::io_at(dir, e))?;
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64);
@@ -735,7 +762,7 @@ pub(crate) fn snap_exe(current: &Path, snap: Option<PathBuf>) -> Option<PathBuf>
     let inside = match current.strip_prefix(&snap) {
         Ok(inside) => inside.to_path_buf(),
         Err(_) => current
-            .strip_prefix(std::fs::canonicalize(&snap).ok()?)
+            .strip_prefix(kodare_core::platform::os::canonicalize(&snap).ok()?)
             .ok()?
             .to_path_buf(),
     };
@@ -800,6 +827,17 @@ pub fn statusline_uninstall(version: Option<String>) -> AppResult<InstallStatus>
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_path_is_one_word_for_git_bash() {
+        assert_eq!(
+            quoted(Path::new(r"C:\Users\a$b`c\kodare-statusline.exe")),
+            r#""C:/Users/a\$b\`c/kodare-statusline.exe""#
+        );
+    }
+
+    // The AppImage, the snap and their hook words are Linux's (single-quoted for a POSIX shell).
+    #[cfg(unix)]
     #[test]
     fn an_appimage_hook_names_the_appimage_file_not_its_mount() {
         let dir = tempfile::tempdir().unwrap();
@@ -828,6 +866,7 @@ mod tests {
         assert_eq!(hook["command"], format!("'{}' statusline", image.display()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_snap_hook_names_the_current_link_not_the_revision() {
         let dir = tempfile::tempdir().unwrap();
@@ -837,7 +876,7 @@ mod tests {
         for f in ["kodare", HOOK_BINARY] {
             std::fs::write(revision.join("usr/bin").join(f), b"").unwrap();
         }
-        std::os::unix::fs::symlink("42", snaps.join("current")).unwrap();
+        kodare_core::platform::os::symlink("42", snaps.join("current")).unwrap();
         let inside = revision.join("usr/bin/kodare");
         let stable = snaps.join("current/usr/bin/kodare");
         assert_eq!(
@@ -880,9 +919,10 @@ mod tests {
         let revision = real.join("kodare/42");
         std::fs::create_dir_all(revision.join("usr/bin")).unwrap();
         std::fs::write(revision.join("usr/bin/kodare"), b"").unwrap();
-        std::os::unix::fs::symlink("42", real.join("kodare/current")).unwrap();
-        std::os::unix::fs::symlink(&real, dir.path().join("snap")).unwrap();
-        let current = std::fs::canonicalize(revision.join("usr/bin/kodare")).unwrap();
+        kodare_core::platform::os::symlink("42", real.join("kodare/current")).unwrap();
+        kodare_core::platform::os::symlink(&real, dir.path().join("snap")).unwrap();
+        let current =
+            kodare_core::platform::os::canonicalize(revision.join("usr/bin/kodare")).unwrap();
         let snap = dir.path().join("snap/kodare/42");
         assert_eq!(
             snap_exe(&current, Some(snap.clone())),
@@ -894,24 +934,22 @@ mod tests {
 
     #[test]
     fn claude_config_dir_is_honoured_only_when_absolute() {
-        let home = Some("/home/u".into());
-        let at = |d: Option<&str>| settings_location_from(d.map(Into::into), home.clone());
+        let abs = crate::test_abs;
+        let home = Some(abs("/home/u").into());
+        let at = |d: Option<&str>| {
+            let d = d.map(|d| if d.starts_with('/') { abs(d) } else { d.into() });
+            settings_location_from(d.map(Into::into), home.clone())
+        };
         assert_eq!(
             at(Some("/x/claude")).path,
-            Some(PathBuf::from("/x/claude/settings.json"))
+            Some(abs("/x/claude/settings.json"))
         );
         assert_eq!(at(Some("/x/claude")).note, None);
         let rel = at(Some("rel/claude"));
-        assert_eq!(
-            rel.path,
-            Some(PathBuf::from("/home/u/.claude/settings.json"))
-        );
+        assert_eq!(rel.path, Some(abs("/home/u/.claude/settings.json")));
         assert!(rel.note.unwrap().contains("rel/claude"));
         assert_eq!(at(Some("")), at(None));
-        assert_eq!(
-            at(None).path,
-            Some(PathBuf::from("/home/u/.claude/settings.json"))
-        );
+        assert_eq!(at(None).path, Some(abs("/home/u/.claude/settings.json")));
         assert_eq!(settings_location_from(None, Some("rel".into())).path, None);
     }
 
@@ -939,10 +977,13 @@ mod tests {
             assert!(!is_hook(&cmd(other)), "{other}");
         }
         // Natively the binary's own helper, as before (none next to this path: `kodare statusline`).
-        assert_eq!(
-            hook_value_for(exe, None)["command"],
+        // Windows' word is double-quoted (`quoted`, for Git Bash).
+        let word = if cfg!(windows) {
+            r#""/app/bin/kodare" statusline"#
+        } else {
             "'/app/bin/kodare' statusline"
-        );
+        };
+        assert_eq!(hook_value_for(exe, None)["command"], word);
         assert_eq!(hook_value(exe), hook_value_for(exe, None));
     }
 

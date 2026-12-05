@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::pty::cd::cd_in_terminal;
 use kodare_lib::pty::claude::{session_spec_with_hooks, Hooks};
 use kodare_lib::pty::manager::{Foreground, PtyManager, Role};
@@ -179,7 +180,7 @@ impl World {
     fn project(&self) -> PathBuf {
         let p = self.dir.path().join("it's a #project %1");
         std::fs::create_dir_all(&p).unwrap();
-        p.canonicalize().unwrap()
+        p.canonical().unwrap()
     }
     fn env(&self, spec: &mut SpawnSpec) {
         let path = format!("{}:/usr/local/bin:/usr/bin:/bin", self.bin().display());

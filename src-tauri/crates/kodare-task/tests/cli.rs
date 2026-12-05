@@ -32,12 +32,12 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(tmp.path().join("home/.config")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("home").join(".config")).unwrap();
         Self { tmp }
     }
 
     fn path(&self) -> PathBuf {
-        self.tmp.path().canonicalize().unwrap()
+        kodare_core::platform::os::canonicalize(self.tmp.path()).unwrap()
     }
 
     fn command(&self, cwd: &Path, args: &[&str]) -> Command {
@@ -45,7 +45,7 @@ impl Fixture {
         cmd.args(args)
             .current_dir(cwd)
             .env("HOME", self.path().join("home"))
-            .env("XDG_CONFIG_HOME", self.path().join("home/.config"))
+            .env("XDG_CONFIG_HOME", self.path().join("home").join(".config"))
             .env_remove("KODARE_AIWS")
             .env_remove("KODARE_PROJECT")
             .env_remove("DBUS_SESSION_BUS_ADDRESS");
@@ -74,7 +74,7 @@ impl Fixture {
         let root = self.path().join("p");
         std::fs::create_dir_all(root.join(".kodare")).unwrap();
         std::fs::write(
-            root.join(".kodare/project.json"),
+            root.join(".kodare").join("project.json"),
             format!(r#"{{"version":1,"projectId":"{}"}}"#, uuid::Uuid::new_v4()),
         )
         .unwrap();
@@ -148,7 +148,11 @@ fn help_version_and_usage_errors() {
 fn the_readme_names_exactly_the_commands_and_options_of_the_help() {
     // T-TASK-f: Kodare's tasks/README.md (the protocol) is checked against the command it describes.
     let readme = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/tasks-README.md"),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("templates")
+            .join("tasks-README.md"),
     )
     .unwrap();
     let block = readme
@@ -238,7 +242,7 @@ fn discovery_and_no_project() {
 fn the_flow_through_the_command() {
     let f = Fixture::new();
     let root = f.project();
-    let tasks = root.join("workspace/tasks");
+    let tasks = root.join("workspace").join("tasks");
 
     // new creates the folder, the file and the order.
     let out = f.run_stdin(&root, &["new", "-"], DRAFT);
@@ -377,7 +381,7 @@ fn the_flow_through_the_command() {
     );
 
     // Nothing outside the tasks folder: no .kodare/ in the AI workspace, no lock file.
-    assert!(!root.join("workspace/.kodare").exists());
+    assert!(!root.join("workspace").join(".kodare").exists());
     let names: BTreeSet<String> = std::fs::read_dir(root.join("workspace"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -390,7 +394,7 @@ fn archive_and_delete() {
     // TASK-000050: archive moves a done task unchanged; delete is the user's and retires the ID.
     let f = Fixture::new();
     let root = f.project();
-    let tasks = root.join("workspace/tasks");
+    let tasks = root.join("workspace").join("tasks");
     for _ in 0..3 {
         ok(&f.run_stdin(&root, &["new", "-"], DRAFT));
     }
@@ -456,7 +460,7 @@ fn untrusted_text_never_reaches_the_terminal_raw() {
     let f = Fixture::new();
     let root = f.project();
     ok(&f.run_stdin(&root, &["new", "-"], DRAFT));
-    let file = root.join("workspace/tasks/TASK-000001.md");
+    let file = root.join("workspace").join("tasks").join("TASK-000001.md");
     let text = std::fs::read_to_string(&file).unwrap();
     // A hand-written file with escapes in a double-quoted title (valid YAML; the validator refuses the control
     // characters, so the file is listed as invalid with its problem — escaped).
@@ -499,7 +503,7 @@ fn a_draft_with_owned_fields_creates_nothing() {
         "{}",
         stderr(&out)
     );
-    assert!(!root.join("workspace/tasks").exists());
+    assert!(!root.join("workspace").join("tasks").exists());
 }
 
 #[test]
@@ -510,28 +514,28 @@ fn the_kodare_layout_writes_into_the_projects_kodare_tasks_folder() {
     let root = f.path().join("p");
     std::fs::create_dir_all(root.join(".kodare")).unwrap();
     std::fs::write(
-        root.join(".kodare/project.json"),
+        root.join(".kodare").join("project.json"),
         format!(r#"{{"version":1,"projectId":"{}"}}"#, uuid::Uuid::new_v4()),
     )
     .unwrap();
     std::fs::write(
-        root.join(".kodare/settings.json"),
+        root.join(".kodare").join("settings.json"),
         r#"{"aiWorkspace":{"directory":".kodare"}}"#,
     )
     .unwrap();
-    std::fs::write(root.join(".kodare/lock"), "").unwrap();
+    std::fs::write(root.join(".kodare").join("lock"), "").unwrap();
     let before = f.snapshot();
     let out = ok(&f.run_stdin(&root.join(".kodare"), &["new", "-"], DRAFT));
     assert!(out.starts_with("TASK-000001 "), "{out}");
     ok(&f.run(&root, &["start", "TASK-000001"]));
-    let tasks = root.join(".kodare/tasks");
+    let tasks = root.join(".kodare").join("tasks");
     assert!(tasks.join("TASK-000001.md").is_file());
     let added: Vec<PathBuf> = f.snapshot().difference(&before).cloned().collect();
     assert!(
         added.iter().all(|p| p.starts_with(&tasks)),
         "only .kodare/tasks/: {added:?}"
     );
-    assert!(!root.join(".kodare/.kodare").exists());
+    assert!(!root.join(".kodare").join(".kodare").exists());
 }
 
 #[test]
@@ -546,7 +550,7 @@ fn init_records_the_initialization_status_only_after_kodare_delivered_it() {
     assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
     assert!(stderr(&out).contains("start the initialization from Kodare first"));
     assert_eq!(f.snapshot(), before, "nothing created");
-    let records = root.join("workspace/.kodare");
+    let records = root.join("workspace").join(".kodare");
     std::fs::create_dir_all(&records).unwrap();
     std::fs::write(
         records.join("init-status.json"),
