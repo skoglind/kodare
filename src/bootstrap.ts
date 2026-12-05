@@ -49,6 +49,7 @@ import { createActivityStore, linkActivity, type ActivityStoreApi } from "./stat
 import { restoreThenListen } from "./state/cli";
 import { createPersistentStore, type Persistence } from "./state/persistence";
 import type { ProjectStoreApi } from "./state/projectStore";
+import { settingsAdvancedOf } from "./state/projects";
 import type { Baseline, DropMessage } from "./ipc/types";
 import type { RenderTerminal } from "./terminal/TerminalHost";
 import { createDocumentsStore, type OpenTarget } from "./state/documentsStore";
@@ -62,7 +63,12 @@ import { touchRecent } from "./state/quickOpen";
 import { savedDocuments } from "./state/restore";
 import type { DocumentsHostValue } from "./ui/documents/DocumentsHost";
 import { pruneViews, resetPageRuns, viewsOf } from "./ui/documents/viewState";
-import { editorPrefsStore, TAB_WIDTH_DEFAULT } from "./ui/documents/editorPrefs";
+import {
+  editorPrefsStore,
+  projectIndentOf,
+  setProjectIndent,
+  TAB_WIDTH_DEFAULT,
+} from "./ui/documents/editorPrefs";
 import { runDocumentCommand } from "./ui/documents/documentCommands";
 import { createProjectTrust, isTrusted } from "./state/projectTrust";
 import { createTerminalGate } from "./state/terminalGate";
@@ -205,6 +211,10 @@ export function bootstrap(
     showPanel: (projectId) => {
       if (store.getState().activeId !== projectId) store.getState().activate(projectId);
       showDocuments(projectId);
+    },
+    // The Documents window's terminal was refused by the terminal gate (TASK-000117): the project's panes show it.
+    showTerminals: (projectId) => {
+      if (store.getState().activeId !== projectId) store.getState().activate(projectId);
     },
     windowFilesChanged: (projectId) => watching.send(projectId),
     notify: (text, level) => notify(text, level),
@@ -662,7 +672,14 @@ export function bootstrap(
       showDocuments(projectId);
       session(projectId)?.docs.getState().activate(docId);
     },
-    terminals: (projectIds) => terminalStatus.check(projectIds),
+    // The Documents window's shells of those projects too (TASK-000117): closing a project or Kodare ends them.
+    terminals: async (projectIds) => {
+      const [own, documents] = await Promise.all([
+        terminalStatus.check(projectIds),
+        ipc.ptyDocumentsStatus([...projectIds]),
+      ]);
+      return [...own, ...documents.map((s) => ({ ...s, role: "documents" as const }))];
+    },
     unsent: (sessionId) => claudeWorklog.unsent(sessionId),
     notify,
     // What runs in the terminals now (the poller may be paused while the window is hidden), then the save line.
@@ -958,10 +975,21 @@ export function bootstrap(
     // The editor's tab width (T-INV-61): open editors follow at once.
     const tabWidth = now.settings?.documents?.tabWidth ?? TAB_WIDTH_DEFAULT;
     if (editorPrefsStore.getState().tabWidth !== tabWidth) editorPrefsStore.setState({ tabWidth });
+    // What Tab indents with where the file does not tell (TASK-000103): open editors follow at once.
+    const indentWith = now.settings?.documents?.indentWith ?? "auto";
+    if (editorPrefsStore.getState().indentWith !== indentWith)
+      editorPrefsStore.setState({ indentWith });
     // The inline blame's switch (T-INV-35, WA-08): off stops reading the blame at once.
     const inlineBlame = now.settings?.documents?.inlineBlame ?? true;
     if (editorPrefsStore.getState().inlineBlame !== inlineBlame)
       editorPrefsStore.setState({ inlineBlame });
+    // Scrolling past the last line (TASK-000097): open editors follow at once.
+    const scrollPastEnd = now.settings?.documents?.scrollPastEnd ?? true;
+    if (editorPrefsStore.getState().scrollPastEnd !== scrollPastEnd)
+      editorPrefsStore.setState({ scrollPastEnd });
+    // The Documents window's minimap (TASK-000096): open editors follow at once.
+    const minimap = now.settings?.documents?.minimap ?? true;
+    if (editorPrefsStore.getState().minimap !== minimap) editorPrefsStore.setState({ minimap });
   });
   // Another `claude` (claude.path changed): asked again at once, not at the next interval.
   globalSettings.subscribe((now, before) => {
@@ -1055,6 +1083,14 @@ export function bootstrap(
   globalSettings.subscribe((now, before) => {
     if (JSON.stringify(now.settings?.jira) !== JSON.stringify(before.settings?.jira))
       jiraSource.trigger();
+  });
+  // Each open project's own indentation (TASK-000103) over the global one: its open editors follow at once.
+  projectSettings.subscribe((now, before) => {
+    if (now.byProject === before.byProject) return;
+    for (const [id, entry] of Object.entries(now.byProject))
+      if (entry.shared !== undefined) setProjectIndent(id, projectIndentOf(entry.shared));
+    for (const id of Object.keys(before.byProject))
+      if (!(id in now.byProject)) setProjectIndent(id, null);
   });
   // A project's own Jira site or filter changed (D-109, D-111): that project's list is asked again.
   projectSettings.subscribe((now, before) => {
@@ -1402,6 +1438,8 @@ export function bootstrap(
     drafts: (projectId) => draftKeepers.get(projectId)?.store,
     // The Documents window (TASK-000090): its button beside New file, and "Move to window" in a tab's menu.
     openWindow: () => documentsWindowLink.open(),
+    // "Open folder in terminal" in the notice of a file too large to show whole (TASK-000098).
+    openInTerminal: (projectId, folder) => ipc.terminalCd(projectId, folder),
     otherPlace: {
       label: "Move to window",
       move: (projectId, id) => void documentsWindowLink.moveToWindow(projectId, id),
@@ -1515,6 +1553,14 @@ export function bootstrap(
         },
       },
       claude: { info: () => ipc.claudeInfo(), test: () => ipc.claudeTest() },
+      // TASK-000112: which Advanced groups are open, kept in the project's project.json.
+      advanced: {
+        open: (projectId) => {
+          const p = store.getState().projects.find((x) => x.id === projectId);
+          return p ? settingsAdvancedOf(p.state) : [];
+        },
+        set: (projectId, tab, open) => store.getState().setSettingsAdvanced(projectId, tab, open),
+      },
       jiraTest: (projectId) => ipc.jiraTest(projectId),
       usage: {
         status: () => ipc.statuslineStatus(),

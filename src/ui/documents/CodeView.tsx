@@ -12,6 +12,12 @@
 // file's own indentation (indentation.ts) and re-indenting as a closing bracket is typed; a Wrap switch (`wrap`);
 // bracket matching, several cursors (Ctrl+click, Ctrl+Alt+Up / Down, Ctrl+D, Alt+drag for a column), folding (markers
 // beside the line numbers, Ctrl+Shift+[ / ]) and hidden characters marked (specialChars.ts) in every text view.
+//
+// Scrolling past the end (TASK-000097): View and Edit scroll on past the last line by about a view's height, as
+// Sublime Text's `scroll_past_end` (`scrollPastEnd`, the setting `documents.scrollPastEnd`).
+//
+// The minimap (TASK-000096, minimap.ts): an overview of the whole text at the right edge (`minimap`; the Documents
+// window's View and Edit, the setting `documents.minimap`).
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import {
   bracketMatching,
@@ -38,6 +44,7 @@ import {
   keymap,
   lineNumbers,
   rectangularSelection,
+  scrollPastEnd,
 } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
 import { useEffect, useLayoutEffect, useRef } from "react";
@@ -53,6 +60,7 @@ import { scrollReporter } from "./scrollReporter";
 import { findInDocument } from "./findPanel";
 import { indentationExtensions, type Indentation } from "./indentation";
 import { specialCharsExtension } from "./specialChars";
+import { minimap } from "./minimap";
 
 export interface CodeViewProps {
   /** Identifies the document (the editor state is kept per document while its tab is open). */
@@ -85,6 +93,10 @@ export interface CodeViewProps {
   indentation?: Indentation;
   /** `documents.tabWidth`: how wide a tab is shown in a file indented with spaces (default 4). */
   tabWidth?: number;
+  /** `documents.scrollPastEnd`: the last line can be scrolled up to the top (TASK-000097); absent: it cannot. */
+  scrollPastEnd?: boolean;
+  /** The minimap at the right edge (TASK-000096, `documents.minimap` in the Documents window); absent: none. */
+  minimap?: boolean;
   /** Receives what the view can do to the text as the user would (null when unmounted): the Format button (T-INV-77). */
   onEditor?(editor: EditorCommands | null): void;
 }
@@ -120,6 +132,10 @@ interface Holder {
   wrap: Compartment;
   /** Indent unit and tab size (DOC-02). */
   indent: Compartment;
+  /** Scrolling past the last line (TASK-000097). */
+  pastEnd: Compartment;
+  /** The minimap (TASK-000096). */
+  minimap: Compartment;
 }
 
 /** One kept editor per document: its state and its holder. */
@@ -222,6 +238,8 @@ const readOnlyOf = (editable: boolean): Extension => [
   editable ? [keymap.of([indentWithTab]), indentOnInput()] : [],
 ];
 const wrapOf = (wrap: boolean | undefined): Extension => (wrap ? EditorView.lineWrapping : []);
+const pastEndOf = (on: boolean | undefined): Extension => (on ? scrollPastEnd() : []);
+const minimapOf = (on: boolean | undefined): Extension => (on ? minimap() : []);
 const indentOf = (p: CodeViewProps): Extension =>
   p.indentation ? indentationExtensions(p.indentation, p.tabWidth) : [];
 /** What `indentOf` depends on, to tell a change. */
@@ -230,7 +248,7 @@ const indentKey = (p: CodeViewProps): string =>
 /** Text over this many characters is shown without highlighting (T-INV-71, STAB-20): files over 5 MiB, read-only. */
 const PLAIN_CHARS = 5 * 1024 * 1024;
 /** A line over this many characters (minified code) is shown without highlighting: it is drawn whole, and a grammar
- * parses about a megabyte a second (measured: workspace/quality/memory-startup-2026-11-30.md). */
+ * parses about a megabyte a second (measured: .kodare/workspace/quality/memory-startup-2026-11-30.md). */
 const PLAIN_LINE = 200_000;
 
 /** Whether `text` is too large, or has too long a line, for syntax highlighting (T-INV-71, STAB-20). */
@@ -254,7 +272,7 @@ function nameExtensions(holder: Holder): Extension {
   holder.grammarMissing = key !== null && !grammar;
   return [grammar ?? [], EditorView.contentAttributes.of({ "aria-label": `Contents of ${name}` })];
 }
-/** Line numbers with the fold markers beside them (Edit, Raw; View has no gutter, D-060). */
+/** Line numbers with the fold markers beside them (Edit and View; not the formatted JavaScript View, TASK-000101). */
 const gutterOf = (shown: boolean): Extension =>
   shown ? [lineNumbers(), foldGutter({ markerDOM: foldMarker })] : [];
 
@@ -339,6 +357,8 @@ function createState(holder: Holder): EditorState {
       holder.dark.of(darkFlagOf(themeStore.getState().theme)),
       holder.wrap.of(wrapOf(p.wrap)),
       holder.indent.of(indentOf(p)),
+      holder.pastEnd.of(pastEndOf(p.scrollPastEnd)),
+      holder.minimap.of(minimapOf(p.minimap)),
       // Read-only stays focusable and selectable (F-T-M3-08-03): only the readOnly facet, never editable=false.
       holder.readOnly.of(readOnlyOf(p.editable)),
       EditorView.updateListener.of((u) => {
@@ -384,6 +404,8 @@ export function CodeView(props: CodeViewProps) {
         dark: new Compartment(),
         wrap: new Compartment(),
         indent: new Compartment(),
+        pastEnd: new Compartment(),
+        minimap: new Compartment(),
       };
       state = createState(holder);
     }
@@ -412,6 +434,8 @@ export function CodeView(props: CodeViewProps) {
         h.dark.reconfigure(darkFlagOf(themeStore.getState().theme)),
         h.wrap.reconfigure(wrapOf(props.wrap)),
         h.indent.reconfigure(indentOf(props)),
+        h.pastEnd.reconfigure(pastEndOf(props.scrollPastEnd)),
+        h.minimap.reconfigure(minimapOf(props.minimap)),
         setBlame.of(props.blame ?? null),
       ],
     });
@@ -510,6 +534,26 @@ export function CodeView(props: CodeViewProps) {
       ],
     });
   }, [props.wrap, indentNow]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // `documents.scrollPastEnd` changed (TASK-000097): open editors follow at once.
+  const pastEndShown = useRef(props.scrollPastEnd);
+  useEffect(() => {
+    const v = view.current;
+    const h = holderRef.current;
+    if (!v || !h || pastEndShown.current === props.scrollPastEnd) return;
+    pastEndShown.current = props.scrollPastEnd;
+    v.dispatch({ effects: h.pastEnd.reconfigure(pastEndOf(props.scrollPastEnd)) });
+  }, [props.scrollPastEnd]);
+
+  // The minimap switched on or off (TASK-000096, `documents.minimap`): open editors follow at once.
+  const minimapShown = useRef(props.minimap);
+  useEffect(() => {
+    const v = view.current;
+    const h = holderRef.current;
+    if (!v || !h || minimapShown.current === props.minimap) return;
+    minimapShown.current = props.minimap;
+    v.dispatch({ effects: h.minimap.reconfigure(minimapOf(props.minimap)) });
+  }, [props.minimap]);
 
   // The window's theme switched (T-THEME-d): CodeMirror's light/dark flag follows without a new editor.
   const theme = useStore(themeStore, (s) => s.theme);

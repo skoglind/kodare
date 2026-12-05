@@ -6,9 +6,10 @@ Comment={{comment}}
 # %F: a file manager's "Open With" can hand Kodare folders (TASK-000092, DEC-000047); without a MimeType Kodare is
 # never a folder's default.
 Exec={{exec}} %F
-# The windows' app id (Wayland app_id, X11 WM_CLASS: the binary's name; TASK-000043, TASK-000093): this entry is
-# Kodare.desktop (the bundler names it after productName), so the desktop finds it for Kodare's windows by this line.
-StartupWMClass={{exec}}
+# The windows' app id (Wayland app_id, X11 WM_CLASS; TASK-000043). The RPM and the .deb install this entry as
+# app.kodare.Kodare.desktop (build/release.sh renames the bundler's Kodare.desktop, TASK-000125: KWin's title bar finds
+# the icon by the file name); the AppImage keeps Kodare.desktop. Docks and taskbars match the windows by this line.
+StartupWMClass=app.kodare.Kodare
 Icon={{icon}}
 Name={{name}}
 Terminal=false

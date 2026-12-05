@@ -274,7 +274,11 @@ describe("GitHub widget", () => {
 
   it("a project without a GitHub repository shows nothing global (H9)", async () => {
     const { section } = await show({ kind: "noRepository" });
-    expect(section).toHaveTextContent("No GitHub repository for this project");
+    // One line (DEC-000051); the button below leads to the repositories to tick.
+    expect(section).toHaveTextContent(
+      "No GitHub repository: no Git remote of this project is on github.com.",
+    );
+    expect(within(section).getByRole("button", { name: "Open GitHub settings" })).toBeVisible();
     expect(within(section).queryByRole("list")).toBeNull();
   });
 
@@ -314,7 +318,7 @@ describe("GitHub widget", () => {
     [{ kind: "notLoggedIn" } as GithubInbox, "no longer accepts its login"],
     [{ kind: "rateLimited", resetAt: null } as GithubInbox, "wait a few minutes"],
     // TASK-000031: repositories are ticked in the settings, but none (or none still found under the project).
-    [{ kind: "noneChosen" } as GithubInbox, "None of this project's GitHub repositories is ticked"],
+    [{ kind: "noneChosen" } as GithubInbox, "No repository ticked, or the ticked ones are gone."],
   ])("%o has its own sentence", async (answer, text) => {
     const { section } = await show(answer);
     expect(section).toHaveTextContent(text);

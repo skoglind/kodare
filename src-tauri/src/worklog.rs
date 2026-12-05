@@ -20,8 +20,9 @@
 //! from a subfolder, STAB-17), else by its absolute path — only when every component is a plain name (D-122, D-136);
 //! otherwise, or when the write gate refuses, Claude Code starts without it and a notice says why. It is sent only in a
 //! project the user trusts (D-135; DEC-000013 `resume_trusted`, T-INV-30): elsewhere the line is withheld and the
-//! Claude terminal offers "Resume anyway". When Claude has a task in progress in the AI workspace's `tasks/` (T-TASK-f) the
-//! line names it — its ID, and its title reduced to [`line_title`]'s safe characters, since a task file is untrusted
+//! Claude terminal offers "Resume anyway", which asks for the line again (`worklog_resume_line`): named from the AI
+//! workspace effective when the user clicks, since it may have been switched while Claude Code ran (TASK-000106).
+//! When Claude has a task in progress in the AI workspace's `tasks/` (T-TASK-f) the line names it — its ID, and its title reduced to [`line_title`]'s safe characters, since a task file is untrusted
 //! text and the line is put into a shell command — so Claude asks whether to continue it.
 //!
 //! The worklog's ensure also writes the task protocol `tasks/README.md` where `tasks/` exists without it
@@ -239,54 +240,98 @@ pub fn resume_with(
     root: &Path,
     ask: ResumeAsk<'_>,
 ) -> Resume {
-    if !ask.wanted
-        || matches!(
-            ctx.status.state,
-            AiwsState::Missing | AiwsState::Unconfirmed
-        )
-    {
+    if !ask.wanted {
         return Resume::default();
     }
-    let without = |why: String| Resume {
-        notice: Some(format!(
-            "Claude Code starts without the worklog resume line: {why}"
-        )),
-        ..Resume::default()
-    };
+    match line_with(locks, ctx, project_id, root, ask.start) {
+        Ok(None) => Resume::default(),
+        Err(why) => Resume {
+            notice: Some(format!(
+                "Claude Code starts without the worklog resume line: {why}"
+            )),
+            ..Resume::default()
+        },
+        Ok(Some(line)) if ask.trusted => Resume {
+            prompt: Some(line),
+            ..Resume::default()
+        },
+        Ok(Some(line)) => Resume {
+            withheld: Some(line),
+            ..Resume::default()
+        },
+    }
+}
+
+/// The resume line for the project `project_id` at `root` (canonical) whose AI workspace is `ctx`, for a Claude Code
+/// that runs in `start` (relative to the root, empty for the root), whatever the setting and the trust: None, with
+/// nothing created, while the AI workspace is missing or not confirmed; why there is none when it cannot be named or
+/// the write gate refuses. [`resume_with`] decides what is done with it.
+pub fn line_with(
+    locks: &Locks,
+    ctx: &Context,
+    project_id: &uuid::Uuid,
+    root: &Path,
+    start: &Path,
+) -> Result<Option<String>, String> {
+    if matches!(
+        ctx.status.state,
+        AiwsState::Missing | AiwsState::Unconfirmed
+    ) {
+        return Ok(None);
+    }
     let info = match ensure_with(locks, ctx, project_id, root) {
         Ok(Some(info)) => info,
-        Ok(None) => return Resume::default(),
-        Err(r) => return without(r.message()),
+        Ok(None) => return Ok(None),
+        Err(r) => return Err(r.message()),
     };
     let Some(named) = info.prompt_dir else {
-        return without(format!(
+        return Err(format!(
             "the AI workspace's path {} is not made of plain names (letters, digits, '.', '_', '-'), so it is not \
              put into a line for Claude Code. Tell Claude Code yourself where the worklog is, or use a folder with \
              such a path.",
             ctx.status.path
         ));
     };
-    let Some(dir) = dir_from(&named, ask.start) else {
-        return without(format!(
+    let Some(dir) = dir_from(&named, start) else {
+        return Err(format!(
             "its start directory {} is not a folder of the project.",
-            ask.start.display()
+            start.display()
         ));
     };
-    let line = resume_line(
+    Ok(Some(resume_line(
         &dir,
         has_decisions(ctx),
         task_in_progress(&ctx.status.canonical).as_ref(),
-    );
-    if ask.trusted {
-        Resume {
-            prompt: Some(line),
-            ..Resume::default()
-        }
-    } else {
-        Resume {
-            withheld: Some(line),
-            ..Resume::default()
-        }
+    )))
+}
+
+/// The resume line "Resume anyway" types (T-INV-30) into the Claude Code of the project at `root` (canonical) that
+/// started in `cwd` (as `pty_spawn` reported it: relative to the root, `.` for the root), built from the AI workspace
+/// that is effective now (TASK-000106). The line withheld when the Claude terminal started named the AI workspace of
+/// that moment, and the user may have switched it since (a project, global or built-in value). The user's choice is
+/// the ask, so neither `claude.resumeFromWorklog` nor the project's trust is read. An error says why there is no line.
+pub fn resume_anyway_with(
+    locks: &Locks,
+    ctx: &Context,
+    project_id: &uuid::Uuid,
+    root: &Path,
+    cwd: Option<&str>,
+) -> AppResult<String> {
+    let (dir, moved) = crate::pty::commands::start_dir(root, cwd);
+    if moved.is_some() {
+        return Err(AppError::Unavailable(format!(
+            "Claude Code's directory {} is no longer a folder of the project",
+            cwd.unwrap_or(".")
+        )));
+    }
+    let start = dir.strip_prefix(root).unwrap_or(Path::new(""));
+    match line_with(locks, ctx, project_id, root, start) {
+        Ok(Some(line)) => Ok(line),
+        Ok(None) => Err(AppError::Unavailable(format!(
+            "the AI workspace {} has no worklog now",
+            ctx.shown()
+        ))),
+        Err(why) => Err(AppError::Unavailable(why)),
     }
 }
 
@@ -434,6 +479,26 @@ pub async fn worklog_ensure(
             Err(Refusal::Owner(_)) => Ok(None),
             Err(r) => Err(r.into_error()),
         }
+    })
+    .await
+    .map_err(|e| AppError::Io(format!("worklog: {e}")))?
+}
+
+/// The resume line for "Resume anyway" in the Claude terminal of the open project `id` that started in `cwd`
+/// ([`resume_anyway_with`]): named from the AI workspace that is effective now, not the one of the terminal's start
+/// (TASK-000106).
+#[tauri::command]
+pub async fn worklog_resume_line(
+    registry: State<'_, Registry>,
+    id: String,
+    cwd: Option<String>,
+) -> AppResult<String> {
+    let root = registry.root(&id)?;
+    let root = root.canonicalize().map_err(|e| AppError::io_at(&root, e))?;
+    let project_id = registry.project_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let ctx = crate::aiws::context(&root, &project_id);
+        resume_anyway_with(Locks::global(), &ctx, &project_id, &root, cwd.as_deref())
     })
     .await
     .map_err(|e| AppError::Io(format!("worklog: {e}")))?

@@ -21,10 +21,18 @@
 // (wdio.conf.ts), on a fresh temporary folder.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { E2E_APPLICATION, E2E_DECISION_CLI, E2E_PROJECTS, E2E_TMP } from "../paths";
-import { expectSaved } from "../helpers";
+import { expectSaved, showLeftTab } from "../helpers";
 
 const [ALPHA, BETA] = [E2E_PROJECTS[0]!, E2E_PROJECTS[1]!];
 const B = "[aria-label='beta']";
@@ -254,7 +262,7 @@ describe("M7 Decision Inbox", () => {
   });
 
   it("without a decisions folder the widget offers to initialize it; empty, it shows no badge (AC-M7-02)", async () => {
-    await widget().$("button=Initialize structure").click();
+    await widget().$("button=Create folders").click();
     await expect(widget()).toHaveText(expect.stringContaining("No open decisions in beta"), {
       wait: 10_000,
     });
@@ -307,8 +315,9 @@ describe("M7 Decision Inbox", () => {
     expect(found.status).toBe(0);
     expect(found.stdout).toContain("DEC-000001");
     // In a folder without .kodare/: refused with the reason, and no .kodare/ is created.
-    const bare = join(E2E_TMP, "no-project");
-    mkdirSync(bare, { recursive: true });
+    // Outside every project: under E2E_TMP (inside this repository, which has a .kodare/ of its own since DEC-000050)
+    // the walk up would find the repository's AI workspace.
+    const bare = mkdtempSync(join(tmpdir(), "kodare-no-project-"));
     const refused = plain(bare);
     expect(refused.status).not.toBe(0);
     expect(refused.stderr.length).toBeGreaterThan(0);
@@ -323,9 +332,11 @@ describe("M7 Decision Inbox", () => {
     const leftTab = (name: string) =>
       $(`${B} [role='tablist'][aria-label='Explorer'] [role='tab'][id$='-${name}']`);
     const panel = () => $(`${B} [role='tabpanel'][id$='-decisions']`);
-    await expect(leftTab("decisions")).toBeDisplayed({ wait: 5_000 });
+    await expect(leftTab("decisions")).toExist({ wait: 5_000 });
+    // At the default width the fourth tab may sit in the row's ⌄ menu (TASK-000109); selected, it is in the row.
+    await showLeftTab(B, "Decisions");
+    await expect(leftTab("decisions")).toBeDisplayed();
     await expect(leftTab("decisions").$("[data-testid='decision-badge']")).toHaveText("1");
-    await leftTab("decisions").click();
     const tabRow = panel().$(`[data-decision-row='${ids.mouse}']`);
     await expect(tabRow).toBeDisplayed({ wait: 5_000 });
     await expect(panel().$("button=Open Decision Inbox window")).toBeDisplayed();
@@ -417,7 +428,7 @@ describe("M7 Decision Inbox", () => {
     // The widget has none waiting; the badge is gone (AC-M7-02).
     await expect($("[data-testid='decision-badge']")).not.toExist({ wait: 5_000 });
     // One Activity line, which opens the decision.
-    await $(B).$("button=Activity").click();
+    await showLeftTab(B, "Activity");
     const activity = $(`${B} section.widget[aria-labelledby$='-activity-title']`);
     await expect(activity).toHaveText(expect.stringContaining(`Decision answered: ${ids.mouse}`), {
       wait: 10_000,
@@ -770,15 +781,14 @@ ${code}
   });
 
   it("auto mode: a proposal counts down in the decision, the widget and a notice; Pause stops it for good (AC-M7-13)", async () => {
-    // The level and the countdown are set in Settings › Project.
+    // The level is set in Settings › Project; the countdown is the default 10 s (changed by hand, DEC-000051).
     await $(B).$("[role='tablist'][aria-label='Right panel']").$("button=Settings").click();
     const auto = $(`${B} [aria-label='Decision auto mode']`);
     await auto.waitForDisplayed({ timeout: 10_000 });
+    await expect(auto.$("input[aria-label='Countdown (seconds)']")).not.toExist();
+    // Below Kodare in this project, Trust and Files and search (TASK-000112): brought into the middle of the view.
+    await auto.$("select").scrollIntoView({ block: "center" });
     await auto.$("select").selectByVisibleText("Normal");
-    await expectSaved();
-    const seconds = auto.$("input[aria-label='Countdown (seconds)']");
-    await seconds.setValue("10");
-    await browser.keys("Tab");
     await expectSaved();
     expect(cli(["list"]).stdout).toContain("auto: normal");
 
@@ -817,13 +827,24 @@ ${code}
   });
 
   it("auto mode: left alone, a 3 s countdown commits Claude's proposal; History says so (AC-M7-13)", async () => {
+    // The countdown changed by hand in Kodare's config (DEC-000051: no row in Settings); the next level change in
+    // Settings reads it and keeps it.
+    const autoFile = join(E2E_TMP, "config/kodare/decisions-auto.json");
+    const stored = JSON.parse(readFileSync(autoFile, "utf8")) as {
+      projects: { countdownSeconds: number }[];
+    };
+    expect(stored.projects).toHaveLength(1);
+    stored.projects[0]!.countdownSeconds = 3;
+    writeFileSync(autoFile, JSON.stringify(stored));
     await $(B).$("[role='tablist'][aria-label='Right panel']").$("button=Settings").click();
     const auto = $(`${B} [aria-label='Decision auto mode']`);
     await auto.waitForDisplayed({ timeout: 10_000 });
-    const seconds = auto.$("input[aria-label='Countdown (seconds)']");
-    await seconds.setValue("3");
-    await browser.keys("Tab");
+    await auto.$("select").scrollIntoView({ block: "center" });
+    await auto.$("select").selectByVisibleText("All except locked");
     await expectSaved();
+    expect(
+      (JSON.parse(readFileSync(autoFile, "utf8")) as typeof stored).projects[0]!.countdownSeconds,
+    ).toBe(3);
     ids.auto = create("auto", simple("Left to Claude"));
     const proposed = cli(["answer", ids.auto, join(DRAFTS, "proposal.yaml")]);
     expect(proposed.status).toBe(0);

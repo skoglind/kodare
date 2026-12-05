@@ -493,7 +493,7 @@ pub fn read_image(root: &Path, rel: &Path) -> AppResult<Vec<u8>> {
 /// Kind, size and modification time of `rel` (links resolved, inside the root only).
 pub fn stat(root: &Path, rel: &Path) -> AppResult<FileStat> {
     let path = resolve_in_root(root, rel)?;
-    let meta = super::beneath::open_file(root, &path, libc::O_PATH)
+    let meta = super::beneath::open_file(root, &path, super::beneath::O_PATH)
         .and_then(|f| f.metadata())
         .map_err(|e| beneath_error(rel, e))?;
     let t = meta.file_type();

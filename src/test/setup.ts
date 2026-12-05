@@ -40,3 +40,7 @@ if (typeof Range !== "undefined") {
   Range.prototype.getClientRects ??= empty;
   Range.prototype.getBoundingClientRect ??= () => new DOMRect(0, 0, 0, 0);
 }
+
+// jsdom has no canvas (its getContext reports "not implemented"): the minimap (TASK-000096) then draws nothing. A test
+// that looks at the drawing gives the canvas a context of its own (minimap.test.tsx).
+if (typeof HTMLCanvasElement !== "undefined") HTMLCanvasElement.prototype.getContext = () => null;

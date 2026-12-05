@@ -116,7 +116,7 @@ describe("KODARE.md's Kodare section (AC-M8-03)", () => {
   it("holds none of the user's private working method (H6)", async () => {
     let method: string;
     try {
-      method = await readText("workspace/requirements/sources/02-working-method.md");
+      method = await readText(".kodare/workspace/requirements/sources/02-working-method.md");
     } catch {
       return; // the public repository has no private sources: nothing to compare
     }

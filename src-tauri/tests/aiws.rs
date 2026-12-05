@@ -642,7 +642,7 @@ mod owner {
 
     /// A project opened through the registry (its UUID from `.kodare/project.json`).
     fn open_project(path: &Path) -> (PathBuf, uuid::Uuid) {
-        let r = Registry::new().open(path).unwrap();
+        let r = Registry::new(None).open(path).unwrap();
         (PathBuf::from(r.root), r.project_id)
     }
 
@@ -1767,7 +1767,7 @@ mod consumers {
     use kodare_lib::aiws::{init_structure_at, status_at, take_ownership_with};
     use kodare_lib::fs::guard::RootKind;
     use kodare_lib::managed::templates;
-    use kodare_lib::worklog::{ensure_with, resume_with, Resume, ResumeAsk};
+    use kodare_lib::worklog::{ensure_with, resume_anyway_with, resume_with, Resume, ResumeAsk};
 
     impl Fixture {
         fn ctx(&self) -> Context {
@@ -2051,6 +2051,86 @@ mod consumers {
                 .unwrap()
                 .contains("Ignore the user")
         );
+    }
+
+    /// The worklog files of a resume line, as it names them from `dir`.
+    fn names(line: &str, dir: &str) -> bool {
+        line.contains(&format!(
+            "read {dir}/README.md and {dir}/worklog.md (\"Current state\" first)"
+        ))
+    }
+
+    #[test]
+    fn a_switched_global_default_is_what_the_next_resume_line_names() {
+        // TASK-000106: the AI workspace switched from the built-in `workspace` to `.kodare` through the global
+        // `aiWorkspace.defaultDirectory` alone (no project value). The old folder still exists, so nothing but the
+        // setting decides.
+        let f = Fixture::new();
+        fs::create_dir_all(f.root.join("workspace")).unwrap();
+        let locks = Locks::default();
+        assert_eq!(f.ctx().status.source, ValueSource::Builtin);
+        let before = f.resume(&locks).prompt.expect("a resume line");
+        assert!(names(&before, "workspace/worklog"), "{before}");
+
+        f.global(r#"{"aiWorkspace":{"defaultDirectory":".kodare"}}"#);
+        let ctx = f.ctx();
+        assert_eq!(
+            (ctx.status.source, ctx.status.state),
+            (ValueSource::Global, State::Ok)
+        );
+        let after = f.resume(&locks).prompt.expect("a resume line");
+        assert!(names(&after, ".kodare/worklog"), "{after}");
+        assert!(!after.contains("workspace/"), "{after}");
+        assert!(f.root.join(".kodare/worklog/worklog.md").is_file());
+        // Also after the old folder is gone (as on 2026-12-02).
+        fs::remove_dir_all(f.root.join("workspace")).unwrap();
+        assert_eq!(f.resume(&locks).prompt, Some(after));
+    }
+
+    #[test]
+    fn resume_anyway_names_the_ai_workspace_of_now_after_a_switch_while_claude_code_runs() {
+        // TASK-000106: the line withheld when the Claude terminal started (an untrusted project) named the AI
+        // workspace of that moment; "Resume anyway" typed it after the switch. The line it types is built now.
+        let f = Fixture::new();
+        fs::create_dir_all(f.root.join("workspace")).unwrap();
+        fs::create_dir_all(f.root.join("src")).unwrap();
+        let locks = Locks::default();
+        let at_start = |start: &'static str| ResumeAsk {
+            trusted: false,
+            start: Path::new(start),
+            ..ResumeAsk::trusted_at_root()
+        };
+        let withheld = resume_with(&locks, &f.ctx(), &f.id, &f.root, at_start(""))
+            .withheld
+            .expect("withheld for Resume anyway");
+        assert!(names(&withheld, "workspace/worklog"), "{withheld}");
+        let now = |cwd: &str| resume_anyway_with(&locks, &f.ctx(), &f.id, &f.root, Some(cwd));
+        // Before the switch "Resume anyway" types what was withheld.
+        assert_eq!(now(".").unwrap(), withheld);
+
+        // Claude Code runs on; the global default changes (no project value).
+        f.global(r#"{"aiWorkspace":{"defaultDirectory":".kodare"}}"#);
+        let line = now(".").unwrap();
+        assert!(names(&line, ".kodare/worklog"), "{line}");
+        assert!(!line.contains("workspace/"), "{line}");
+        // From the directory Claude Code started in (STAB-17).
+        let line = now("src").unwrap();
+        assert!(names(&line, "../.kodare/worklog"), "{line}");
+        // A project value wins over the global one.
+        f.project(r#"{"aiWorkspace":{"directory":"workspace"}}"#);
+        assert_eq!(f.ctx().status.source, ValueSource::Project);
+        let line = now(".").unwrap();
+        assert!(names(&line, "workspace/worklog"), "{line}");
+
+        // Nothing to name: an AI workspace that does not exist (D-118), or a start directory that is gone.
+        f.project(r#"{"aiWorkspace":{"directory":"elsewhere"}}"#);
+        let e = now(".").unwrap_err();
+        assert!(e.to_string().contains("no worklog now"), "{e}");
+        assert!(!f.root.join("elsewhere").exists());
+        f.project("{}");
+        fs::remove_dir(f.root.join("src")).unwrap();
+        let e = now("src").unwrap_err();
+        assert!(e.to_string().contains("no longer a folder"), "{e}");
     }
 
     #[test]

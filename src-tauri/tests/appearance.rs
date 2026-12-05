@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use kodare_lib::appearance::{
     resolve, zoom_factor, Appearance, CursorStyle, Look, LookSettings, Theme, ThemePreference,
 };
+#[cfg(target_os = "linux")]
 use kodare_lib::platform::portal::color_scheme_of;
 use tauri::ipc::{Channel, InvokeResponseBody};
 
@@ -33,6 +34,7 @@ fn the_system_is_the_portals_color_scheme_and_dark_without_a_preference() {
     assert_eq!(resolve(ThemePreference::default(), None), Theme::Dark);
 }
 
+#[cfg(target_os = "linux")] // the XDG portal (macOS: NSUserDefaults)
 #[test]
 fn the_portal_value_is_read_through_one_or_two_variants() {
     use zbus::zvariant::Value;
@@ -169,6 +171,11 @@ fn each_theme_has_its_palettes_canvas_and_an_early_script() {
         assert!(script.contains(&format!("const t=\"{}\"", theme.name())));
         assert!(script.contains("dataset.theme=t"));
         assert!(script.contains("MutationObserver"));
+        // `<html data-platform="mac">` on macOS only (TASK-000122: the stylesheet's macOS fonts).
+        assert_eq!(
+            script.contains("dataset.platform=\"mac\""),
+            cfg!(target_os = "macos")
+        );
     }
     assert_eq!(
         serde_json::to_value(Theme::Light).unwrap(),

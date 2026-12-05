@@ -1,7 +1,8 @@
 // KODARE.md's Kodare section (M8, REQ-INT-01 / -02, AC-M8-03; TASK-000069, D-315): the canonical template
 // (`src-tauri/templates/kodare-md.md`, general instructions only — H6) rendered with the project's AI-workspace folder
 // and two tables built from the code's own definitions, so they cannot drift: the default keyboard shortcuts
-// (`DEFAULT_SHORTCUTS`, not the user's overrides — the file is the project's, shared between machines) and the file
+// (`DEFAULT_SHORTCUTS`, not the user's overrides — the file is the project's, shared between machines; the table of
+// the platform Kodare runs on, so on macOS its Cmd keys as macOS writes them, "⇧⌘N", TASK-000122) and the file
 // types with their views (`FILE_KINDS`, checked against `modesOfName` by the tests). The section is a managed block
 // (`managed::block`, ADR-0008) named `kodare-md`, at the top of the file; the rest of the file is the user's.
 import TEMPLATE from "../../../src-tauri/templates/kodare-md.md?raw";

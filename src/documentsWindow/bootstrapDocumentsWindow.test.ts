@@ -7,11 +7,13 @@ import type {
   DocumentsWindowEvent,
   EffectiveSettings,
   FileContent,
+  SessionStatus,
   WatchBatch,
   WindowTab,
   WriteOutcome,
 } from "../ipc/types";
 import * as D from "../state/documents";
+import { editorPrefsStore } from "../ui/documents/editorPrefs";
 import { bootstrapDocumentsWindow, type DocumentsWindowIpc } from "./bootstrapDocumentsWindow";
 import { parseDoc } from "./messages";
 
@@ -59,7 +61,8 @@ function setup() {
     documentsWindowToMain: vi.fn(async (_p: string, _b: unknown, _f: boolean) => {}),
     documentsWindowReturned: vi.fn(async (_seq: number, _docs: unknown[]) => {}),
     documentsWindowOptionsSet: vi.fn(async () => {}),
-    documentsWindowClose: vi.fn(async () => {}),
+    documentsWindowClose: vi.fn(async (_jobsConfirmed: boolean) => {}),
+    documentsTerminalStatus: vi.fn(async (_ids: string[]): Promise<SessionStatus[]> => []),
   };
   const app = bootstrapDocumentsWindow(ipc as unknown as DocumentsWindowIpc);
   const state = (
@@ -117,6 +120,86 @@ describe("the Documents window's composition (TASK-000090)", () => {
     ]);
     t.state("p2");
     expect(t.app.window.getState().current).toBe("p2");
+  });
+
+  it("its editors follow `documents.scrollPastEnd` (TASK-000097) and `documents.minimap` (TASK-000096)", async () => {
+    const t = setup();
+    t.ipc.settingsLoad.mockImplementation(async () => ({
+      settings: {
+        documents: {
+          keepDrafts: false,
+          tabWidth: 4,
+          inlineBlame: true,
+          scrollPastEnd: false,
+          minimap: false,
+        },
+        keyboard: { shortcuts: {} },
+      } as unknown as EffectiveSettings,
+      notices: [],
+      globalVersion: null,
+      projectVersion: null,
+      shared: null,
+    }));
+    try {
+      await flush();
+      t.batch({ projects: [], globalSettings: true, rescan: false });
+      await flush();
+      expect(editorPrefsStore.getState().scrollPastEnd).toBe(false);
+      expect(editorPrefsStore.getState().minimap).toBe(false);
+    } finally {
+      editorPrefsStore.setState({ scrollPastEnd: true, minimap: true });
+    }
+  });
+
+  it("its editors follow each project's own indentation over the global one (TASK-000103)", async () => {
+    const t = setup();
+    let projectIndent: { indentWith: "tabs" | null; tabWidth: number | null } = {
+      indentWith: "tabs",
+      tabWidth: 3,
+    };
+    t.ipc.settingsLoad.mockImplementation(async (id?: string) => ({
+      settings: {
+        documents: { keepDrafts: false, tabWidth: 8, indentWith: "spaces", inlineBlame: true },
+        keyboard: { shortcuts: {} },
+      } as unknown as EffectiveSettings,
+      notices: [],
+      globalVersion: null,
+      projectVersion: null,
+      shared:
+        id === undefined
+          ? null
+          : ({
+              sources: {},
+              movable: [],
+              exclude: [],
+              documents: projectIndent,
+              gitignore: { state: "shared" },
+              layout: null,
+            } as never),
+    }));
+    try {
+      await flush();
+      expect(editorPrefsStore.getState()).toMatchObject({ indentWith: "spaces", tabWidth: 8 });
+      t.state("p1");
+      t.app.storeFor("p1");
+      await flush();
+      expect(t.ipc.settingsLoad).toHaveBeenCalledWith("p1");
+      expect(editorPrefsStore.getState().projects.p1).toEqual({ indentWith: "tabs", tabWidth: 3 });
+      // Its settings file changed: read again.
+      projectIndent = { indentWith: null, tabWidth: 2 };
+      t.batch({
+        projects: [{ id: "p1", paths: [".kodare/config.json"] }],
+        globalSettings: false,
+        rescan: false,
+      });
+      await flush();
+      expect(editorPrefsStore.getState().projects.p1).toEqual({ indentWith: null, tabWidth: 2 });
+      // The project closed in the main window: forgotten.
+      t.state("p2", { projects: [{ id: "p2", name: "two", root: "/two" }] });
+      expect(editorPrefsStore.getState().projects.p1).toBeUndefined();
+    } finally {
+      editorPrefsStore.setState({ indentWith: "auto", tabWidth: 4, projects: {} });
+    }
   });
 
   it("an open of a document that is open in the panel goes there", async () => {
@@ -223,5 +306,53 @@ describe("the Documents window's composition (TASK-000090)", () => {
     await t.app.storeFor("p1").getState().answerClose("cancel");
     await flush();
     expect(t.ipc.documentsWindowClose).not.toHaveBeenCalled();
+  });
+
+  it("closing while a command runs in its terminal asks as the main window does; Close anyway ends it (TASK-000117)", async () => {
+    const t = setup();
+    await flush();
+    t.state("p1");
+    // p2's shell runs a command; p1's is at its prompt.
+    const running: SessionStatus[] = [
+      { sessionId: "d1", foreground: "shell", cwd: ".", claude: null },
+      { sessionId: "d2", foreground: "other", cwd: "src", claude: null },
+    ];
+    t.ipc.documentsTerminalStatus.mockImplementation(async (ids) =>
+      running.filter((s) => ids.includes(s.sessionId)),
+    );
+    const stop1 = t.app.terminalStatus.watch("d1", () => {}, { projectId: "p1", role: "personal" });
+    const stop2 = t.app.terminalStatus.watch("d2", () => {}, { projectId: "p2", role: "personal" });
+    t.state("p1", { closeAsked: 1 });
+    await flush();
+    await flush();
+    expect(t.app.closeQuestion.getState().question).toEqual({
+      kind: "jobs",
+      window: true,
+      subject: "the Documents window",
+      items: [{ projectId: "p2", project: "two", role: "documents", claude: false }],
+    });
+    // Cancel keeps everything.
+    t.app.closeQuestion.getState().answer("cancel");
+    await flush();
+    expect(t.ipc.documentsWindowClose).not.toHaveBeenCalled();
+    expect(t.app.closeQuestion.getState().question).toBeNull();
+    // Close anyway: the window closes, telling the backend the end of the command was confirmed.
+    t.state("p1", { closeAsked: 2 });
+    await flush();
+    await flush();
+    t.app.closeQuestion.getState().answer("close");
+    await flush();
+    await flush();
+    expect(t.ipc.documentsWindowClose).toHaveBeenCalledWith(true);
+    // Idle shells: it closes without asking.
+    t.ipc.documentsWindowClose.mockClear();
+    running[1] = { sessionId: "d2", foreground: "shell", cwd: "src", claude: null };
+    t.state("p1", { closeAsked: 3 });
+    await flush();
+    await flush();
+    expect(t.app.closeQuestion.getState().question).toBeNull();
+    expect(t.ipc.documentsWindowClose).toHaveBeenCalledWith(false);
+    stop1();
+    stop2();
   });
 });

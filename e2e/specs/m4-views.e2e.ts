@@ -96,13 +96,15 @@ describe("M4 views, backups and the worklog", () => {
       timeout: 10_000,
       timeoutMsg: "the JavaScript was not shown formatted",
     });
-    await expect($(`${B} .cm-lineNumbers`)).not.toExist(); // no line numbers in View (D-060)
-    // As written: the file's one line (and the empty line after its newline).
+    // The formatted lines are not the file's: no line numbers (TASK-000101).
+    await expect($(`${B} .cm-lineNumbers`)).not.toExist();
+    // As written: the file's one line (and the empty line after its newline), numbered.
     await group.$("button=As written").click();
     await browser.waitUntil(async () => (await lines()) === 2, {
       timeout: 5_000,
       timeoutMsg: "As written did not show the one line",
     });
+    await expect($(`${B} .cm-lineNumbers`)).toExist();
     await group.$("button=Formatted").click();
     await browser.waitUntil(async () => (await lines()) > 3, { timeout: 5_000 });
     // Edit shows the file as written.

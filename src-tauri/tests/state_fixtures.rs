@@ -6,7 +6,8 @@
 //! project's `.kodare/`, `aiws/kodare/` an AI workspace's `.kodare/` (stored without the dot: `.kodare/` is excluded
 //! from Git here), `drafts/` two drafts (stored by kind; the store names them by their key's hash), `runtime/` the
 //! usage snapshot. The activity lines carry the MAC of `config/activity.key`. A new release adds its own folder;
-//! these files are never edited (the policy in `workspace/project/architecture.md`, "State files and migrations").
+//! these files are never edited (the policy in `.kodare/workspace/project/architecture.md`, "State files and
+//! migrations").
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -188,7 +189,7 @@ fn project_files_of_26_4_0373_load_without_loss() {
     let root = c.project();
     let file = root.join(".kodare/project.json");
     let before = loads_without_loss::<ProjectFile>(&file);
-    let opened = Registry::new().open(&root).unwrap();
+    let opened = Registry::new(None).open(&root).unwrap();
     assert!(opened.notices.is_empty(), "{:?}", opened.notices);
     assert!(opened.persistent);
     assert_eq!(opened.project_id, pid());
@@ -389,7 +390,7 @@ fn a_newer_project_json_keeps_the_identity_and_is_never_overwritten() {
     let root = c.project();
     let file = root.join(".kodare/project.json");
     let newer = make_newer(&file);
-    let reg = Registry::new();
+    let reg = Registry::new(None);
     let opened = reg.open(&root).unwrap();
     assert_eq!(opened.project_id, pid());
     assert!(!opened.persistent);

@@ -27,7 +27,9 @@ pin="$repo/build/version-pin"
 g() { git -C "$repo" "$@"; }
 
 if [ -f "$pin" ]; then
-  IFS=. read -r yy quarter build <"$pin"
+  # An empty pin (e.g. `build/version.sh >build/version-pin`, whose redirection creates the file first) is an error
+  # with a message, not a silent exit of `read` at end of file.
+  IFS=. read -r yy quarter build <"$pin" || true
   if ! [[ "$yy" =~ ^[0-9]+$ && "$quarter" =~ ^[1-4]$ && "$build" =~ ^[0-9]+$ ]]; then
     echo "version: $pin does not hold a version YY.Q.B" >&2
     exit 1

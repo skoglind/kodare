@@ -11,9 +11,14 @@ import type { SettingsViewServices } from "./SettingsView";
 
 /** A widget choice: kept per project, and globally for a view without a project. `jira.jql` is project only: the
  * Jira form that writes it shows only in a project's Settings (TASK-000004). `explorer.exclude` is no widget choice: a
- * project's own patterns extend the global ones (SET-07) and have a field of their own. */
+ * project's own patterns extend the global ones (SET-07) and have a field of their own; so has the indentation
+ * (TASK-000103). */
 export type WidgetKey =
-  Exclude<Extract<ProjectWritableSetting, WritableSetting>, "explorer.exclude"> | "jira.jql";
+  | Exclude<
+      Extract<ProjectWritableSetting, WritableSetting>,
+      "explorer.exclude" | "documents.indentWith" | "documents.tabWidth"
+    >
+  | "jira.jql";
 
 export interface WidgetPatch {
   key: WidgetKey;

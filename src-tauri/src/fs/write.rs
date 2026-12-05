@@ -4,7 +4,6 @@
 use std::fs;
 use std::io::Write;
 use std::os::fd::AsFd;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -188,7 +187,8 @@ fn save(
     let result = (|| {
         let mut f = beneath::create_new(dir, &tmp, libc::O_WRONLY, 0o666)?;
         if let Some(mode) = mode {
-            f.set_permissions(fs::Permissions::from_mode(mode))?;
+            // fchmod with the `mode_t` itself (u32 on Linux, u16 on macOS).
+            beneath::fchmod(f.as_fd(), mode)?;
         }
         f.write_all(bytes)?;
         f.sync_all()?;

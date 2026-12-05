@@ -4,8 +4,8 @@
 //! - **App-written state** (`project.json`, `app.json`): [`load_app_state`] / [`save_versioned`]. Unusable files are
 //!   moved aside as `<name>.corrupt-<unix-ms>-<rand>` and defaults are used. If a file can neither be read nor moved
 //!   aside, the result is marked not writable so callers never overwrite it.
-//! - **Versions** (T-INV-21, STAB-06, SET-10, D-199; the policy is in `workspace/project/architecture.md`, "State files
-//!   and migrations"): an older version is migrated forward by [`Versioned::migrate`] (none: unusable, moved aside); a
+//! - **Versions** (T-INV-21, STAB-06, SET-10, D-199; the policy is in `.kodare/workspace/project/architecture.md`,
+//!   "State files and migrations"): an older version is migrated forward by [`Versioned::migrate`] (none: unusable, moved aside); a
 //!   newer one is never moved, renamed or overwritten — it is read as far as [`Versioned::READ_NEWER`] allows, the
 //!   result is not writable, the notice says so, and [`save_versioned`] refuses to replace it.
 //! - **User-written files** (`settings.json`): [`load_user_json`]. Never renamed or rewritten by loading; problems

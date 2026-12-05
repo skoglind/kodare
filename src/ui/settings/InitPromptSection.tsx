@@ -1,13 +1,14 @@
-// Settings › Claude Code › Initialization prompt (TASK-000072, REQ-INIT-02, AC-M8-10): which prompt Kodare gives
-// Claude Code when a project's AI workspace is initialized — the bundled one or the user's own copy in Kodare's config
-// folder — with Customize (creates the copy only when it is missing), Show in file manager, Copy path and Reset to
-// bundled (the copy is moved aside, never deleted). A newer bundled version is reported, never applied to the copy.
-// The prompt is never read from a project (REQ-INIT-03).
+// Settings › Global › Advanced › Initialization prompt (TASK-000072, TASK-000112, REQ-INIT-02, AC-M8-10): which
+// prompt Kodare gives Claude Code when a project's AI workspace is initialized — the bundled one or the user's own copy
+// in Kodare's config folder — with Customize (creates the copy only when it is missing), Show in file manager, Copy
+// path and Reset to bundled (the copy is moved aside, never deleted). A newer bundled version is reported, never
+// applied to the copy. The prompt is never read from a project (REQ-INIT-03).
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toIpcError } from "../../ipc/errors";
 import type { InitPromptStatus } from "../../ipc/types";
 import { visible } from "../../widgets/git/visible";
 import { Sub } from "./GeneralSettings";
+import { middleEllipsis } from "./PathText";
 import { useStatusNote } from "./statusNote";
 
 export interface InitPromptServices {
@@ -118,7 +119,9 @@ export function InitPromptSection({ prompt }: { prompt: InitPromptServices }) {
           </p>
           {status.customized && status.copyPath !== null && (
             <p className="settings__note">
-              <code className="settings__file-path">{visible(status.copyPath)}</code>
+              <code className="settings__path-text" title={visible(status.copyPath)}>
+                {middleEllipsis(visible(status.copyPath))}
+              </code>
             </p>
           )}
           {status.newerBundled && (

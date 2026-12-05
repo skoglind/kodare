@@ -4,6 +4,7 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use kodare_lib::fs::reveal::{file_uri, locate};
+#[cfg(target_os = "linux")]
 use kodare_lib::platform::desktop::show_items_body;
 
 #[test]
@@ -41,6 +42,7 @@ fn reveals_the_entry_itself_inside_the_root() {
     assert_eq!(locate(&root, "missing").unwrap_err().kind(), "NotFound");
 }
 
+#[cfg(target_os = "linux")] // FileManager1 (macOS: `open -R`, TASK-000023)
 #[test]
 fn show_items_gets_one_uri_and_no_startup_id() {
     assert_eq!(

@@ -131,15 +131,74 @@ describe("build/metainfo.ts", () => {
 
   it("the template: Kodare's ID, the packages' desktop entry as launchable, the binaries", () => {
     expect(template).toContain(`<id>${METAINFO_ID}</id>`);
-    // Tauri names the RPM's and .deb's desktop file after productName (the AppImage's too).
+    // The RPM's and .deb's desktop file is named after the app id (build/release.sh renames the bundler's
+    // <productName>.desktop, TASK-000125).
     const conf = JSON.parse(read("src-tauri/tauri.conf.json"));
     expect(template).toContain(
-      `<launchable type="desktop-id">${conf.productName}.desktop</launchable>`,
+      `<launchable type="desktop-id">${conf.identifier}.desktop</launchable>`,
+    );
+    expect(read("build/metainfo-check.sh")).toContain(
+      `desktop="$tmp/usr/share/applications/${conf.identifier}.desktop"`,
     );
     for (const bin of ["kodare", "kodare-decision", "kodare-task"])
       expect(template).toContain(`<binary>${bin}</binary>`);
-    // The Flatpak sketch (D-181) uses the same ID.
-    expect(read("flatpak/app.kodare.Kodare.metainfo.xml")).toContain(`<id>${METAINFO_ID}</id>`);
+    // Every package writes it from the template (the Flatpak's and the snap's copy is gone, TASK-000130).
+    expect(existsSync(join(root, "flatpak/app.kodare.Kodare.metainfo.xml"))).toBe(false);
+  });
+
+  it("another desktop entry as the launchable (the Flatpak's, TASK-000127)", () => {
+    const xml = renderMetainfo(
+      template,
+      sample,
+      "26.4.420",
+      "2026-12-20",
+      "app.kodare.Kodare.desktop",
+    );
+    expect(xml).toContain('<launchable type="desktop-id">app.kodare.Kodare.desktop</launchable>');
+    expect(xml.match(/<launchable /g)).toHaveLength(1);
+    expect(xml).toContain('<release version="26.4.420" date="2026-12-20">');
+    for (const bad of ["", "x", "a b.desktop", "../x.desktop", "x.desktop<"])
+      expect(() => renderMetainfo(template, sample, "26.4.420", "2026-12-20", bad)).toThrow();
+    expect(() =>
+      renderMetainfo("{{tag}} {{releases}}", sample, "26.4.420", "2026-12-20", "a.desktop"),
+    ).toThrow(/launchable/);
+  });
+
+  it("the Flatpak's build writes it for the version it builds (TASK-000127)", () => {
+    type Module = { name: string; "build-commands": string[] };
+    const manifest = parse(read("flatpak/app.kodare.Kodare.yml")) as { modules: Module[] };
+    const commands = manifest.modules.find((m) => m.name === "kodare")?.["build-commands"] ?? [];
+    expect(commands).toContain(
+      'node build/metainfo.ts --version "$(build/version.sh)" --desktop-id app.kodare.Kodare.desktop ' +
+        "/app/share/metainfo/app.kodare.Kodare.metainfo.xml",
+    );
+    expect(commands.join("\n")).not.toContain(
+      "install -Dm644 flatpak/app.kodare.Kodare.metainfo.xml",
+    );
+    // The desktop entry it names is the one the Flatpak installs.
+    expect(commands.join("\n")).toContain(
+      "install -Dm644 flatpak/app.kodare.Kodare.desktop /app/share/applications/app.kodare.Kodare.desktop",
+    );
+  });
+
+  it("the snap's build writes it for the version it builds, naming the snap's desktop entry (TASK-000130)", () => {
+    type Part = { "override-build": string };
+    const yaml = parse(read("snap/snapcraft.yaml")) as { parts: Record<string, Part> };
+    const build = yaml.parts.kodare?.["override-build"] ?? "";
+    expect(build).toContain(
+      'node build/metainfo.ts --version "$v" --desktop-id kodare.desktop \\\n' +
+        '  "$CRAFT_PART_INSTALL/usr/share/metainfo/app.kodare.Kodare.metainfo.xml"',
+    );
+    // $v is the version the binaries are built with, set before.
+    expect(build.indexOf("v=$(build/version.sh)")).toBeGreaterThanOrEqual(0);
+    expect(build.indexOf("v=$(build/version.sh)")).toBeLessThan(build.indexOf("build/metainfo.ts"));
+    expect(build).not.toContain("flatpak/app.kodare.Kodare.metainfo.xml");
+    // The desktop entry it names is the one the snap installs.
+    expect(build).toContain(
+      'install -Dm644 kodare.desktop "$CRAFT_PART_INSTALL/usr/share/applications/kodare.desktop"',
+    );
+    // node comes from a build snap (CI's snapcore/action-build); snap/pack-in-container.sh installs Node 22 instead.
+    expect(read("snap/snapcraft.yaml")).toMatch(/build-snaps:\n {6}- node\/22\/stable\n/);
   });
 
   it("the screenshot is a 1600x1000 PNG in the repository (so it is at every tag made from it)", () => {
@@ -166,6 +225,29 @@ describe("build/metainfo.ts", () => {
     expect(r.status, r.stderr).toBe(0);
     expect(readFileSync(out, "utf8")).toContain('<release version="26.4.999" date="2026-12-24">');
     expect(spawnSync(process.execPath, [join(root, "build/metainfo.ts")]).status).toBe(1);
+    const flatpak = join(dir, "f.xml");
+    const f = spawnSync(
+      process.execPath,
+      [
+        join(root, "build/metainfo.ts"),
+        "--version",
+        "26.4.999",
+        "--desktop-id",
+        "app.kodare.Kodare.desktop",
+        flatpak,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(f.status, f.stderr).toBe(0);
+    expect(readFileSync(flatpak, "utf8")).toContain(
+      '<launchable type="desktop-id">app.kodare.Kodare.desktop</launchable>',
+    );
+    const bad = spawnSync(
+      process.execPath,
+      [join(root, "build/metainfo.ts"), "--desktop-id", "no", join(dir, "x.xml")],
+      { encoding: "utf8" },
+    );
+    expect(bad.status).toBe(1);
   });
 
   it.skipIf(!has("appstreamcli") || !has("desktop-file-validate"))(
@@ -187,12 +269,20 @@ describe("the packages carry it (build/release.sh, install tests, CI)", () => {
     expect(releaseSh).toContain("metainfo_path=/usr/share/metainfo/app.kodare.Kodare.metainfo.xml");
     expect(releaseSh).toContain('node build/metainfo.ts --version "$version" "$metainfo"');
     expect(releaseSh).toContain('\\"$metainfo_path\\":\\"$metainfo\\"');
-    // $extra goes into all three bundles' files.
+    // $extra goes into the RPM's and the .deb's files; the AppImage gets the same with a MetaInfo of its own whose
+    // launchable is the bundler's Kodare.desktop (TASK-000129), checked in the built AppImage.
     expect(releaseSh).toMatch(
-      /\\"rpm\\":\{\\"files\\":\$extra\},\\"deb\\":\{\\"files\\":\$extra\},\\"appimage\\":\{\\"files\\":\$extra\}/,
+      /\\"rpm\\":\{\\"files\\":\$extra\},\\"deb\\":\{\\"files\\":\$extra\},\\"appimage\\":\{\\"files\\":\$extra_appimage\}/,
     );
+    expect(releaseSh).toContain(
+      'node build/metainfo.ts --version "$version" --desktop-id "$bundler_entry" "$metainfo_appimage"',
+    );
+    expect(releaseSh).toContain('extra_appimage=${extra/\\"$metainfo\\"/\\"$metainfo_appimage\\"}');
+    expect(releaseSh).toContain('if [ "$launchable" != "$bundler_entry" ]; then');
     // And the contents check asks for it in each.
-    expect(releaseSh).toContain('for f in "${binaries[@]/#//usr/bin/}" "$metainfo_path"; do');
+    expect(releaseSh).toContain(
+      'for f in "${binaries[@]/#//usr/bin/}" "$metainfo_path" "/usr/share/applications/$entry"; do',
+    );
     expect(read("build/install-test.sh")).toContain(
       'local metainfo="$root/usr/share/metainfo/app.kodare.Kodare.metainfo.xml"',
     );

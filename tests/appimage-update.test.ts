@@ -93,58 +93,62 @@ describe("build/release.sh embeds the update information and writes the .zsync",
   );
 });
 
-describe("the release workflow publishes the .zsync files in SHA256SUMS", () => {
-  /** Runs the publish job's SHA256SUMS step (as GitHub runs bash) in a directory with these files. */
-  const runSums = (files: string[]) => {
-    const dir = tempDir();
-    for (const f of files) writeFileSync(join(dir, f), `${f}\n`);
-    const r = spawnSync(
-      "bash",
-      ["--noprofile", "--norc", "-eo", "pipefail", "-c", sumsStep?.run ?? ""],
-      {
-        cwd: dir,
-        encoding: "utf8",
-      },
-    );
-    let sums = "";
-    try {
-      sums = readFileSync(join(dir, "SHA256SUMS"), "utf8");
-    } catch {
-      // No SHA256SUMS written.
-    }
-    return { status: r.status, out: r.stdout, sums };
-  };
-  const assets = [
-    "kodare-x86_64.AppImage",
-    "kodare-x86_64.AppImage.zsync",
-    "kodare-aarch64.AppImage",
-    "kodare-aarch64.AppImage.zsync",
-    "kodare_26.4.500_x86_64.AppImage",
-    "kodare-26.4.500-sbom-npm.cdx.json",
-  ];
+// The workflow's step runs on a Linux runner (GNU sha256sum); a macOS runner skips it (TASK-000023).
+describe.skipIf(process.platform !== "linux")(
+  "the release workflow publishes the .zsync files in SHA256SUMS",
+  () => {
+    /** Runs the publish job's SHA256SUMS step (as GitHub runs bash) in a directory with these files. */
+    const runSums = (files: string[]) => {
+      const dir = tempDir();
+      for (const f of files) writeFileSync(join(dir, f), `${f}\n`);
+      const r = spawnSync(
+        "bash",
+        ["--noprofile", "--norc", "-eo", "pipefail", "-c", sumsStep?.run ?? ""],
+        {
+          cwd: dir,
+          encoding: "utf8",
+        },
+      );
+      let sums = "";
+      try {
+        sums = readFileSync(join(dir, "SHA256SUMS"), "utf8");
+      } catch {
+        // No SHA256SUMS written.
+      }
+      return { status: r.status, out: r.stdout, sums };
+    };
+    const assets = [
+      "kodare-x86_64.AppImage",
+      "kodare-x86_64.AppImage.zsync",
+      "kodare-aarch64.AppImage",
+      "kodare-aarch64.AppImage.zsync",
+      "kodare_26.4.500_x86_64.AppImage",
+      "kodare-26.4.500-sbom-npm.cdx.json",
+    ];
 
-  it("lists every file once, the .zsync files included, never SHA256SUMS or a stale signature", () => {
-    expect(sumsStep?.["working-directory"]).toBe("release-assets");
-    // A SHA256SUMS of each architecture's build and an old signature are in the merged artifacts.
-    const r = runSums([...assets, "SHA256SUMS", "SHA256SUMS.asc"]);
-    expect(r.status, r.out).toBe(0);
-    const names = r.sums
-      .trim()
-      .split("\n")
-      .map((l) => l.replace(/^[0-9a-f]{64} {2}/, ""));
-    // (sort's order depends on the locale; the set and the count matter.)
-    expect([...names].sort()).toEqual([...assets].sort());
-  });
+    it("lists every file once, the .zsync files included, never SHA256SUMS or a stale signature", () => {
+      expect(sumsStep?.["working-directory"]).toBe("release-assets");
+      // A SHA256SUMS of each architecture's build and an old signature are in the merged artifacts.
+      const r = runSums([...assets, "SHA256SUMS", "SHA256SUMS.asc"]);
+      expect(r.status, r.out).toBe(0);
+      const names = r.sums
+        .trim()
+        .split("\n")
+        .map((l) => l.replace(/^[0-9a-f]{64} {2}/, ""));
+      // (sort's order depends on the locale; the set and the count matter.)
+      expect([...names].sort()).toEqual([...assets].sort());
+    });
 
-  it("refuses a release without both .zsync files", () => {
-    const r = runSums(assets.filter((a) => a !== "kodare-aarch64.AppImage.zsync"));
-    expect(r.status).not.toBe(0);
-    expect(r.out).toContain("::error::No kodare-aarch64.AppImage.zsync");
-  });
+    it("refuses a release without both .zsync files", () => {
+      const r = runSums(assets.filter((a) => a !== "kodare-aarch64.AppImage.zsync"));
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain("::error::No kodare-aarch64.AppImage.zsync");
+    });
 
-  it("build/release.sh's own SHA256SUMS is written the same way", () => {
-    expect(releaseSh).toContain(
-      "find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\\n' | sort | xargs -r sha256sum >SHA256SUMS",
-    );
-  });
-});
+    it("build/release.sh's own SHA256SUMS is written the same way", () => {
+      expect(releaseSh).toContain(
+        "find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\\n' | sort | xargs -r sha256sum >SHA256SUMS",
+      );
+    });
+  },
+);

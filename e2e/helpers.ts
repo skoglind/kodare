@@ -10,6 +10,12 @@ export const LOCKED = process.env.E2E_DISPLAY === "host" && !!process.env.E2E_AL
 /** Double-clicks `el`: a real pointer double click, or the DOM event on a locked screen. */
 export async function doubleClick(el: ChainablePromiseElement) {
   const node = await el;
+  // WebKitWebDriver does not scroll for pointer actions ("move target out of bounds" for a row below the fold of a
+  // long tree, TASK-000093): bring it into view first.
+  await browser.execute(
+    (target: HTMLElement) => target.scrollIntoView({ block: "center" }),
+    node as unknown as HTMLElement,
+  );
   if (!LOCKED) {
     await node.doubleClick();
     return;
@@ -147,6 +153,34 @@ export async function refreshFiles(scope: string) {
 }
 
 /**
+ * Waits until the rows of the Files tree in `scope` stay where they are (the same rows at the same places on two reads
+ * `quietMs` apart), before a pointer action is aimed at a row's measured place (TASK-000093). F5 lists the root first
+ * and each expanded folder a moment later (a move likewise re-lists its folders), so a row inserted above the measured
+ * one shifts it and the press lands on another row: WebDriver measures and acts in separate requests.
+ */
+export async function settledTree(scope: string, quietMs = 400) {
+  const tree = `${scope} [role='tree'][aria-label='Files']`;
+  let last = "";
+  await browser.waitUntil(
+    async () => {
+      const now = await browser.execute(
+        (sel: string) =>
+          [...document.querySelectorAll(`${sel} [data-path]`)]
+            .map(
+              (e) => `${e.getAttribute("data-path")}@${Math.round(e.getBoundingClientRect().top)}`,
+            )
+            .join("|"),
+        tree,
+      );
+      const same = now === last;
+      last = now;
+      return same;
+    },
+    { timeout: 10_000, interval: quietMs, timeoutMsg: "the Files tree kept changing" },
+  );
+}
+
+/**
  * Waits for a success notice with `text` in the toast at the bottom right ("Saved.", "KODARE.md created.";
  * TASK-000085): Settings says a success there, a refusal as an alert next to the control (T-INV-55, D-229), so the
  * wait fails on a refusal. Read by the page itself: the notice counts down and goes, and an element handle to it can
@@ -195,4 +229,35 @@ export function deepText(selector: string): Promise<string> {
 export async function clickElement(el: ChainablePromiseElement) {
   await el.waitForExist({ timeout: 10_000 });
   await browser.execute((e) => (e as unknown as HTMLElement).click(), await el);
+}
+
+/**
+ * Turns the optional left tab `label` (Tasks, Decisions, Activity, Jira, Changelog) on in project region `region`
+ * through the tab row's ⌄ menu (TASK-000109: Jira, Activity and Changelog start off), then selects it.
+ */
+export async function showLeftTab(region: string, label: string) {
+  // The tab's id ends with its name in lower case (left-tab-<project>-activity).
+  const tab = $(region).$(`[id^='left-tab-'][id$='-${label.toLowerCase()}']`);
+  if (!(await tab.isExisting())) {
+    await $(region).$("button.panel__tabs-more").click();
+    const items = await $$("[role='menu'][aria-label='Tabs'] [role='menuitemcheckbox']");
+    let found = false;
+    for (const item of items) {
+      if (!(await item.getText()).replace("✓", "").trim().startsWith(label)) continue;
+      found = true;
+      if ((await item.getAttribute("aria-checked")) !== "true") await item.click();
+      else await browser.keys(["Escape"]);
+      break;
+    }
+    if (!found) throw new Error(`no "${label}" in the tab row's menu`);
+    await tab.waitForExist({ timeout: 10_000, timeoutMsg: `the ${label} tab did not appear` });
+  }
+  // A tab that does not fit in the row is opened from the same menu.
+  if ((await tab.getAttribute("class"))?.includes("panel__tab--out")) {
+    await $(region).$("button.panel__tabs-more").click();
+    await $("[role='menu'][aria-label='Tabs']").$(`button=Open ${label}`).click();
+    await expect(tab).toHaveAttribute("aria-selected", "true");
+    return;
+  }
+  await tab.click();
 }

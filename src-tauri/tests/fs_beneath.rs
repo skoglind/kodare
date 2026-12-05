@@ -46,7 +46,13 @@ fn both(f: impl Fn(Resolver)) {
     let probe = || {
         let t = tempfile::tempdir().unwrap();
         with_resolver(Resolver::Openat2, || {
-            kodare_lib::fs::beneath::open(t.path(), Path::new("."), libc::O_PATH, 0).map(drop)
+            kodare_lib::fs::beneath::open(
+                t.path(),
+                Path::new("."),
+                kodare_lib::fs::beneath::O_PATH,
+                0,
+            )
+            .map(drop)
         })
     };
     for r in [Resolver::Openat2, Resolver::Walk] {

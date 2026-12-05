@@ -19,6 +19,23 @@ pub struct ProjectState {
     pub terminals: TerminalsState,
     pub quick_open: QuickOpenState,
     pub workspace: WorkspacePanelState,
+    /// The Settings view's own state (TASK-000112); written only when not the default.
+    #[serde(skip_serializing_if = "SettingsViewState::is_default")]
+    pub settings_view: SettingsViewState,
+}
+
+/// The Settings view (TASK-000112, DEC-000051): which tabs' Advanced group is open ("global", "project"); collapsed by
+/// default. Untrusted: unknown ids are ignored (frontend).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SettingsViewState {
+    pub advanced: Vec<String>,
+}
+
+impl SettingsViewState {
+    fn is_default(&self) -> bool {
+        self.advanced.is_empty()
+    }
 }
 
 /// The left panel's tabs and the Workspace widgets (REQ-WS-01, REQ-WS-02, AC-M9-04).

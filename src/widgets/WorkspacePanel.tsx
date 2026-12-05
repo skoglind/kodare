@@ -1,18 +1,26 @@
 // The left panel's Workspace tab (REQ-WS-01..04): the visible widgets in the configured order, each a collapsible
-// section (WidgetFrame). The order and visibility follow the project's settings live (AC-M9-05, D-109).
+// section (WidgetFrame). The order and visibility follow the project's settings live (AC-M9-05, D-109). + Add widget
+// at the end lists the widgets not shown and puts the chosen one last (TASK-000109, DEC-000051): with ⋯ › Remove and
+// Move up / down, the Workspace is arranged where it is, not in Settings.
+import { useRef, useState } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import { DEFAULT_WIDGETS } from "../state/settingsStore";
 import type { ProjectSettingsState } from "../state/projectSettingsStore";
 import { NO_TASKS, tasksAvailable } from "../state/tasks";
-import { shownWidgets } from "./registry";
+import {
+  isOwnTab,
+  shownWidgets,
+  TAB_WIDGETS,
+  WIDGET_SUMMARY,
+  type WidgetDefinition,
+} from "./registry";
 import type { WidgetId, WidgetSetting } from "../ipc/types";
 import type { ViewId } from "../state/documents";
 import { WidgetFrame } from "./WidgetFrame";
-import { SettingsButton } from "./SettingsButton";
-import type { SettingsLink } from "./registry";
 import type { WorkspaceServices } from "./WorkspaceHost";
-import { widgetMenuActions } from "./headerMenu";
+import { showWidget, widgetMenuActions } from "./headerMenu";
+import { ContextMenu } from "../ui/ContextMenu";
 
 export interface WorkspacePanelProps {
   projectId: string;
@@ -25,13 +33,6 @@ export interface WorkspacePanelProps {
   /** Widgets shown elsewhere (in left-panel tabs of their own, F14-04). */
   exclude?: readonly WidgetId[];
 }
-
-/** Settings › Project › Widgets: which widgets a project shows. */
-const WIDGETS_SETTINGS: SettingsLink = {
-  label: "Open Settings",
-  tab: "project",
-  section: "settings-widgets",
-};
 
 const NO_PROJECTS = createStore<ProjectSettingsState>(() => ({ byProject: {} }));
 
@@ -53,27 +54,34 @@ export function WorkspacePanel({
   const tasksShown = useStore(services.tasks?.store ?? NO_TASKS, (s) =>
     services.tasks ? tasksAvailable(s, projectId) : true,
   );
-  const widgets = shownWidgets(configured ?? DEFAULT_WIDGETS, services.widgets).filter(
+  const list = configured ?? DEFAULT_WIDGETS;
+  const widgets = shownWidgets(list, services.widgets).filter(
     (w) => !exclude.includes(w.id) && (w.id !== "tasks" || tasksShown),
   );
-  // No raw setting keys in the text, and a button to where the widgets are chosen (T-INV-38, WB-34).
-  if (widgets.length === 0)
-    return (
-      <div className="widgets__empty">
-        <p>No widgets to show. Choose them in Settings › Widgets.</p>
-        <SettingsButton
-          projectId={projectId}
-          openView={services.openView ? (view) => services.openView!(projectId, view) : undefined}
-          link={WIDGETS_SETTINGS}
-        />
-      </div>
-    );
   const openView = services.openView
     ? (view: ViewId) => services.openView!(projectId, view)
     : undefined;
   const writeWidgets = services.writeWidgets
     ? (next: readonly WidgetSetting[]) => void services.writeWidgets!(projectId, next)
     : undefined;
+  // The Workspace's widgets that are not shown (those in tabs of their own are chosen at the tab row's ⌄).
+  const addable = services.widgets.filter(
+    (w) =>
+      !exclude.includes(w.id) &&
+      !TAB_WIDGETS.includes(w.id) &&
+      !isOwnTab(w.id) &&
+      !list.some((x) => x.id === w.id && x.visible),
+  );
+  const add = writeWidgets ? (
+    <AddWidget addable={addable} onAdd={(id) => writeWidgets(showWidget(list, id))} />
+  ) : null;
+  if (widgets.length === 0)
+    return (
+      <div className="widgets__empty">
+        <p>No widgets in the Workspace.</p>
+        {add}
+      </div>
+    );
   return (
     <div className="widgets">
       {widgets.map((definition, k) => (
@@ -90,7 +98,7 @@ export function WorkspacePanel({
           menu={widgetMenuActions({
             projectId,
             id: definition.id,
-            configured: configured ?? DEFAULT_WIDGETS,
+            configured: list,
             neighbours: {
               before: widgets[k - 1]?.id ?? null,
               after: widgets[k + 1]?.id ?? null,
@@ -105,6 +113,54 @@ export function WorkspacePanel({
           }
         />
       ))}
+      {add}
     </div>
+  );
+}
+
+/** + Add widget and its menu: each widget not shown, with a line on what it shows. None left: nothing. */
+function AddWidget({
+  addable,
+  onAdd,
+}: {
+  addable: readonly WidgetDefinition[];
+  onAdd(id: WidgetId): void;
+}) {
+  const button = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState<{ x: number; y: number; keyboard: boolean } | null>(null);
+  if (addable.length === 0) return null;
+  return (
+    <>
+      <button
+        ref={button}
+        type="button"
+        className="widgets__add"
+        aria-haspopup="menu"
+        aria-expanded={open !== null}
+        onClick={(e) => {
+          const r = e.currentTarget.getBoundingClientRect();
+          // `detail` is 0 for Enter / Space (no pointer click).
+          setOpen(open ? null : { x: r.left, y: r.bottom, keyboard: e.detail === 0 });
+        }}
+      >
+        + Add widget
+      </button>
+      {open && (
+        <ContextMenu
+          x={open.x}
+          y={open.y}
+          label="Add widget"
+          items={addable.map((w) => ({
+            label: w.title,
+            detail: WIDGET_SUMMARY[w.id],
+            onSelect: () => onAdd(w.id),
+          }))}
+          onClose={() => {
+            setOpen(null);
+            if (open.keyboard) button.current?.focus();
+          }}
+        />
+      )}
+    </>
   );
 }

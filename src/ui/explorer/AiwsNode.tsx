@@ -272,7 +272,7 @@ export function AiwsNode({
         >
           <p className="dialog__note">
             <code>{status.path}</code> (from {SOURCE_TEXT[status.source]}). Only the folder (and
-            Kodare's owner record in it) is created; Initialize structure in Settings adds the
+            Kodare&apos;s owner record in it) is created; Create folders in Settings adds the
             standard folders.
           </p>
         </DialogCard>

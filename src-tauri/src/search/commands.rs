@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use tauri::ipc::Channel;
 use tauri::State;
 
-use super::{compile, run, SearchMessage};
+use super::{compile, run_within, scope_in, SearchMessage};
 use crate::error::{AppError, AppResult};
 use crate::project::registry::Registry;
 
@@ -73,6 +73,8 @@ impl Searches {
 }
 
 /// Starts a content search over project `id`; returns its search id. Hits and the final `done` arrive on `on_hits`.
+/// `scope`: the wire path of the project folder searched (absent or empty = the whole project, TASK-000102); one that
+/// is not a folder inside the project is refused.
 #[tauri::command]
 pub async fn search_start(
     registry: State<'_, Registry>,
@@ -80,12 +82,14 @@ pub async fn search_start(
     id: String,
     query: String,
     show_excluded: bool,
+    scope: Option<String>,
     on_hits: Channel<SearchMessage>,
 ) -> AppResult<String> {
     // A new query always ends the previous one, also when it is refused below (REQ-SRCH-03).
     searches.cancel_project(&id);
     let root = registry.root(&id)?;
     let re = compile(&query)?;
+    let scope = scope_in(&root, scope.as_deref().unwrap_or(""))?;
     let searches = searches.inner().clone();
     let (search_id, cancel) = searches.begin(&id);
     let thread_search_id = search_id.clone();
@@ -93,8 +97,9 @@ pub async fn search_start(
         .name("kodare-search".into())
         .spawn(move || {
             let (exclude, include_ignored) = crate::fs::commands::search_filter_for(&root);
-            run(
+            run_within(
                 &root,
+                &scope,
                 &re,
                 crate::fs::walk::Filter {
                     exclude: &exclude,

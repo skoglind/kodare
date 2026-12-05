@@ -14,6 +14,7 @@ import type { ProjectTasks, TasksStore } from "../state/tasks";
 import { visible } from "../widgets/git/visible";
 import { TaskBoard } from "../widgets/tasks/TaskBoard";
 import { TaskView } from "../ui/documents/task/TaskView";
+import { commandKey } from "../ui/platform";
 import { currentProject, type TasksWindowStore } from "./tasksWindowState";
 
 export interface TasksWindowAppProps {
@@ -76,7 +77,8 @@ export function TasksWindowApp({ window: win, tasks }: TasksWindowAppProps) {
   // Ctrl+W closes the window wherever the focus is.
   useEffect(() => {
     const on = (e: globalThis.KeyboardEvent) => {
-      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "w") {
+      // Cmd+W on macOS (TASK-000122).
+      if (commandKey(e) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "w") {
         e.preventDefault();
         win.getState().close();
       }

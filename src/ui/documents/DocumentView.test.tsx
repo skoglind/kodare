@@ -21,9 +21,29 @@ describe("files that are not shown as UTF-8 text (REQ-DOC-13, T-INV-63)", () => 
     fireEvent.click(screen.getByRole("button", { name: "Show in file manager" }));
     expect(services.ipc.revealInFileManager).toHaveBeenLastCalledWith("p1", "bin.dat");
     act(() => store.getState().open("huge.log"));
-    expect(await screen.findByText(/too large to show \(60.0 MB\)/)).toBeInTheDocument();
+    expect(await screen.findByText(/too large to show \(60.0 MB\)/)).toHaveTextContent(
+      "use a pager in a terminal (less -- 'huge.log' in its folder) or another program from the file manager.",
+    );
     fireEvent.click(screen.getByRole("button", { name: "Show in file manager" }));
     expect(services.ipc.revealInFileManager).toHaveBeenLastCalledWith("p1", "huge.log");
+  });
+
+  it("names a viewer for an image or PDF too large to show, and no pager (TASK-000098)", async () => {
+    const { store, services } = setup({
+      "photo.png": { kind: "tooLarge", size: 70 * 1024 * 1024 },
+      "book.pdf": { kind: "tooLarge", size: 80 * 1024 * 1024 },
+    });
+    act(() => store.getState().open("photo.png"));
+    expect(
+      await screen.findByText(/photo\.png is too large to show \(70\.0 MB\)/),
+    ).toHaveTextContent("Open it in an image viewer from the file manager.");
+    expect(screen.queryByRole("button", { name: "Copy command" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Show in file manager" }));
+    expect(services.ipc.revealInFileManager).toHaveBeenLastCalledWith("p1", "photo.png");
+    act(() => store.getState().open("book.pdf"));
+    expect(await screen.findByText(/book\.pdf is too large to show/)).toHaveTextContent(
+      "Open it in a PDF viewer from the file manager.",
+    );
   });
 
   it("shows text in another encoding read-only with the encoding named (T-INV-63)", async () => {
@@ -72,9 +92,68 @@ describe("files that are not shown as UTF-8 text (REQ-DOC-13, T-INV-63)", () => 
     act(() => store.getState().open("huge.log"));
     expect(
       await screen.findByText(/huge\.log is 2560\.0 MB: only its first 5 MB are shown/),
-    ).toHaveTextContent("read-only. Open it in another program to see the rest.");
+    ).toHaveTextContent(
+      "read-only. To read all of it, use a pager in a terminal (less -- 'huge.log' in its folder) or another program from the file manager.",
+    );
     expect(screen.getByRole("button", { name: "Edit" })).toBeDisabled();
     expect(isReadOnly("huge.log")).toBe(true);
+  });
+
+  it("offers the pager command, the file's folder in the terminal and the file manager (TASK-000098)", async () => {
+    const text = "head\n";
+    const head: FileContent = {
+      kind: "text",
+      text,
+      editable: false,
+      baseline: base(text.length),
+      truncated: 60 * 1024 * 1024,
+    };
+    const openInTerminal = vi.fn(async () => undefined);
+    const { store, services } = setup({ "logs/it's.log": head }, "", { openInTerminal });
+    act(() => store.getState().open("logs/it's.log"));
+    const notice = await screen.findByText(/it's\.log is 60\.0 MB/);
+    // The name is quoted for the shell; nothing runs it: the command is copied, or the folder opened.
+    expect(notice).toHaveTextContent("(less -- 'it'\\''s.log' in its folder)");
+    fireEvent.click(within(notice).getByRole("button", { name: "Copy command" }));
+    expect(services.ipc.clipboardWrite).toHaveBeenLastCalledWith(
+      "clipboard",
+      "less -- 'it'\\''s.log'",
+    );
+    fireEvent.click(within(notice).getByRole("button", { name: "Open folder in terminal" }));
+    await waitFor(() => expect(openInTerminal).toHaveBeenLastCalledWith("p1", "logs"));
+    fireEvent.click(within(notice).getByRole("button", { name: "Show in file manager" }));
+    expect(services.ipc.revealInFileManager).toHaveBeenLastCalledWith("p1", "logs/it's.log");
+    // The terminal is busy (or not running): said, nothing else happens.
+    openInTerminal.mockRejectedValueOnce(new Error("the Personal terminal is busy with a command"));
+    const notify = vi.mocked(services.notify);
+    fireEvent.click(within(notice).getByRole("button", { name: "Open folder in terminal" }));
+    await waitFor(() =>
+      expect(notify).toHaveBeenLastCalledWith(
+        "Could not open logs in the terminal: the Personal terminal is busy with a command",
+      ),
+    );
+  });
+
+  it("offers no terminal in the Documents window, nor a command for a name the shell would read differently", async () => {
+    const text = "head\n";
+    const head: FileContent = {
+      kind: "text",
+      text,
+      editable: false,
+      baseline: base(text.length),
+      truncated: 60 * 1024 * 1024,
+    };
+    // The window's services have no `openInTerminal` (its window has no terminal).
+    const { store } = setup({ "big.log": head, "back\\slash.log": head });
+    act(() => store.getState().open("big.log"));
+    const notice = await screen.findByText(/big\.log is 60\.0 MB/);
+    expect(within(notice).getByRole("button", { name: "Copy command" })).toBeVisible();
+    expect(within(notice).queryByRole("button", { name: "Open folder in terminal" })).toBeNull();
+    expect(within(notice).getByRole("button", { name: "Show in file manager" })).toBeVisible();
+    act(() => store.getState().open("back\\slash.log"));
+    const other = await screen.findByText(/slash\.log is 60\.0 MB/);
+    expect(other).toHaveTextContent("use a pager in a terminal (such as less) or another program");
+    expect(within(other).queryByRole("button", { name: "Copy command" })).toBeNull();
   });
 });
 

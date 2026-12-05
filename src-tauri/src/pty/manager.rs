@@ -1,7 +1,7 @@
 //! All terminal sessions, keyed by project and role (ADR-0003; REQ-TERM-09, REQ-TERM-10, REQ-PRJ-05, REQ-PRJ-06).
 //!
-//! Each project has at most one session per role. Starting a role again (restart after an exit, or "Restart shell")
-//! replaces the previous session and kills it if it still runs. Closing a project kills exactly its sessions; at
+//! Each project has at most one session per role, and one of the Documents window ([`Slot`], TASK-000100). Starting a
+//! role again (restart after an exit, or "Restart shell") replaces the previous session and kills it if it still runs. Closing a project kills exactly its sessions; at
 //! application exit `RunEvent::Exit` calls [`PtyManager::kill_all`] (`Drop` does not run when Tauri exits).
 
 use std::collections::HashMap;
@@ -15,6 +15,14 @@ use crate::error::{AppError, AppResult};
 
 /// The two terminals of a project (same type as in `project.json`).
 pub use crate::project::state::TerminalRole as Role;
+
+/// Which terminal of a project a session is: one of the main window's two, or the Documents window's own
+/// (TASK-000100). The Documents window's commands reach only [`Slot::Documents`] sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    Main(Role),
+    Documents,
+}
 
 /// What runs in the foreground of a terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -30,13 +38,15 @@ pub enum Foreground {
     Exited,
 }
 
-/// How long a captured working directory is reused before `/proc` is read again.
-pub const CWD_CACHE: Duration = Duration::from_secs(1);
+/// How long a captured working directory is reused before `/proc` (or the host, in a Flatpak) is read again: shorter
+/// than the status poll's tick (1 s), so every tick reads afresh and the header follows `cd` within one tick; at 1 s a
+/// tick that came a moment early got the cached folder and the header lagged ~2 s (TASK-000131).
+pub const CWD_CACHE: Duration = Duration::from_millis(250);
 
 struct Entry {
     id: String,
     project: String,
-    role: Role,
+    slot: Slot,
     session: Session,
     /// Output pacing: the frontend acknowledges what xterm has written (`pty_ack`, AC-M2-11).
     flow: Arc<FlowControl>,
@@ -86,6 +96,29 @@ impl PtyManager {
         sink: impl Fn(SessionEvent) + Send + 'static,
         hooks: Option<HookFiles>,
     ) -> AppResult<String> {
+        self.spawn_in(id, project, Slot::Main(role), spec, sink, hooks)
+    }
+
+    /// Starts the Documents window's terminal of `project` (TASK-000100), replacing (and killing) an earlier one.
+    pub fn spawn_documents(
+        &self,
+        project: &str,
+        spec: SpawnSpec,
+        sink: impl Fn(SessionEvent) + Send + 'static,
+    ) -> AppResult<String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.spawn_in(id, project, Slot::Documents, spec, sink, None)
+    }
+
+    fn spawn_in(
+        &self,
+        id: String,
+        project: &str,
+        slot: Slot,
+        spec: SpawnSpec,
+        sink: impl Fn(SessionEvent) + Send + 'static,
+        hooks: Option<HookFiles>,
+    ) -> AppResult<String> {
         let flow = Arc::new(FlowControl::default());
         let program = spec
             .program
@@ -96,7 +129,7 @@ impl PtyManager {
         let entry = Arc::new(Entry {
             id: id.clone(),
             project: project.to_string(),
-            role,
+            slot,
             session,
             flow,
             cwd: Mutex::new(None),
@@ -110,7 +143,7 @@ impl PtyManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let old: Vec<String> = map
                 .values()
-                .filter(|e| e.project == project && e.role == role)
+                .filter(|e| e.project == project && e.slot == slot)
                 .map(|e| e.id.clone())
                 .collect();
             let removed = old.iter().filter_map(|k| map.remove(k)).collect();
@@ -130,12 +163,56 @@ impl PtyManager {
 
     /// The session id of `(project, role)`, if that terminal runs.
     pub fn session_of(&self, project: &str, role: Role) -> Option<String> {
+        self.session_in(project, Slot::Main(role))
+    }
+
+    /// The session id of `(project, slot)`, if that terminal runs.
+    pub fn session_in(&self, project: &str, slot: Slot) -> Option<String> {
         self.sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
-            .find(|e| e.project == project && e.role == role)
+            .find(|e| e.project == project && e.slot == slot)
             .map(|e| e.id.clone())
+    }
+
+    /// The Documents window's terminals (TASK-000117): `(session id, project)` of each, ordered by project.
+    pub fn documents_sessions(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|e| e.slot == Slot::Documents)
+            .map(|e| (e.id.clone(), e.project.clone()))
+            .collect();
+        out.sort_by(|a, b| a.1.cmp(&b.1));
+        out
+    }
+
+    /// Whether a command runs in one of the Documents window's terminals (TASK-000117): a foreground program other
+    /// than the shell, Claude Code included — closing the window asks first then.
+    pub fn documents_busy(&self) -> bool {
+        let entries: Vec<Arc<Entry>> = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|e| e.slot == Slot::Documents)
+            .cloned()
+            .collect();
+        // Read after the lock is released: each read goes to the PTY and /proc.
+        entries.iter().any(|e| {
+            matches!(
+                foreground_of(&e.session),
+                Foreground::Other | Foreground::Claude
+            )
+        })
+    }
+
+    /// Which terminal a session is.
+    pub fn slot(&self, id: &str) -> AppResult<Slot> {
+        Ok(self.get(id)?.slot)
     }
 
     fn get(&self, id: &str) -> AppResult<Arc<Entry>> {
@@ -274,6 +351,26 @@ impl PtyManager {
             let ids: Vec<String> = map
                 .values()
                 .filter(|e| e.project == project)
+                .map(|e| e.id.clone())
+                .collect();
+            ids.iter().filter_map(|k| map.remove(k)).collect()
+        };
+        for e in removed {
+            e.session.kill();
+        }
+    }
+
+    /// Kills the Documents window's terminals (TASK-000100): the window closed or its page reloads. The main window's
+    /// terminals are left alone.
+    pub fn kill_documents(&self) {
+        let removed: Vec<Arc<Entry>> = {
+            let mut map = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ids: Vec<String> = map
+                .values()
+                .filter(|e| e.slot == Slot::Documents)
                 .map(|e| e.id.clone())
                 .collect();
             ids.iter().filter_map(|k| map.remove(k)).collect()

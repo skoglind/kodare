@@ -322,7 +322,7 @@ function Unavailable({
                 });
             }}
           >
-            {busy ? "Initializing…" : "Initialize structure"}
+            {busy ? "Creating…" : "Create folders"}
           </button>
         )}
       </div>

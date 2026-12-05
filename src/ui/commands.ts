@@ -2,6 +2,7 @@
 // (an action whose keys are off is still listed and can be run from here), then the keys that work only in one area —
 // the terminals, the document editor, the Explorer — listed with their keys but not run from the palette.
 import {
+  DOCUMENTS_WINDOW_ACTIONS,
   SHORTCUT_IDS,
   SHORTCUT_NAMES,
   shortcutLabel,
@@ -16,7 +17,8 @@ export interface PaletteCommand {
   name: string;
   /** The keys in force ("" when off). */
   keys: string;
-  /** Where listed-only keys work ("Terminal", "Editor", "Documents", "Explorer"); absent for Kodare's own actions. */
+  /** Where listed-only keys work ("Terminal", "Editor", "Documents", "Explorer", "Documents window");
+   * absent for Kodare's own actions. */
   area?: string;
 }
 
@@ -49,11 +51,19 @@ export function paletteCommands(
   const own: PaletteCommand[] = SHORTCUT_IDS.map((id) =>
     id === "selectProject"
       ? { action: null, name: "Project tab 1 … 9", keys: shortcutLabel(id, bindings) }
-      : {
-          action: id === "quickOpen" ? null : id,
-          name: id === "quickOpen" ? "Go to file (this list without >)" : SHORTCUT_NAMES[id],
-          keys: shortcutLabel(id, bindings),
-        },
+      : DOCUMENTS_WINDOW_ACTIONS.has(id)
+        ? // Listed only: it acts in the Documents window (TASK-000100).
+          {
+            action: null,
+            name: SHORTCUT_NAMES[id],
+            keys: shortcutLabel(id, bindings),
+            area: "Documents window",
+          }
+        : {
+            action: id === "quickOpen" ? null : id,
+            name: id === "quickOpen" ? "Go to file (this list without >)" : SHORTCUT_NAMES[id],
+            keys: shortcutLabel(id, bindings),
+          },
   );
   return [...own, ...AREA_KEYS.map(([area, name, keys]) => ({ action: null, name, keys, area }))];
 }

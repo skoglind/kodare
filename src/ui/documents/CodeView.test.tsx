@@ -59,6 +59,32 @@ describe("CodeView follows the theme (T-THEME-d)", () => {
   });
 });
 
+describe("CodeView scrolls past the end (TASK-000097)", () => {
+  // scrollPastEnd() pads the content's bottom by about the editor's height (1000px until measured; jsdom has no layout).
+  const padded = (container: HTMLElement) =>
+    container.querySelector<HTMLElement>(".cm-content")!.style.paddingBottom !== "";
+
+  it("pads below the last line when on, not when off, and follows a change without a new editor", () => {
+    const view = render(<CodeView {...props(new Map())} scrollPastEnd />);
+    const editor = view.container.querySelector(".cm-editor");
+    expect(padded(view.container)).toBe(true);
+    view.rerender(<CodeView {...props(new Map())} scrollPastEnd={false} />);
+    expect(padded(view.container)).toBe(false);
+    expect(view.container.querySelector(".cm-editor")).toBe(editor);
+    view.rerender(<CodeView {...props(new Map())} scrollPastEnd />);
+    expect(padded(view.container)).toBe(true);
+  });
+
+  it("absent is off; a kept state takes the current choice when shown again", () => {
+    const cache: EditorCache = new Map();
+    const first = render(<CodeView {...props(cache)} />);
+    expect(padded(first.container)).toBe(false);
+    first.unmount();
+    const again = render(<CodeView {...props(cache)} scrollPastEnd />);
+    expect(padded(again.container)).toBe(true);
+  });
+});
+
 describe("CodeView follows the editor font (T-INV-73)", () => {
   it("measures its lines again when the font changes, without a new editor", () => {
     const view = render(<CodeView {...props(new Map())} />);

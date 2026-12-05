@@ -1,6 +1,6 @@
 """Drives `claude` in a PTY with a fresh HOME (never logged in) and records the screen and the hooks that fire.
 
-The Claude Code compatibility run's harness (T-INV-31, `workspace/quality/claude-code-compat-2026-11-30.md`). It
+The Claude Code compatibility run's harness (T-INV-31, `.kodare/workspace/quality/claude-code-compat-2026-11-30.md`). It
 never uses the user's account: HOME, CLAUDE_CONFIG_DIR and XDG_* point into <run-dir>, CLAUDE*/KODARE*/ANTHROPIC*
 are dropped. To reach the REPL without a login or a model, run the local fake API first and pass it:
 

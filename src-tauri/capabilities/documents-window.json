@@ -1,11 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "documents-window",
-  "description": "Permissions for the Documents window only (TASK-000090, ADR-0001 least privilege): the Documents panel's own commands for its file tabs — reading and saving project files through the same registry and path guard, the backups, .editorconfig, the save dialog's folder listing, the HTML view's page tokens, the read-only Git views, drafts of unsaved documents — reading the settings and a project's trust, its own window commands, the watcher's change batches, the error log and the theme. No terminals, Explorer file operations, settings writes, trust changes, decisions, tasks or core window permissions. Every entry is listed and justified in tests/config.test.ts.",
+  "description": "Permissions for the Documents window only (TASK-000090, ADR-0001 least privilege): the Documents panel's own commands for its file tabs — reading and saving project files through the same registry and path guard, the backups, .editorconfig, the save dialog's folder listing, the HTML view's page tokens, the read-only Git views, drafts of unsaved documents — reading the settings and a project's trust, its own window commands, the watcher's change batches, the error log and the theme; its own terminal pane (TASK-000100): a shell per project through its own documents_terminal_* commands, which reach only the Documents window's sessions, and the clipboard for pasting into it; fs_stat for Ctrl+click on a project path in its output (TASK-000117). No main-window terminals (pty_*), Explorer file operations, settings writes, trust changes, decisions, tasks or core window permissions. Every entry is listed and justified in tests/config.test.ts.",
   "webviews": ["documents"],
   "permissions": [
     "allow-fs-read-file",
     "allow-fs-read-image",
+    "allow-fs-stat",
     "allow-fs-write-file",
     "allow-fs-list-dir",
     "allow-fs-editorconfig",
@@ -14,6 +15,7 @@
     "allow-page-token",
     "allow-page-open-external",
     "allow-open-url",
+    "allow-clipboard-read",
     "allow-clipboard-write",
     "allow-reveal-in-file-manager",
     "allow-git-diff",
@@ -33,6 +35,15 @@
     "allow-documents-window-to-main",
     "allow-documents-window-returned",
     "allow-documents-window-options-set",
-    "allow-documents-window-close"
+    "allow-documents-window-close",
+    "allow-documents-window-terminal-set",
+    "allow-documents-terminal-spawn",
+    "allow-documents-terminal-write",
+    "allow-documents-terminal-write-binary",
+    "allow-documents-terminal-resize",
+    "allow-documents-terminal-ack",
+    "allow-documents-terminal-kill",
+    "allow-documents-terminal-status",
+    "allow-documents-terminal-cd"
   ]
 }

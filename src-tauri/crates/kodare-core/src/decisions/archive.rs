@@ -123,7 +123,7 @@ fn is_dir_at(dir: BorrowedFd, name: &OsStr) -> bool {
 }
 
 fn open_dir_child(dir: BorrowedFd, name: &OsStr) -> io::Result<OwnedFd> {
-    beneath::open_child(dir, name, libc::O_PATH | libc::O_DIRECTORY)
+    beneath::open_child(dir, name, beneath::O_PATH | libc::O_DIRECTORY)
 }
 
 fn sorted_names(dir: BorrowedFd) -> io::Result<Vec<OsString>> {
@@ -140,7 +140,7 @@ pub fn index(root: &Path, dir: &Path) -> io::Result<ArchiveIndex> {
     match beneath::open_at(
         root_fd.as_fd(),
         &rel,
-        libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        beneath::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
         0,
     ) {
         Ok(fd) => index_at(fd.as_fd()),

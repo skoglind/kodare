@@ -22,7 +22,7 @@ fn only_the_app_and_the_dev_server_load() {
         "javascript:alert(1)",
         "about:blank",
         "mailto:a@b.c",
-        // Linux serves the app as tauri://localhost only (F-M3-S-06).
+        // Linux and macOS serve the app as tauri://localhost only (F-M3-S-06).
         "http://tauri.localhost/",
         "https://tauri.localhost:8080/",
         "tauri://localhost:1234/",

@@ -38,6 +38,9 @@ pub struct AppState {
     /// The Documents window (TASK-000090): the same kind of state as the Inbox window's.
     #[serde(default)]
     pub documents_window: InboxWindowState,
+    /// The Documents window's terminal pane (TASK-000100): shown or not, and its share of the window's height.
+    #[serde(default)]
+    pub documents_terminal: DocumentsTerminal,
     /// The setup guide (TASK-000087, DEC-000041) was finished or skipped. Missing in the file of an earlier Kodare:
     /// true — only a first start offers the guide by itself.
     #[serde(default = "guide_seen_when_missing")]
@@ -59,6 +62,7 @@ impl Default for AppState {
             inbox: InboxWindowState::default(),
             tasks_window: InboxWindowState::default(),
             documents_window: InboxWindowState::default(),
+            documents_terminal: DocumentsTerminal::default(),
             guide_seen: false,
         }
     }
@@ -132,6 +136,41 @@ impl Default for InboxWindowState {
     }
 }
 
+/// The Documents window's terminal pane (TASK-000100, DEC-000049): whether it is shown, and the share of the window's
+/// body (below its header) it takes. Hidden by default: the shell starts the first time the user shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DocumentsTerminal {
+    pub visible: bool,
+    /// The pane's share of the body's height, [`DocumentsTerminal::SPLIT_MIN`]..=[`DocumentsTerminal::SPLIT_MAX`].
+    pub split: f64,
+}
+
+impl DocumentsTerminal {
+    pub const SPLIT_MIN: f64 = 0.1;
+    pub const SPLIT_MAX: f64 = 0.9;
+    pub const SPLIT_DEFAULT: f64 = 0.35;
+
+    /// A share within the bounds (a value that is not a number: the default).
+    pub fn normalized(self) -> Self {
+        let split = if self.split.is_finite() {
+            self.split.clamp(Self::SPLIT_MIN, Self::SPLIT_MAX)
+        } else {
+            Self::SPLIT_DEFAULT
+        };
+        Self { split, ..self }
+    }
+}
+
+impl Default for DocumentsTerminal {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            split: Self::SPLIT_DEFAULT,
+        }
+    }
+}
+
 /// Bounds for a restored window position, in physical pixels (anything further out is not a real desktop).
 pub const POSITION_LIMIT: i32 = 1_000_000;
 
@@ -185,6 +224,7 @@ impl AppState {
         self.inbox.normalize();
         self.tasks_window.normalize();
         self.documents_window.normalize();
+        self.documents_terminal = self.documents_terminal.normalized();
         self
     }
 }
@@ -442,6 +482,18 @@ impl AppStateStore {
         if let Some(current) = self.lock().current.as_mut() {
             change(&mut current.documents_window);
             *current = current.clone().normalized();
+        }
+    }
+
+    /// The Documents window's terminal pane recorded in memory (TASK-000100).
+    pub fn documents_terminal(&self) -> Option<DocumentsTerminal> {
+        self.lock().current.as_ref().map(|s| s.documents_terminal)
+    }
+
+    /// Records the Documents window's terminal pane in memory (ignored before the load); written by the next save.
+    pub fn set_documents_terminal(&self, terminal: DocumentsTerminal) {
+        if let Some(current) = self.lock().current.as_mut() {
+            current.documents_terminal = terminal.normalized();
         }
     }
 

@@ -330,3 +330,14 @@ fn main_title_names_the_active_project() {
     assert_eq!(main_title(&projects, Some("gone")), "Kodare");
     assert_eq!(main_title(&[], None), "Kodare");
 }
+
+// TASK-000122 (macOS's quit path): a quit of the whole app is the user's close (questions asked, quit cancelled for
+// now) or the session end's (answered later); once the close has run, the app quits at once.
+#[test]
+fn a_quit_runs_the_close_first() {
+    use kodare_lib::window::{quit_reply, QuitReply};
+    assert_eq!(quit_reply(false, false), QuitReply::Cancel);
+    assert_eq!(quit_reply(false, true), QuitReply::Later);
+    assert_eq!(quit_reply(true, false), QuitReply::Now);
+    assert_eq!(quit_reply(true, true), QuitReply::Now);
+}

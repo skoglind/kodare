@@ -4,6 +4,9 @@
 pub mod cd;
 pub mod claude;
 pub mod commands;
+pub mod documents;
 pub mod hooks;
+#[cfg(target_os = "linux")]
+pub mod host_pty;
 pub mod manager;
 pub mod session;

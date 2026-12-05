@@ -59,7 +59,17 @@ fn now_ms() -> i64 {
 
 /// The shell words that run the hook: the small `kodare-statusline hook` next to Kodare's binary when it is there
 /// (D-090), else `<kodare> hook`. The binary inside an AppImage's mount is fine: the hook runs only while Kodare does.
+/// From the Flatpak the helper runs in the app's sandbox (`flatpak run --command=kodare-statusline <app id> hook`,
+/// T-PUB-07d): Claude Code runs on the host.
 pub fn hook_command(exe: &Path) -> String {
+    hook_command_for(exe, crate::statusline_install::flatpak_app().as_deref())
+}
+
+/// [`hook_command`] for the Flatpak `app_id` (None: not in a Flatpak).
+pub fn hook_command_for(exe: &Path, app_id: Option<&str>) -> String {
+    if let Some(app_id) = app_id {
+        return format!("{} hook", crate::statusline_install::flatpak_helper(app_id));
+    }
     let exe = crate::statusline_install::live_path(exe);
     let small = exe.with_file_name(crate::statusline_install::HOOK_BINARY);
     let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', r"'\''"));

@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { drag, doubleClick, LOCKED, refreshFiles } from "../helpers";
+import { doubleClick, LOCKED, refreshFiles, settledTree } from "../helpers";
 import { DIAGRAMS } from "../../tests/frozen/diagrams";
 import { E2E_APPLICATION, E2E_PROJECTS } from "../paths";
 
@@ -42,6 +42,38 @@ async function menuOn(path: string) {
   await row(path).click();
   await browser.keys(["Shift", "F10"]);
   await $("[role='menu']").waitForExist({ timeout: 5_000 });
+}
+
+/**
+ * The viewport centres of two rows for a pointer drag from the first onto the second, read in one go once the tree is
+ * still (TASK-000093). Not WebDriver's element rect: WebKitWebDriver scrolls an element into view to measure it, so
+ * measuring two rows that do not fit in the tree at once scrolls it between the two reads, and the drag then aims at a
+ * place another row has taken (the m3 drags failed so, whatever the windows' app id). The tree also re-lists folders a
+ * moment after a refresh or a move, which shifts the rows below. The source is scrolled into view here, and both rows
+ * must then be inside the tree's visible area.
+ */
+async function dragRows(source: string, target: string) {
+  await settledTree(B);
+  const res = await browser.execute(
+    (tree: string, paths: string[]) => {
+      const el = document.querySelector<HTMLElement>(tree);
+      const rows = paths.map((p) => el?.querySelector<HTMLElement>(`[data-path='${p}']`) ?? null);
+      if (!el || rows.some((r) => r === null)) return "a row is not rendered";
+      rows[0]!.scrollIntoView({ block: "center" });
+      const box = el.getBoundingClientRect();
+      const rects = rows.map((r) => r!.getBoundingClientRect());
+      if (rects.some((r) => r.top < box.top || r.bottom > box.bottom))
+        return `the rows do not fit in the tree's ${Math.round(box.height)} px at once`;
+      return rects.map((r) => ({
+        x: Math.round(r.left + r.width / 2),
+        y: Math.round(r.top + r.height / 2),
+      }));
+    },
+    TREE,
+    [source, target],
+  );
+  if (typeof res === "string") throw new Error(`cannot drag ${source} onto ${target}: ${res}`);
+  return res as [{ x: number; y: number }, { x: number; y: number }];
 }
 
 describe("M3 Explorer", () => {
@@ -125,9 +157,10 @@ describe("M3 Explorer", () => {
       timeout: 5_000,
       timeoutMsg: "the file's text was not shown",
     });
-    // Highlighted as Rust; no line numbers in View (AC-M3-23, -44, D-060).
+    // Highlighted as Rust; line numbers and fold markers in View too (AC-M3-23, -44, TASK-000101; D-060 had none).
     await expect($(`${B} .documents__code[data-language='rust']`)).toExist();
-    await expect($(`${B} .documents__code .cm-lineNumbers`)).not.toExist();
+    await expect($(`${B} .documents__code .cm-lineNumbers`)).toExist();
+    await expect($(`${B} .documents__code .cm-foldGutter`)).toExist();
     // Tokens are coloured under the app's CSP (CodeMirror's injected styles apply, F-T-M3-08-04).
     const colours = await browser.execute(() => {
       const line = document.querySelector(".documents__code .cm-line");
@@ -403,8 +436,8 @@ describe("M3 Explorer", () => {
         ].map((l) => l.textContent),
       ),
     ).toEqual(["error one", "two", ""]);
-    // View has no line numbers (D-060, AC-M4-21; was AC-M3-44's line numbers in every mode).
-    await expect($(`${B} .cm-gutters`)).not.toBeExisting();
+    // A log's View has line numbers: its lines are the file's (TASK-000101; D-060 had none).
+    await expect($(`${B} .cm-lineNumbers`)).toBeExisting();
 
     await row("views/pic.png").click();
     await browser.waitUntil(
@@ -436,9 +469,16 @@ describe("M3 Explorer", () => {
     // Over 50 MiB: its first 5 MiB, read-only, its size named (AC-M3-26, amended by T-INV-71, STAB-20); the UI
     // answers at once.
     await row("views/huge.txt").click();
-    await expect($(`${B} .documents__notice`)).toHaveText(
-      "huge.txt is 51.0 MB: only its first 5 MB are shown (whole lines), read-only. Open it in another program to see the rest.",
+    // Kodare opens nothing larger: the notice names a pager and offers the ways there (TASK-000098, DEC-000049);
+    // not clicked: they would type into the Personal terminal or open the desktop's file manager.
+    const notice = $(`${B} .documents__notice`);
+    await expect(notice).toHaveText(
+      expect.stringContaining(
+        "huge.txt is 51.0 MB: only its first 5 MB are shown (whole lines), read-only. To read all of it, use a pager in a terminal (less -- 'huge.txt' in its folder) or another program from the file manager.",
+      ),
     );
+    for (const action of ["Copy command", "Open folder in terminal", "Show in file manager"])
+      await expect(notice.$(`button=${action}`)).toExist();
     await expect($(`${B} .documents__modes`).$("button=Edit")).toBeDisabled();
     const started = Date.now();
     await row("views/data.csv").click();
@@ -632,34 +672,52 @@ describe("M3 Explorer", () => {
   it("dragging a row onto a folder moves the file (AC-M3-35)", async function () {
     // Pointer drags hang while the screen is locked; the rules are unit-tested (ExplorerTree.test.tsx).
     if (LOCKED) this.skip();
-    file("drag-me.txt", "x");
+    // The file and the folder are neighbours in a folder of their own, so both rows fit in the short tree at once
+    // (TASK-000093: see dragRows).
+    mkdirSync(join(BETA, "drag/into"), { recursive: true });
+    file("drag/drag-me.txt", "x");
     await refreshFiles(B);
-    await row("drag-me.txt").waitForExist({ timeout: 5_000 });
-    const from = await row("drag-me.txt").getLocation();
-    const to = await row("src").getLocation();
-    await drag(`${TREE} [data-path='drag-me.txt']`, to.x - from.x, to.y - from.y);
-    await browser.waitUntil(() => existsSync(join(BETA, "src/drag-me.txt")), {
+    await row("drag").waitForExist({ timeout: 5_000 });
+    await row("drag").click();
+    await row("drag/drag-me.txt").waitForExist({ timeout: 5_000 });
+    const [from, to] = await dragRows("drag/drag-me.txt", "drag/into");
+    await browser.performActions([
+      {
+        type: "pointer",
+        id: "mouse",
+        parameters: { pointerType: "mouse" },
+        actions: [
+          { type: "pointerMove", origin: "viewport", x: from.x, y: from.y },
+          { type: "pointerDown", button: 0 },
+          ...[0.25, 0.5, 0.75, 1].map((f) => ({
+            type: "pointerMove",
+            origin: "viewport" as const,
+            x: from.x + Math.round((to.x - from.x) * f) + (f < 1 ? 10 : 0),
+            y: from.y + Math.round((to.y - from.y) * f),
+            duration: 50,
+          })),
+          { type: "pointerUp", button: 0 },
+        ],
+      },
+    ]);
+    await browser.releaseActions();
+    await browser.waitUntil(() => existsSync(join(BETA, "drag/into/drag-me.txt")), {
       timeout: 5_000,
-      timeoutMsg: "the drag did not move drag-me.txt into src",
+      timeoutMsg: "the drag did not move drag-me.txt into drag/into",
     });
   });
 
   it("holding a dragged row over a collapsed folder opens it (AC-M3-35, TASK-000057)", async function () {
     if (LOCKED) this.skip();
-    mkdirSync(join(BETA, "hover-dir"), { recursive: true });
-    file("hover-dir/inside.txt", "x");
-    file("hover-me.txt", "x");
+    mkdirSync(join(BETA, "hover/hover-dir"), { recursive: true });
+    file("hover/hover-dir/inside.txt", "x");
+    file("hover/hover-me.txt", "x");
     await refreshFiles(B);
-    await row("hover-me.txt").waitForExist({ timeout: 5_000 });
-    await expect(row("hover-dir")).toHaveAttribute("aria-expanded", "false");
-    const from = await row("hover-me.txt").getLocation();
-    const fromSize = await row("hover-me.txt").getSize();
-    const to = await row("hover-dir").getLocation();
-    const toSize = await row("hover-dir").getSize();
-    const x = Math.round(from.x + fromSize.width / 2);
-    const y = Math.round(from.y + fromSize.height / 2);
-    const tx = Math.round(to.x + toSize.width / 2);
-    const ty = Math.round(to.y + toSize.height / 2);
+    await row("hover").waitForExist({ timeout: 5_000 });
+    await row("hover").click();
+    await row("hover/hover-me.txt").waitForExist({ timeout: 5_000 });
+    await expect(row("hover/hover-dir")).toHaveAttribute("aria-expanded", "false");
+    const [{ x, y }, { x: tx, y: ty }] = await dragRows("hover/hover-me.txt", "hover/hover-dir");
     await browser.performActions([
       {
         type: "pointer",
@@ -668,7 +726,7 @@ describe("M3 Explorer", () => {
         actions: [
           { type: "pointerMove", origin: "viewport", x, y },
           { type: "pointerDown", button: 0 },
-          { type: "pointerMove", origin: "viewport", x: x + 10, y: y + 5, duration: 50 },
+          { type: "pointerMove", origin: "viewport", x: x + 10, y: y - 5, duration: 50 },
           { type: "pointerMove", origin: "viewport", x: tx, y: ty, duration: 100 },
           // Held over the folder for longer than its open delay (~0.6 s).
           { type: "pause", duration: 1_200 },
@@ -678,10 +736,10 @@ describe("M3 Explorer", () => {
       },
     ]);
     await browser.releaseActions();
-    await expect(row("hover-dir")).toHaveAttribute("aria-expanded", "true", { wait: 5_000 });
-    await browser.waitUntil(() => existsSync(join(BETA, "hover-dir/hover-me.txt")), {
+    await expect(row("hover/hover-dir")).toHaveAttribute("aria-expanded", "true", { wait: 5_000 });
+    await browser.waitUntil(() => existsSync(join(BETA, "hover/hover-dir/hover-me.txt")), {
       timeout: 5_000,
-      timeoutMsg: "the drop did not move hover-me.txt into hover-dir",
+      timeoutMsg: "the drop did not move hover-me.txt into hover/hover-dir",
     });
   });
 

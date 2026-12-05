@@ -10,7 +10,14 @@
 // - An open of a document that is open in the panel goes there ("one place at a time"); "Move to panel" hands a tab
 //   over with its unsaved changes.
 // - Closing the window with unsaved documents asks about each, project by project, as closing a tab does; closing a
-//   project or Kodare first hands this window's unsaved documents of those projects back to the panel.
+//   project or Kodare first hands this window's unsaved documents of those projects back to the panel. Then, when a
+//   command runs in one of its terminals, it asks as the main window does about running jobs (TASK-000117, the same
+//   CloseDialog): Cancel keeps everything, Close anyway closes the window and its shells end with it.
+// - Its terminal pane (TASK-000100, DocumentsTerminal.tsx) uses its own `documents_terminal_*` commands; the terminal
+//   font size and scrollback come from the settings like the editor's.
+// - The editor follows each project's own indentation (TASK-000103) over the global one: read when the project's
+//   store is made, again with the global settings and when one of its settings files changes.
+import { createStore, type StoreApi } from "zustand/vanilla";
 import type { Ipc } from "../ipc/commands";
 import { toIpcError } from "../ipc/errors";
 import type { DocumentsWindowEvent, EffectiveSettings, WindowTab } from "../ipc/types";
@@ -22,13 +29,27 @@ import {
   type OpenTarget,
 } from "../state/documentsStore";
 import { createDraftKeeper, type DraftKeeper } from "../state/drafts";
+import {
+  jobsQuestion,
+  type CloseAnswer,
+  type CloseFlowState,
+  type CloseFlowStoreApi,
+  type CloseQuestion,
+} from "../state/closeFlow";
+import { createStatusPoller, type StatusPoller } from "../terminal/statusPoller";
 import { createProjectTrust } from "../state/projectTrust";
 import type { NoticeLevel } from "../state/notices";
-import { editorPrefsStore, TAB_WIDTH_DEFAULT } from "../ui/documents/editorPrefs";
+import {
+  editorPrefsStore,
+  projectIndentOf,
+  setProjectIndent,
+  TAB_WIDTH_DEFAULT,
+} from "../ui/documents/editorPrefs";
 import type { DocumentsServices } from "../ui/documents/DocumentsHost";
 import { formatJs } from "../ui/documents/format/formatter";
 import { pruneViews, viewsOf } from "../ui/documents/viewState";
 import { setShortcutOverrides } from "../ui/shortcuts";
+import type { TerminalSettings } from "../terminal/liveTerminals";
 import { openMessage, parseMessage } from "./messages";
 import { createDocumentsWindowState, type DocumentsWindowStore } from "./windowState";
 
@@ -37,6 +58,7 @@ export type DocumentsWindowIpc = Pick<
   Ipc,
   | "fsReadFile"
   | "fsReadImage"
+  | "fsStat"
   | "fsWriteFile"
   | "fsListDir"
   | "fsEditorConfig"
@@ -63,6 +85,17 @@ export type DocumentsWindowIpc = Pick<
   | "documentsWindowReturned"
   | "documentsWindowOptionsSet"
   | "documentsWindowClose"
+  // Its terminal pane (TASK-000100).
+  | "documentsWindowTerminalSet"
+  | "documentsTerminalSpawn"
+  | "documentsTerminalWrite"
+  | "documentsTerminalWriteBinary"
+  | "documentsTerminalResize"
+  | "documentsTerminalAck"
+  | "documentsTerminalKill"
+  | "documentsTerminalStatus"
+  | "documentsTerminalCd"
+  | "clipboardRead"
 >;
 
 export interface DocumentsWindowApp {
@@ -74,7 +107,18 @@ export interface DocumentsWindowApp {
   moveToPanel(projectId: string, id: string): Promise<void>;
   /** Asks about every unsaved document, project by project; true when the window may close. */
   confirmClose(): Promise<boolean>;
+  /** Its commands, for the terminal pane (TASK-000100). */
+  ipc: DocumentsWindowIpc;
+  /** The terminal font size and scrollback from the settings (TASK-000100). */
+  terminalSettings: StoreApi<TerminalSettings>;
+  /** One status poller for its terminals (foreground program and folder; the close question, TASK-000117). */
+  terminalStatus: StatusPoller;
+  /** The close question about running jobs (TASK-000117), shown with the main window's CloseDialog. */
+  closeQuestion: CloseFlowStoreApi;
 }
+
+/** What the close question names as closing (TASK-000117). */
+export const CLOSING_SUBJECT = "the Documents window";
 
 interface Entry {
   store: DocumentsStoreApi;
@@ -84,15 +128,45 @@ interface Entry {
   dispose(): void;
 }
 
+/** A project's settings files (`.kodare/settings.json`, `.kodare/config.json`), as the watcher names them. */
+const isProjectSettingsFile = (path: string) =>
+  path === ".kodare/settings.json" || path === ".kodare/config.json";
+
 /** A draft key of this window's untitled documents: never the panel's own "Untitled-1" of the same project. */
 const windowKey = (key: string) => (key.startsWith("untitled:") ? `window-${key}` : key);
 
 export function bootstrapDocumentsWindow(ipc: DocumentsWindowIpc): DocumentsWindowApp {
   const win = createDocumentsWindowState({
     setOptions: (alwaysOnTop, reopen) => ipc.documentsWindowOptionsSet(alwaysOnTop, reopen),
-    close: () => ipc.documentsWindowClose(),
+    close: (jobsConfirmed) => ipc.documentsWindowClose(jobsConfirmed),
+    setTerminal: (t) => ipc.documentsWindowTerminalSet(t.visible, t.split),
   });
+  const terminalSettings = createStore<TerminalSettings>()(() => ({
+    fontSize: 13,
+    scrollback: 10_000,
+  }));
   const notify = (text: string, _level?: NoticeLevel) => win.getState().notify(text);
+  const terminalStatus = createStatusPoller({
+    ptyStatus: (ids) => ipc.documentsTerminalStatus(ids),
+  });
+  // The close question about running jobs: one at a time, answered with Close anyway or Cancel.
+  let answered: ((answer: CloseAnswer) => void) | null = null;
+  const closeQuestion = createStore<CloseFlowState>()((set) => ({
+    question: null,
+    busy: false,
+    answer(answer) {
+      const done = answered;
+      if (!done) return;
+      answered = null;
+      set({ question: null });
+      done(answer);
+    },
+  }));
+  const ask = (question: CloseQuestion) =>
+    new Promise<CloseAnswer>((resolve) => {
+      answered = resolve;
+      closeQuestion.setState({ question });
+    });
   let settings: EffectiveSettings | null = null;
   const loadSettings = () =>
     Promise.resolve()
@@ -101,9 +175,14 @@ export function bootstrapDocumentsWindow(ipc: DocumentsWindowIpc): DocumentsWind
         (loaded) => {
           settings = loaded.settings;
           setShortcutOverrides(settings.keyboard?.shortcuts ?? {});
+          if (settings.terminal) terminalSettings.setState(terminalPrefsOf(settings.terminal));
           const tabWidth = settings.documents?.tabWidth ?? TAB_WIDTH_DEFAULT;
           const inlineBlame = settings.documents?.inlineBlame ?? true;
-          editorPrefsStore.setState({ tabWidth, inlineBlame });
+          const scrollPastEnd = settings.documents?.scrollPastEnd ?? true;
+          const minimap = settings.documents?.minimap ?? true;
+          const indentWith = settings.documents?.indentWith ?? "auto";
+          editorPrefsStore.setState({ tabWidth, indentWith, inlineBlame, scrollPastEnd, minimap });
+          for (const id of entries.keys()) void loadProjectIndent(id);
           const keep = settings.documents?.keepDrafts ?? false;
           for (const e of entries.values()) e.keeper.setEnabled(keep);
         },
@@ -111,6 +190,17 @@ export function bootstrapDocumentsWindow(ipc: DocumentsWindowIpc): DocumentsWind
       );
 
   const entries = new Map<string, Entry>();
+
+  /** Project `projectId`'s own indentation (TASK-000103); a failure keeps what is known (the global one at first). */
+  const loadProjectIndent = (projectId: string) =>
+    Promise.resolve()
+      .then(() => ipc.settingsLoad(projectId))
+      .then(
+        (loaded) => {
+          if (entries.has(projectId)) setProjectIndent(projectId, projectIndentOf(loaded.shared));
+        },
+        () => undefined,
+      );
 
   /** The window's tabs of a project, reported when they (or what is unsaved) changed. */
   const report = (projectId: string, entry: Entry): Promise<void> => {
@@ -175,8 +265,10 @@ export function bootstrapDocumentsWindow(ipc: DocumentsWindowIpc): DocumentsWind
     entry.dispose = () => {
       unsubscribe();
       keeper.dispose();
+      setProjectIndent(projectId, null);
     };
     entries.set(projectId, entry);
+    void loadProjectIndent(projectId);
     return store;
   };
 
@@ -232,9 +324,12 @@ export function bootstrapDocumentsWindow(ipc: DocumentsWindowIpc): DocumentsWind
   };
 
   let closing = false;
+  /** The last confirmed close ended running jobs (its Close anyway): the backend is told, so it does not ask again. */
+  let jobsConfirmed = false;
   const confirmClose = async (): Promise<boolean> => {
     if (closing) return false;
     closing = true;
+    jobsConfirmed = false;
     try {
       for (const [projectId, entry] of entries) {
         const ids = unsavedIds(entry.store);
@@ -246,9 +341,25 @@ export function bootstrapDocumentsWindow(ipc: DocumentsWindowIpc): DocumentsWind
       }
       // Reported before the window asks to close again, so the backend sees nothing unsaved.
       await Promise.all([...entries].map(([id, e]) => report(id, e)));
+      win.getState().ask(null);
+      // A command running in one of its terminals: asked as the main window asks (TASK-000117).
+      const projects = win.getState().projects;
+      const question = await jobsQuestion(
+        () =>
+          terminalStatus
+            .check(projects.map((p) => p.id))
+            .then((list) => list.map((s) => ({ ...s, role: "documents" as const }))),
+        new Map(projects.map((p) => [p.id, p.name])),
+        true,
+      );
+      if (question) {
+        if ((await ask({ ...question, subject: CLOSING_SUBJECT })) !== "close") return false;
+        jobsConfirmed = true;
+      }
       return true;
     } finally {
       win.getState().ask(null);
+      if (answered) closeQuestion.getState().answer("cancel");
       closing = false;
     }
   };
@@ -273,6 +384,9 @@ export function bootstrapDocumentsWindow(ipc: DocumentsWindowIpc): DocumentsWind
       case "show":
         s.activate(message.id);
         s.requestFocus(message.id);
+        break;
+      case "terminals":
+        // The main window's only.
         break;
     }
   };
@@ -313,7 +427,7 @@ export function bootstrapDocumentsWindow(ipc: DocumentsWindowIpc): DocumentsWind
     else if (event.closeAsked > closeAsked) {
       closeAsked = event.closeAsked;
       void confirmClose().then((ok) => {
-        if (ok) win.getState().close();
+        if (ok) win.getState().close(jobsConfirmed);
       });
     }
   };
@@ -336,6 +450,8 @@ export function bootstrapDocumentsWindow(ipc: DocumentsWindowIpc): DocumentsWind
           const entry = entries.get(id);
           if (!entry) continue;
           entry.store.getState().checkDisk(paths, root ?? "project");
+          if ((root ?? "project") === "project" && paths.some(isProjectSettingsFile))
+            void loadProjectIndent(id);
           if (paths.some((p) => p === ".git" || p.startsWith(".git/")))
             gitListeners.get(id)?.forEach((l) => l());
         }
@@ -345,5 +461,21 @@ export function bootstrapDocumentsWindow(ipc: DocumentsWindowIpc): DocumentsWind
       notify(`Changes on disk will not be noticed here: ${toIpcError(e).message}`),
     );
 
-  return { window: win, storeFor, services, moveToPanel, confirmClose };
+  return {
+    window: win,
+    storeFor,
+    services,
+    moveToPanel,
+    confirmClose,
+    ipc,
+    terminalSettings,
+    terminalStatus,
+    closeQuestion,
+  };
 }
+
+/** The terminal pane's font size and scrollback from the settings (TASK-000100). */
+const terminalPrefsOf = (t: EffectiveSettings["terminal"]): TerminalSettings => ({
+  fontSize: t.fontSize,
+  scrollback: t.scrollback,
+});

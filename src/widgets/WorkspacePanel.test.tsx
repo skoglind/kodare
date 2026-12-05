@@ -262,7 +262,7 @@ describe("WorkspacePanel", () => {
     }
   });
 
-  it("the header menu: Settings for this widget, Move up / down, Hide, and when the data was read (T-INV-52)", async () => {
+  it("the header menu: Settings for this widget, Move up / down, Remove, and when the data was read (T-INV-52, TASK-000109)", async () => {
     const git = listWidget("git", "Git");
     const jira = listWidget("jira", "Jira");
     const list: WidgetSetting[] = [
@@ -294,6 +294,8 @@ describe("WorkspacePanel", () => {
     fireEvent.click(button, { detail: 0 });
     let menu = screen.getByRole("menu", { name: "Git options" });
     expect(menu).toHaveTextContent("Git · updated just now");
+    // Git has no settings of its own: no "Settings for this widget" (TASK-000109).
+    expect(within(menu).queryByRole("menuitem", { name: "Settings for this widget" })).toBeNull();
     expect(within(menu).getByRole("menuitem", { name: "Move up" })).toBeDisabled();
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Move down" }));
     expect(writeWidgets).toHaveBeenLastCalledWith("p1", [
@@ -306,7 +308,8 @@ describe("WorkspacePanel", () => {
     menu = screen.getByRole("menu", { name: "Jira options" });
     expect(menu).toHaveTextContent(/^Jira/); // not read yet: no age
     expect(within(menu).getByRole("menuitem", { name: "Move down" })).toBeDisabled();
-    fireEvent.click(within(menu).getByRole("menuitem", { name: "Hide" }));
+    expect(within(menu).queryByRole("menuitem", { name: "Hide" })).toBeNull();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Remove from Workspace" }));
     expect(writeWidgets).toHaveBeenLastCalledWith("p1", [
       { id: "git", visible: true },
       { id: "agents", visible: false },
@@ -426,26 +429,91 @@ describe("WorkspacePanel", () => {
     expect(git.fetch).toHaveBeenCalledTimes(1);
   });
 
-  it("says so when no widget is shown, with a button to Settings › Widgets (T-INV-38, WB-34)", () => {
-    const openView = vi.fn();
+  it("+ Add widget lists the Workspace's widgets not shown, each with what it shows, and adds one last (TASK-000109)", () => {
+    const git = listWidget("git", "Git");
+    const agents = listWidget("agents", "Agents");
+    const claude = listWidget("claude", "Claude");
+    const activity = listWidget("activity", "Activity");
+    const list: WidgetSetting[] = [
+      { id: "agents", visible: false },
+      { id: "git", visible: true },
+      { id: "activity", visible: false },
+    ];
+    const writeWidgets = vi.fn(async () => undefined);
     render(
       <WorkspacePanel
         projectId="p1"
-        services={{ widgets: [], settings: settingsWith([]), openFile: vi.fn(), openView }}
+        services={{
+          widgets: [git.definition, agents.definition, claude.definition, activity.definition],
+          settings: settingsWith(list),
+          openFile: vi.fn(),
+          writeWidgets,
+        }}
+        collapsed={[]}
+        shown
+        onCollapse={vi.fn()}
+        exclude={["activity"]}
+      />,
+    );
+    const add = screen.getByRole("button", { name: "+ Add widget" });
+    add.focus();
+    fireEvent.click(add, { detail: 0 });
+    const menu = screen.getByRole("menu", { name: "Add widget" });
+    // Agents (hidden) and Claude (not in the list) — not Git (shown), not Activity (a tab of its own).
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((i) => i.textContent),
+    ).toEqual([
+      "AgentsClaude Code sessions and their agents",
+      "ClaudeClaude Code's state, model and context",
+    ]);
+    fireEvent.click(within(menu).getByRole("menuitem", { name: /^Agents/ }));
+    expect(writeWidgets).toHaveBeenLastCalledWith("p1", [
+      { id: "git", visible: true },
+      { id: "activity", visible: false },
+      { id: "agents", visible: true },
+    ]);
+    expect(add).toHaveFocus();
+  });
+
+  it("with every widget shown there is no + Add widget; with none, the empty Workspace offers it (T-INV-38, WB-34)", () => {
+    const git = listWidget("git", "Git");
+    const writeWidgets = vi.fn(async () => undefined);
+    const { rerender } = render(
+      <WorkspacePanel
+        projectId="p1"
+        services={{
+          widgets: [git.definition],
+          settings: settingsWith([{ id: "git", visible: true }]),
+          openFile: vi.fn(),
+          writeWidgets,
+        }}
         collapsed={[]}
         shown
         onCollapse={vi.fn()}
       />,
     );
-    expect(screen.getByText(/No widgets to show/)).not.toHaveTextContent("workspace.widgets");
-    fireEvent.click(screen.getByRole("button", { name: "Open Settings" }), { detail: 0 });
-    expect(openView).toHaveBeenCalledWith("p1", "settings");
-    expect(settingsTabRequest.getState().section.p1).toEqual({
-      tab: "project",
-      id: "settings-widgets",
-      focus: true,
-    });
-    clearSettingsSectionRequest("p1");
-    clearSettingsTabRequest("p1");
+    expect(screen.queryByRole("button", { name: "+ Add widget" })).toBeNull();
+    rerender(
+      <WorkspacePanel
+        projectId="p1"
+        services={{
+          widgets: [git.definition],
+          settings: settingsWith([{ id: "git", visible: false }]),
+          openFile: vi.fn(),
+          writeWidgets,
+        }}
+        collapsed={[]}
+        shown
+        onCollapse={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("No widgets in the Workspace.")).not.toHaveTextContent(
+      "workspace.widgets",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "+ Add widget" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /^Git/ }));
+    expect(writeWidgets).toHaveBeenLastCalledWith("p1", [{ id: "git", visible: true }]);
   });
 });

@@ -55,16 +55,20 @@ fn a_refused_call_starts_normally() {
 
 #[test]
 fn no_answer_asks_wait_keeps_waiting_and_a_late_answer_still_hands_over() {
+    // The late answer comes only after the user was asked: no race with the time limit on a busy machine (a 100 ms
+    // sleep against the 30 ms limit lost on a macOS runner, TASK-000023).
     let asked = Arc::new(AtomicU32::new(0));
     let counted = asked.clone();
+    let (was_asked, wait_for_ask) = std::sync::mpsc::channel::<()>();
     let out = hand_over_with(
-        || {
-            std::thread::sleep(Duration::from_millis(100));
+        move || {
+            wait_for_ask.recv().unwrap();
             Ok(())
         },
         SHORT,
         move || {
             counted.fetch_add(1, Ordering::SeqCst);
+            let _ = was_asked.send(());
             Choice::Wait
         },
         || panic!("must not end"),

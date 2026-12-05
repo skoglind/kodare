@@ -112,6 +112,63 @@ describe("inline blame (D-097)", () => {
   });
 });
 
+describe("scroll past the end (TASK-000097)", () => {
+  const padded = () =>
+    document.querySelector<HTMLElement>(".cm-content")!.style.paddingBottom !== "";
+
+  it("View and Edit scroll past the last line; `documents.scrollPastEnd` off stops it at once", async () => {
+    const { store } = setup();
+    act(() => store.getState().open("a.txt"));
+    await waitFor(() => expect(text()).toBe("alpha"));
+    expect(padded()).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(padded()).toBe(true);
+    try {
+      act(() => editorPrefsStore.setState({ scrollPastEnd: false }));
+      expect(padded()).toBe(false);
+      fireEvent.click(screen.getByRole("button", { name: "View" }));
+      expect(padded()).toBe(false);
+    } finally {
+      act(() => editorPrefsStore.setState({ scrollPastEnd: true }));
+    }
+    expect(padded()).toBe(true);
+  });
+});
+
+describe("the minimap (TASK-000096)", () => {
+  const minimap = () => document.querySelector(".cm-editor .cm-minimap");
+
+  it("the Documents window's View and Edit have one; `documents.minimap` off removes it at once", async () => {
+    const { store } = setup({ "c.md": "# Title" }, "", {}, "window");
+    act(() => store.getState().open("a.txt"));
+    await waitFor(() => expect(text()).toBe("alpha"));
+    expect(minimap()).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(minimap()).not.toBeNull();
+    try {
+      act(() => editorPrefsStore.setState({ minimap: false }));
+      expect(minimap()).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "View" }));
+      expect(minimap()).toBeNull();
+    } finally {
+      act(() => editorPrefsStore.setState({ minimap: true }));
+    }
+    expect(minimap()).not.toBeNull();
+    // A rendered view (the Markdown preview) is not an editor: no minimap.
+    act(() => store.getState().open("c.md"));
+    await waitFor(() => expect(activeTitle()).toBe("c.md"));
+    expect(minimap()).toBeNull();
+  });
+
+  it("the main window's panel has none", async () => {
+    const { store } = setup();
+    act(() => store.getState().open("a.txt"));
+    await waitFor(() => expect(text()).toBe("alpha"));
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(minimap()).toBeNull();
+  });
+});
+
 describe("DocumentsPanel", () => {
   it("shows tabs that stay open, the active one selected, a dot on dirty tabs (AC-M3-16)", async () => {
     const { store } = setup();
@@ -178,10 +235,15 @@ describe("DocumentsPanel", () => {
       "aria-pressed",
       "true",
     );
+    // The formatted lines are not the file's: no line numbers; As written has them (TASK-000101).
+    const numbers = () => document.querySelector(".cm-lineNumbers");
+    expect(numbers()).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "As written" }));
     await waitFor(() => expect(text()).toBe("a();b();"));
+    expect(numbers()).not.toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Formatted" }));
     await waitFor(() => expect(text()).toBe("a();\nb();\n"));
+    expect(numbers()).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     await waitFor(() => expect(text()).toBe("a();b();"));
     expect(disk["app.min.js"]).toBe("a();b();");
@@ -346,7 +408,7 @@ describe("CodeMirror views (T-M3-08)", () => {
   const gutters = () => document.querySelector(".cm-lineNumbers");
   const language = () => document.querySelector<HTMLElement>(".documents__code")?.dataset.language;
 
-  it("highlights by type and shows line numbers in Edit, not in View or the Markdown preview (AC-M3-23, -44, D-060, D-068)", async () => {
+  it("highlights by type and shows line numbers in View and Edit, not in the Markdown preview (AC-M3-23, -44, D-068, TASK-000101)", async () => {
     const { store } = setup({
       "main.rs": "fn main() {}\n",
       "notes.txt": "x",
@@ -355,13 +417,19 @@ describe("CodeMirror views (T-M3-08)", () => {
     act(() => store.getState().open("main.rs"));
     await waitFor(() => expect(text()).toBe("fn main() {}\n"));
     expect(language()).toBe("rust");
-    expect(gutters()).toBeNull();
+    // View: read-only, with line numbers and the fold markers beside them (TASK-000101; D-060 had none).
+    expect(screen.getByRole("button", { name: "View" })).toHaveAttribute("aria-pressed", "true");
+    expect(isReadOnly("main.rs")).toBe(true);
+    expect(gutters()).not.toBeNull();
+    expect(document.querySelector(".cm-foldGutter")).not.toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     expect(gutters()).not.toBeNull();
     expect(isReadOnly("main.rs")).toBe(false);
     act(() => store.getState().open("notes.txt"));
     await waitFor(() => expect(text()).toBe("x"));
     expect(language()).toBe("plain");
+    expect(screen.getByRole("button", { name: "View" })).toHaveAttribute("aria-pressed", "true");
+    expect(gutters()).not.toBeNull();
     act(() => store.getState().open("README.md"));
     const preview = await screen.findByRole("textbox", { name: "Preview of README.md (editable)" });
     await waitFor(() => expect(preview.querySelector("h1")?.textContent).toBe("Hi"));
@@ -729,7 +797,7 @@ describe("decision tabs (T-M7-01)", () => {
     act(() => store.getState().openView(D.decisionViewOf("DEC-000012")));
     const body = await screen.findByRole("region", { name: "Decision DEC-000012" });
     await waitFor(() => expect(body).toHaveTextContent("has no decisions/ folder yet"));
-    expect(body).toHaveTextContent("Initialize structure in Settings › Project › AI workspace");
+    expect(body).toHaveTextContent("Create folders in Settings › Project › AI workspace");
   });
 
   it("a read-only file stays read-only until Edit anyway, asked once per tab (T-INV-04, DOC-15)", async () => {

@@ -199,7 +199,11 @@ fn links_inside_loops_and_missing_paths() {
 fn non_utf8_names_are_listed_and_opened() {
     let t = tree();
     let raw = OsStr::from_bytes(b"caf\xe9.txt");
-    std::fs::write(t.root.join("sub").join(raw), "latin-1 name\n").unwrap();
+    match std::fs::write(t.root.join("sub").join(raw), "latin-1 name\n") {
+        // APFS (macOS) refuses a name that is not UTF-8: there is none to list (TASK-000023).
+        Err(e) if e.raw_os_error() == Some(libc::EILSEQ) => return,
+        r => r.unwrap(),
+    }
     let listing = list_dir(&t.root, Path::new("sub"), &no_exclude(), true).unwrap();
     let e = listing
         .entries

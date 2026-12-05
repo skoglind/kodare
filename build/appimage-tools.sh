@@ -19,6 +19,11 @@
 # appimagetool fills in, and the 1024 bytes of its .upd_info section, which hold the update information). The pins are
 # the files the v26.4.373 release was built with (2026-11-28).
 #
+# A machine without the token or a gh login (TASK-000120) builds AppImages once its tool directory is seeded: on a
+# machine that has one, `KODARE_APPIMAGE_ARCH=aarch64 XDG_CACHE_HOME=<dir> build/appimage-tools.sh fetch` fetches the
+# other architecture's files into <dir>/tauri; copy them to ~/.cache/tauri on the other machine. `fetch` there finds
+# them present and checks their SHA-256, as for any download.
+#
 # Update information (T-PUB-10, D-192): build/release.sh passes it in LDAI_UPDATE_INFORMATION, and the plugin's
 # appimagetool writes it into the runtime's .upd_info section (`update-info` reads it back). appimagetool also writes a
 # .zsync beside the bundler's AppImage, but that one names the bundler's file (Kodare_<v>_<arch>.AppImage), not the
@@ -30,13 +35,13 @@
 # (DEC-000045, DEC-000046): `mirror:<asset id>` below is an asset of the private repository BUILD_TOOLS_REPOSITORY
 # (owner/name; its release build-tools-2026-11-28), fetched through the GitHub API with BUILD_TOOLS_TOKEN (a read-only
 # token). The release workflow passes both from secrets; locally the repository defaults to the checkout's own GitHub
-# repository and the token to `gh auth token`. The SHA-256 is checked as for any download, and a
+# repository (`gh`, else the `origin` remote's URL) and the token to `gh auth token`. The SHA-256 is checked as for any download, and a
 # build never falls back to an unchecked file. To move a pin: download the new file, look at what changed upstream, add
 # it to a new build-tools release, put its asset id and SHA-256 here (for linuxdeploy also the hash after the bundler's
 # patch: `dd if=/dev/zero of=<file> bs=1 count=3 seek=8 conv=notrunc`), and prove the build with a test-* tag.
 set -euo pipefail
 
-arch=$(uname -m)
+arch=${KODARE_APPIMAGE_ARCH:-$(uname -m)}
 dir="${XDG_CACHE_HOME:-$HOME/.cache}/tauri"
 # The bundler writes these itself, from the CLI binary (no download).
 generated=(linuxdeploy-plugin-gtk.sh linuxdeploy-plugin-gstreamer.sh)
@@ -58,6 +63,12 @@ mapfile -t mine < <(grep "^[^|]*|$arch|" <<<"$pins")
 
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 
+# owner/name of the checkout's `origin` remote on GitHub (git@github.com:o/n.git, https://github.com/o/n), or nothing.
+origin_repo() {
+  git -C "$(dirname "$0")" remote get-url origin 2>/dev/null |
+    sed -nE 's#^(git@github\.com:|https://github\.com/|ssh://git@github\.com/)([^/]+/[^/]+)$#\2#p' | sed 's/\.git$//'
+}
+
 # Downloads <url> to <file>: a `mirror:<asset id>` through the GitHub API with the build-tools token, else the URL.
 download() { # <url> <file>
   local url=$1 out=$2 token
@@ -65,6 +76,7 @@ download() { # <url> <file>
     local repo
     token=${BUILD_TOOLS_TOKEN:-$(gh auth token 2>/dev/null || true)}
     repo=${BUILD_TOOLS_REPOSITORY:-$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null || true)}
+    [ -n "$repo" ] || repo=$(origin_repo)
     [ -n "$token" ] && [ -n "$repo" ] || {
       echo "${url#mirror:}: a build-tools asset needs BUILD_TOOLS_REPOSITORY and BUILD_TOOLS_TOKEN (or a gh login in" \
         "the repository that holds them); see build/appimage-tools.sh" >&2

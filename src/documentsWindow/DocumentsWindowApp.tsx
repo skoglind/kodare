@@ -3,12 +3,20 @@
 //
 // The header names the project it shows (it follows the active project tab) and has the window's two options,
 // "Always on top" and "Open at start". A tab's menu has "Move to panel": the tab goes back to the main window's
-// Documents panel with its unsaved changes. Ctrl+N opens a new file here.
-import { useEffect } from "react";
+// Documents panel with its unsaved changes. Ctrl+N opens a new file here. Below the editor, its terminal pane
+// (TASK-000100, DocumentsTerminal.tsx): the header's Terminal button or Ctrl+J shows or hides it.
+import { useEffect, useState } from "react";
 import { useStore } from "zustand";
 import { visible } from "../widgets/git/visible";
 import { DocumentsPanel } from "../ui/documents/DocumentsPanel";
-import { matchShortcut, shortcutStore } from "../ui/shortcuts";
+import {
+  matchDocumentsWindowShortcut,
+  matchShortcut,
+  shortcutLabel,
+  shortcutStore,
+} from "../ui/shortcuts";
+import { CloseDialog } from "../ui/CloseDialog";
+import { DocumentsTerminalArea, focusDocumentsTerminal } from "./DocumentsTerminal";
 import type { DocumentsWindowApp as App } from "./bootstrapDocumentsWindow";
 import { currentProject } from "./windowState";
 
@@ -26,6 +34,9 @@ export function DocumentsWindowApp({ app }: DocumentsWindowAppProps) {
   const optionsError = useStore(win, (s) => s.optionsError);
   const notice = useStore(win, (s) => s.notice);
   const bindings = useStore(shortcutStore, (s) => s.bindings);
+  const projects = useStore(win, (s) => s.projects);
+  const terminalShown = useStore(win, (s) => s.terminal.visible);
+  const [terminalZoomed, setTerminalZoomed] = useState(false);
 
   // The title follows the shown project (the backend sets the native title; this is the page's own).
   useEffect(() => {
@@ -50,6 +61,18 @@ export function DocumentsWindowApp({ app }: DocumentsWindowAppProps) {
     window.addEventListener("keydown", on);
     return () => window.removeEventListener("keydown", on);
   }, [app, win, bindings]);
+
+  // The terminal pane (TASK-000100): in the capture phase, so the key works in the terminal and the editor too.
+  useEffect(() => {
+    const on = (e: KeyboardEvent) => {
+      if (matchDocumentsWindowShortcut(e, bindings) !== "documentsTerminal") return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat) toggleTerminal(win);
+    };
+    window.addEventListener("keydown", on, true);
+    return () => window.removeEventListener("keydown", on, true);
+  }, [win, bindings]);
 
   let body;
   if (link.kind === "failed")
@@ -105,6 +128,20 @@ export function DocumentsWindowApp({ app }: DocumentsWindowAppProps) {
           )}
         </div>
         <div className="inbox__options" role="group" aria-label="Window options">
+          {project && link.kind === "live" && (
+            <button
+              type="button"
+              className="inbox__menu-button documents-window__terminal-toggle"
+              aria-pressed={terminalShown}
+              title={terminalToggleTitle(
+                terminalShown,
+                shortcutLabel("documentsTerminal", bindings),
+              )}
+              onClick={() => toggleTerminal(win)}
+            >
+              Terminal
+            </button>
+          )}
           <label className="inbox__option" title="Keep this window above other windows">
             <input
               type="checkbox"
@@ -131,7 +168,40 @@ export function DocumentsWindowApp({ app }: DocumentsWindowAppProps) {
           {visible(message)}
         </p>
       )}
-      <main className="documents-window__body">{body}</main>
+      <main className="documents-window__body">
+        <div className="documents-window__docs" hidden={terminalShown && terminalZoomed}>
+          {body}
+        </div>
+        {project && link.kind === "live" && (
+          <DocumentsTerminalArea
+            app={app}
+            project={project}
+            projects={projects}
+            zoomed={terminalShown && terminalZoomed}
+            setZoomed={setTerminalZoomed}
+          />
+        )}
+      </main>
+      {/* Closing while a command runs in its terminal (TASK-000117): the main window's question. */}
+      <CloseDialog flow={app.closeQuestion} />
     </div>
   );
+}
+
+/**
+ * Shows or hides the terminal pane: shown, it gets the typing focus once it is laid out; hidden while it has the focus,
+ * the focus goes back to the page.
+ */
+function toggleTerminal(win: App["window"]) {
+  const shown = win.getState().terminal.visible;
+  if (shown && document.activeElement?.closest("[data-testid='documents-terminal']"))
+    (document.activeElement as HTMLElement).blur();
+  win.getState().setTerminal({ visible: !shown });
+  if (!shown) setTimeout(() => focusDocumentsTerminal(), 0);
+}
+
+/** The Terminal button's tooltip, with the keys in force. */
+export function terminalToggleTitle(shown: boolean, keys: string): string {
+  const what = shown ? "Hide the terminal" : "Show a terminal in the document's folder";
+  return keys ? `${what} (${keys})` : what;
 }

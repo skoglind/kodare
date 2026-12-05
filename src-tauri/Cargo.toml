@@ -16,7 +16,7 @@ default-run = "kodare"
 # `kodare-decision` binary shares with the app, without Tauri, GTK or WebKit. Test, lint and format with `--workspace`
 # / `--all`.
 [workspace]
-members = [".", "crates/kodare-core", "crates/kodare-decision", "crates/kodare-task"]
+members = [".", "crates/kodare-core", "crates/kodare-decision", "crates/kodare-task", "crates/kodare-repack"]
 
 [lib]
 name = "kodare_lib"
@@ -42,7 +42,6 @@ thiserror = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 libc = "0.2"
 tauri-plugin-dialog = "2"
-tauri-plugin-single-instance = "2"
 portable-pty = "0.9"
 globset = "0.4"
 ignore = "0.4"
@@ -57,20 +56,38 @@ tokio = { version = "1", default-features = false, features = ["time", "rt-multi
 
 # The Linux side of the platform seam (`src/platform/`, T-INV-84, D-297): GTK (clipboard, GIO launches, the
 # WebKitWebView's signals), D-Bus (the portal, logind, FileManager1, the single-instance hand-over, notifications), the
-# native dialog before Tauri and the Secret Service. Another target needs its own (and stops at the platform module's
-# `compile_error!` until it has one, D-298).
+# native dialog before Tauri and the Secret Service. macOS has its own below; another target stops at the platform
+# module's `compile_error!` (D-298).
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
 # The activation token's setters on GDK's Wayland and X11 displays (TASK-000056); already in the tree through Tao.
 gdkwayland-sys = "0.18"
 gdkx11-sys = "0.18"
 zbus = "5"
+# The single-instance hand-over over D-Bus (macOS has its own socket, `platform/macos/instance.rs`; TASK-000122).
+tauri-plugin-single-instance = "2"
 # Already in the tree through tauri-plugin-dialog: the "Kodare is not responding" dialog of a second start, shown
 # before Tauri runs (STAB-22).
 rfd = { version = "0.17", default-features = false, features = ["gtk3"] }
 # Linux's Secret Service only: on another target without a native store feature the crate falls back to a mock store
 # that keeps nothing (PLAT-01).
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+
+# The macOS side of the platform seam (`src/platform/macos/`, TASK-000023, PLAT-13): FSEvents for the file watcher
+# (without a backend feature notify has no watcher on macOS), the Keychain (without `apple-native` keyring silently
+# keeps tokens in a mock store), the native dialog before Tauri (rfd's AppKit backend needs no feature), and the
+# AppKit / Foundation classes the seam calls: the pasteboard, the Trash, the defaults; the application delegate's quit
+# answer, the theme-change notification, the user notification centre and the web view's drag methods
+# (TASK-000122). All already in the tree through Tauri.
+[target.'cfg(target_os = "macos")'.dependencies]
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
+keyring = { version = "3", features = ["apple-native"] }
+rfd = { version = "0.17", default-features = false }
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+block2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSString", "NSUserDefaults", "NSFileManager", "NSURL", "NSError", "NSBundle", "NSNotification", "NSDistributedNotificationCenter", "NSOperation", "NSAppleEventManager", "NSAppleEventDescriptor"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSApplication", "NSResponder"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationTrigger"] }
 
 [dev-dependencies]
 tempfile = "3"

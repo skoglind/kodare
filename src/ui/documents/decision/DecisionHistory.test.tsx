@@ -243,7 +243,7 @@ describe("DecisionHistory", () => {
     expect(
       await screen.findByText("The project's AI workspace has no decisions/ folder yet."),
     ).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Initialize structure" }));
+    fireEvent.click(screen.getByRole("button", { name: "Create folders" }));
     expect(initialize).toHaveBeenCalled();
   });
 

@@ -273,6 +273,42 @@
   flex-direction: column;
 }
 
+/* ---- TASK-000100 begin: the Documents window's terminal pane below the editor ---- */
+.documents-window__docs {
+  flex: 1 1 0;
+  min-height: 80px;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Its share of the body's height comes inline (flex-basis); zoomed, it takes the whole body. */
+.documents-terminal {
+  flex: 0 0 35%;
+  min-height: 60px;
+  display: flex;
+  flex-direction: column;
+}
+
+.documents-terminal--zoomed {
+  flex: 1 1 0;
+}
+
+.documents-terminal__pane {
+  position: relative;
+}
+
+/* The document's folder offered while the shell is busy: floats below the pane's header like the resume bar. */
+.documents-terminal__suggest,
+.documents-terminal__gate {
+  top: 26px;
+}
+
+.documents-window__terminal-toggle[aria-pressed="true"] {
+  color: var(--text);
+  border-color: var(--accent);
+}
+/* ---- TASK-000100 end ---- */
+
 .tasks-window__body {
   flex: 1;
   min-height: 0;

@@ -24,15 +24,15 @@ describe("useStatusNote", () => {
     expect(result.current[0]).toBeNull();
   });
 
-  it('a step still running ("Saving…") stays the line until its outcome', () => {
+  it('a slow step still running ("Testing the connection…") stays the line until its outcome', () => {
     const toast = vi.fn();
     const wrapper = ({ children }: { children: ReactNode }) => (
       <SuccessToast.Provider value={toast}>{children}</SuccessToast.Provider>
     );
     const { result } = renderHook(() => useStatusNote<Note>(), { wrapper });
-    act(() => result.current[1]({ error: false, text: "Saving\u2026" }));
+    act(() => result.current[1]({ error: false, text: "Testing the connection\u2026" }));
     expect(toast).not.toHaveBeenCalled();
-    expect(result.current[0]).toEqual({ error: false, text: "Saving\u2026" });
+    expect(result.current[0]).toEqual({ error: false, text: "Testing the connection\u2026" });
     act(() => result.current[1]({ error: false, text: "Saved." }));
     expect(toast).toHaveBeenCalledWith("Saved.");
     expect(result.current[0]).toBeNull();

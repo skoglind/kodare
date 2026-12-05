@@ -70,6 +70,12 @@ export interface DocumentsServices {
   otherPlace?: { label: string; move(projectId: string, id: string): void };
   /** Opens the Documents window (the panel's button beside New file; TASK-000090). */
   openWindow?(): void;
+  /**
+   * Types `cd` to project folder `folder` (relative) into the project's idle Personal terminal (`terminal_cd`): the
+   * way to a pager for a file too large to show whole (TASK-000098). The main window only; absent in the Documents
+   * window, which has no terminal.
+   */
+  openInTerminal?(projectId: string, folder: string): Promise<void>;
 }
 
 export interface DocumentsHostValue extends DocumentsServices {

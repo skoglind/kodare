@@ -38,9 +38,17 @@ pub enum Resolver {
     Walk,
 }
 
+/// The "resolve only" open flag: Linux's `O_PATH`; on macOS a flag of Kodare's own that the walk turns into an open
+/// by the entry's type (`beneath_macos`). Callers pass it wherever they mean `O_PATH`.
+#[cfg(target_os = "linux")]
+pub const O_PATH: libc::c_int = libc::O_PATH;
+#[cfg(target_os = "macos")]
+pub use super::beneath_macos::O_PATH;
+
 /// Links followed while resolving one path (the kernel's own limit is 40).
 const MAX_LINK_HOPS: u32 = 40;
 /// `openat2` answers `EAGAIN` when a rename raced a `..` step; it is retried this many times.
+#[cfg(target_os = "linux")]
 const MAX_EAGAIN: u32 = 16;
 
 static DETECTED: OnceLock<Resolver> = OnceLock::new();
@@ -62,7 +70,8 @@ pub fn resolver() -> Resolver {
             return Resolver::Walk;
         }
         let (resolver, why) = detect(probe_openat2);
-        if let Some(why) = why {
+        // macOS has no openat2: the walk is its resolver, not a fallback worth a line.
+        if let Some(why) = why.filter(|_| cfg!(target_os = "linux")) {
             eprintln!(
                 "kodare: openat2(RESOLVE_BENEATH) is not available ({why}); paths inside a project are resolved \
                  component by component with O_NOFOLLOW instead (the same confinement to the root)"
@@ -95,9 +104,16 @@ pub fn detect(probe: impl FnOnce() -> io::Result<()>) -> (Resolver, Option<io::E
 }
 
 /// Opens `/` and then `.` beneath it with the flags the module uses.
+#[cfg(target_os = "linux")]
 fn probe_openat2() -> io::Result<()> {
-    let root = open_path(Path::new("/"), libc::O_PATH | libc::O_DIRECTORY)?;
-    openat2(root.as_fd(), c".", libc::O_PATH | libc::O_DIRECTORY, 0).map(drop)
+    let root = open_path(Path::new("/"), O_PATH | libc::O_DIRECTORY)?;
+    openat2(root.as_fd(), c".", O_PATH | libc::O_DIRECTORY, 0).map(drop)
+}
+
+/// macOS has no `openat2`.
+#[cfg(target_os = "macos")]
+fn probe_openat2() -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
 /// The error for a resolution that would leave the root.
@@ -132,6 +148,10 @@ fn check(rc: libc::c_int) -> io::Result<libc::c_int> {
 /// Opens an absolute or working-directory path as it is (the root itself, a dropped item's folder).
 pub fn open_path(path: &Path, flags: libc::c_int) -> io::Result<OwnedFd> {
     let c = cstr(path.as_os_str())?;
+    #[cfg(target_os = "macos")]
+    if flags & O_PATH != 0 {
+        return super::beneath_macos::open_path_like(libc::AT_FDCWD, &c, flags);
+    }
     // SAFETY: a valid NUL-terminated path; the result is a new descriptor we own.
     let fd = check(unsafe { libc::open(c.as_ptr(), flags | libc::O_CLOEXEC) })?;
     // SAFETY: `fd` was just returned by open(2) and is owned by nobody else.
@@ -144,6 +164,10 @@ fn openat(
     flags: libc::c_int,
     mode: libc::mode_t,
 ) -> io::Result<OwnedFd> {
+    #[cfg(target_os = "macos")]
+    if flags & O_PATH != 0 {
+        return super::beneath_macos::open_path_like(dir.as_raw_fd(), name, flags);
+    }
     loop {
         // SAFETY: valid descriptor and NUL-terminated name; mode is read only with O_CREAT / O_TMPFILE.
         let rc = unsafe {
@@ -163,10 +187,24 @@ fn openat(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn creates(flags: libc::c_int) -> bool {
     flags & libc::O_CREAT != 0 || flags & libc::O_TMPFILE == libc::O_TMPFILE
 }
 
+/// macOS has no `O_TMPFILE`.
+#[cfg(target_os = "macos")]
+fn creates(flags: libc::c_int) -> bool {
+    flags & libc::O_CREAT != 0
+}
+
+/// macOS has no `openat2` ([`resolver`] never selects it there; a test forcing it gets `ENOSYS`).
+#[cfg(target_os = "macos")]
+fn openat2(_: BorrowedFd, _: &CStr, _: libc::c_int, _: libc::mode_t) -> io::Result<OwnedFd> {
+    Err(io::Error::from_raw_os_error(libc::ENOSYS))
+}
+
+#[cfg(target_os = "linux")]
 fn openat2(
     dir: BorrowedFd,
     path: &CStr,
@@ -270,7 +308,7 @@ fn walk(
         }
         let last = todo.is_empty();
         let c = cstr(&name)?;
-        let entry = match openat(cur, &c, libc::O_PATH | libc::O_NOFOLLOW, 0) {
+        let entry = match openat(cur, &c, O_PATH | libc::O_NOFOLLOW, 0) {
             Ok(fd) => fd,
             Err(e) if last && e.kind() == io::ErrorKind::NotFound && creates(flags) => {
                 // Created here, never through a link: one that appears meanwhile fails the call (EEXIST/ELOOP).
@@ -306,7 +344,7 @@ fn walk(
             stack.push(entry);
             continue;
         }
-        if flags & libc::O_PATH != 0 && (nofollow || kind != libc::S_IFLNK) {
+        if flags & O_PATH != 0 && (nofollow || kind != libc::S_IFLNK) {
             // `entry` is already this open (O_PATH, not following); recheck O_DIRECTORY on it.
             if flags & libc::O_DIRECTORY != 0 && kind != libc::S_IFDIR {
                 return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
@@ -363,7 +401,7 @@ fn rel_of<'a>(root: &Path, path: &'a Path) -> io::Result<&'a Path> {
 
 /// A descriptor of the canonical `root` (a directory, `O_PATH`).
 pub fn open_root(root: &Path) -> io::Result<OwnedFd> {
-    open_path(root, libc::O_PATH | libc::O_DIRECTORY)
+    open_path(root, O_PATH | libc::O_DIRECTORY)
 }
 
 /// Opens `path` — relative to `root`, or absolute below it (the guard's canonical result) — beneath `root`.
@@ -385,7 +423,7 @@ pub fn open_file(root: &Path, path: &Path, flags: libc::c_int) -> io::Result<Fil
 
 /// A directory beneath `root` (`O_PATH`, usable for the `*at` calls).
 pub fn open_dir(root: &Path, path: &Path) -> io::Result<OwnedFd> {
-    open(root, path, libc::O_PATH | libc::O_DIRECTORY, 0)
+    open(root, path, O_PATH | libc::O_DIRECTORY, 0)
 }
 
 /// The directory of an entry, opened beneath the root, and the entry's name in it.
@@ -448,7 +486,11 @@ pub fn rename_at(
     noreplace: bool,
 ) -> io::Result<()> {
     let (from, to) = (cstr(from)?, cstr(to)?);
+    #[cfg(target_os = "macos")]
+    return super::beneath_macos::rename(from_dir, &from, to_dir, &to, noreplace);
+    #[cfg(target_os = "linux")]
     let flags = if noreplace { libc::RENAME_NOREPLACE } else { 0 };
+    #[cfg(target_os = "linux")]
     // SAFETY: valid descriptors and NUL-terminated names.
     check(unsafe {
         libc::renameat2(
@@ -522,6 +564,22 @@ pub fn readlink_at(dir: BorrowedFd, name: &OsStr) -> io::Result<std::path::PathB
     let c = cstr(name)?;
     let mut buf = vec![0u8; 256];
     loop {
+        // macOS cannot read a link through `readlinkat(fd, "")`: the link's own descriptor (`O_SYMLINK`) is read.
+        #[cfg(target_os = "macos")]
+        let n = if name.is_empty() {
+            super::beneath_macos::freadlink(dir, &mut buf)
+        } else {
+            // SAFETY: valid descriptor, NUL-terminated name, `buf` writable for its length.
+            unsafe {
+                libc::readlinkat(
+                    dir.as_raw_fd(),
+                    c.as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            }
+        };
+        #[cfg(target_os = "linux")]
         // SAFETY: valid descriptor, NUL-terminated name, `buf` writable for its length.
         let n = unsafe {
             libc::readlinkat(
@@ -606,7 +664,15 @@ pub fn entries(dir: BorrowedFd, max: usize, stop: &dyn Fn() -> bool) -> io::Resu
         }
         // readdir signals the end and errors both with NULL; errno tells them apart.
         // SAFETY: errno location of this thread.
-        unsafe { *libc::__errno_location() = 0 };
+        #[cfg(target_os = "linux")]
+        unsafe {
+            *libc::__errno_location() = 0
+        };
+        #[cfg(target_os = "macos")]
+        // SAFETY: as above (`__error` is macOS's errno location).
+        unsafe {
+            *super::beneath_macos::errno() = 0
+        };
         // SAFETY: `stream` is a valid open directory stream.
         let item = unsafe { libc::readdir(stream) };
         if item.is_null() {
@@ -744,7 +810,7 @@ mod tests {
             // The last component with O_NOFOLLOW: a link is refused (ELOOP), or opened itself with O_PATH.
             let e = open(&root, Path::new("lf"), libc::O_RDONLY | libc::O_NOFOLLOW, 0).unwrap_err();
             assert_eq!(e.raw_os_error(), Some(libc::ELOOP), "{r:?}");
-            let fd = open(&root, Path::new("lf"), libc::O_PATH | libc::O_NOFOLLOW, 0).unwrap();
+            let fd = open(&root, Path::new("lf"), O_PATH | libc::O_NOFOLLOW, 0).unwrap();
             assert_eq!(
                 fstat(fd.as_fd()).unwrap().st_mode & libc::S_IFMT,
                 libc::S_IFLNK

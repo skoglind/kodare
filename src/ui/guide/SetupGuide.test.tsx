@@ -26,6 +26,8 @@ const full = (patch: Partial<EffectiveSettings> = {}): EffectiveSettings => ({
     autoStart: true,
     autoInstall: false,
     path: null,
+    args: [],
+    argsEditable: true,
     resumeFromWorklog: true,
     pollSeconds: 15,
     pollUnfocusedSeconds: 60,
@@ -117,12 +119,14 @@ describe("SetupGuide", () => {
 
   it("the widgets step sets the widgets new projects start with", async () => {
     const { write, dialog } = setup("widgets");
+    // Jira's tab starts off (TASK-000109, DEC-000051 `default_tabs`); ticking it writes the default list with it on.
     const jira = within(dialog()).getByRole("checkbox", { name: /^Jira/ });
-    expect(jira).toBeChecked();
+    expect(jira).not.toBeChecked();
     expect(dialog()).toHaveTextContent("needs a Jira site and an API token");
+    expect(dialog()).toHaveTextContent("in its Workspace");
     await act(async () => fireEvent.click(jira));
     expect(write).toHaveBeenCalledWith(
-      [{ key: "workspace.widgets", value: withWidget(DEFAULT_WIDGETS, "jira", false) }],
+      [{ key: "workspace.widgets", value: withWidget(DEFAULT_WIDGETS, "jira", true) }],
       "g1",
     );
   });

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Merged into the bundle's Info.plist by Tauri on macOS (tauri.macos.conf.json, TASK-000023). macOS asks the user
+  before an app (or a program started in its terminals) reads the protected folders; these are the reasons it shows.
+-->
+<plist version="1.0">
+<dict>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>Kodare opens projects and runs your tools in the folders you choose, including your Desktop.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>Kodare opens projects and runs your tools in the folders you choose, including Documents.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>Kodare opens projects and runs your tools in the folders you choose, including Downloads.</string>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>Kodare opens projects and runs your tools on the drives you choose.</string>
+  <key>NSNetworkVolumesUsageDescription</key>
+  <string>Kodare opens projects and runs your tools on the network volumes you choose.</string>
+</dict>
+</plist>

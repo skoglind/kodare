@@ -7,6 +7,7 @@ import {
   DEFAULT_LOOK,
   followAppearance,
   fontFamilyOf,
+  monoFont,
   nextZoom,
   themeOf,
   type LookSettings,
@@ -161,6 +162,9 @@ describe("the look: zoom and fonts (T-INV-73)", () => {
     expect(fontFamilyOf("")).toBe("monospace");
     expect(fontFamilyOf("  ")).toBe("monospace");
     expect(fontFamilyOf("Iosevka")).toBe("Iosevka");
+    // macOS (TASK-000122): WKWebView's `monospace` is Courier, so the system's monospace font comes first.
+    expect(monoFont(true)).toBe("ui-monospace, Menlo, monospace");
+    expect(monoFont(false)).toBe("monospace");
   });
 
   it("steps the zoom like a browser, within 50–300 %, and resets to 100 %", () => {

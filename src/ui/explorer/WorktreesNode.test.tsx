@@ -100,6 +100,7 @@ function setup(initial: WorktreeList, explorer: Partial<ExplorerState> = {}) {
     clipboardWrite: vi.fn(async () => undefined),
     searchStart: vi.fn(async () => "s"),
     searchCancel: vi.fn(async () => undefined),
+    fsListFiles: vi.fn(async () => ({ files: [], limited: false })),
   };
   const worktrees: WorktreeServices = {
     list: vi.fn(async () => current),

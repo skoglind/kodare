@@ -178,7 +178,7 @@ pub fn check(
     if status_at(config_dir, project, root, gate).allowed {
         return Ok(());
     }
-    Err(AppError::Invalid(
+    Err(AppError::Gated(
         "The terminals of this folder have not been started: Kodare has not opened it before. Trust the project or \
          start them in the terminal pane."
             .into(),
@@ -247,7 +247,11 @@ mod tests {
                 trusted: false
             }
         );
-        assert!(check(Some(&cfg), &uuid(1), root, &gate).is_err());
+        // Its own kind (TASK-000117): the Documents window tells it from other start failures.
+        assert_eq!(
+            check(Some(&cfg), &uuid(1), root, &gate).unwrap_err().kind(),
+            "Gated"
+        );
         assert!(check(None, &uuid(1), root, &gate).is_err());
     }
 

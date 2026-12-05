@@ -1,17 +1,20 @@
-// The project's CLAUDE.md block in Settings (TASK-000070, REQ-INT-04 / -05, AC-M8-05 / -06): its state, and adding or
-// updating it. A missing CLAUDE.md is created holding only the block; any change to an existing file is shown as a
-// diff first and written only after the user confirms, through the documents' save (the version read as baseline, a
-// backup of the file before). A block changed by hand or by a newer Kodare needs the same confirmation; broken or
-// doubled markers are explained, never fixed by Kodare.
+// The project's CLAUDE.md block, a step of Settings › This project › Kodare in this project (TASK-000070, TASK-000111,
+// REQ-INT-04 / -05, AC-M8-05 / -06): its state, and adding or updating it. A missing CLAUDE.md is created holding only
+// the block; any change to an existing file is shown as a diff first and written only after the user confirms, through
+// the documents' save (the version read as baseline, a backup of the file before). A block changed by hand or by a
+// newer Kodare needs the same confirmation; broken or doubled markers are explained, never fixed by Kodare.
 import { useCallback, useEffect, useState } from "react";
 import { toIpcError } from "../../ipc/errors";
 import type { Baseline, BlockPlan, BlockState, WriteOutcome } from "../../ipc/types";
 import { visible } from "../../widgets/git/visible";
+import { DialogButton } from "../common/DialogCard";
+import { Step } from "../settings/Step";
+import { useStatusNote } from "../settings/statusNote";
 import { BlockPreview } from "./BlockPreview";
 import { CLAUDE_MD_VERSION } from "./claudeMd";
-import { useStatusNote } from "../settings/statusNote";
+import { fileText, needsAttention } from "./integration";
 
-/** A file with a managed block, as the section reads, plans and writes it. */
+/** A file with a managed block, as the step reads, plans and writes it. */
 export interface ManagedFileServices {
   /** The file's text and baseline; null when it does not exist. */
   read(projectId: string): Promise<{ text: string; baseline: Baseline } | null>;
@@ -21,9 +24,10 @@ export interface ManagedFileServices {
   plan(projectId: string, text: string, confirmed: boolean): Promise<BlockPlan>;
 }
 
-type Loaded = { text: string | null; baseline: Baseline | null; plan: BlockPlan };
 type View =
-  { kind: "loading" } | { kind: "error"; message: string } | ({ kind: "loaded" } & Loaded);
+  | { kind: "loading" }
+  | { kind: "error"; message: string }
+  | { kind: "loaded"; text: string | null; baseline: Baseline | null; plan: BlockPlan };
 
 export function blockLabel(state: BlockState, exists: boolean): string {
   switch (state.kind) {
@@ -46,12 +50,26 @@ export function blockLabel(state: BlockState, exists: boolean): string {
   }
 }
 
-export function ClaudeMdSection({
+/**
+ * The step "CLAUDE.md": the file's name and its block's state on the step's line; below it the one action that applies
+ * (create, add, update or review the update), its preview and outcome. `blocked`: the AI workspace is not ready (the
+ * block names its folders). `check` changing reads the file again (the card's Check again).
+ */
+export function ClaudeMdStep({
+  n,
   projectId,
   services,
+  name = "CLAUDE.md",
+  blocked = false,
+  check = 0,
 }: {
+  n: number;
   projectId: string;
   services: ManagedFileServices;
+  /** Where the file is (`.claude/CLAUDE.md` in the Kodare layout). */
+  name?: string;
+  blocked?: boolean;
+  check?: number;
 }) {
   const [view, setView] = useState<View>({ kind: "loading" });
   const [preview, setPreview] = useState<{ after: string } | null>(null);
@@ -69,17 +87,24 @@ export function ClaudeMdSection({
   }, [projectId, services]);
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, check]);
 
-  if (view.kind === "loading") return <p className="settings__note">…</p>;
+  const id = "settings-claude-md";
+  const title = "CLAUDE.md";
+  if (view.kind === "loading") return <Step n={n} id={id} title={title} state="…" done={false} />;
   if (view.kind === "error")
     return (
-      <p className="settings__status settings__status--error" role="alert">
-        Could not read CLAUDE.md: {visible(view.message)}
-      </p>
+      <Step
+        n={n}
+        id={id}
+        title={title}
+        state={visible(fileText(name, { kind: "error", message: view.message }))}
+        done={false}
+      />
     );
   const exists = view.text !== null;
   const kind = view.plan.state.kind;
+  const confirmed = kind === "userModified" || kind === "newer";
 
   const write = async (next: string) => {
     setBusy(true);
@@ -88,14 +113,14 @@ export function ClaudeMdSection({
       const outcome = await services.write(projectId, next, view.baseline);
       setNote(
         outcome.kind === "saved"
-          ? { error: false, text: exists ? "CLAUDE.md saved." : "CLAUDE.md created." }
+          ? { error: false, text: exists ? `${name} saved.` : `${name} created.` }
           : {
               error: true,
-              text: "CLAUDE.md changed on disk since it was read; nothing was written. Look again.",
+              text: `${name} changed on disk since it was read; nothing was written. Check again.`,
             },
       );
     } catch (e) {
-      setNote({ error: true, text: `Could not write CLAUDE.md: ${toIpcError(e).message}` });
+      setNote({ error: true, text: `Could not write ${name}: ${toIpcError(e).message}` });
     } finally {
       setBusy(false);
       await load();
@@ -105,11 +130,7 @@ export function ClaudeMdSection({
   const start = async () => {
     setNote(null);
     try {
-      const plan = await services.plan(
-        projectId,
-        view.text ?? "",
-        kind === "userModified" || kind === "newer",
-      );
+      const plan = await services.plan(projectId, view.text ?? "", confirmed);
       if (plan.next === null)
         return setNote({ error: true, text: plan.refused ?? "Not possible." });
       if (!exists) return void write(plan.next);
@@ -122,42 +143,66 @@ export function ClaudeMdSection({
     kind === "notInstalled"
       ? exists
         ? "Add Kodare's block…"
-        : "Create CLAUDE.md with Kodare's block"
+        : "Create CLAUDE.md"
       : kind === "updateAvailable"
         ? "Update Kodare's block…"
-        : kind === "userModified" || kind === "newer"
+        : confirmed
           ? "Review the update…"
           : null;
+  // Said below the line where the short state does not tell what happens or what to do.
+  const explain =
+    kind === "notInstalled"
+      ? exists
+        ? "Kodare adds its block at the end; you see the change before it is written."
+        : "Kodare creates it holding only its block."
+      : kind === "upToDate"
+        ? null
+        : blockLabel(view.plan.state, exists);
+  const part = { kind: "block", exists, state: view.plan.state } as const;
   return (
-    <div className="settings__section-state">
-      <span role="status">{visible(blockLabel(view.plan.state, exists))}</span>
-      {action && (
-        <button type="button" disabled={busy} onClick={() => void start()}>
-          {action}
-        </button>
+    <Step
+      n={n}
+      id={id}
+      title={title}
+      state={visible(fileText(name, part))}
+      done={!needsAttention(part)}
+    >
+      {(explain || action) && (
+        <div className="settings__section-state">
+          {explain && <span className="settings__note">{visible(explain)}</span>}
+          {action && (
+            <DialogButton
+              kind={kind === "notInstalled" ? "accent" : "neutral"}
+              disabled={busy || blocked}
+              onClick={() => void start()}
+            >
+              {action}
+            </DialogButton>
+          )}
+          {action && blocked && (
+            <span className="settings__note">Once the AI workspace is ready.</span>
+          )}
+        </div>
       )}
-      <button type="button" disabled={busy} onClick={() => void load()}>
-        Look again
-      </button>
       {note && (
-        <span
+        <p
           className={`settings__status${note.error ? " settings__status--error" : ""}`}
           role={note.error ? "alert" : "status"}
         >
           {visible(note.text)}
-        </span>
+        </p>
       )}
       {preview && (
         <BlockPreview
-          title="Change CLAUDE.md"
+          title={`Change ${name}`}
           intro={
-            kind === "userModified" || kind === "newer"
-              ? "Kodare's block replaces the one in CLAUDE.md, including the changes made in it; the rest of the file stays as it is. A backup of the file is kept."
+            confirmed
+              ? `Kodare's block replaces the one in ${name}, including the changes made in it; the rest of the file stays as it is. A backup of the file is kept.`
               : "Only Kodare's block changes; the rest of the file stays as it is. A backup of the file is kept."
           }
           before={view.text ?? ""}
           after={preview.after}
-          confirmLabel="Write CLAUDE.md"
+          confirmLabel={`Write ${name}`}
           onConfirm={() => {
             const next = preview.after;
             setPreview(null);
@@ -166,6 +211,6 @@ export function ClaudeMdSection({
           onCancel={() => setPreview(null)}
         />
       )}
-    </div>
+    </Step>
   );
 }

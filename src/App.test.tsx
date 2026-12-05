@@ -284,7 +284,7 @@ describe("App shell", () => {
     expect(screen.getByRole("dialog", { name: "Welcome to Kodare" })).toBeInTheDocument();
   });
 
-  it("Settings' Run the guide… opens the guide; closing it clears the request (TASK-000087)", async () => {
+  it("Settings' Setup guide… opens the guide; closing it clears the request (TASK-000087)", async () => {
     renderApp([], undefined, {
       guide: {
         settings: { store: createGlobalSettingsStore(), write: vi.fn(async () => undefined) },
@@ -587,10 +587,16 @@ describe("App shell", () => {
 describe("global shortcuts are stopped before the terminal (F-M2-T-01)", () => {
   // The terminal (xterm) reads keydown on an element inside the terminal area. The app's window listener must run
   // in the capture phase and stop every app shortcut there, or the shell would receive the keys as well.
-  // Ctrl+N goes to the shell from a terminal (its own test below); the one-panel focus keys are unbound by default.
+  // Ctrl+N goes to the shell from a terminal (its own test below); the one-panel focus keys are unbound by default;
+  // the Documents window's terminal key acts in that window only (TASK-000100).
   type Stopped = Exclude<
     ShortcutAction,
-    "newDocument" | "focusPersonal" | "focusExplorer" | "focusDocuments" | DocumentAction
+    | "newDocument"
+    | "focusPersonal"
+    | "focusExplorer"
+    | "focusDocuments"
+    | "documentsTerminal"
+    | DocumentAction
   >;
   const KEYS: Record<Stopped, KeyboardEventInit> = {
     openFolder: { key: "N", ctrlKey: true, shiftKey: true },

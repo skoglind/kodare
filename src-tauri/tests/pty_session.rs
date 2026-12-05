@@ -76,7 +76,13 @@ fn sh_spec(cwd: &Path) -> SpawnSpec {
         program: PathBuf::from("/bin/sh"),
         args: vec![],
         cwd: cwd.to_path_buf(),
-        env: vec![("PS1".into(), "$ ".into()), ("ENV".into(), "".into())],
+        // An empty HISTFILE: the interactive shell (bash as `sh`) keeps no history, so the commands typed here never
+        // end up in the user's own `~/.bash_history` (TASK-000115).
+        env: vec![
+            ("PS1".into(), "$ ".into()),
+            ("ENV".into(), "".into()),
+            ("HISTFILE".into(), "".into()),
+        ],
         env_remove: vec![],
         cols: 80,
         rows: 24,
@@ -90,15 +96,9 @@ fn spawn(spec: SpawnSpec) -> (Session, Collector) {
 }
 
 /// Running, not a zombie: in a container without an init (CI's), nothing reaps the killed jobs, which then stay in
-/// /proc as zombies (state Z) — ended all the same.
+/// /proc as zombies (state Z) — ended all the same. Through the platform seam, so macOS reads it too (TASK-000023).
 fn alive(pid: i32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        // The state follows the command name in parentheses, which may itself hold spaces and parentheses.
-        Ok(stat) => stat
-            .rsplit_once(')')
-            .is_none_or(|(_, rest)| !rest.trim_start().starts_with('Z')),
-        Err(_) => false,
-    }
+    kodare_lib::platform::process::session_tty(pid).is_some_and(|s| !s.zombie)
 }
 
 // AC-M2-01
@@ -319,11 +319,15 @@ fn ctrl_c_interrupts_the_foreground_job_and_busy_follows_it() {
 #[test]
 fn a_login_shell_gets_the_terminal_environment() {
     let dir = tempfile::tempdir().unwrap();
-    let spec = SpawnSpec::login_shell(PathBuf::from("/bin/sh"), dir.path().to_path_buf(), 80, 24);
+    let mut spec =
+        SpawnSpec::login_shell(PathBuf::from("/bin/sh"), dir.path().to_path_buf(), 80, 24);
     assert_eq!(spec.args, ["-l"]);
     assert_eq!(spec.env, terminal_env());
     // D-025 wiring: the login shell drops a surrounding Claude Code session's variables (none when not inside one).
     assert_eq!(spec.env_remove, claude_session_vars(std::env::vars_os()));
+    // Its home is the test's folder: the shell reads neither the user's own login files nor writes their
+    // `~/.bash_history` (TASK-000115).
+    spec.env.push(("HOME".into(), dir.path().into()));
     let (s, c) = spawn(spec);
     s.write(b"echo \"<$TERM|$COLORTERM|$TERM_PROGRAM|${HOME:+home}>\"\n")
         .unwrap();
@@ -343,9 +347,24 @@ fn fifty_megabytes_of_output_arrive_completely_and_in_order() {
     let info = c.wait_exit();
     assert_eq!(info.code, Some(0));
     let out = c.output();
-    // 25 000 000 lines "y\n"; the terminal turns each "\n" into "\r\n".
-    assert_eq!(out.len(), 75_000_000);
-    assert!(out.chunks(3).all(|line| line == b"y\r\n"));
+    // macOS's tty repeats the CR of ONLCR now and then when its output queue fills ("y\r\r\n"; TASK-000023): the same
+    // on a screen. What this test is about — every byte of the program's output, in order — is checked after it.
+    let out = if cfg!(target_os = "macos") {
+        collapse_repeated_cr(&out)
+    } else {
+        out
+    };
+    // 25 000 000 lines "y\n"; the terminal turns each "\n" into "\r\n". On a mismatch, show where and what.
+    let first_bad = out.chunks(3).position(|line| line != b"y\r\n");
+    if out.len() != 75_000_000 || first_bad.is_some() {
+        let at = first_bad.map_or(out.len().min(75_000_000), |i| i * 3);
+        let shown = &out[at.saturating_sub(12)..out.len().min(at + 700)];
+        panic!(
+            "{} bytes, first difference at byte {at}: {:?}",
+            out.len(),
+            String::from_utf8_lossy(shown)
+        );
+    }
 }
 
 // D-025: Kodare started from inside a Claude Code session must not hand that session's variables to its terminals.
@@ -411,4 +430,28 @@ fn removed_variables_are_not_inherited_by_the_terminal() {
     let (s, c) = spawn(spec);
     s.write(b"echo \"<${HOME:-gone}>\"\n").unwrap();
     c.wait_output("<gone>");
+}
+
+/// `bytes` with each run of CRs before a LF cut to one ("\r\r\n" → "\r\n").
+fn collapse_repeated_cr(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\r'
+            && out.last() == Some(&b'\r')
+            && bytes[i..].iter().find(|&&c| c != b'\r') == Some(&b'\n')
+        {
+            continue;
+        }
+        out.push(b);
+    }
+    out
+}
+
+#[test]
+fn repeated_crs_before_a_newline_collapse_and_nothing_else_changes() {
+    assert_eq!(
+        collapse_repeated_cr(b"y\r\r\ny\r\ny\r\r\r\n"),
+        b"y\r\ny\r\ny\r\n"
+    );
+    assert_eq!(collapse_repeated_cr(b"a\r\rb\r\n"), b"a\r\rb\r\n");
 }

@@ -19,7 +19,7 @@ export function RunNoticeCard({
   const { dismiss, keepDrafts } = store.getState();
   const offerLine =
     drafts.kind === "on"
-      ? "Drafts of unsaved documents are kept from now on (Settings › General)."
+      ? "Drafts of unsaved documents are kept from now on (Settings › Global › Editor and documents)."
       : drafts.kind === "saving"
         ? "Turning on drafts…"
         : drafts.kind === "failed"

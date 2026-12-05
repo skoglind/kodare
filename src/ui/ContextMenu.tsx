@@ -3,7 +3,8 @@
 // always on the highlighted item (roving tabindex), so what a screen reader announces is what Enter runs. A menu may
 // carry a first line naming what it is for (`heading`, not an item) and may be filled after it opened (`busy` while
 // it waits; the first enabled item takes the focus when the items arrive, T-INV-42). An item may be an on/off one
-// (`checked`: a menuitemcheckbox with a ✓, T-INV-48's Inbox window options).
+// (`checked`: a menuitemcheckbox with a ✓, T-INV-48's Inbox window options), carry an icon before its label and a
+// second, dimmed line saying what it does (`detail`: the Workspace's + Add widget, TASK-000109).
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 export interface MenuItem {
@@ -14,6 +15,30 @@ export interface MenuItem {
   hint?: string;
   /** An on/off item (`menuitemcheckbox`, a ✓ when on); absent for a plain item. */
   checked?: boolean;
+  /** An icon before the label (decorative: the label says what the item does). */
+  icon?: "remove";
+  /** A second, dimmed line under the label: what the item does or shows (part of its accessible name). */
+  detail?: string;
+}
+
+/** The menu's icons: small strokes in the text colour (no emoji, which ignore the theme). */
+function MenuIcon({ icon }: { icon: NonNullable<MenuItem["icon"]> }) {
+  switch (icon) {
+    case "remove":
+      // A bin.
+      return (
+        <svg className="menu__icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <path
+            d="M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.8 6.5v4.5M9.2 6.5v4.5"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+  }
 }
 
 export interface ContextMenuProps {
@@ -139,6 +164,8 @@ export function ContextMenu({
           type="button"
           role={it.checked === undefined ? "menuitem" : "menuitemcheckbox"}
           aria-checked={it.checked}
+          // The second line is read after a pause, not run into the label.
+          aria-label={it.detail ? `${it.label}, ${it.detail}` : undefined}
           tabIndex={i === focus ? 0 : -1}
           className={`menu__item${i === focus ? " menu__item--focus" : ""}`}
           disabled={it.disabled}
@@ -147,13 +174,21 @@ export function ContextMenu({
           onMouseEnter={() => !it.disabled && setFocus(i)}
           onClick={() => choose(i)}
         >
-          <span>
+          <span className="menu__label">
             {it.checked !== undefined && (
               <span className="menu__check" aria-hidden="true">
                 {it.checked ? "✓" : ""}
               </span>
             )}
-            {it.label}
+            {it.icon && <MenuIcon icon={it.icon} />}
+            {it.detail ? (
+              <span className="menu__text">
+                {it.label}
+                <span className="menu__detail">{it.detail}</span>
+              </span>
+            ) : (
+              it.label
+            )}
           </span>
           {it.hint && (
             <span className="menu__hint" aria-hidden="true">

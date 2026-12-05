@@ -33,9 +33,13 @@
 # The AUR package kodare-bin (T-INV-83, PLAT-10, DEC-000016): the aur job writes its PKGBUILD from the release's
 # SHA256SUMS (build/aur-pkgbuild.sh) and pushes it to the AUR when the secret AUR_SSH_KEY is set (see the job).
 #
+# The Flatpak repository (TASK-000047, T-PUB-07h): the flatpak-sources, flatpak and flatpak-repo jobs build the Flatpak
+# and publish a signed OSTree repository at https://kodare.app/flatpak/ with the same key and secrets; off until the
+# repository variable FLATPAK_PUBLISH is `true` (see the jobs).
+#
 # Hardening (T-INV-26, SEC-05, SEC-06, SEC-08, PLAT-05, DEC-000013):
-# - The jobs that read release secrets (publish, dnf-repo, apt-repo, aur, snap) run in the GitHub environment `release`,
-#   which holds the secrets and admits `v*` tags only; no other job names a secret. The imported key must be the
+# - The jobs that read release secrets (publish, dnf-repo, apt-repo, aur, snap, flatpak-repo) run in the GitHub
+#   environment `release`, which holds the secrets and admits `v*` tags only; no other job names a secret. The imported key must be the
 #   release key (RELEASE_SIGNER_FINGERPRINT below); since DEC-000013 CI holds its signing subkey only, the primary key
 #   stays offline (build/signing-key.sh).
 # - The publish job signs SHA256SUMS (SHA256SUMS.asc, checked with gpgv as a user does) and adds a GitHub build
@@ -340,7 +344,10 @@ jobs:
     environment: release
     permissions:
       contents: read
-    # One metadata push at a time: a later release's run waits instead of racing this one.
+    # One metadata push at a time: a later release's run waits instead of racing this one. Not one group with
+    # apt-repo (TASK-000104): a group keeps one pending job and cancels it for the next, so with two releases close
+    # together a shared group could drop the newer release's dnf or apt push. The two jobs push to the website at once
+    # and the loser's retry rebases onto the winner's commit.
     concurrency:
       group: dnf-repo
       cancel-in-progress: false
@@ -402,9 +409,11 @@ jobs:
           cat public/latest.json
           git add public/rpm public/latest.json
           if git diff --cached --quiet; then echo "The metadata is unchanged"; exit 0; fi
-          git -c user.name="github-actions[bot]" \
-            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            commit --quiet -m "dnf repository and latest.json: Kodare ${GITHUB_REF_NAME#v}"
+          # The checkout's identity, not `git -c` on the commit: the retry's `git pull --rebase` replays the commit and
+          # needs it too (TASK-000104: a lost push race failed with "empty ident name").
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --quiet -m "dnf repository and latest.json: Kodare ${GITHUB_REF_NAME#v}"
           branch=$(git rev-parse --abbrev-ref HEAD)
           for attempt in 1 2 3; do
             git push origin "HEAD:$branch" && exit 0
@@ -425,7 +434,10 @@ jobs:
     environment: release
     permissions:
       contents: read
-    # One metadata push at a time: a later release's run waits instead of racing this one.
+    # One metadata push at a time: a later release's run waits instead of racing this one. Not one group with
+    # dnf-repo (TASK-000104): a group keeps one pending job and cancels it for the next, so with two releases close
+    # together a shared group could drop the newer release's dnf or apt push. The two jobs push to the website at once
+    # and the loser's retry rebases onto the winner's commit.
     concurrency:
       group: apt-repo
       cancel-in-progress: false
@@ -480,9 +492,11 @@ jobs:
           grep -qxF "$rule" public/_redirects || printf '%s\n' "$rule" >>public/_redirects
           git add public/apt public/_redirects
           if git diff --cached --quiet; then echo "The metadata is unchanged"; exit 0; fi
-          git -c user.name="github-actions[bot]" \
-            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            commit --quiet -m "apt repository: Kodare ${GITHUB_REF_NAME#v}"
+          # The checkout's identity, not `git -c` on the commit: the retry's `git pull --rebase` replays the commit and
+          # needs it too (TASK-000104: a lost push race failed with "empty ident name").
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --quiet -m "apt repository: Kodare ${GITHUB_REF_NAME#v}"
           branch=$(git rev-parse --abbrev-ref HEAD)
           for attempt in 1 2 3; do
             git push origin "HEAD:$branch" && exit 0
@@ -573,6 +587,175 @@ jobs:
         if: always()
         run: rm -f "$RUNNER_TEMP/aur-key"
 
+  # Kodare's own Flatpak repository (TASK-000047, T-PUB-07h): https://kodare.app/flatpak/repo/, an OSTree repository
+  # signed with the release key, added with https://kodare.app/flatpak/kodare.flatpakrepo or installed with
+  # kodare.flatpakref beside it. Three jobs, so the release key never meets npm or cargo code: flatpak-sources writes
+  # the offline cargo/npm source lists (flatpak/generate-sources.sh), flatpak builds the Flatpak of the tagged checkout
+  # for each architecture in Flathub's builder image (no secrets; flatpak/app.kodare.Kodare.yml with Kodare's source
+  # replaced by the checkout, build/flatpak-repo.sh local-manifest), and flatpak-repo imports the two bundles into the
+  # repository kept in the website repository, signs it (build/flatpak-repo.sh import), writes the two files, checks
+  # the signatures against the release key alone and pushes. The repository holds the newest release only. Off until
+  # the Flatpak has been built and tried by hand: then set the repository variable FLATPAK_PUBLISH to `true`; the
+  # secrets are dnf-repo's (environment `release`). The manifest is not Flathub's (its header says why).
+  flatpak-sources:
+    if: github.repository == 'skoglind/kodare' && startsWith(github.ref_name, 'v') && vars.FLATPAK_PUBLISH == 'true'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - name: The offline cargo and npm sources (flatpak-builder-tools at its pinned commit)
+        run: flatpak/generate-sources.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flatpak-sources
+          path: flatpak/generated/
+          if-no-files-found: error
+
+  flatpak:
+    if: github.repository == 'skoglind/kodare' && startsWith(github.ref_name, 'v') && vars.FLATPAK_PUBLISH == 'true'
+    needs: flatpak-sources
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # Flathub's builder image with the GNOME 51 SDK (multi-architecture index, pinned by digest); flatpak-builder needs
+    # a privileged container for its sandbox.
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51@sha256:c9ef2bd7f2458a5c9066ad991017f3b7545f8ba6cffdac262f0785f952ff682f
+      # The x86_64 runner's disk is too small for the SDK extensions and the build (2026-12-04: "Not enough disk
+      # space" installing node22): the runner's preinstalled toolkits Kodare's build does not use are mounted here
+      # and emptied by the first step.
+      options: >-
+        --privileged -v /usr/share/dotnet:/runner-unused/dotnet -v /usr/local/lib/android:/runner-unused/android
+        -v /opt/ghc:/runner-unused/ghc -v /opt/hostedtoolcache:/runner-unused/hostedtoolcache
+    permissions:
+      contents: read
+    steps:
+      - name: Room on the runner's disk
+        run: |
+          df -h /
+          find /runner-unused -mindepth 2 -maxdepth 2 -exec rm -rf {} +
+          df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The version is counted from the history (build/version.sh).
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: flatpak-sources
+          path: flatpak/generated
+      - name: The version and the manifest of the checkout
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # Into a variable first: redirecting the script's output into the pin would create the empty pin before the
+          # script reads it.
+          version=$(build/version.sh)
+          test "v$version" = "$GITHUB_REF_NAME" ||
+            { echo "::error::build/version.sh says $version, the tag is $GITHUB_REF_NAME"; exit 1; }
+          printf '%s\n' "$version" >build/version-pin
+          build/flatpak-repo.sh local-manifest flatpak/app.kodare.Kodare.yml flatpak/app.kodare.Kodare.ci.yml
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3 # v6.8
+        with:
+          manifest-path: flatpak/app.kodare.Kodare.ci.yml
+          arch: ${{ matrix.arch }}
+          branch: stable
+          bundle: kodare-${{ matrix.arch }}.flatpak
+          artifact-name: flatpak-${{ matrix.arch }}
+          # Outside the checkout, which the manifest's source copies.
+          build-dir: /tmp/flatpak-app
+          state-dir: /tmp/flatpak-builder
+          repo-dir: /tmp/flatpak-repo
+          cache: "false"
+          restore-cache: "false"
+          save-cache: "false"
+
+  flatpak-repo:
+    if: github.repository == 'skoglind/kodare' && startsWith(github.ref_name, 'v') && vars.FLATPAK_PUBLISH == 'true'
+    needs: flatpak
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+    # One push of the repository at a time (as dnf-repo and apt-repo, each its own group).
+    concurrency:
+      group: flatpak-repo
+      cancel-in-progress: false
+    steps:
+      # Only for the script: this job runs no npm or cargo code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: flatpak and ostree
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak ostree
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: flatpak-*
+          path: bundles
+          merge-multiple: true
+      - name: Import the release signing key (the dnf repository's)
+        env:
+          RPM_GPG_PRIVATE_KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
+          RPM_GPG_PASSPHRASE: ${{ secrets.RPM_GPG_PASSPHRASE }}
+        run: build/signing-key.sh import
+      - name: The website repository is configured
+        env:
+          SITE_REPOSITORY: ${{ secrets.SITE_REPOSITORY }}
+          HAS_DEPLOY_KEY: ${{ secrets.SITE_DEPLOY_KEY != '' }}
+        run: |
+          test -n "$SITE_REPOSITORY" || { echo "::error::The secret SITE_REPOSITORY is not set"; exit 1; }
+          test "$HAS_DEPLOY_KEY" = true || { echo "::error::The secret SITE_DEPLOY_KEY is not set"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ secrets.SITE_REPOSITORY }}
+          ssh-key: ${{ secrets.SITE_DEPLOY_KEY }}
+          path: site
+      - name: Import the bundles into the repository and sign it
+        run: build/flatpak-repo.sh import site/public/flatpak/repo bundles/kodare-x86_64.flatpak bundles/kodare-aarch64.flatpak
+      - name: Forget the passphrase
+        if: always()
+        run: rm -f "$RUNNER_TEMP/rpm-passphrase"
+      - name: kodare.flatpakrepo and kodare.flatpakref, and the signatures checked against the release key alone
+        run: |
+          gpg --batch --export "$RELEASE_SIGNER_FINGERPRINT" >"$RUNNER_TEMP/kodare-release.gpg"
+          build/flatpak-repo.sh files https://kodare.app/flatpak/repo/ "$RUNNER_TEMP/kodare-release.gpg" site/public/flatpak
+          build/flatpak-repo.sh check site/public/flatpak/repo "$RUNNER_TEMP/kodare-release.gpg" \
+            app/app.kodare.Kodare/x86_64/stable app/app.kodare.Kodare/aarch64/stable
+          # The website serves files up to 25 MiB (Cloudflare's static assets).
+          big=$(find site/public/flatpak -type f -size +25M)
+          test -z "$big" || { echo "::error::Files over 25 MiB: $big"; exit 1; }
+      - name: Push the repository to the website (its push deploys kodare.app)
+        working-directory: site
+        run: |
+          git add public/flatpak
+          if git diff --cached --quiet; then echo "The repository is unchanged"; exit 0; fi
+          # The checkout's identity, not `git -c` on the commit: the retry's `git pull --rebase` replays the commit and
+          # needs it too (TASK-000104).
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --quiet -m "Flatpak repository: Kodare ${GITHUB_REF_NAME#v}"
+          branch=$(git rev-parse --abbrev-ref HEAD)
+          for attempt in 1 2 3; do
+            git push origin "HEAD:$branch" && exit 0
+            git pull --rebase origin "$branch"
+          done
+          exit 1
+
   # The Snap Store (T-PUB-08, sketch): builds the classic snap (snap/snapcraft.yaml) for amd64 and arm64 and uploads
   # it to the store's beta channel. Off until the name `kodare` is registered, classic confinement is granted and the
   # snap has been built and tried by hand (T-PUB-08a..e): then set the repository variable SNAP_PUBLISH to `true` and
@@ -595,6 +778,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: The version, pinned for snapcraft (it builds a copy of the checkout without its history)
+        run: |
+          version=$(build/version.sh)
+          printf '%s\n' "$version" >build/version-pin
+          echo "Version $version"
       - uses: snapcore/action-build@3bdaa03e1ba6bf59a65f84a751d943d549a54e79 # v1.3.0
         id: build
       - uses: snapcore/action-publish@214b86e5ca036ead1668c79afb81e550e6c54d40 # v1.2.0

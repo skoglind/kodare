@@ -391,15 +391,12 @@ pub fn status(root: &Path) -> Result<GitStatus, GitError> {
 /// `git` in an absolute `PATH` entry: a relative entry (`.`, `bin`) would be looked up in the project directory, the
 /// program's working directory, and could run a `git` the project brings (F-M9-S-03).
 pub fn find_git() -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    // Not a program inside the AppImage (T-INV-12, PLAT-03).
+    // Not a program inside the AppImage (T-INV-12, PLAT-03); the host's from the Flatpak (T-PUB-07a).
     let path = crate::child_env::var_os("PATH")?;
     std::env::split_paths(&path)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("git"))
-        .find(|p| {
-            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+        .find(|p| crate::platform::host::is_executable(p))
 }
 
 /// The time limits of a status read (tests: shorter ones).

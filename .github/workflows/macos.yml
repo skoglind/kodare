@@ -1,0 +1,422 @@
+# macOS (TASK-000023, TASK-000024, PLAT-13, PLAT-14): run by hand only (workflow_dispatch) — macOS runner minutes are
+# expensive, so nothing starts it by itself. build and universal run in the owner's repositories (guarded with
+# `github.repository_owner == 'skoglind'`: also the private one, where macOS problems are found before a release; the
+# guard names no repository, as the export allows no private name); sign and attach only in the public repository
+# (`github.repository == 'skoglind/kodare'`). Third-party actions are pinned to full commit SHAs (the release in a
+# comment), as in the other workflows.
+#
+# - build (Apple silicon on macos-15, Intel on macos-15-intel): npm ci, the frontend tests, cargo clippy and
+#   `cargo test --workspace` on macOS, then build/release-macos.sh: an unsigned Kodare.app (zipped) and .dmg with
+#   SHA256SUMS as the artifacts macos-arm64 / macos-x86_64. No E2E: tauri-driver has no macOS support (Apple ships no
+#   WKWebView driver); the manual checklist has a macOS section instead.
+# - sign (started on a release tag v* only: "Run workflow" with the tag as its ref): in the environment `release`,
+#   like release.yml's jobs that read secrets, and only when the Apple secrets exist there — otherwise it says so and
+#   does nothing. It runs none of the build's npm or cargo code: build/macos-keychain.sh imports the Developer ID
+#   certificate into a keychain of its own, build/macos-sign.sh signs the app and its helpers (hardened runtime),
+#   notarizes and staples the app, makes the .dmg, signs, notarizes and staples it. Artifacts macos-<arch>-signed.
+# - attach (a tag too): uploads the signed .dmg and .zip files and their SHA256SUMS (as kodare-macos-<arch>.sha256sums)
+#   to the tag's GitHub release, and writes the Homebrew cask (build/homebrew-cask.sh) as the artifact homebrew-cask
+#   for the tap repository. The release's SHA256SUMS cannot list them (release.yml's publish job has signed it by
+#   then), so attach writes SHA256SUMS-macos over the macOS files and signs it with the release key, as publish signs
+#   SHA256SUMS (build/signing-key.sh: SHA256SUMS-macos.asc, checked with gpgv against the release key alone;
+#   TASK-000122) — the same secrets as release.yml's signing jobs, RPM_GPG_PRIVATE_KEY and RPM_GPG_PASSPHRASE, so no
+#   new one. Apple's notarization is their second signature.
+# - universal (only when started with "universal" ticked; TASK-000122): one Kodare.app for both architectures
+#   (build/release-macos.sh --target universal-apple-darwin: lipo for the helpers, Tauri for the app) as the unsigned
+#   artifact macos-universal. Not part of a release: the per-architecture builds are smaller downloads and the cask
+#   picks one by `arch`.
+# - rehearse (on by default; the owner's repositories, like build): a dress rehearsal of the release without Apple, on
+#   each architecture's runner. It signs the unsigned app with a throw-away self-signed "Developer ID Application"
+#   identity through build/macos-keychain.sh and build/macos-sign.sh --rehearse (hardened runtime, the entitlements; no
+#   notarization), checks the hardened runtime is on, and starts the signed app on the runner's desktop with this
+#   checkout as its project and Claude Code installed (build/macos-smoke.sh: still running, terminal shells, a
+#   screenshot). On Apple silicon it also writes the Homebrew cask from both builds (build/homebrew-cask.sh), checks it
+#   with `brew style` and `brew audit`, installs it from a local tap with the URL pointed at the built .dmg, starts the
+#   installed app the same way and uninstalls it with --zap. Artifacts rehearse-<arch>. No secret. With
+#   "artifacts_from" (an earlier run's ID) the run builds nothing and rehearses that run's unsigned builds: a change to
+#   the signing, the cask or the start is tried in minutes, not after another hour of building.
+#
+# The secrets (environment `release`; the owner's steps: .kodare/workspace/project/release-signing-runbook.md):
+# APPLE_CERTIFICATE (base64 .p12 of the "Developer ID Application" certificate and key), APPLE_CERTIFICATE_PASSWORD,
+# and for notarization either APPLE_API_KEY + APPLE_API_ISSUER + APPLE_API_PRIVATE_KEY (an App Store Connect API key,
+# the .p8 file's text) or APPLE_ID + APPLE_PASSWORD (an app-specific password) + APPLE_TEAM_ID.
+name: macOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      universal:
+        description: "Also build a universal Kodare.app (Apple silicon and Intel in one)"
+        type: boolean
+        default: false
+      rehearse:
+        description: "Rehearse the release: self-signed hardened-runtime signing, the Homebrew cask, start the app"
+        type: boolean
+        default: true
+      artifacts_from:
+        description: "Rehearse only, with the unsigned builds of this earlier run (its ID): no new build"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # The release key's primary fingerprint (release.yml has the same; build/signing-key.sh accepts only this key).
+  RELEASE_SIGNER_FINGERPRINT: 8010D0CF2709A1675EA919C236BBFF0157D84EA6
+
+jobs:
+  build:
+    if: github.repository_owner == 'skoglind' && inputs.artifacts_from == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            arch: arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # No token left in .git/config for the steps after (npm ci runs dependencies' install scripts).
+          persist-credentials: false
+          # build/version.sh counts the commits.
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: The Rust version pinned in rust-toolchain.toml
+        id: rust
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+          key: macos-${{ matrix.arch }}
+      - run: npm ci
+      - run: npx vitest run --maxWorkers=4
+      # The app embeds the built frontend (frontendDist), so it is built before the Rust crate compiles.
+      - run: npm run build
+      - name: cargo clippy
+        working-directory: src-tauri
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo test
+        working-directory: src-tauri
+        run: cargo test --workspace --no-fail-fast
+      - name: The unsigned app and .dmg
+        run: build/release-macos.sh --target ${{ matrix.target }} --out release-assets
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-${{ matrix.arch }}
+          path: release-assets/
+          if-no-files-found: error
+
+  universal:
+    if: github.repository_owner == 'skoglind' && inputs.universal
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: The Rust version pinned in rust-toolchain.toml
+        id: rust
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+          key: macos-universal
+      - run: npm ci
+      - name: The unsigned universal app and .dmg
+        run: build/release-macos.sh --target universal-apple-darwin --out release-assets
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-universal
+          path: release-assets/
+          if-no-files-found: error
+
+  rehearse:
+    needs: build
+    # After this run's build, or with an earlier run's builds (artifacts_from) when this run builds nothing.
+    if: >-
+      github.repository_owner == 'skoglind' && inputs.rehearse && !cancelled() &&
+      (needs.build.result == 'success' || (needs.build.result == 'skipped' && inputs.artifacts_from != ''))
+    permissions:
+      contents: read
+      # Only for an earlier run's artifacts (download-artifact with run-id).
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-${{ matrix.arch }}
+          run-id: ${{ inputs.artifacts_from || github.run_id }}
+          github-token: ${{ github.token }}
+          path: unsigned
+      - name: Claude Code, for the Claude terminal (Anthropic's installer, into ~/.local/bin)
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash
+          for f in ~/.zprofile ~/.bash_profile; do echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$f"; done
+          ~/.local/bin/claude --version
+      - if: matrix.arch == 'arm64'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-x86_64
+          run-id: ${{ inputs.artifacts_from || github.run_id }}
+          github-token: ${{ github.token }}
+          path: unsigned-x86_64
+      - name: The Homebrew cask from both builds, checked, installed from a local tap, started and removed
+        if: matrix.arch == 'arm64'
+        run: |
+          set -o pipefail
+          mkdir -p rehearse/cask
+          dmg=$(ls unsigned/kodare-*-macos-arm64.dmg)
+          version=${dmg#unsigned/kodare-}
+          version=${version%-macos-arm64.dmg}
+          build/homebrew-cask.sh "$version" unsigned/SHA256SUMS unsigned-x86_64/SHA256SUMS > rehearse/cask/kodare.rb
+          cat rehearse/cask/kodare.rb
+          brew --version
+          brew tap-new --no-git kodare-rehearsal/local
+          # Newer Homebrew refuses casks from a tap it was not told to trust ("Refusing to load cask … from untrusted
+          # tap"); an older one has no `brew trust`.
+          if brew commands | grep -qx trust; then brew trust kodare-rehearsal/local; fi
+          tap="$(brew --repository)/Library/Taps/kodare-rehearsal/homebrew-local"
+          mkdir -p "$tap/Casks"
+          cp rehearse/cask/kodare.rb "$tap/Casks/kodare.rb"
+          brew style --cask kodare-rehearsal/local/kodare 2>&1 | tee rehearse/cask/style.txt
+          brew audit --cask --strict kodare-rehearsal/local/kodare 2>&1 | tee rehearse/cask/audit.txt
+          # The release's URL does not exist yet: the same cask, pointed at the built .dmg.
+          sed -e "s|https://github.com/skoglind/kodare/releases/download/v#{version}/|file://$PWD/unsigned/|" \
+            -e '/verified:/d' -e 's|\.dmg",$|.dmg"|' rehearse/cask/kodare.rb > "$tap/Casks/kodare.rb"
+          brew install --cask kodare-rehearsal/local/kodare 2>&1 | tee rehearse/cask/install.txt
+          test -d /Applications/Kodare.app
+          xattr -l /Applications/Kodare.app > rehearse/cask/xattr.txt 2>&1 || true
+          spctl --assess --type execute --verbose=2 /Applications/Kodare.app > rehearse/cask/spctl.txt 2>&1 ||
+            echo "Gatekeeper refuses the unsigned app, as expected (a release needs notarization)" | tee -a rehearse/cask/spctl.txt
+          # Unsigned: run past Gatekeeper's quarantine check, as a user's "Open Anyway" would.
+          xattr -dr com.apple.quarantine /Applications/Kodare.app
+          kodare --version
+          kodare-task --help > /dev/null
+          kodare-decision --help > /dev/null
+          build/macos-smoke.sh /Applications/Kodare.app rehearse/smoke-homebrew "$GITHUB_WORKSPACE"
+          brew uninstall --cask --zap kodare-rehearsal/local/kodare 2>&1 | tee rehearse/cask/uninstall.txt
+          test ! -e /Applications/Kodare.app
+          test ! -e ~/.config/kodare
+      - name: A throw-away self-signed Developer ID identity, trusted for code signing on this runner only
+        run: |
+          d="$RUNNER_TEMP/rehearsal-identity"
+          mkdir -p "$d"
+          cat > "$d/openssl.cnf" <<'CNF'
+          [req]
+          distinguished_name = dn
+          prompt = no
+          [dn]
+          CN = Developer ID Application: Kodare Rehearsal (REHEARSAL)
+          [ext]
+          basicConstraints = critical,CA:false
+          keyUsage = critical,digitalSignature
+          extendedKeyUsage = critical,codeSigning
+          CNF
+          /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 2 -config "$d/openssl.cnf" -extensions ext \
+            -keyout "$d/key.pem" -out "$d/cert.pem"
+          password=$(/usr/bin/openssl rand -hex 16)
+          echo "::add-mask::$password"
+          /usr/bin/openssl pkcs12 -export -inkey "$d/key.pem" -in "$d/cert.pem" -out "$d/identity.p12" -passout "pass:$password"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$d/cert.pem"
+          echo "REHEARSAL_P12_PASSWORD=$password" >> "$GITHUB_ENV"
+      - name: Sign as a release does, without notarization (build/macos-sign.sh --rehearse)
+        run: |
+          export APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD="$REHEARSAL_P12_PASSWORD"
+          APPLE_CERTIFICATE=$(base64 < "$RUNNER_TEMP/rehearsal-identity/identity.p12")
+          export APPLE_SIGNING_IDENTITY
+          APPLE_SIGNING_IDENTITY=$(build/macos-keychain.sh import)
+          echo "Identity: $APPLE_SIGNING_IDENTITY"
+          zip=$(ls unsigned/kodare-*-macos-${{ matrix.arch }}.zip | grep -v '^unsigned/kodare-macos-')
+          build/macos-sign.sh --rehearse "$zip" signed
+      - name: The signed app has the hardened runtime and starts
+        run: |
+          ditto -x -k signed/kodare-macos-${{ matrix.arch }}.zip "$RUNNER_TEMP/signed-app"
+          app="$RUNNER_TEMP/signed-app/Kodare.app"
+          codesign --verify --strict --deep --verbose=2 "$app"
+          for b in kodare kodare-statusline kodare-decision kodare-task; do
+            codesign -dv "$app/Contents/MacOS/$b" 2>&1 | grep -q 'flags=0x10000(runtime)' ||
+              { echo "::error::$b is not signed with the hardened runtime"; exit 1; }
+          done
+          build/macos-smoke.sh "$app" rehearse/smoke-signed "$GITHUB_WORKSPACE"
+      - name: Remove the keychain and the trusted certificate
+        if: always()
+        run: |
+          build/macos-keychain.sh delete
+          sudo security delete-certificate -c "Developer ID Application: Kodare Rehearsal (REHEARSAL)" \
+            /Library/Keychains/System.keychain 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/rehearsal-identity"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: rehearse-${{ matrix.arch }}
+          path: rehearse/
+          if-no-files-found: warn
+
+  sign:
+    needs: build
+    if: github.repository == 'skoglind/kodare' && startsWith(github.ref, 'refs/tags/v')
+    environment: release
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Are the Apple secrets there?
+        id: secrets
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+        run: |
+          if [ -n "$APPLE_CERTIFICATE" ]; then
+            echo "present=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::No APPLE_CERTIFICATE in the environment release: the build stays unsigned (see the runbook)."
+            echo "present=0" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.secrets.outputs.present == '1'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-${{ matrix.arch }}
+          path: unsigned
+      - name: The signing identity in a keychain of its own
+        if: steps.secrets.outputs.present == '1'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: echo "APPLE_SIGNING_IDENTITY=$(build/macos-keychain.sh import)" >> "$GITHUB_ENV"
+      - name: Sign, notarize and staple
+        if: steps.secrets.outputs.present == '1'
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$APPLE_API_PRIVATE_KEY" ]; then
+            export APPLE_API_KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+            (umask 077 && printf '%s\n' "$APPLE_API_PRIVATE_KEY" > "$APPLE_API_KEY_PATH")
+          fi
+          zip=$(ls unsigned/kodare-*-macos-${{ matrix.arch }}.zip)
+          status=0
+          build/macos-sign.sh "$zip" signed || status=$?
+          rm -f "$RUNNER_TEMP/AuthKey.p8"
+          exit "$status"
+      - if: steps.secrets.outputs.present == '1'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-${{ matrix.arch }}-signed
+          path: signed/
+          if-no-files-found: error
+      - name: Remove the keychain
+        if: always()
+        run: build/macos-keychain.sh delete
+
+  attach:
+    needs: sign
+    if: github.repository == 'skoglind/kodare' && startsWith(github.ref, 'refs/tags/v')
+    environment: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: macos-*-signed
+          path: signed
+      - name: The signed files and SHA256SUMS-macos over them
+        id: files
+        run: |
+          shopt -s nullglob
+          mkdir -p attach
+          for arch in arm64 x86_64; do
+            dir="signed/macos-$arch-signed"
+            [ -f "$dir/SHA256SUMS" ] || continue
+            (cd "$dir" && sha256sum -c SHA256SUMS)
+            cp "$dir/SHA256SUMS" "attach/kodare-macos-$arch.sha256sums"
+            cp "$dir"/*.dmg "$dir"/*.zip attach/
+          done
+          if [ -z "$(ls attach)" ]; then
+            echo "::warning::No signed macOS build: nothing attached (add the Apple secrets, see the runbook)."
+            echo "present=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Every macOS file of this release (the .dmg and .zip files and the per-architecture sums), as publish
+          # lists the Linux files in SHA256SUMS; the redirection must not list its own file.
+          (cd attach && find . -maxdepth 1 -type f ! -name SHA256SUMS-macos -printf '%P\n' | sort |
+            xargs sha256sum > SHA256SUMS-macos)
+          cat attach/SHA256SUMS-macos
+          echo "present=1" >> "$GITHUB_OUTPUT"
+      - name: Import the release signing key
+        if: steps.files.outputs.present == '1'
+        env:
+          RPM_GPG_PRIVATE_KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
+          RPM_GPG_PASSPHRASE: ${{ secrets.RPM_GPG_PASSPHRASE }}
+        run: build/signing-key.sh import
+      - name: Sign SHA256SUMS-macos (SHA256SUMS-macos.asc) and check the signature with gpgv
+        if: steps.files.outputs.present == '1'
+        run: build/signing-key.sh sign-sums attach/SHA256SUMS-macos
+      - name: Forget the passphrase
+        if: always()
+        run: rm -f "$RUNNER_TEMP/rpm-passphrase"
+      - name: Attach the signed files to the release
+        if: steps.files.outputs.present == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" attach/* --clobber --repo "$GITHUB_REPOSITORY"
+      - name: The Homebrew cask for the tap repository
+        run: |
+          if [ ! -f signed/macos-arm64-signed/SHA256SUMS ] || [ ! -f signed/macos-x86_64-signed/SHA256SUMS ]; then
+            echo "::notice::The cask needs both signed builds."
+            exit 0
+          fi
+          build/homebrew-cask.sh "${GITHUB_REF_NAME#v}" signed/macos-arm64-signed/SHA256SUMS \
+            signed/macos-x86_64-signed/SHA256SUMS > kodare.rb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: homebrew-cask
+          path: kodare.rb
+          if-no-files-found: ignore

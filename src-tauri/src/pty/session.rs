@@ -22,7 +22,18 @@
 //! terminal, sends SIGHUP, and after [`KILL_GRACE`] SIGKILL to those recorded processes that are still in the
 //! session — the shell's own pid only while it has not been reaped. A reused process id can therefore never be
 //! signalled (F-T-M2-01-01). Processes that leave the session (`setsid`, `systemd-run`) escape by design; only a
-//! cgroup per terminal could catch them.
+//! cgroup per terminal could catch them. From a snap each terminal gets a scope of its own (`platform::snap_scope`),
+//! which keeps the terminal's pid and session as they are.
+//!
+//! In a Flatpak sandbox (T-PUB-07a/b) the program runs on the host. Its PTY is the host's when the host has Python 3
+//! (`host_pty`, TASK-000124): a helper there opens it, starts the program and hands Kodare the master and the host pid,
+//! so host programs see a named terminal. Otherwise (`platform::host::terminal_launch`) the PTY is this one: the child here
+//! is `flatpak-spawn` with the PTY slave as stdin/stdout/stderr and **not** as its controlling terminal (the session
+//! helper on the host makes the terminal the controlling terminal of the host process, which a sandbox session holding
+//! it would refuse). The host process writes its pid to a file first; that pid is the session's [`Session::pid`], and
+//! the foreground, the members and the signals go through `platform::process`, which asks the host. When the pid
+//! cannot be learnt the session works as a plain terminal (no foreground, no members); `flatpak-spawn` itself is
+//! signalled then (it forwards SIGHUP and SIGTERM), and closing the master hangs the host session up anyway.
 
 use std::ffi::OsString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -36,7 +47,10 @@ use std::time::{Duration, Instant};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 
 use crate::error::{AppError, AppResult};
-use crate::platform::process;
+use crate::platform::{host, process, snap_scope};
+
+/// How long a terminal started on the host may take to report its pid.
+const HOST_PID_WAIT: Duration = Duration::from_secs(3);
 
 /// Maximum bytes per delivered output batch.
 pub const BATCH_BYTES: usize = 64 * 1024;
@@ -148,7 +162,7 @@ impl SpawnSpec {
             args: vec!["-l".into()],
             cwd,
             env: terminal_env(),
-            env_remove: claude_session_vars(std::env::vars_os()),
+            env_remove: claude_session_vars(host::env_vars()),
             cols,
             rows,
         }
@@ -205,8 +219,9 @@ pub fn claude_session_vars(env: impl IntoIterator<Item = (OsString, OsString)>) 
         .collect()
 }
 
-/// The login shell from the passwd database (`getpwuid_r`), else `$SHELL`, else `/bin/sh`. A passwd shell that
-/// refuses logins (`nologin`, `false`) is skipped, since it would end every terminal at once (F-T-M2-01-07).
+/// The login shell from the passwd database (`getpwuid_r`; the host's from the Flatpak), else `$SHELL`, else
+/// `/bin/sh`. A passwd shell that refuses logins (`nologin`, `false`) is skipped, since it would end every terminal at
+/// once (F-T-M2-01-07).
 pub fn passwd_shell() -> PathBuf {
     let usable = |p: &PathBuf| {
         !matches!(
@@ -214,10 +229,17 @@ pub fn passwd_shell() -> PathBuf {
             Some("nologin" | "false")
         )
     };
-    passwd_entry_shell()
+    // From the Flatpak: the host's passwd database and environment (the sandbox's passwd says `/bin/sh` for everyone,
+    // T-PUB-07a).
+    let entry = if host::sandboxed() {
+        host::host_passwd_shell()
+    } else {
+        passwd_entry_shell()
+    };
+    entry
         .filter(usable)
         .or_else(|| {
-            std::env::var_os("SHELL")
+            host::env_var("SHELL")
                 .map(PathBuf::from)
                 .filter(|p| !p.as_os_str().is_empty())
                 .filter(usable)
@@ -327,14 +349,164 @@ fn wait_for(fd: RawFd, events: libc::c_short, wake: RawFd) -> bool {
     }
 }
 
+/// A PTY's master: one opened here (portable-pty), or the host's (a Flatpak terminal on the host's PTY, TASK-000124).
+enum Master {
+    Local(Box<dyn MasterPty + Send>),
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Host(OwnedFd),
+}
+
+impl Master {
+    fn raw_fd(&self) -> Option<RawFd> {
+        match self {
+            Master::Local(m) => m.as_raw_fd(),
+            Master::Host(fd) => Some(fd.as_raw_fd()),
+        }
+    }
+
+    fn resize(&self, cols: u16, rows: u16) -> AppResult<()> {
+        match self {
+            Master::Local(m) => m
+                .resize(PtySize {
+                    rows: rows.max(1),
+                    cols: cols.max(1),
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|e| AppError::Io(format!("could not resize the terminal: {e}"))),
+            #[cfg(target_os = "linux")]
+            Master::Host(fd) => super::host_pty::resize(fd, rows, cols)
+                .map_err(|e| AppError::Io(format!("could not resize the terminal: {e}"))),
+            #[cfg(not(target_os = "linux"))]
+            Master::Host(_) => Ok(()),
+        }
+    }
+
+    /// The foreground process group as seen here (a host group: none).
+    fn process_group_leader(&self) -> Option<i32> {
+        match self {
+            Master::Local(m) => m.process_group_leader(),
+            Master::Host(_) => None,
+        }
+    }
+}
+
+/// A started terminal program: its PTY's master, the child here that is waited for, the program's pid where it runs
+/// (on the host: 0 when unknown) and, on the host, the child's pid here.
+struct Started {
+    master: Master,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    pid: i32,
+    local: Option<i32>,
+}
+
+/// The program on the host's PTY (TASK-000124): None when the host cannot open one.
+#[cfg(target_os = "linux")]
+fn on_host_pty(spec: &SpawnSpec, env: &[(OsString, Option<OsString>)]) -> Option<Started> {
+    let h = super::host_pty::spawn(
+        spec.program.as_os_str(),
+        &spec.args,
+        &spec.cwd,
+        env.to_vec(),
+        spec.rows,
+        spec.cols,
+    )?;
+    let local = i32::try_from(h.child.id()).ok();
+    Some(Started {
+        master: Master::Host(h.master),
+        child: Box::new(h.child),
+        pid: h.pid,
+        local,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn on_host_pty(_: &SpawnSpec, _: &[(OsString, Option<OsString>)]) -> Option<Started> {
+    None
+}
+
+/// The program on a PTY opened here: natively the program itself; on the host (`on_host`) `flatpak-spawn` with the
+/// slave as its stdin/stdout/stderr, the host pid reported through a pid file.
+fn spawn_on_local_pty(
+    spec: &SpawnSpec,
+    env: Vec<(OsString, Option<OsString>)>,
+    on_host: bool,
+) -> AppResult<Started> {
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: spec.rows.max(1),
+            cols: spec.cols.max(1),
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| AppError::Io(format!("could not open a terminal: {e}")))?;
+    let pid_file = on_host
+        .then(|| host::pid_file(crate::platform::runtime_dir().as_deref()))
+        .flatten();
+    let launch = host::terminal_launch(
+        spec.program.as_os_str(),
+        &spec.args,
+        Some(&spec.cwd),
+        env,
+        pid_file.as_deref(),
+    );
+    // In a scope of its own when Kodare runs in a snap's (TASK-000128): snapd would count it as the snap running.
+    let launch = snap_scope::terminal(launch);
+    let mut cmd = CommandBuilder::new(&launch.program);
+    cmd.args(&launch.args);
+    if let Some(cwd) = &launch.cwd {
+        cmd.cwd(cwd);
+    }
+    for (k, v) in &launch.env {
+        match v {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        }
+    }
+    // The host's session helper makes the terminal the host process's controlling terminal; a session here that
+    // already holds it would make that fail (flatpak/flatpak#3285, #3697).
+    cmd.set_controlling_tty(!on_host);
+    let mut child = pty
+        .slave
+        .spawn_command(cmd)
+        .map_err(|e| AppError::Io(format!("could not start {}: {e}", spec.program.display())))?;
+    // The parent's copy of the slave must be closed, or the master never reports hang-up.
+    drop(pty.slave);
+    let Some(local_pid) = child.process_id().and_then(|p| i32::try_from(p).ok()) else {
+        // Never leave an unreachable, unreaped shell behind (F-M2-Q-04).
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(AppError::Io("the shell has no process id".into()));
+    };
+    // On the host: the pid the host process reported (0: unknown, then nothing is asked about it). Here: the child
+    // has called setsid + TIOCSCTTY before exec, and spawn returns after exec.
+    let (pid, local) = if on_host {
+        let pid = pid_file
+            .as_deref()
+            .and_then(|f| host::read_pid_file(f, HOST_PID_WAIT))
+            .unwrap_or(0);
+        (pid, Some(local_pid))
+    } else {
+        (local_pid, None)
+    };
+    Ok(Started {
+        master: Master::Local(pty.master),
+        child,
+        pid,
+        local,
+    })
+}
+
 /// A running shell on a PTY.
 pub struct Session {
     /// Output pacing (None: unpaced, tests); closed when the session is killed.
     flow: Option<Arc<FlowControl>>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
+    master: Mutex<Master>,
     input: SyncSender<Vec<u8>>,
     wake: Arc<Wake>,
     pid: i32,
+    /// On the host (Flatpak): `flatpak-spawn`'s pid here, the child that is waited for.
+    local: Option<i32>,
     /// `tty_nr` of the PTY (from `/proc/<pid>/stat`); identifies the processes that belong to this terminal.
     tty: i32,
     exited: Arc<AtomicBool>,
@@ -356,43 +528,47 @@ impl Session {
         sink: impl Fn(SessionEvent) + Send + 'static,
         flow: Option<Arc<FlowControl>>,
     ) -> AppResult<Session> {
-        let pty = native_pty_system()
-            .openpty(PtySize {
-                rows: spec.rows.max(1),
-                cols: spec.cols.max(1),
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| AppError::Io(format!("could not open a terminal: {e}")))?;
-
-        let mut cmd = CommandBuilder::new(&spec.program);
-        cmd.args(&spec.args);
-        cmd.cwd(&spec.cwd);
         // Without the AppImage's additions (T-INV-12, PLAT-03); `spec.env` may still set them (the `PATH` it sets is
         // built from the scrubbed one, `child_env::var_os`).
-        for (k, v) in crate::child_env::current() {
-            match v {
-                Some(v) => cmd.env(k, v),
-                None => cmd.env_remove(k),
-            }
-        }
-        for k in &spec.env_remove {
-            cmd.env_remove(k);
-        }
+        let mut env = crate::child_env::current();
+        env.extend(spec.env_remove.iter().map(|k| (k.clone(), None)));
         // Never into a terminal (F-M11-S-01; also removed from Kodare's environment at start).
-        cmd.env_remove(crate::secrets::ENV_TOKEN);
+        env.push((crate::secrets::ENV_TOKEN.into(), None));
         // An inherited terminal id (Kodare started from another Kodare's terminal) would send this terminal's hooks
         // to that terminal's state; only the id `spec.env` sets for a hooked Claude terminal reaches it (T-HOOK-02).
-        cmd.env_remove(crate::claude_hooks::PTY_ID_ENV);
-        for (k, v) in &spec.env {
-            cmd.env(k, v);
-        }
-        let master_fd = pty
-            .master
-            .as_raw_fd()
-            .ok_or_else(|| AppError::Io("the terminal has no descriptor".into()))?;
-        let read_fd = dup(master_fd)?;
-        let write_fd = dup(master_fd)?;
+        env.push((crate::claude_hooks::PTY_ID_ENV.into(), None));
+        env.extend(spec.env.iter().map(|(k, v)| (k.clone(), Some(v.clone()))));
+        // Here, or on the host from the Flatpak (T-PUB-07a): the one place that decides. On the host the PTY is the
+        // host's when the host can open one (TASK-000124), else the sandbox's.
+        let on_host = host::sandboxed();
+        let wake = Arc::new(Wake::new()?);
+        let hosted = if on_host {
+            on_host_pty(&spec, &env)
+        } else {
+            None
+        };
+        let Started {
+            master,
+            mut child,
+            pid,
+            local,
+        } = match hosted {
+            Some(started) => started,
+            None => spawn_on_local_pty(&spec, env, on_host)?,
+        };
+        let fds = master
+            .raw_fd()
+            .ok_or_else(|| AppError::Io("the terminal has no descriptor".into()));
+        let fds = fds.and_then(|fd| Ok((fd, dup(fd)?, dup(fd)?)));
+        let (master_fd, read_fd, write_fd) = match fds {
+            Ok(fds) => fds,
+            Err(e) => {
+                // Never leave an unreachable, unreaped shell behind (F-M2-Q-04).
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
         // O_NONBLOCK applies to the shared open file description (all duplicates): reads and writes then never block
         // in the kernel; the threads wait in poll instead.
         // SAFETY: fcntl on a valid descriptor.
@@ -400,21 +576,11 @@ impl Session {
             let flags = libc::fcntl(master_fd, libc::F_GETFL);
             libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
-        let wake = Arc::new(Wake::new()?);
-
-        let mut child = pty.slave.spawn_command(cmd).map_err(|e| {
-            AppError::Io(format!("could not start {}: {e}", spec.program.display()))
-        })?;
-        // The parent's copy of the slave must be closed, or the master never reports hang-up.
-        drop(pty.slave);
-        let Some(pid) = child.process_id().and_then(|p| i32::try_from(p).ok()) else {
-            // Never leave an unreachable, unreaped shell behind (F-M2-Q-04).
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(AppError::Io("the shell has no process id".into()));
+        let tty = if pid > 0 {
+            process::session_tty(pid).map(|f| f.tty).unwrap_or(0)
+        } else {
+            0
         };
-        // The child has called setsid + TIOCSCTTY before exec, and spawn returns after exec.
-        let tty = process::session_tty(pid).map(|f| f.tty).unwrap_or(0);
 
         let (tx, rx) = mpsc::sync_channel::<Msg>(QUEUE_CHUNKS);
         let exit_tx = tx.clone();
@@ -462,17 +628,19 @@ impl Session {
 
         Ok(Session {
             flow,
-            master: Mutex::new(pty.master),
+            master: Mutex::new(master),
             input: input_tx,
             wake,
             pid,
+            local,
             tty,
             exited,
             killed: AtomicBool::new(false),
         })
     }
 
-    /// The shell's process id (also its process group and session id).
+    /// The shell's process id (also its process group and session id) where it runs: on the host from the Flatpak,
+    /// where 0 means it is not known.
     pub fn pid(&self) -> i32 {
         self.pid
     }
@@ -500,19 +668,19 @@ impl Session {
         self.master
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .resize(PtySize {
-                rows: rows.max(1),
-                cols: cols.max(1),
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| AppError::Io(format!("could not resize the terminal: {e}")))
+            .resize(cols, rows)
     }
 
     /// The process group in the foreground of the terminal, while the shell runs.
     pub fn foreground_group(&self) -> Option<i32> {
         if self.has_exited() {
             return None;
+        }
+        if self.local.is_some() {
+            // On the host: the shell's `tpgid`, asked of the host (the master's answer is 0 for a host group).
+            return (self.pid > 0)
+                .then(|| process::foreground_group(self.pid))
+                .flatten();
         }
         self.master
             .lock()
@@ -522,13 +690,7 @@ impl Session {
 
     /// Whether a program other than the shell runs in the foreground (REQ-PRJ-06/07).
     pub fn busy(&self) -> bool {
-        !self.has_exited()
-            && self
-                .master
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .process_group_leader()
-                .is_some_and(|pg| pg != self.pid)
+        self.foreground_group().is_some_and(|pg| pg != self.pid)
     }
 
     /// Processes that belong to this terminal: session id = the shell's pid and controlling terminal = this PTY.
@@ -559,13 +721,14 @@ impl Session {
         }
         let mut pids = self.members();
         // The shell itself is always signalled while it is not reaped, also when its terminal could not be identified
-        // in /proc (tty 0 matches no members, F-M2-Q-03).
-        if !pids.contains(&self.pid) {
+        // in /proc (tty 0 matches no members, F-M2-Q-03) — when its pid is known.
+        if self.pid > 0 && !pids.contains(&self.pid) {
             pids.push(self.pid);
         }
         KillPlan {
             sid: self.pid,
             pids,
+            local: self.local,
             shell_exited: self.exited.clone(),
         }
     }
@@ -575,6 +738,9 @@ impl Session {
 pub struct KillPlan {
     sid: i32,
     pids: Vec<i32>,
+    /// On the host (Flatpak): `flatpak-spawn` here, signalled too while it is not reaped (it forwards SIGHUP; when it
+    /// is killed the session helper sends SIGINT to the host group).
+    local: Option<i32>,
     shell_exited: Arc<AtomicBool>,
 }
 
@@ -586,7 +752,7 @@ impl KillPlan {
         self.pids
             .iter()
             .copied()
-            .filter(|&pid| pid != self.sid || !exited)
+            .filter(|&pid| pid > 0 && (pid != self.sid || !exited))
             .filter(|&pid| {
                 process::session_tty(pid).is_some_and(|f| f.session == self.sid && !f.zombie)
             })
@@ -594,19 +760,25 @@ impl KillPlan {
     }
 
     pub fn hangup(&self) {
-        signal_pids(&self.remaining(), libc::SIGHUP);
+        self.signal(libc::SIGHUP);
     }
 
     pub fn finish(&self) {
-        signal_pids(&self.remaining(), libc::SIGKILL);
+        self.signal(libc::SIGKILL);
     }
-}
 
-fn signal_pids(pids: &[i32], sig: libc::c_int) {
-    for &pid in pids {
-        // SAFETY: plain kill(2); a pid that has exited meanwhile only yields ESRCH.
-        unsafe {
-            libc::kill(pid, sig);
+    fn signal(&self, sig: libc::c_int) {
+        for pid in self.remaining() {
+            process::signal(pid, sig);
+        }
+        if let Some(local) = self
+            .local
+            .filter(|_| !self.shell_exited.load(Ordering::SeqCst))
+        {
+            // SAFETY: plain kill(2) of our own child, not reaped yet.
+            unsafe {
+                libc::kill(local, sig);
+            }
         }
     }
 }
@@ -738,17 +910,13 @@ fn forward_loop(rx: Receiver<Msg>, sink: impl Fn(SessionEvent), flow: Option<&Fl
 /// Processes with session id `sid` and controlling terminal `tty`. A `tty` of 0 (unknown) matches nothing, so an
 /// unidentified terminal is never signalled by scanning.
 pub fn terminal_members(sid: i32, tty: i32) -> Vec<i32> {
-    if tty == 0 {
+    if tty == 0 || sid <= 0 {
         return Vec::new();
     }
-    process::pids()
-        .filter(|&pid| process::session_tty(pid).is_some_and(|f| f.session == sid && f.tty == tty))
-        .collect()
+    process::members(sid, Some(tty))
 }
 
 /// Process ids whose session id is `sid`, whatever their terminal (tests and diagnostics).
 pub fn session_members(sid: i32) -> Vec<i32> {
-    process::pids()
-        .filter(|&pid| process::session_tty(pid).is_some_and(|f| f.session == sid))
-        .collect()
+    process::members(sid, None)
 }

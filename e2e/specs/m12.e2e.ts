@@ -3,6 +3,7 @@
 // in Documents appears in the stream; the Changelog lists the commit with no tag and hints where a changelog goes.
 //
 // The app starts with alpha and beta (wdio.conf.ts), on a fresh temporary folder per spec.
+import { showLeftTab } from "../helpers";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -45,7 +46,7 @@ describe("M12 Activity and Changelog", () => {
     git("add", "-A");
     git("commit", "-q", "-m", "First notes");
     await $(`.tab__label[title='${BETA}']`).click();
-    await $(B).$("button=Activity").click();
+    await showLeftTab(B, "Activity");
   });
 
   it("Activity, in a tab of its own, shows the commit from Git; no worklog link (AC-M12-03, F14-04, -15)", async () => {
@@ -84,7 +85,7 @@ describe("M12 Activity and Changelog", () => {
     const last = JSON.parse(stored[stored.length - 1]!);
     expect(last).toMatchObject({ version: 1, source: "kodare", kind: "document.saved" });
     expect(last.data.path).toBe(WORKLOG);
-    await $(B).$("button=Activity").click();
+    await showLeftTab(B, "Activity");
     await expect(widget("activity")).toHaveText(expect.stringContaining(`Saved ${WORKLOG}`), {
       wait: 5_000,
     });
@@ -101,7 +102,7 @@ describe("M12 Activity and Changelog", () => {
   });
 
   it("Changelog lists the commits with no tag (AC-M12-05, -06)", async () => {
-    await $(B).$("button=Changelog").click();
+    await showLeftTab(B, "Changelog");
     const changelog = widget("changelog");
     await expect(changelog).toHaveText(expect.stringContaining("No tag yet: 1 commit"), {
       wait: 10_000,

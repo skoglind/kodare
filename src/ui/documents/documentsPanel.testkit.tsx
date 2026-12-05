@@ -45,6 +45,8 @@ export function setup(
   files: Record<string, FileContent | string> = {},
   folder = "",
   extra: Partial<DocumentsServices> = {},
+  /** The main window's panel, or the Documents window's (TASK-000090). */
+  place: "panel" | "window" = "panel",
 ) {
   const disk: Record<string, FileContent | string> = {
     "a.txt": "alpha",
@@ -150,7 +152,7 @@ export function setup(
     <>
       {services.trust && <TrustNotice projectId="p1" trust={services.trust} />}
       {drafts && <DraftRecovery drafts={drafts} />}
-      <DocumentsPanel projectId="p1" store={store} services={services} />
+      <DocumentsPanel projectId="p1" store={store} services={services} place={place} />
     </>
   );
   const view = render(panel());

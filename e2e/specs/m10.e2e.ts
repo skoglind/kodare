@@ -35,10 +35,16 @@ esac
     await $(".project:not([hidden]) .settings [role='tablist'][aria-label='Settings']")
       .$("button=Global")
       .click();
+    // The Claude Code CLI is in Global › Advanced, collapsed until opened (TASK-000112).
+    const toggle = $(".project:not([hidden]) .settings button.settings__advanced-toggle");
+    if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
     const section = $(
       ".project:not([hidden]) .settings section[aria-labelledby='settings-claude']",
     );
-    await expect(section).toHaveText(expect.stringContaining(FAKE), { wait: 10_000 });
+    // The program's path is shortened in the middle; the whole path is its tooltip.
+    await expect(section.$(".settings__path-text")).toHaveAttribute("title", FAKE, {
+      wait: 10_000,
+    });
     await expect(section).toHaveText(expect.stringContaining("9.8.7"), { wait: 5_000 });
     await section.$("button=Test").click();
     await expect(section.$("[role='status']")).toHaveText(

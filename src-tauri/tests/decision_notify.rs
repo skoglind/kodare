@@ -6,6 +6,7 @@ use kodare_lib::decisions::notify::{
     DesktopNote, DesktopNotes, BURST_SUMMARY, CLAUDE_GAP, DECISION_BURST, DECISION_WINDOW,
 };
 // The `Notify` call itself is the platform seam's (TASK-000063).
+#[cfg(target_os = "linux")]
 use kodare_lib::platform::notify::notify_args;
 
 fn note(title: Option<&str>, blocking: bool, project: Option<&str>) -> DesktopNote {
@@ -47,6 +48,7 @@ fn the_body_is_plain_text_escaped_and_capped() {
     assert_eq!(body(&note(Some("  "), false, None)), "");
 }
 
+#[cfg(target_os = "linux")] // org.freedesktop.Notifications (macOS: osascript)
 #[test]
 fn notify_asks_for_no_sound_and_a_default_action() {
     let (app, replaces, icon, s, b, actions, hints, expire) = notify_args("S", "B");

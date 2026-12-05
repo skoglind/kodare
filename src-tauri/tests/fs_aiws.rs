@@ -23,6 +23,7 @@ use kodare_lib::fs::read::{read_file, read_image, stat, FileContent};
 use kodare_lib::fs::relpath;
 use kodare_lib::fs::watch::{resolve_watch_set, WatchBatch, WatchCore};
 use kodare_lib::fs::write::write_file_backed_up;
+#[cfg(target_os = "linux")]
 use kodare_lib::platform::trash::{trash_to, Target};
 
 const KINDS: [RootKind; 2] = [RootKind::Project, RootKind::AiWorkspace];
@@ -270,7 +271,11 @@ fn links_loops_and_odd_names_for_both_roots() {
         assert_eq!(kind(read_file(&root, Path::new("loop-a/x"))), "Invalid");
         assert!(started.elapsed() < Duration::from_secs(2));
         let raw = OsStr::from_bytes(b"caf\xe9.txt");
-        fs::write(root.join("sub").join(raw), "latin-1\n").unwrap();
+        match fs::write(root.join("sub").join(raw), "latin-1\n") {
+            // APFS (macOS) refuses a name that is not UTF-8: there is none to list (TASK-000023).
+            Err(e) if e.raw_os_error() == Some(libc::EILSEQ) => continue,
+            r => r.unwrap(),
+        }
         let listing = list_dir(&root, Path::new("sub"), &no_exclude(), true).unwrap();
         let e = listing
             .entries
@@ -304,11 +309,12 @@ fn the_kodare_folder_is_refused_under_both_roots() {
                 "Invalid",
                 "{k:?}: {rel}"
             );
-            assert_eq!(
-                kind(trash_to(&root, Path::new(rel), Target::Topdir(&f.base))),
-                "Invalid",
-                "{k:?}: {rel}"
-            );
+            #[cfg(target_os = "linux")]
+            let trashed = trash_to(&root, Path::new(rel), Target::Topdir(&f.base));
+            // macOS: the system's Trash; refused before it is touched (TASK-000023).
+            #[cfg(target_os = "macos")]
+            let trashed = kodare_lib::platform::trash::trash(&root, Path::new(rel), &f.base);
+            assert_eq!(kind(trashed), "Invalid", "{k:?}: {rel}");
         }
         assert!(root.join(".kodare/owner.json").is_file());
         // Ordinary entries can be changed under either root.

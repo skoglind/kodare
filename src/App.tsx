@@ -145,7 +145,7 @@ export function App({ store, services, activity = NO_ACTIVITY, closeFlow }: AppP
   const [globalSettings, setGlobalSettings] = useState(false);
   // TASK-000087: the setup guide, open by itself at a first start, or from the start screen / Settings.
   const [guideOffered, setGuide] = useState(false);
-  // Settings › Global's "Run the guide…" (TASK-000087).
+  // Settings' "Setup guide…" (TASK-000087, TASK-000112).
   const guideAsked = useStore(guideRequest, (s) => s.open);
   const guide = guideOffered || guideAsked;
   useEffect(() => {

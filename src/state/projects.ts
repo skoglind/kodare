@@ -206,6 +206,34 @@ export function setActivityShown(
   return updateState(m, id, (s) => ({ ...s, workspace: next }));
 }
 
+/** The Settings tabs whose Advanced group may be open (TASK-000112). */
+export type SettingsAdvancedTab = "global" | "project";
+
+/** The Settings tabs whose Advanced group is open (saved per project, TASK-000112); unknown ids are left out. */
+export const settingsAdvancedOf = (s: ProjectState): SettingsAdvancedTab[] =>
+  (s.settingsView?.advanced ?? []).filter(
+    (t): t is SettingsAdvancedTab => t === "global" || t === "project",
+  );
+
+/** Opens or closes the Advanced group of Settings tab `tab` (saved per project, TASK-000112); none open: the key is
+ * left out. */
+export function setSettingsAdvanced(
+  m: ProjectsModel,
+  id: string,
+  tab: SettingsAdvancedTab,
+  open: boolean,
+): ProjectsModel {
+  const project = m.projects.find((p) => p.id === id);
+  if (!project) return m;
+  const now = settingsAdvancedOf(project.state);
+  if (now.includes(tab) === open) return m;
+  const advanced = open ? [...now, tab] : now.filter((t) => t !== tab);
+  return updateState(m, id, (s) => {
+    const { settingsView: _old, ...rest } = s;
+    return advanced.length === 0 ? rest : { ...rest, settingsView: { advanced } };
+  });
+}
+
 const workspaceOf = (s: ProjectState): ProjectState["workspace"] =>
   s.workspace ?? { tab: "files", collapsed: [] };
 

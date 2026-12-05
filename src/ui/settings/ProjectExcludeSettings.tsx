@@ -1,13 +1,11 @@
-// Settings › This project › Files and search (T-INV-76, SET-07, D-198, DEC-000040 `files_search`): the project's own
+// Settings › Project › Files and search (T-INV-76, SET-07, D-198, DEC-000040 `files_search`): the project's own
 // `explorer.exclude` patterns, which extend the global list. They describe the repository, so they are shareable: a project that sets them nowhere
 // gets them in `.kodare/config.json` (committed with the project); a list `.kodare/settings.json` sets stays there and
 // wins over config.json's (Q2, D-147). Saved when the field is left, against the files as last read; an emptied field
 // removes the key from the file that holds it.
 import { useStore } from "zustand";
-import { visible } from "../../widgets/git/visible";
 import { failedMessage, Field, lines, type OnState, type SaveState } from "./GeneralSettings";
 import type { ProjectSettingsServices } from "./ProjectSettings";
-import { sourceText } from "./SharedConfigSection";
 
 /** Where the save's outcome is said (SET-03): apart from the Global tab's `explorer.exclude`. */
 export const PROJECT_EXCLUDE_AT = "project:explorer.exclude";
@@ -45,24 +43,21 @@ export function ProjectExcludeSettings({
     onState(state, PROJECT_EXCLUDE_AT);
     return state;
   };
+  // DEC-000051: the global list is shown read-only in the row above (TASK-000112), no "Now: …" sentence (where the
+  // value comes from is in Advanced › Where each value comes from).
   return (
-    <>
-      <Field
-        label="Excluded patterns in this project"
-        hint="One glob per line, added to the global ones"
-        more={
-          "Excluded from the Files tab, search and Ctrl+P like the global patterns, in addition to them. Shared " +
-          "with the project in .kodare/config.json unless this machine sets its own in .kodare/settings.json."
-        }
-        multiline
-        at={PROJECT_EXCLUDE_AT}
-        value={own.join("\n")}
-        onSave={save}
-      />
-      <p className="settings__note">
-        Now: {sourceText(shared.sources["explorer.exclude"])}. Global (Global › Explorer):{" "}
-        {global.length > 0 ? <code>{visible(global.join(", "))}</code> : "none"}.
-      </p>
-    </>
+    <Field
+      label="Excluded patterns in this project"
+      hint={global.length > 0 ? "One glob per line, added to the ones above" : "One glob per line"}
+      more={
+        "Excluded from the Files tab, search and Ctrl+P like the global patterns (Global › Files), in addition " +
+        "to them. Shared with the project in .kodare/config.json unless this machine sets its own in " +
+        ".kodare/settings.json."
+      }
+      multiline
+      at={PROJECT_EXCLUDE_AT}
+      value={own.join("\n")}
+      onSave={save}
+    />
   );
 }

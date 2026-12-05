@@ -67,6 +67,21 @@ pub fn walk(
     stop: &dyn Fn() -> bool,
     visit: &mut dyn FnMut(Found<'_>) -> Visit,
 ) -> bool {
+    walk_within(root, Path::new(""), filter, max, stop, visit)
+}
+
+/// [`walk`], visiting only the files under `within` (relative to the root, plain names only; empty = the whole root):
+/// the search scope (TASK-000102). The walk still starts at the root and enters only the folders on the way to
+/// `within`, so the exclude globs and Git's ignore rules apply exactly as in a walk of the whole root: it visits that
+/// walk's files under `within`, no more (an excluded or ignored folder on the way hides everything below it).
+pub fn walk_within(
+    root: &Path,
+    within: &Path,
+    filter: Filter<'_>,
+    max: usize,
+    stop: &dyn Fn() -> bool,
+    visit: &mut dyn FnMut(Found<'_>) -> Visit,
+) -> bool {
     let Filter {
         exclude,
         show_excluded,
@@ -91,7 +106,7 @@ pub fn walk(
         let Ok(dir_fd) = beneath::open_at(
             root_fd.as_fd(),
             &rel_dir,
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            beneath::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
             0,
         ) else {
             continue;
@@ -123,6 +138,11 @@ pub fn walk(
                 return false;
             }
             let rel = rel_dir.join(&item.name);
+            // Outside the scope and not a folder on the way to it.
+            let in_scope = rel.starts_with(within);
+            if !in_scope && !within.starts_with(&rel) {
+                continue;
+            }
             let Ok(mode) = beneath::kind_at(dir_fd.as_fd(), &item) else {
                 continue;
             };
@@ -146,6 +166,9 @@ pub fn walk(
             if kind == EntryKind::Dir {
                 queue.push_back((rel, git.clone()));
                 continue;
+            }
+            if !in_scope {
+                continue; // a file where the scope's path has a folder
             }
             if files == max {
                 return true;

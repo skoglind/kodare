@@ -7,7 +7,7 @@
 // the background (the sources with a `backgroundInterval`: GitHub, Jira), shows how old its count is beside it and
 // dims a count that is overdue; Refresh on a collapsed widget reads once; the refresh tooltip says when the data was
 // read; the states share one wording (`states.ts`).
-// T-INV-52 (WB-33): a menu button (⋯) in the header — Settings for this widget, Move up / down, Hide (`headerMenu.ts`)
+// T-INV-52 (WB-33): a menu button (⋯) in the header — Settings for this widget, Move up / down, Remove (`headerMenu.ts`)
 // — whose first line says when the data was read.
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ContextMenu, type MenuItem } from "../ui/ContextMenu";
@@ -262,6 +262,7 @@ function WidgetHeader({
         <HeaderMenu
           title={title}
           actions={menu}
+          standalone={standalone}
           updated={state.updatedAt !== null ? updatedText(Date.now() - state.updatedAt) : null}
         />
       )}
@@ -269,15 +270,18 @@ function WidgetHeader({
   );
 }
 
-/** The header's ⋯ button and its menu (WB-33): this widget's settings, its place in the Workspace tab, Hide; the
+/** The header's ⋯ button and its menu (WB-33): this widget's settings, its place in the Workspace tab, Remove; the
  * first line says when the data was read. From the keyboard the focus comes back to the button when it closes. */
 function HeaderMenu({
   title,
   actions,
+  standalone,
   updated,
 }: {
   title: string;
   actions: WidgetMenuActions;
+  /** A widget in a tab of its own: "Hide tab" instead of "Remove from Workspace". */
+  standalone: boolean;
   updated: string | null;
 }) {
   const button = useRef<HTMLButtonElement>(null);
@@ -291,7 +295,13 @@ function HeaderMenu({
     items.push({ label: "Move up", disabled: moveUp === null, onSelect: () => moveUp?.() });
   if (moveDown !== undefined)
     items.push({ label: "Move down", disabled: moveDown === null, onSelect: () => moveDown?.() });
-  if (hide) items.push({ label: "Hide", onSelect: hide });
+  // TASK-000109 (DEC-000051): removed, not hidden — + Add widget (the tab row's ⌄ for a tab) brings it back.
+  if (hide)
+    items.push(
+      standalone
+        ? { label: "Hide tab", onSelect: hide }
+        : { label: "Remove from Workspace", icon: "remove", onSelect: hide },
+    );
   if (items.length === 0) return null;
   return (
     <>

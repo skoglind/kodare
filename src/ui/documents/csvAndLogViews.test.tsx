@@ -120,7 +120,7 @@ describe("CSV and log views (T-M3-10)", () => {
     act(() => store.getState().open("app.log"));
     await waitFor(() => expect(text()).toBe("ok start\nerror stop\n"));
     expect(isReadOnly("app.log")).toBe(true);
-    expect(gutters()).toBeNull();
+    expect(document.querySelector(".cm-lineNumbers")).not.toBeNull(); // the file's lines (TASK-000101)
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     await waitFor(() => expect(text()).toBe(raw));
     type(raw + "more\n");

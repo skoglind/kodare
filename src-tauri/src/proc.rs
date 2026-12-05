@@ -3,8 +3,13 @@
 //! A program runs from an argument vector (no shell), with `stdin` closed, in a given directory, in its own process
 //! group. Its output is capped; past the cap, or past the timeout, the whole group is killed. It is always waited
 //! for (no zombies). Errors are typed so a caller can tell "the program is not installed" from "it failed".
+//!
+//! In a Flatpak sandbox the program runs on the host (`platform::host`, T-PUB-07a): the process here is
+//! `flatpak-spawn`, which passes the pipes on and exits with the program's code. A kill of its group (timeout, output
+//! cap) ends `flatpak-spawn`, and the session helper then sends SIGINT to the program's group on the host
+//! (`--watch-bus`).
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -12,6 +17,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use crate::platform::host;
 
 /// What to run.
 pub struct Spec<'a> {
@@ -94,31 +101,43 @@ fn run_mode(spec: &Spec<'_>, tail: bool) -> Result<Tail, ProcError> {
         .unwrap_or(spec.program)
         .to_string_lossy()
         .into_owned();
-    let mut command = Command::new(spec.program);
+    // Without the AppImage's additions (T-INV-12, PLAT-03).
+    let mut env: Vec<(OsString, Option<OsString>)> = crate::child_env::current();
+    // What the program would inherit: this process's environment, or the host's from the Flatpak (T-PUB-07a).
+    for (key, _) in host::env_vars() {
+        let name = key.to_string_lossy();
+        let removed = spec.env_remove.iter().any(|r| match r.strip_suffix('*') {
+            Some(prefix) => name.starts_with(prefix),
+            None => name == *r,
+        });
+        if removed {
+            env.push((key, None));
+        }
+    }
+    for (key, value) in &spec.env {
+        env.push((key.into(), Some(value.into())));
+    }
+    // Never into a program Kodare runs (F-M11-S-01).
+    env.push((crate::secrets::ENV_TOKEN.into(), None));
+    let args: Vec<OsString> = spec.args.iter().map(|a| a.to_os_string()).collect();
+    // Here, or on the host from the Flatpak (T-PUB-07a): the one place that decides.
+    let launch = host::launch(spec.program, &args, Some(spec.cwd), env);
+    let mut command = Command::new(&launch.program);
     command
-        .args(&spec.args)
-        .current_dir(spec.cwd)
+        .args(&launch.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    // Without the AppImage's additions (T-INV-12, PLAT-03).
-    crate::child_env::apply(&mut command);
-    for (key, _) in std::env::vars_os() {
-        let key = key.to_string_lossy();
-        let removed = spec.env_remove.iter().any(|r| match r.strip_suffix('*') {
-            Some(prefix) => key.starts_with(prefix),
-            None => key == *r,
-        });
-        if removed {
-            command.env_remove(key.as_ref());
-        }
+    if let Some(cwd) = &launch.cwd {
+        command.current_dir(cwd);
     }
-    for (key, value) in &spec.env {
-        command.env(key, value);
+    for (key, value) in &launch.env {
+        match value {
+            Some(v) => command.env(key, v),
+            None => command.env_remove(key),
+        };
     }
-    // Never into a program Kodare runs (F-M11-S-01).
-    command.env_remove(crate::secrets::ENV_TOKEN);
     let mut child = command.spawn().map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => ProcError::NotFound(name.clone()),
         _ => ProcError::Io(name.clone(), e.to_string()),
@@ -190,6 +209,17 @@ fn run_mode(spec: &Spec<'_>, tail: bool) -> Result<Tail, ProcError> {
     let stdout = take(&out_buf);
     let stderr = take(&err_buf);
     let truncated = too_large.load(Ordering::SeqCst);
+    // On the host a missing program is `flatpak-spawn`'s exit 1 with the session helper's message, not a spawn error.
+    if launch.program != spec.program && status.and_then(|s| s.code()) == Some(1) {
+        if let Some(reason) = host::host_start_failure(&stderr) {
+            let path = Path::new(spec.program);
+            return Err(if path.is_absolute() && host::is_executable(path) {
+                ProcError::Io(name, reason)
+            } else {
+                ProcError::NotFound(name)
+            });
+        }
+    }
     if timed_out && !tail {
         return Err(ProcError::Timeout(name, spec.timeout.as_secs()));
     }

@@ -1,10 +1,11 @@
 //! The environment of programs started from the AppImage (T-INV-12, PLAT-03): a fake environment built the way the
-//! released AppImage's chain builds it (runtime → `AppRun` → GTK hook → `AppRun.wrapped`), scrubbed back.
+//! released AppImage's chain builds it (runtime → `AppRun` → GTK hook → `AppRun.wrapped`), scrubbed back. The
+//! classic snap's the same way (T-PUB-08c): `snap run` and the app's `environment:`, scrubbed back.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
-use kodare_lib::child_env::changes;
+use kodare_lib::child_env::{changes, snap_changes};
 
 const APPDIR: &str = "/tmp/.mount_kodareAbC123";
 
@@ -239,4 +240,215 @@ fn a_non_utf8_entry_is_kept() {
     path.push(&odd);
     let out = changes([("APPDIR".into(), APPDIR.into()), ("PATH".into(), path)]);
     assert!(out.contains(&("PATH".into(), Some(odd))));
+}
+
+// The classic snap (T-PUB-08c).
+
+const SNAP: &str = "/snap/kodare/42";
+
+/// What Kodare's process sees in the snap: `snap run`'s variables for a classic app (snapd `snap/snapenv`: `HOME` and
+/// `XDG_RUNTIME_DIR` stay), then the app's `environment:` from `snap/snapcraft.yaml` (outright, `$SNAP` expanded).
+fn snap_run(original: &Env) -> Env {
+    let s = SNAP;
+    let mut e = original.clone();
+    for (k, v) in [
+        ("SNAP", s.to_string()),
+        ("SNAP_COMMON", "/var/snap/kodare/common".into()),
+        ("SNAP_DATA", "/var/snap/kodare/42".into()),
+        ("SNAP_NAME", "kodare".into()),
+        ("SNAP_INSTANCE_NAME", "kodare".into()),
+        ("SNAP_INSTANCE_KEY", String::new()),
+        ("SNAP_VERSION", "26.4.400".into()),
+        ("SNAP_REVISION", "42".into()),
+        ("SNAP_ARCH", "amd64".into()),
+        (
+            "SNAP_LIBRARY_PATH",
+            "/var/lib/snapd/lib/gl:/var/lib/snapd/lib/gl32:/var/lib/snapd/void".into(),
+        ),
+        ("SNAP_REEXEC", String::new()),
+        ("SNAP_UID", "1000".into()),
+        ("SNAP_EUID", "1000".into()),
+        ("SNAP_APP_NAME", "kodare".into()),
+        ("SNAP_APP_COMMON_ID", "app.kodare.Kodare".into()),
+        ("SNAP_USER_COMMON", "/home/u/snap/kodare/common".into()),
+        ("SNAP_USER_DATA", "/home/u/snap/kodare/42".into()),
+        ("SNAP_REAL_HOME", "/home/u".into()),
+        (
+            "BAMF_DESKTOP_FILE_HINT",
+            "/var/lib/snapd/desktop/applications/kodare_kodare.desktop".into(),
+        ),
+        // snapcraft.yaml, apps.kodare.environment.
+        (
+            "GSETTINGS_SCHEMA_DIR",
+            format!("{s}/usr/share/glib-2.0/schemas"),
+        ),
+        (
+            "GDK_PIXBUF_MODULE_FILE",
+            format!("{s}/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders.cache"),
+        ),
+        (
+            "GIO_MODULE_DIR",
+            format!("{s}/usr/lib/x86_64-linux-gnu/gio/modules"),
+        ),
+        (
+            "GBM_BACKENDS_PATH",
+            format!("{s}/usr/lib/x86_64-linux-gnu/gbm"),
+        ),
+        (
+            "LIBGL_DRIVERS_PATH",
+            format!("{s}/usr/lib/x86_64-linux-gnu/dri"),
+        ),
+        ("DRIRC_CONFIGDIR", format!("{s}/usr/share/drirc.d")),
+        (
+            "GST_PLUGIN_SYSTEM_PATH_1_0",
+            format!("{s}/usr/lib/x86_64-linux-gnu/gstreamer-1.0"),
+        ),
+        (
+            "GST_PLUGIN_SCANNER_1_0",
+            format!("{s}/usr/lib/x86_64-linux-gnu/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner"),
+        ),
+        // The host's default vendor folders, then the snap's.
+        (
+            "__EGL_VENDOR_LIBRARY_DIRS",
+            format!(
+                "/etc/glvnd/egl_vendor.d:/usr/share/glvnd/egl_vendor.d:{s}/usr/share/glvnd/egl_vendor.d"
+            ),
+        ),
+    ] {
+        e.insert(k.into(), v);
+    }
+    e
+}
+
+#[test]
+fn a_users_own_egl_vendor_folders_stay() {
+    // Only the default left: removed (snap_run's case); anything else left: kept.
+    let s = SNAP;
+    let vars = env(&[
+        ("SNAP", s),
+        (
+            "__EGL_VENDOR_LIBRARY_DIRS",
+            &format!("/opt/egl:{s}/usr/share/glvnd/egl_vendor.d"),
+        ),
+    ]);
+    assert_eq!(
+        snap_scrubbed(&vars),
+        env(&[("__EGL_VENDOR_LIBRARY_DIRS", "/opt/egl")])
+    );
+}
+
+/// `e` with [`snap_changes`] applied.
+fn snap_scrubbed(e: &Env) -> Env {
+    let vars = e
+        .iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+    let mut out = e.clone();
+    for (k, v) in snap_changes(vars) {
+        let k = k.into_string().unwrap();
+        match v {
+            Some(v) => out.insert(k, v.into_string().unwrap()),
+            None => out.remove(&k),
+        };
+    }
+    out
+}
+
+#[test]
+fn a_child_gets_the_environment_from_before_snap_run() {
+    let original = env(&[
+        ("HOME", "/home/u"),
+        (
+            "PATH",
+            "/home/u/.local/bin:/usr/local/bin:/usr/bin:/bin:/snap/bin",
+        ),
+        (
+            "XDG_DATA_DIRS",
+            "/usr/local/share:/usr/share:/var/lib/snapd/desktop",
+        ),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ("LANG", "sv_SE.UTF-8"),
+    ]);
+    let launched = snap_run(&original);
+    assert_eq!(snap_scrubbed(&launched), original);
+    // The AppImage's scrub leaves the snap alone.
+    let vars = launched
+        .iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+    assert!(changes(vars).is_empty());
+}
+
+#[test]
+fn snap_entries_go_from_any_variable_and_the_users_own_stay_in_order() {
+    let s = SNAP;
+    let gl = "/var/lib/snapd/lib/gl:/var/lib/snapd/lib/gl32:/var/lib/snapd/void";
+    let other = format!("{s}0/x:/snap/kodare/current/usr/bin:snap/kodare/42");
+    let hint = "/var/lib/snapd/desktop/applications/code_code.desktop";
+    let vars = env(&[
+        ("SNAP", s),
+        ("SNAP_INSTANCE_NAME", "kodare"),
+        ("SNAP_LIBRARY_PATH", gl),
+        // A snapcraft.yaml that prepends to lists (snapcraft's strict-snap defaults).
+        (
+            "PATH",
+            &format!("{s}/usr/sbin:{s}/usr/bin:/opt/x/bin:/usr/bin"),
+        ),
+        ("LD_LIBRARY_PATH", &format!("{gl}:{s}/usr/lib:/opt/x/lib")),
+        ("SOME_FUTURE_VAR", &format!("{s}/usr/share/thing")),
+        // Same prefix, another folder; the `current` link; a relative entry: not inside $SNAP.
+        ("OTHER", &other),
+        // snapd's GL folder outside LD_LIBRARY_PATH.
+        ("NOT_LD", "/var/lib/snapd/lib/gl"),
+        // Another snap's menu hint is not Kodare's.
+        ("BAMF_DESKTOP_FILE_HINT", hint),
+        ("SNAPCRAFT_BUILD_INFO", "1"),
+    ]);
+    assert_eq!(
+        snap_scrubbed(&vars),
+        env(&[
+            ("PATH", "/opt/x/bin:/usr/bin"),
+            ("LD_LIBRARY_PATH", "/opt/x/lib"),
+            ("OTHER", &other),
+            ("NOT_LD", "/var/lib/snapd/lib/gl"),
+            ("BAMF_DESKTOP_FILE_HINT", hint),
+            ("SNAPCRAFT_BUILD_INFO", "1"),
+        ])
+    );
+}
+
+#[test]
+fn fedoras_snap_mount_folder_is_scrubbed_the_same_way() {
+    let s = "/var/lib/snapd/snap/kodare/42";
+    let vars = env(&[
+        ("SNAP", s),
+        ("SNAP_NAME", "kodare"),
+        (
+            "GIO_MODULE_DIR",
+            &format!("{s}/usr/lib/aarch64-linux-gnu/gio/modules"),
+        ),
+        ("PATH", "/usr/bin"),
+    ]);
+    assert_eq!(snap_scrubbed(&vars), env(&[("PATH", "/usr/bin")]));
+}
+
+#[test]
+fn without_a_snap_folder_nothing_changes() {
+    for snap in [
+        None,
+        Some(""),
+        Some("/"),
+        Some("/snap"),
+        Some("relative/kodare/1"),
+    ] {
+        let mut vars = vec![
+            ("SNAP_NAME".into(), OsString::from("kodare")),
+            (
+                "PATH".into(),
+                OsString::from("/snap/kodare/1/usr/bin:/usr/bin"),
+            ),
+        ];
+        if let Some(s) = snap {
+            vars.push(("SNAP".into(), s.into()));
+        }
+        assert!(snap_changes(vars).is_empty(), "SNAP={snap:?}");
+    }
 }

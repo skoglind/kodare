@@ -1,4 +1,4 @@
-//! The decision protocol (M6, REQ-DEC-*, `workspace/project/decision-protocol.md`): the safe YAML parser
+//! The decision protocol (M6, REQ-DEC-*, `.kodare/workspace/project/decision-protocol.md`): the safe YAML parser
 //! (T-DEC-03), the typed files and their one validator (T-M6-01), answers and their writing ([`submit`], T-M6-04), the
 //! project's auto level ([`auto`], D-165) and paused proposals ([`pause`], F-M6-02). Shared by the app and the
 //! `kodare-decision` binary (J7, C6); status derivation, writing answers and the CLI build on it (T-M6-02..05).

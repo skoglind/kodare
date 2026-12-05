@@ -227,7 +227,8 @@ fn import_sources_of_every_kind() {
 }
 
 fn dir(path: &Path) -> std::os::fd::OwnedFd {
-    kodare_lib::fs::beneath::open_path(path, libc::O_PATH | libc::O_DIRECTORY).unwrap()
+    kodare_lib::fs::beneath::open_path(path, kodare_lib::fs::beneath::O_PATH | libc::O_DIRECTORY)
+        .unwrap()
 }
 
 // F-T-M3-03-03: the budget also stops a copy that turns out larger while copying.

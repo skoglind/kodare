@@ -7,7 +7,9 @@
 //   task a link in the window names);
 // - `adopt`: a tab handed over ("Move to window" / "Move to panel", or handed back before a project closes) — its
 //   unsaved changes come with it;
-// - `show`: activate a tab that is open here.
+// - `show`: activate a tab that is open here;
+// - `terminals`: (window → main window) show the project's terminals, where the terminal gate is answered
+//   (TASK-000117: the window's terminal was refused by the gate).
 import type { RootKind } from "../ipc/types";
 import * as D from "../state/documents";
 import type { OpenOptions, OpenTarget } from "../state/documentsStore";
@@ -16,7 +18,8 @@ export type DocMessage =
   | { kind: "open"; path: string; options: OpenOptions }
   | { kind: "view"; view: D.ViewId }
   | { kind: "adopt"; doc: D.Doc }
-  | { kind: "show"; id: string };
+  | { kind: "show"; id: string }
+  | { kind: "terminals" };
 
 /** The longest wire path or id a message carries (bytes of UTF-16, as the backend's limits). */
 const MAX_PATH = 4096;
@@ -188,6 +191,8 @@ export function parseMessage(body: unknown): DocMessage | null {
     }
     case "show":
       return isString(body.id) ? { kind: "show", id: body.id } : null;
+    case "terminals":
+      return { kind: "terminals" };
     default:
       return null;
   }

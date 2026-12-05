@@ -15,20 +15,11 @@ import type { ProjectTrustStore } from "../../state/projectTrust";
 import type { AiwsServices } from "../../session/aiwsActions";
 import type { DecisionAutoStore } from "../../state/decisionAuto";
 import { TRUST_MEANS } from "../documents/TrustNotice";
-import { KodareSection } from "../integration/KodareSection";
 import type { ManagedFileServices } from "../integration/ClaudeMdSection";
 import type { IntegrationViewServices } from "../integration/IntegrationSection";
 import { DEFAULT_GITHUB_PREFS, type ProjectSettingsStore } from "../../state/projectSettingsStore";
 import { visible } from "../../widgets/git/visible";
-import {
-  Check,
-  failedMessage,
-  Field,
-  Note,
-  Row,
-  type OnState,
-  type SaveState,
-} from "./GeneralSettings";
+import { Check, failedMessage, Note, Row, type OnState, type SaveState } from "./GeneralSettings";
 import type { WidgetKey, WidgetScope } from "./widgetScope";
 import { useStatusNote } from "./statusNote";
 
@@ -128,7 +119,8 @@ export function ProjectGithubSettings({
   const github = entry?.github ?? DEFAULT_GITHUB_PREFS;
   const [status, setStatus] = useStatusNote<{ error: boolean; text: string }>();
   const put = (key: ProjectWritableSetting, value: unknown) => {
-    setStatus({ error: false, text: "Saving…" });
+    // DEC-000051: nothing while it saves; the toast says "Saved.", the line only a failure.
+    setStatus(null);
     services
       .write(
         projectId,
@@ -318,76 +310,6 @@ export function GithubRepoChoices({
   );
 }
 
-/**
- * The project's KODARE.md (instructions for AI agents, in the project root) in Settings (DEC-000040 `kodare_md`):
- * Kodare's section — its state, and adding or updating it, written at once against the version read (a file changed
- * on disk meanwhile is not overwritten, ADR-0004) — and "Open in Documents" for the rest of the text, which Documents
- * edits (with its backups and search). Read when shown; Check again reads it again.
- */
-export function KodareMdSettings({
-  projectId,
-  drafts,
-  open,
-}: {
-  projectId: string;
-  drafts: KodareMdDrafts;
-  /** Opens the project's KODARE.md in Documents; without it there is no Open. */
-  open?(projectId: string): Promise<void>;
-}) {
-  const state = useStore(drafts, (s) => s.byProject[projectId]);
-  const [failed, setFailed] = useState<string | null>(null);
-  useEffect(() => {
-    drafts.getState().load(projectId);
-  }, [drafts, projectId]);
-  if (!state || state.kind === "loading") return <p className="settings__note">…</p>;
-  if (state.kind === "error")
-    return (
-      <p className="settings__status settings__status--error" role="alert">
-        Could not read KODARE.md: {visible(state.message)}
-      </p>
-    );
-  const missing = state.baseline === null;
-  const { busy } = state;
-  return (
-    <div className="settings__md">
-      {missing && (
-        <p className="settings__note">
-          The project has no KODARE.md yet; adding Kodare&apos;s section creates it.
-        </p>
-      )}
-      <KodareSection projectId={projectId} drafts={drafts} />
-      <div className="settings__actions">
-        {open && (
-          <button
-            type="button"
-            disabled={busy || missing}
-            onClick={() => {
-              setFailed(null);
-              open(projectId).catch((e: unknown) =>
-                setFailed(`Could not open KODARE.md: ${toIpcError(e).message}`),
-              );
-            }}
-          >
-            Open in Documents
-          </button>
-        )}
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => drafts.getState().load(projectId, true)}
-        >
-          Check again
-        </button>
-        {failed && (
-          <span className="settings__status settings__status--error" role="alert">
-            {visible(failed)}
-          </span>
-        )}
-      </div>
-    </div>
-  );
-}
-
 /** The Agents widget's choices (D-109): how many, and finished ones; the project's own in a project's Settings. */
 export function AgentsChoices({ scope, onState }: { scope: WidgetScope; onState: OnState }) {
   const s = scope.settings;
@@ -401,29 +323,11 @@ export function AgentsChoices({ scope, onState }: { scope: WidgetScope; onState:
     });
   };
   return (
-    <>
-      <Field
-        label="Agents shown at most"
-        hint="1–100"
-        kind="number"
-        min={1}
-        max={100}
-        at="workspace.agents.max"
-        value={String(s.workspace.agents.max)}
-        onSave={(v) => {
-          const n = Number(v);
-          if (v.trim() !== "" && Number.isInteger(n)) return put("workspace.agents.max", n);
-          const state: SaveState = { kind: "failed", message: "Not saved: must be a whole number" };
-          onState(state, "workspace.agents.max");
-          return Promise.resolve(state);
-        }}
-      />
-      <Check
-        label="Show finished agents"
-        at="workspace.agents.showCompleted"
-        value={s.workspace.agents.showCompleted}
-        onSave={(v) => void put("workspace.agents.showCompleted", v)}
-      />
-    </>
+    <Check
+      label="Show finished agents"
+      at="workspace.agents.showCompleted"
+      value={s.workspace.agents.showCompleted}
+      onSave={(v) => void put("workspace.agents.showCompleted", v)}
+    />
   );
 }

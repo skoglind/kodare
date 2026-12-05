@@ -46,6 +46,11 @@ pub enum AppError {
     /// confirming (J15, D-144).
     #[error("{0}")]
     BackupFailed(String),
+    /// The terminal gate refused a start (T-INV-11): Kodare does not know the folder and the project is not trusted.
+    /// The user answers the gate in the main window's terminal panes (TASK-000117: the Documents window offers to go
+    /// there).
+    #[error("{0}")]
+    Gated(String),
 }
 
 /// Every `kind` the frontend can receive; exported in the IPC contract sample so the TypeScript list must match
@@ -66,6 +71,7 @@ pub const KINDS: &[&str] = &[
     "Binary",
     "Changed",
     "BackupFailed",
+    "Gated",
 ];
 
 impl From<std::io::Error> for AppError {
@@ -97,6 +103,7 @@ impl AppError {
             AppError::Binary(_) => "Binary",
             AppError::Changed(_) => "Changed",
             AppError::BackupFailed(_) => "BackupFailed",
+            AppError::Gated(_) => "Gated",
         }
     }
 }
@@ -142,6 +149,7 @@ mod tests {
             AppError::Binary(String::new()),
             AppError::Changed(String::new()),
             AppError::BackupFailed(String::new()),
+            AppError::Gated(String::new()),
         ];
         let kinds: Vec<&str> = all.iter().map(AppError::kind).collect();
         assert_eq!(kinds, KINDS);

@@ -1,6 +1,6 @@
 //! `kodare-decision` (T-DEC-02, J7, REQ-DEC-11): Claude Code's side of Kodare's decision protocol
-//! (`workspace/project/decision-protocol.md` §10). A separate binary on `kodare-core` only: it never starts, focuses
-//! or talks to the GUI, finds the `decisions/` folder read-only ([`locate`]) and creates no `.kodare/`.
+//! (`.kodare/workspace/project/decision-protocol.md` §10). A separate binary on `kodare-core` only: it never starts,
+//! focuses or talks to the GUI, finds the `decisions/` folder read-only ([`locate`]) and creates no `.kodare/`.
 //!
 //! The command line and the folder discovery are T-DEC-02's; the commands are T-M6-05's: `list` ([`list`]), `show`
 //! ([`show`]), `validate` ([`validate`]), `new` ([`new`]), `withdraw` / `supersede` ([`close`]), `answer` — a

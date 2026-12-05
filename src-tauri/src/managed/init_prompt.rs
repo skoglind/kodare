@@ -6,7 +6,7 @@
 //!   report conflicts; follow the project's own method; the Decision Inbox, tasks and the worklog). Its first line is
 //!   a template stamp (`workspace-init v<n>`, [`templates::parse_stamp`]). The user's private working method is never
 //!   part of it (H6, D-131): a test compares it, and every other embedded template, with
-//!   `workspace/requirements/sources/02-working-method.md`.
+//!   `.kodare/workspace/requirements/sources/02-working-method.md`.
 //! - **The user's copy** (`<config>/prompts/workspace-init.md`, [`copy_path`]): "Customize" ([`customize_at`]) creates
 //!   it from the bundled text only when nothing is there, and never replaces it; while it exists it is the source,
 //!   even when a newer version is bundled ([`InitPromptStatus::newer_bundled`] says so, from the copy's stamp).

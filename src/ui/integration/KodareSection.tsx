@@ -1,15 +1,20 @@
-// Kodare's section of KODARE.md in Settings (TASK-000069, J8, AC-M8-03; DEC-000040 `kodare_md`): what the file holds
-// for it, and the way to add or update it — written at once, against the version read and with its backup. A section
-// changed by hand, or written by a newer Kodare, is replaced only after a preview of the change is confirmed; broken or
-// doubled markers are explained, never fixed by Kodare. The rest of the file is edited in Documents.
-import { useState } from "react";
+// KODARE.md, a step of Settings › This project › Kodare in this project (TASK-000069, TASK-000111, J8, AC-M8-03;
+// DEC-000040 `kodare_md`): what the file holds for Kodare, and the way to add or update its section — written at once,
+// against the version read and with its backup. A section changed by hand, or written by a newer Kodare, is replaced
+// only after a preview of the change is confirmed; broken or doubled markers are explained, never fixed by Kodare. The
+// rest of the file is edited in Documents ("Open in Documents").
+import { useEffect, useState } from "react";
 import { useStore } from "zustand";
+import { toIpcError } from "../../ipc/errors";
 import type { BlockState } from "../../ipc/types";
 import type { KodareMdDrafts } from "../../state/kodareMdDrafts";
-import { BlockPreview } from "./BlockPreview";
 import { visible } from "../../widgets/git/visible";
-import { KODARE_MD_VERSION } from "./kodareMd";
+import { DialogButton } from "../common/DialogCard";
+import { Step } from "../settings/Step";
 import { useStatusNote } from "../settings/statusNote";
+import { BlockPreview } from "./BlockPreview";
+import { fileText, needsAttention, type FilePart } from "./integration";
+import { KODARE_MD_VERSION } from "./kodareMd";
 
 /** What the section's state is called in Settings. */
 export function sectionLabel(state: BlockState): string {
@@ -33,36 +38,76 @@ export function sectionLabel(state: BlockState): string {
   }
 }
 
-export function KodareSection({
+/**
+ * The step "KODARE.md": the file's name and its section's state on the step's line; below it the one action that
+ * applies (create, add, update or review the update) with its preview, and "Open in Documents" for the rest of the
+ * text. Read when shown; `check` changing reads it again (the card's Check again). `blocked`: the AI workspace is not
+ * ready (the section names its folders).
+ */
+export function KodareMdStep({
+  n,
   projectId,
   drafts,
+  open,
+  name = "KODARE.md",
+  blocked = false,
+  check = 0,
 }: {
+  n: number;
   projectId: string;
   drafts: KodareMdDrafts;
+  /** Opens the project's KODARE.md in Documents; without it there is no Open. */
+  open?(projectId: string): Promise<void>;
+  /** Where the file is (`.kodare/KODARE.md` in the Kodare layout). */
+  name?: string;
+  blocked?: boolean;
+  check?: number;
 }) {
   const state = useStore(drafts, (s) => s.byProject[projectId]);
   const [preview, setPreview] = useState<{ before: string; after: string } | null>(null);
   const [note, setNote] = useStatusNote<{ error: boolean; text: string }>();
-  if (state?.kind !== "loaded" || state.section === null) return null;
+  useEffect(() => {
+    // The card's Check again reads the file as it is; the first look keeps an edited draft (D-107).
+    drafts.getState().load(projectId, check > 0);
+  }, [drafts, projectId, check]);
+  const id = "settings-kodare-md";
+  const title = "KODARE.md";
+  const reading = <Step n={n} id={id} title={title} state="…" done={false} />;
+  if (!state || state.kind === "loading") return reading;
+  if (state.kind === "error")
+    return (
+      <Step
+        n={n}
+        id={id}
+        title={title}
+        state={visible(fileText(name, { kind: "error", message: state.message }))}
+        done={false}
+      />
+    );
   const { section, busy } = state;
+  if (section === null) return reading;
   if ("error" in section)
     return (
-      <p className="settings__status settings__status--error" role="alert">
-        Could not check Kodare&apos;s section: {visible(section.error)}
-      </p>
+      <Step n={n} id={id} title={title} state="Kodare's section cannot be checked" done={false}>
+        <p className="settings__status settings__status--error" role="alert">
+          Could not check Kodare&apos;s section: {visible(section.error)}
+        </p>
+      </Step>
     );
   const kind = section.plan.state.kind;
   const confirmedKind = kind === "userModified" || kind === "newer";
+  const missing = state.baseline === null;
   // A new KODARE.md takes the section at once; any change to existing text is shown first (AC-M8-06).
-  const empty = state.baseline === null && state.draft === "";
+  const empty = missing && state.draft === "";
   /** Puts the section into the text and writes the file at once; a refused write is said. */
   const apply = async (confirmed: boolean) => {
     const d = drafts.getState();
     if (!(await d.applySection(projectId, confirmed))) return;
-    if (await d.save(projectId)) return setNote({ error: false, text: "KODARE.md saved." });
+    if (await d.save(projectId))
+      return setNote({ error: false, text: missing ? `${name} created.` : `${name} saved.` });
     const now = drafts.getState().byProject[projectId];
     if (now?.kind !== "loaded") return;
-    setNote({ error: true, text: now.note?.text ?? "KODARE.md was not written." });
+    setNote({ error: true, text: now.note?.text ?? `${name} was not written.` });
     // Not left as an unsaved text (there is no editor to show it): the file's text as read.
     d.edit(projectId, now.saved);
   };
@@ -81,28 +126,69 @@ export function KodareSection({
   const action =
     kind === "notInstalled"
       ? empty
-        ? "Add Kodare's section"
+        ? "Create KODARE.md"
         : "Add Kodare's section…"
       : kind === "updateAvailable"
         ? "Update Kodare's section…"
         : confirmedKind
           ? "Review the update…"
           : null;
+  // Said below the line where the short state does not tell what happens or what to do.
+  const explain =
+    kind === "notInstalled"
+      ? empty
+        ? "Kodare creates it holding only its section: the working method for Claude Code."
+        : "Kodare adds its section at the top; you see the change before it is written."
+      : kind === "upToDate"
+        ? null
+        : sectionLabel(section.plan.state);
+  const part: FilePart = { kind: "block", exists: !missing, state: section.plan.state };
+  const done = !needsAttention(part);
   return (
-    <div className="settings__section-state">
-      <span role="status">{visible(sectionLabel(section.plan.state))}</span>
-      {action && (
-        <button type="button" disabled={busy} onClick={() => void start()}>
-          {action}
-        </button>
+    <Step n={n} id={id} title={title} state={visible(fileText(name, part))} done={done}>
+      {(explain || action) && (
+        <div className="settings__section-state">
+          {explain && <span className="settings__note">{visible(explain)}</span>}
+          {action && (
+            <DialogButton
+              kind={kind === "notInstalled" ? "accent" : "neutral"}
+              disabled={busy || blocked}
+              onClick={() => void start()}
+            >
+              {action}
+            </DialogButton>
+          )}
+          {action && blocked && (
+            <span className="settings__note">Once the AI workspace is ready.</span>
+          )}
+        </div>
+      )}
+      {open && !missing && (
+        <div className="settings__actions">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setNote(null);
+              open(projectId).catch((e: unknown) =>
+                setNote({
+                  error: true,
+                  text: `Could not open ${name}: ${toIpcError(e).message}`,
+                }),
+              );
+            }}
+          >
+            Open in Documents
+          </button>
+        </div>
       )}
       {note && (
-        <span
+        <p
           className={`settings__status${note.error ? " settings__status--error" : ""}`}
           role={note.error ? "alert" : "status"}
         >
           {visible(note.text)}
-        </span>
+        </p>
       )}
       {preview && (
         <BlockPreview
@@ -124,6 +210,6 @@ export function KodareSection({
           onCancel={() => setPreview(null)}
         />
       )}
-    </div>
+    </Step>
   );
 }

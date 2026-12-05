@@ -86,12 +86,13 @@ jobs:
       DEBIAN_FRONTEND: noninteractive
     steps:
       # Before the checkout: without git in the container, actions/checkout downloads a tarball instead. zsh and fish:
-      # tests/login_shells.rs runs the Claude launcher and "Open in terminal" through them (TASK-000066).
-      - name: System libraries (Tauri 2 on Ubuntu 22.04), git, zsh and fish
+      # tests/login_shells.rs runs the Claude launcher and "Open in terminal" through them (TASK-000066). dbus:
+      # tests/session_end_portal.rs runs a fake Inhibit portal on a private dbus-daemon (TASK-000046).
+      - name: System libraries (Tauri 2 on Ubuntu 22.04), git, zsh, fish and dbus
         run: |
           apt-get update
           apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libdbus-1-dev pkg-config \
-            build-essential ca-certificates curl file git xz-utils zstd zsh fish
+            build-essential ca-certificates curl file git xz-utils zstd zsh fish dbus
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # No token left in .git/config for the steps after (npm ci runs dependencies' install scripts).
@@ -195,7 +196,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libdbus-1-dev pkg-config \
-            build-essential
+            build-essential dbus
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22

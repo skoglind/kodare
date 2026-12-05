@@ -4,7 +4,7 @@
 #   ~/.local/opt/kodare/kodare-statusline          the small statusline hook (D-090)
 #   ~/.local/opt/kodare/kodare-decision            the decision CLI (T-DEC-02; Kodare's terminals find it on PATH)
 #   ~/.local/opt/kodare/kodare-task                the task CLI (T-TASK-b; found on PATH the same way)
-#   ~/.local/share/applications/kodare.desktop     the application-menu entry
+#   ~/.local/share/applications/app.kodare.Kodare.desktop  the application-menu entry (the windows' app id)
 #   <desktop>/kodare.desktop                       a desktop launcher (xdg-user-dir DESKTOP)
 # Run again to update. `--skip-build` installs the last release build without rebuilding.
 # The version is YY.Q.BBBB from git (build/version.sh, T-UI-03, D-153; BBBB counts the commits), passed to the build
@@ -12,7 +12,7 @@
 # changes). Nothing is committed.
 # The local build uses thin LTO and parallel codegen (minutes instead of half an hour on x86_64); the RPM build keeps
 # the full release profile (Cargo.toml). Override with CARGO_PROFILE_RELEASE_LTO / _CODEGEN_UNITS.
-# Remove with: rm -r ~/.local/opt/kodare ~/.local/share/applications/kodare.desktop "$(xdg-user-dir DESKTOP)/kodare.desktop"
+# Remove with: rm -r ~/.local/opt/kodare ~/.local/share/applications/app.kodare.Kodare.desktop "$(xdg-user-dir DESKTOP)/kodare.desktop"
 set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -57,8 +57,9 @@ install -m 644 "$repo/src-tauri/icons/128x128@2x.png" "$dest/kodare.png"
 printf '%s\n' "$("$repo/build/version.sh" display) ($(git -C "$repo" describe --always --dirty --tags 2>/dev/null ||
   echo unknown))" > "$dest/VERSION"
 
-# StartupWMClass is the windows' app id (src-tauri/src/identity.rs WINDOW_CLASS): the desktop finds this entry for
-# Kodare's windows by it (the file keeps its name, kodare.desktop, so a pinned launcher stays).
+# The menu entry is named after the windows' app id (src-tauri/src/identity.rs, TASK-000043, TASK-000125): KWin finds
+# the title bar's icon by the file name, docks and taskbars match the windows by StartupWMClass. An earlier install's
+# kodare.desktop is removed (a launcher pinned from it is to be pinned again); the desktop launcher keeps its name.
 entry="[Desktop Entry]
 Type=Application
 Name=Kodare
@@ -68,7 +69,7 @@ Icon=$dest/kodare.png
 Terminal=false
 Categories=Development;IDE;
 StartupNotify=true
-StartupWMClass=kodare
+StartupWMClass=app.kodare.Kodare
 Actions=decisions;tasks;
 
 [Desktop Action decisions]
@@ -78,7 +79,10 @@ Exec=$dest/kodare --decisions
 [Desktop Action tasks]
 Name=Tasks
 Exec=$dest/kodare --tasks"
-printf '%s\n' "$entry" > "$apps/kodare.desktop"
+printf '%s\n' "$entry" > "$apps/app.kodare.Kodare.desktop"
+if [[ -f "$apps/kodare.desktop" ]] && grep -qF "Exec=$dest/kodare" "$apps/kodare.desktop"; then
+  rm -f "$apps/kodare.desktop"
+fi
 printf '%s\n' "$entry" > "$desktop/kodare.desktop"
 chmod 755 "$desktop/kodare.desktop"
 # GNOME: mark the desktop launcher as trusted so it starts on double-click (ignored elsewhere).

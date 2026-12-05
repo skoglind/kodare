@@ -35,12 +35,17 @@ async function show(name: "alpha" | "beta"): Promise<void> {
   await $(`.tab__label[title='${name === "alpha" ? ALPHA : BETA}']`).click();
 }
 
-/** The AI workspace section of Settings › Project in project region `P` (opened from the right panel). */
+/**
+ * The AI workspace step of Settings › This project › Kodare in this project in project region `P` (opened from the
+ * right panel), its details open (a ready AI workspace is folded to one line, TASK-000111).
+ */
 async function aiwsSection(P: string) {
   const rightTabs = $(`${P} [role='tablist'][aria-label='Right panel']`);
   await rightTabs.$("button=Settings").click();
   const section = $(`${P} .settings section[aria-labelledby='settings-ai-workspace']`);
   await section.waitForDisplayed({ timeout: 10_000 });
+  const details = section.$(".settings__step-head > button[aria-expanded='false']");
+  if (await details.isExisting()) await details.click();
   return section;
 }
 
@@ -147,13 +152,13 @@ describe("M5 AI workspace outside the project", () => {
     );
   });
 
-  it("Settings › Project shows the AI workspace: beta ready and Initialize; alpha names beta as owner and holder (AC-M5-12, H9)", async () => {
+  it("Settings › Project shows the AI workspace: beta ready and Create folders; alpha names beta as owner and holder (AC-M5-12, H9)", async () => {
     await show("beta");
     const beta = await aiwsSection(B);
     await expect(beta).toHaveText(expect.stringContaining(`${AI} (outside the project)`));
-    await expect(beta.$("[role='status']")).toHaveText(expect.stringContaining("Ready"));
-    await beta.$("button=Initialize structure").click();
-    const report = beta.$("[role='region'][aria-label='Initialize structure report']");
+    await expect(beta.$("[role='status']")).toHaveText(expect.stringContaining("is ready"));
+    await beta.$("button=Create folders").click();
+    const report = beta.$("[role='region'][aria-label='Create folders report']");
     await report.waitForDisplayed({ timeout: 10_000 });
     await expect(report).toHaveText(expect.stringContaining("Created:"));
     expect(existsSync(join(AI, "planning/tasks"))).toBe(true);
@@ -216,9 +221,10 @@ describe("M5 AI workspace outside the project", () => {
     expect(readdirSync(AI).sort()).toEqual(before);
   });
 
-  it("the global default and a project's folder set in Settings are what the next start resolves (AC-M5-09 E)", async () => {
-    // T-M5-10 (F-M5-09, F-M5-10): Settings › Global › AI workspace › Default folder; alpha's own Folder; beta's
-    // own value emptied, so beta follows the default. Then a restart without arguments (the saved session).
+  it("the global default (by hand) and a project's folder set in Settings are what the next start resolves (AC-M5-09 E)", async () => {
+    // T-M5-10 (F-M5-09, F-M5-10): aiWorkspace.defaultDirectory in the global file, written by hand (no control since
+    // DEC-000051); alpha's own Folder; beta's own value emptied, so beta follows the default. Then a restart without
+    // arguments (the saved session).
     /** Types `value` into the field `selector` and commits it (Enter). */
     const commit = async (selector: string, value: string) => {
       const field = $(selector);
@@ -231,22 +237,36 @@ describe("M5 AI workspace outside the project", () => {
       else await browser.keys([...value]);
       await browser.keys(["Enter"]);
     };
-    const folder = (P: string) =>
-      `${P} .settings section[aria-labelledby='settings-ai-workspace'] input[aria-label='Folder']`;
+    /** Change folder… in project region `P` (TASK-000111): the new folder typed, then Switch. */
+    const changeFolder = async (P: string, value: string) => {
+      const section = await aiwsSection(P);
+      await section.$("button=Change folder…").click();
+      const dialog = $(`${P} [role='alertdialog']`);
+      await dialog.waitForDisplayed({ timeout: 10_000 });
+      await expect(dialog).toHaveText(expect.stringContaining("Nothing is moved"));
+      const field = dialog.$("input[type='text']");
+      await field.click();
+      await browser.keys(["Control", "a"]);
+      if (value === "") await browser.keys(["Backspace"]);
+      else await browser.keys([...value]);
+      await dialog.$("button=Switch").click();
+      await expect(dialog).not.toExist({ wait: 10_000 });
+    };
+    const globalFile = join(E2E_TMP, "config/kodare/settings.json");
+    const global = existsSync(globalFile) ? read(globalFile) : {};
+    writeFileSync(
+      globalFile,
+      JSON.stringify({
+        ...global,
+        aiWorkspace: {
+          ...(global.aiWorkspace as object | undefined),
+          defaultDirectory: "ai-default",
+        },
+      }),
+    );
     await show("alpha");
     await aiwsSection(A);
-    await $(`${A} .settings button#settings-tab-global`).click();
-    await commit(`${A} .settings input[aria-label='Default folder']`, "ai-default");
-    await browser.waitUntil(
-      () =>
-        existsSync(join(E2E_TMP, "config/kodare/settings.json")) &&
-        (read(join(E2E_TMP, "config/kodare/settings.json")).aiWorkspace as Record<string, unknown>)
-          ?.defaultDirectory === "ai-default",
-      { timeout: 10_000, timeoutMsg: "the default was not written to the global settings" },
-    );
-    await $(`${A} .settings button#settings-tab-project`).click();
-    await aiwsSection(A);
-    await commit(folder(A), "notes/ai");
+    await changeFolder(A, "notes/ai");
     await browser.waitUntil(
       () =>
         (read(join(ALPHA, ".kodare/settings.json")).aiWorkspace as Record<string, unknown>)
@@ -254,8 +274,7 @@ describe("M5 AI workspace outside the project", () => {
       { timeout: 10_000, timeoutMsg: "alpha's folder was not written" },
     );
     await show("beta");
-    await aiwsSection(B);
-    await commit(folder(B), "");
+    await changeFolder(B, "");
     await browser.waitUntil(
       () =>
         (
@@ -279,15 +298,18 @@ describe("M5 AI workspace outside the project", () => {
       wait: 10_000,
     });
     await expect(alpha).toHaveText(expect.stringContaining("this project's settings: notes/ai"));
-    await expect(alpha.$("input[aria-label='Folder']")).toHaveValue("notes/ai");
     await show("beta");
     const beta = await aiwsSection(B);
     await expect(beta).toHaveText(expect.stringContaining("ai-default (in the project)"), {
       wait: 10_000,
     });
     await expect(beta).toHaveText(expect.stringContaining("the global default: ai-default"));
+    // The Global tab has no Default folder field (DEC-000051).
     await $(`${B} .settings button#settings-tab-global`).click();
-    await expect($(`${B} .settings input[aria-label='Default folder']`)).toHaveValue("ai-default");
+    await $(`${B} .settings section[aria-labelledby='settings-appearance']`).waitForDisplayed({
+      timeout: 5_000,
+    });
+    await expect($(`${B} .settings input[aria-label='Default folder']`)).not.toExist();
   });
 
   // ---- TASK-000057 (BL-13): checklist items automated ----

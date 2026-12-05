@@ -22,7 +22,7 @@ describe("README: Silverblue, Kinoite and Bazzite", () => {
       "[AppImageLauncher](https://github.com/TheAssassin/AppImageLauncher)",
     );
     // Kodare's own update notice, and the update information (T-PUB-10) for AppImageUpdate.
-    expect(section).toContain("**Settings › General › Updates**");
+    expect(section).toContain("**Settings › Global › Updates**");
     expect(section).toContain(
       "[AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate)",
     );

@@ -69,6 +69,35 @@ export const OWN_TABS = { tasksTab: "tasks", decisionsTab: "decisions" } as cons
 export type OwnTab = keyof typeof OWN_TABS;
 export const isOwnTab = (id: WidgetId): id is OwnTab => Object.hasOwn(OWN_TABS, id);
 
+/** What each widget shows, in one line: the Workspace's + Add widget menu (TASK-000109, DEC-000051). */
+export const WIDGET_SUMMARY: Record<WidgetId, string> = {
+  decisions: "Questions from Claude Code waiting for your answer",
+  tasks: "Tasks in progress, blocked, in review and next",
+  jira: "Your Jira issues",
+  github: "Pull requests, issues and notifications",
+  git: "Branch, changes and recent commits",
+  agents: "Claude Code sessions and their agents",
+  claude: "Claude Code's state, model and context",
+  activity: "What happened in the project, newest first",
+  changelog: "The project's changelog",
+  tasksTab: "All the tasks, in the backlog's order",
+  decisionsTab: "Waiting and answered decisions",
+};
+
+/** The left panel's optional tabs, in their order after Files and Workspace (TASK-000109): the `workspace.widgets`
+ * entry that turns each on, and its name. */
+export const OPTIONAL_TABS: readonly { id: WidgetId; label: string }[] = [
+  { id: "tasksTab", label: "Tasks" },
+  { id: "decisionsTab", label: "Decisions" },
+  { id: "activity", label: "Activity" },
+  { id: "jira", label: "Jira" },
+  { id: "changelog", label: "Changelog" },
+];
+
+/** The widgets with settings of their own in Settings › Project › Widgets (TASK-000109): "Settings for this widget"
+ * is offered for these only. A tab stands for its widget. */
+export const WIDGETS_WITH_SETTINGS: readonly WidgetId[] = ["decisions", "github", "agents", "jira"];
+
 /** Whether the settings show tab `tab`: its own entry, else (a list written before it had one) its widget's, else
  * shown — as the backend reads the list (`settings::TAB_FOLLOWS`). */
 export function tabShown(configured: readonly WidgetSetting[], tab: OwnTab): boolean {

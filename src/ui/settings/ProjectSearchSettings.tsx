@@ -19,7 +19,8 @@ export function ProjectSearchSettings({
   );
   const [status, setStatus] = useStatusNote<{ error: boolean; text: string }>();
   const save = (value: boolean) => {
-    setStatus({ error: false, text: "Saving…" });
+    // DEC-000051: nothing while it saves; the toast says "Saved.", the line only a failure.
+    setStatus(null);
     services
       .write(
         projectId,

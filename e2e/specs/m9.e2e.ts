@@ -5,7 +5,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expectSaved } from "../helpers";
+import { clickElement, expectSaved, showLeftTab } from "../helpers";
 import { E2E_PROJECTS, E2E_TMP } from "../paths";
 
 const BETA = E2E_PROJECTS[1]!;
@@ -117,32 +117,44 @@ describe("M9 Workspace and Git", () => {
     );
   });
 
-  it("the Settings view hides a widget, saved at once to the project's shared config.json; the global file is untouched; the panel follows (AC-M9-16, AC-M9-20, F14-13, Q2)", async () => {
+  it("a widget is removed with ⋯ and added back with + Add widget, a tab turned on and off with ⌄ — saved at once to the project's shared config.json; the global file is untouched (AC-M9-16, AC-M9-20, Q2, TASK-000109)", async () => {
     const globalFile = join(E2E_TMP, "config/kodare/settings.json");
     const globalBefore = existsSync(globalFile) ? readFileSync(globalFile) : null;
-    await $(`${B} [role='tablist'][aria-label='Right panel']`).$("button=Settings").click();
-    const view = $(`${B} .settings`);
-    await view.waitForDisplayed({ timeout: 5_000 });
-    // The widgets are the project's own choices (D-111): Settings opens on the Project tab.
-    await expect(view.$("[role='tab'][aria-selected='true']")).toHaveText(
-      expect.stringContaining("Project"),
-    );
-    await view.$("label=Git").$("input").click();
-    await expectSaved();
+    const config = () => JSON.parse(readFileSync(join(BETA, ".kodare/config.json"), "utf8"));
+    const gitWidget = $(`${B} section.widget[aria-labelledby$='-git-title']`);
+    await $(`${B} [id^='left-tab-'][id$='-workspace']`).click();
+    await gitWidget.waitForExist({ timeout: 5_000 });
+    // ⋯ › Remove from Workspace (no Hide any more).
+    await clickElement($(`${B} button[aria-label='Git options']`));
+    await $("[role='menu'][aria-label='Git options']").$("button*=Remove from Workspace").click();
+    await expect(gitWidget).not.toBeExisting({ wait: 5_000 });
     // The widgets are shareable (Q2, D-147): set nowhere in the project, they go to .kodare/config.json.
-    const written = JSON.parse(readFileSync(join(BETA, ".kodare/config.json"), "utf8"));
-    expect(written.workspace.widgets[0]).toEqual({ id: "decisions", visible: true });
-    expect(written.workspace.widgets.find((w: { id: string }) => w.id === "git").visible).toBe(
-      false,
+    await browser.waitUntil(
+      () =>
+        existsSync(join(BETA, ".kodare/config.json")) &&
+        config().workspace?.widgets?.find((w: { id: string }) => w.id === "git")?.visible === false,
+      { timeout: 5_000, timeoutMsg: "the removal was not written to config.json" },
     );
-    await expect($(`${B} section.widget[aria-labelledby$='-git-title']`)).not.toBeExisting({
-      wait: 5_000,
+    expect(config().workspace.widgets[0]).toEqual({ id: "decisions", visible: true });
+    // + Add widget lists it with what it shows, and puts it back (last).
+    await clickElement($(`${B} button.widgets__add`));
+    await $("[role='menu'][aria-label='Add widget']")
+      .$("button*=Branch, changes and recent commits")
+      .click();
+    await expect(gitWidget).toBeExisting({ wait: 5_000 });
+    await browser.waitUntil(() => config().workspace.widgets.at(-1)?.id === "git", {
+      timeout: 5_000,
+      timeoutMsg: "the added widget was not written last",
     });
-    // Back on, for the rest of the run.
-    await view.$("label=Git").$("input").click();
-    await expect($(`${B} section.widget[aria-labelledby$='-git-title']`)).toBeExisting({
-      wait: 5_000,
-    });
+    // The tab row's ⌄: Activity starts off (DEC-000051 default_tabs), on and off again.
+    await showLeftTab(B, "Activity");
+    await expect($(`${B} [id^='left-tab-'][id$='-activity']`)).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await $(`${B} button.panel__tabs-more`).click();
+    await $("[role='menu'][aria-label='Tabs']").$("button*=Activity").click();
+    await expect($(`${B} [id^='left-tab-'][id$='-activity']`)).not.toBeExisting({ wait: 5_000 });
     // Neither write touched the global file (AC-M9-20): byte-identical, or still absent.
     const globalAfter = existsSync(globalFile) ? readFileSync(globalFile) : null;
     expect(globalAfter === null ? null : globalAfter.toString("utf8")).toBe(
@@ -151,7 +163,7 @@ describe("M9 Workspace and Git", () => {
   });
 
   it("the project's own exclude patterns are set in Settings and shared through config.json (T-INV-76, SET-07, D-198)", async () => {
-    // The Settings tab is still open from the test above.
+    await $(`${B} [role='tablist'][aria-label='Right panel']`).$("button=Settings").click();
     const view = $(`${B} .settings`);
     await view.waitForDisplayed({ timeout: 5_000 });
     const control = "textarea[aria-label='Excluded patterns in this project']";
@@ -167,9 +179,20 @@ describe("M9 Workspace and Git", () => {
     // Set nowhere in the project: shared, in .kodare/config.json.
     const written = JSON.parse(readFileSync(join(BETA, ".kodare/config.json"), "utf8"));
     expect(written.explorer.exclude).toEqual(["*.log", "scratch/"]);
-    await expect(view.$("section[aria-labelledby='settings-project-files-search']")).toHaveText(
-      expect.stringContaining("Shared: .kodare/config.json"),
-      { wait: 5_000 },
+    // Where it comes from is in Advanced › Where each value comes from (no "Now:" line, DEC-000051; TASK-000112); the
+    // list is inside a closed Advanced, so its text is read from the page.
+    await browser.waitUntil(
+      () =>
+        browser.execute(() => {
+          const list = document.querySelector(
+            "[aria-label='beta'] dl[aria-label='Where the shared settings come from']",
+          );
+          const term = [...(list?.querySelectorAll("dt") ?? [])].find(
+            (dt) => dt.textContent === "Excluded files",
+          );
+          return term?.nextElementSibling?.textContent === "Shared: .kodare/config.json";
+        }),
+      { timeout: 5_000, timeoutMsg: "Excluded files is not listed as shared in config.json" },
     );
     // Emptied: the key is removed again, for the rest of the run.
     // Emptied with keys: clearValue sends no input event, so React would not see it.

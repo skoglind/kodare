@@ -462,6 +462,14 @@ pub fn settings_write_global(
             p.key
         )));
     }
+    // TASK-000114 (D-077): Claude Code's start arguments only as far as they run no other program and skip no question.
+    if let Some(why) = patch
+        .iter()
+        .filter(|p| p.key == "claude.args")
+        .find_map(|p| claude_args_write_problem(&p.value))
+    {
+        return Err(AppError::Invalid(why));
+    }
     let dir = crate::paths::ensure_config_dir()?;
     let patch: Vec<(String, serde_json::Value)> =
         patch.into_iter().map(|p| (p.key, p.value)).collect();

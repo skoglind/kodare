@@ -8,14 +8,12 @@ use tauri::{Manager, Runtime, Url};
 /// Whether the webview may load `url`: the app's own pages, the HTML view's project pages (in its sandboxed frame;
 /// WebKit asks for frame navigations too), and in development the dev server.
 pub fn allowed(url: &Url, dev_url: Option<&Url>) -> bool {
-    // The app is served as `tauri://localhost` on Linux; `http(s)://tauri.localhost` (Windows' form) would be any
-    // local web server there (F-M3-S-06). No explicit port either way.
+    // The app is served as `tauri://localhost` on Linux and macOS; `http(s)://tauri.localhost` (Windows' form) would
+    // be any local web server there (F-M3-S-06; macOS too, TASK-000023). No explicit port either way.
     let app = url.port().is_none()
         && match url.scheme() {
             "tauri" => url.host_str() == Some("localhost"),
-            "http" | "https" => {
-                !cfg!(target_os = "linux") && url.host_str() == Some("tauri.localhost")
-            }
+            "http" | "https" => cfg!(windows) && url.host_str() == Some("tauri.localhost"),
             _ => false,
         };
     // The rendered HTML view's frame (T-M4-12): its own pages, served by the project-scoped protocol.

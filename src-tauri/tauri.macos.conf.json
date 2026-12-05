@@ -1,0 +1,32 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "targets": ["app", "dmg"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.png"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "13.0",
+      "hardenedRuntime": true,
+      "entitlements": "macos/Entitlements.plist",
+      "infoPlist": "macos/Info.plist",
+      "files": {
+        "Resources/LICENSE": "../LICENSE",
+        "Resources/third-party-licenses.txt": "../dist/third-party-licenses.txt",
+        "Resources/man/kodare.1": "man/kodare.1",
+        "Resources/man/kodare-decision.1": "man/kodare-decision.1",
+        "Resources/man/kodare-task.1": "man/kodare-task.1",
+        "Resources/man/kodare-statusline.1": "man/kodare-statusline.1"
+      },
+      "dmg": {
+        "windowSize": { "width": 660, "height": 400 },
+        "appPosition": { "x": 180, "y": 170 },
+        "applicationFolderPosition": { "x": 480, "y": 170 }
+      }
+    }
+  }
+}

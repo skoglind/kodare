@@ -10,7 +10,8 @@
 //   holds unsaved.
 // - `takeBack`: before projects or Kodare close, the window hands its unsaved documents of those projects back; they
 //   join the panel, where the close questions ask about them.
-// - Messages from the window: a tab moved to the panel, or an open of a document that is open here.
+// - Messages from the window: a tab moved to the panel, or an open of a document that is open here; "show the
+//   project's terminals" when the window's terminal was refused by the terminal gate (TASK-000117).
 import type { Ipc } from "../ipc/commands";
 import { toIpcError } from "../ipc/errors";
 import type { DocumentsMainEvent, OpenIn, RootKind, WindowTab } from "../ipc/types";
@@ -34,6 +35,8 @@ export interface DocumentsWindowLinkDeps {
   documents(projectId: string): DocumentsStoreApi | undefined;
   /** A document lands in the panel: the project becomes the active one and Documents is shown. */
   showPanel(projectId: string): void;
+  /** The project becomes the active one: its terminals show the terminal gate (TASK-000117). */
+  showTerminals(projectId: string): void;
   /** The window's open files of a project changed: the project's watch set includes them. */
   windowFilesChanged(projectId: string): void;
   notify(text: string, level?: NoticeLevel): void;
@@ -72,6 +75,7 @@ export function createDocumentsWindowLink(deps: DocumentsWindowLinkDeps): Docume
   const take = (projectId: string, message: DocMessage) => {
     const store = deps.documents(projectId);
     if (!store) return;
+    if (message.kind === "terminals") return deps.showTerminals(projectId);
     const s = store.getState();
     deps.showPanel(projectId);
     switch (message.kind) {

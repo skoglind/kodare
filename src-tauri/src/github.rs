@@ -61,15 +61,12 @@ pub fn find_ssh() -> Option<PathBuf> {
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    // Not a program inside the AppImage (T-INV-12, PLAT-03).
+    // Not a program inside the AppImage (T-INV-12, PLAT-03); the host's from the Flatpak (T-PUB-07a).
     let path = crate::child_env::var_os("PATH")?;
     std::env::split_paths(&path)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(name))
-        .find(|p| {
-            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+        .find(|p| crate::platform::host::is_executable(p))
 }
 
 /// Why GitHub could not be asked.

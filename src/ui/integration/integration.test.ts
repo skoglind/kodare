@@ -78,7 +78,7 @@ describe("the integration check at project open (AC-M8-08)", () => {
     // A missing file is the view's (Create), not the notice's (D-324).
     expect(text).not.toContain("KODARE.md");
     expect(text).toContain("CLAUDE.md: an update of Kodare's part is available");
-    expect(text).toContain("Settings › This project › Integration");
+    expect(text).toContain("Settings › This project › Kodare in this project");
   });
 
   it("says nothing when the files are simply not there", async () => {

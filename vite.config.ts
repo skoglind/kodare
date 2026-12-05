@@ -39,7 +39,7 @@ export default defineConfig({
     port: 1420,
     strictPort: true,
     host: "127.0.0.1",
-    watch: { ignored: ["**/src-tauri/**", "**/workspace/**"] },
+    watch: { ignored: ["**/src-tauri/**", "**/workspace/**", "**/.kodare/**"] },
   },
   build: {
     target: "es2022",
@@ -84,6 +84,8 @@ export default defineConfig({
           environment: "node",
           include: ["src/**/*.test.ts", "tests/**/*.test.ts"],
           exclude: [...configDefaults.exclude, ...DOM_TESTS, "**/*.perf.test.ts"],
+          // As Linux on every host, also a macOS runner (src/test/linuxPlatform.ts).
+          setupFiles: ["src/test/linuxPlatform.ts"],
         },
       },
       {

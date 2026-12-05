@@ -28,6 +28,9 @@ export interface ProjectState {
   /** The left panel's selected tab and the collapsed widgets (REQ-WS-01, -02); `activityShown`: the Activity widget's
    * source choice, absent for all (T-INV-54). Untrusted: the tab and the choice may be anything. */
   workspace: { tab: string; collapsed: string[]; activityShown?: string };
+  /** The Settings view (TASK-000112): the tabs whose Advanced group is open ("global", "project"); absent when none.
+   * Untrusted: unknown ids are ignored. */
+  settingsView?: { advanced: string[] };
 }
 
 export interface DocumentTab {
@@ -96,6 +99,8 @@ export interface AppState {
   tasksWindow: InboxWindowState;
   /** The Documents window (TASK-000090): the same kind of state. */
   documentsWindow: InboxWindowState;
+  /** The Documents window's terminal pane (TASK-000100), tracked by the backend (the main window does not use it). */
+  documentsTerminal?: DocumentsTerminalState;
   /** The setup guide was finished or skipped (TASK-000087); true in a file of an earlier Kodare. */
   guideSeen: boolean;
 }
@@ -115,6 +120,20 @@ export interface InboxWindowState {
   reopen: boolean;
   alwaysOnTop: boolean;
 }
+
+/** The Documents window's terminal pane in app.json (TASK-000100): shown or not, and its share of the window's body
+ * height (0.1–0.9). */
+export interface DocumentsTerminalState {
+  visible: boolean;
+  split: number;
+}
+
+/**
+ * What following the open document's folder did in the Documents window's terminal (TASK-000100, DEC-000049):
+ * `typed` the `cd` at the idle prompt, `here` (already there), `busy` (a command runs: nothing typed), `ended` (the
+ * shell exited).
+ */
+export type TerminalFollow = "typed" | "here" | "busy" | "ended";
 
 /** The frontend-owned part of AppState, sent by `app_state_save`; the backend tracks the window geometry itself. */
 export interface AppSession {
@@ -167,6 +186,11 @@ export interface EffectiveSettings {
     autoStart: boolean;
     autoInstall: boolean;
     path: string | null;
+    /** TASK-000114: given to Claude Code, each as one argument, when Kodare starts it in the upper terminal (default
+     * none). `argsEditable`: Settings may write them as they are (`--model`, `--effort`, `--permission-mode
+     * default|plan`, `--verbose`, D-077); otherwise they are changed in settings.json by hand. */
+    args: string[];
+    argsEditable: boolean;
     resumeFromWorklog: boolean;
     /** The Agents source's interval while shown: focused / not focused (AC-M10-04). */
     pollSeconds: number;
@@ -215,10 +239,22 @@ export interface EffectiveSettings {
     fontSize: number;
     /** The mode a new tab of a plain text or code file opens in (default "view", REQ-DOC-08). */
     defaultMode: TextMode;
-    /** T-INV-61 (DOC-02, D-197): columns per tab in the editor (1–16, default 4). */
+    /** TASK-000103 (DEC-000049): what Tab and Enter indent with where neither `.editorconfig` nor the file tells
+     * (default "auto": the language's usual indentation). A project may set its own (`SharedConfig.documents`); this
+     * is the value the project sees. Optional here only so settings fixtures written before it stay valid; the
+     * backend always sends it. */
+    indentWith?: IndentWith;
+    /** T-INV-61 (DOC-02, D-197): columns per tab in the editor, and spaces per level with `indentWith: "spaces"`
+     * (1–16, default 4). A project may set its own (TASK-000103). */
     tabWidth: number;
     /** T-INV-35 (WA-08): who last changed the caret's line, shown in the editor (D-097; default true). */
     inlineBlame: boolean;
+    /** TASK-000097: the editor scrolls on past the last line by about a view's height (default true). Optional here
+     * only so settings fixtures written before it stay valid; the backend always sends it. */
+    scrollPastEnd?: boolean;
+    /** TASK-000096: the minimap at the editor's right edge in the Documents window (default true). Optional here only
+     * so settings fixtures written before it stay valid; the backend always sends it. */
+    minimap?: boolean;
     /** TASK-000090 (DEC-000042): where files, diffs and histories open (default the panel). Optional here only so
      * settings fixtures written before it stay valid; the backend always sends it. */
     openIn?: OpenIn;
@@ -251,6 +287,8 @@ export type CursorStyle = "block" | "bar" | "underline";
 export type TextMode = "view" | "edit";
 /** `documents.openIn` (TASK-000090): the Documents panel of the main window, or the Documents window. */
 export type OpenIn = "panel" | "window";
+/** `documents.indentWith` (TASK-000103): the language's usual indentation, tabs, or spaces. */
+export type IndentWith = "auto" | "tabs" | "spaces";
 
 /**
  * What every window shows (T-INV-73): the effective theme, the zoom (applied by the backend as the webview's zoom) and
@@ -1190,6 +1228,8 @@ export const SHAREABLE_SETTINGS = [
   "workspace.widgets",
   "aiWorkspace.directory",
   "explorer.exclude",
+  "documents.indentWith",
+  "documents.tabWidth",
 ] as const;
 export type ShareableSetting = (typeof SHAREABLE_SETTINGS)[number];
 
@@ -1209,6 +1249,9 @@ export interface SharedConfig {
   movable: ShareableSetting[];
   /** The project's own `explorer.exclude` patterns (SET-07), from the file `sources` names; they extend the global list. */
   exclude: string[];
+  /** The project's own indentation (TASK-000103), from the files `sources` names; null: the global value applies.
+   * Optional here only so samples written before it stay valid; the backend always sends it. */
+  documents?: { indentWith: IndentWith | null; tabWidth: number | null };
   gitignore: GitignoreStatus;
   /** In the Kodare layout (the AI workspace is `.kodare/`, TASK-000078): what of `.kodare/` is shared in Git, per
    * folder (DEC-000025); `config.json` follows it and `gitignore` does not apply. `null` otherwise. */
@@ -1246,6 +1289,7 @@ export type WritableSetting =
   | "aiWorkspace.defaultDirectory"
   | "claude.autoStart"
   | "claude.resumeFromWorklog"
+  | "claude.args"
   | "claude.pollSeconds"
   | "claude.pollUnfocusedSeconds"
   | "claude.notifyWaiting"
@@ -1265,8 +1309,11 @@ export type WritableSetting =
   | "documents.fontFamily"
   | "documents.fontSize"
   | "documents.defaultMode"
+  | "documents.indentWith"
   | "documents.tabWidth"
   | "documents.inlineBlame"
+  | "documents.scrollPastEnd"
+  | "documents.minimap"
   | "documents.openIn"
   | "appearance.theme"
   | "appearance.zoom"
@@ -1281,8 +1328,8 @@ export interface SettingPatch {
   value: unknown;
 }
 
-/** Keys of a project's `.kodare/settings.json` the Settings view may write (D-103). */
-/** Keys a project's file may set (D-103, D-109): the widgets' choices. */
+/** Keys of a project's `.kodare/settings.json` (or `config.json`) the Settings view may write (D-103, D-109): the
+ * widgets' choices, the project's own exclude patterns and indentation (TASK-000103), … */
 export type ProjectWritableSetting =
   | "aiWorkspace.directory"
   | "explorer.exclude"
@@ -1298,7 +1345,9 @@ export type ProjectWritableSetting =
   | "jira.statusCategories"
   | "jira.projects"
   | "jira.refreshMinutes"
-  | "jira.jql";
+  | "jira.jql"
+  | "documents.indentWith"
+  | "documents.tabWidth";
 export interface ProjectSettingPatch {
   key: ProjectWritableSetting;
   value: unknown;
@@ -1323,7 +1372,8 @@ export interface SpawnResult {
   notice: string | null;
   /**
    * The worklog resume line Claude Code was not started with because the project is not trusted (T-INV-30,
-   * DEC-000013 `resume_trusted`): the Claude pane offers "Resume anyway", which types it. Claude terminals only.
+   * DEC-000013 `resume_trusted`): the Claude pane offers "Resume anyway", which types the line named from the AI workspace
+   * of that moment (`worklogResumeLine`, TASK-000106), not this one. Claude terminals only.
    */
   resumeWithheld: string | null;
 }
@@ -1376,10 +1426,20 @@ export interface ClaudeStatus {
 export interface SessionStatus {
   sessionId: string;
   foreground: Foreground;
-  /** Directory relative to the project root; null when unknown or outside the root. */
+  /** Directory relative to the project root; null when unknown or outside the root (recorded, REQ-TERM-11). */
   cwd: string | null;
+  /**
+   * The shell's folder wherever it is (absolute), for the pane's header (REQ-TERM-13, TASK-000131); null when unknown.
+   * The backend always sends it; optional for older test data.
+   */
+  dir?: string | null;
   /** Claude Code's hook state, in a Claude terminal Kodare started it in with hooks; null otherwise. */
   claude: ClaudeStatus | null;
+}
+
+/** One of the Documents window's terminals, for the main window's close questions (TASK-000117). */
+export interface DocumentsTerminalStatus extends SessionStatus {
+  projectId: string;
 }
 
 export type AppErrorKind =
@@ -1398,7 +1458,9 @@ export type AppErrorKind =
   | "Binary"
   | "Changed"
   /** The backup before a save could not be made; nothing was written (J15: "Save without backup" may follow). */
-  | "BackupFailed";
+  | "BackupFailed"
+  /** The terminal gate refused a start (T-INV-11); it is answered in the main window's terminal panes. */
+  | "Gated";
 
 // Files (M3). A `path` is relative to the project root, `/`-separated (`""` = the root). Components that are not
 // UTF-8 travel in an encoded form (D-026), so treat paths as opaque keys: show the listing's `name`, and build a new
@@ -1597,7 +1659,8 @@ export interface RunStatus {
 }
 
 /** How this Kodare was installed (T-INV-27), which decides what the update notice says. */
-export type InstallKind = "appImage" | "dnfRepository" | "rpm" | "deb" | "other";
+export type InstallKind =
+  "appImage" | "dnfRepository" | "rpm" | "deb" | "flatpak" | "macApp" | "homebrew" | "other";
 
 /** `update_check` (T-INV-27): the latest release against this Kodare. */
 export interface UpdateCheck {
@@ -2409,6 +2472,8 @@ export type DocumentsWindowEvent =
       reopenAtStart: boolean;
       /** Grows each time the user asks to close the window while it holds unsaved documents. */
       closeAsked: number;
+      /** Its terminal pane as last set (TASK-000100); the page takes it from the first state only. */
+      terminal?: DocumentsTerminalState;
     }
   | { kind: "message"; projectId: string; body: unknown }
   /** Hand the unsaved documents of these projects back (`documentsWindowReturned` with `seq`). */

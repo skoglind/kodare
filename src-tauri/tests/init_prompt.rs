@@ -91,11 +91,11 @@ fn files_below(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// AC-M8-09 (D-131, H6): no line of the user's private working method appears in the bundled prompt, in any
 /// embedded template, or in any file of `src-tauri/templates/` (what the binary embeds). The source lives in the
-/// private `workspace/`; where it is absent (a public checkout) there is nothing to compare with.
+/// private `.kodare/workspace/`; where it is absent (a public checkout) there is nothing to compare with.
 #[test]
 fn no_private_working_method_in_the_prompt_or_any_embedded_template() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let source = manifest.join("../workspace/requirements/sources/02-working-method.md");
+    let source = manifest.join("../.kodare/workspace/requirements/sources/02-working-method.md");
     let Ok(method) = fs::read_to_string(&source) else {
         eprintln!("{} is not here: nothing to compare", source.display());
         return;

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Kodare's hardened-runtime entitlements (TASK-000024, PLAT-14): none.
+
+  Kodare is not sandboxed (it is a terminal and an IDE: it runs the user's shell and tools on the user's files), so
+  it has no com.apple.security.app-sandbox. Under the hardened runtime it needs no exception either:
+  - no JIT in its own process (WKWebView runs the pages' JavaScript in the system's web content process);
+  - no unsigned libraries loaded (no com.apple.security.cs.disable-library-validation);
+  - no DYLD_* variables for itself; the programs started in its terminals are separate executables with their own
+    signatures and get the user's environment unchanged.
+  An exception is added here only with a reason, when a notarized build shows it is needed.
+-->
+<plist version="1.0">
+<dict/>
+</plist>

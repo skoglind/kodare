@@ -5,7 +5,7 @@
 #
 # Writes it for this commit's version (build/metainfo.ts; --version for another) into a temporary tree laid out as the
 # packages install it, beside the desktop entry as the Tauri bundler renders src-tauri/desktop/kodare.desktop for them
-# (Kodare.desktop), and checks: `appstreamcli validate --no-net` (warnings and errors fail; pedantic notes such as the
+# (named app.kodare.Kodare.desktop as build/release.sh renames it, TASK-000125), and checks: `appstreamcli validate --no-net` (warnings and errors fail; pedantic notes such as the
 # upper-case letters of the ID do not), `desktop-file-validate` on the entry, and `appstreamcli validate-tree`, which
 # also checks that the MetaInfo's launchable names that entry. Needs node (22.18 or newer), appstreamcli (package
 # appstream) and desktop-file-validate (desktop-file-utils).
@@ -25,7 +25,7 @@ done
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 metainfo="$tmp/usr/share/metainfo/app.kodare.Kodare.metainfo.xml"
-desktop="$tmp/usr/share/applications/Kodare.desktop"
+desktop="$tmp/usr/share/applications/app.kodare.Kodare.desktop"
 node "$repo/build/metainfo.ts" "${args[@]}" "$metainfo"
 
 # The entry as the bundler writes it: its handlebars template with Kodare's values (tauri.conf.json: productName,
@@ -47,7 +47,7 @@ fi
 
 echo "appstreamcli validate --no-net:"
 appstreamcli validate --no-net "$metainfo"
-echo "desktop-file-validate Kodare.desktop:"
+echo "desktop-file-validate app.kodare.Kodare.desktop:"
 desktop-file-validate "$desktop"
 echo "appstreamcli validate-tree --no-net:"
 appstreamcli validate-tree --no-net "$tmp"

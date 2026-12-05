@@ -54,6 +54,8 @@ export interface ExplorerServices {
     | "clipboardWrite"
     | "searchStart"
     | "searchCancel"
+    /** The search scope picker's folders (TASK-000102). */
+    | "fsListFiles"
   >;
   drops: DropSource;
   notify(text: string, level?: NoticeLevel): void;

@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kodare_lib::pty::claude::{
-    launch, quote, session_spec, session_spec_with_hooks, session_spec_with_prompt,
-    with_first_command, Hooks, Launch, LAUNCHER,
+    launch, launch_with_prompt, quote, session_spec, session_spec_with_hooks,
+    session_spec_with_prompt, with_first_command, Hooks, Launch, LAUNCHER,
 };
 use kodare_lib::pty::manager::{Foreground, PtyManager, Role};
 use kodare_lib::pty::session::{SessionEvent, SpawnSpec};
@@ -84,6 +84,38 @@ fn a_configured_path_is_used_as_is_and_never_replaced_by_an_installation() {
         launch(&settings(true, true, Some(missing.to_str().unwrap())), bash),
         Launch::ShellWithNotice(n) if n.contains("not an executable file")
     ));
+}
+
+#[test]
+fn start_arguments_follow_the_hooks_file_each_quoted_as_one_argument() {
+    // TASK-000114: none by default; each `claude.args` entry single-quoted after the four fixed arguments.
+    let bash = Path::new("/bin/bash");
+    assert!(ClaudeSettings::default().args.is_empty());
+    let mut s = settings(true, true, None);
+    s.args = vec![
+        "--model".into(),
+        "opus".into(),
+        "--append-system-prompt".into(),
+        "it's a $HOME `x`; rm -rf /".into(),
+    ];
+    let Launch::Command(cmd) = launch_with_prompt(&s, bash, Some("resume")) else {
+        panic!("expected the launcher");
+    };
+    assert!(
+        cmd.ends_with(&format!(
+            " kodare-claude 1 '' 'resume' '' '--model' 'opus' '--append-system-prompt' {}",
+            quote("it's a $HOME `x`; rm -rf /")
+        )),
+        "{cmd}"
+    );
+    // What cannot be passed on unchanged (a value not read through the settings reader) starts no Claude Code.
+    for bad in ["a\\b", "line\nbreak", ""] {
+        s.args = vec![bad.into()];
+        assert!(
+            matches!(launch(&s, bash), Launch::ShellWithNotice(n) if n.contains("claude.args")),
+            "{bad:?}"
+        );
+    }
 }
 
 #[test]
@@ -172,6 +204,15 @@ impl World {
         };
         std::fs::create_dir_all(w.home()).unwrap();
         std::fs::create_dir_all(w.bin()).unwrap();
+        // macOS: the login shell's /etc/profile runs path_helper, which puts /etc/paths (/usr/bin …) before the PATH
+        // it was given, so the real curl and claude would win over the fakes (and the real installer would run). The
+        // home's own profile, read after it, puts the fakes first again (TASK-000023).
+        #[cfg(target_os = "macos")]
+        std::fs::write(
+            w.home().join(".bash_profile"),
+            format!("PATH='{}':\"$PATH\"\n", w.bin().display()),
+        )
+        .unwrap();
         w
     }
     fn home(&self) -> PathBuf {
@@ -406,6 +447,64 @@ fn claude_starts_with_kodares_hook_settings_and_its_terminal_id_and_without_them
 }
 
 #[test]
+fn claude_gets_its_start_arguments_one_by_one_between_the_hooks_and_the_prompt() {
+    // TASK-000114: `claude --settings <file> <claude.args…> <prompt>`, nothing split or expanded by a shell; the
+    // personal terminal starts no Claude Code, so it never gets them.
+    let w = World::new();
+    executable(
+        &w.bin().join("claude"),
+        "#!/bin/sh\nprintf 'fake-claude-args:%s:' \"$#\"\nfor a in \"$@\"; do printf '[%s]' \"$a\"; done\nprintf '\\n'\n",
+    );
+    let settings_file = w.dir.path().join("pty/abc-2.settings.json");
+    let hooks = Hooks {
+        settings: &settings_file,
+        pty_id: "abc-2",
+    };
+    let mut s = settings(true, true, None);
+    s.args = vec![
+        "--model".into(),
+        "opus".into(),
+        "--append-system-prompt".into(),
+        "two  words; $HOME `id` it's *".into(),
+    ];
+    let (with, _, hooked) = session_spec_with_hooks(
+        &s,
+        true,
+        "/bin/bash".into(),
+        w.project(),
+        80,
+        24,
+        Some("resume line"),
+        Some(hooks),
+    );
+    assert!(hooked);
+    let mut spec = w.upper(&s);
+    spec.args = with.args;
+    let manager = PtyManager::default();
+    let (out, first) = sink();
+    manager.spawn("p", Role::Claude, spec, first).unwrap();
+    eventually("claude got the arguments in order", &out, |t| {
+        t.contains(&format!(
+            "fake-claude-args:7:[--settings][{}][--model][opus][--append-system-prompt][two  words; $HOME `id` it's *][resume line]",
+            settings_file.display()
+        ))
+    });
+    manager.kill_all();
+
+    let (lower, _, _) = session_spec_with_hooks(
+        &s,
+        false,
+        "/bin/bash".into(),
+        w.project(),
+        80,
+        24,
+        None,
+        Some(hooks),
+    );
+    assert_eq!(lower.args, ["-l"]);
+}
+
+#[test]
 fn without_auto_install_a_missing_claude_is_explained_and_nothing_is_downloaded() {
     let w = World::new();
     w.fake_curl("echo CURL-CALLED; exit 1");
@@ -459,6 +558,95 @@ fn many_terminals_starting_at_once_install_once_and_all_start_claude() {
         .iter()
         .any(|o| text(o).contains("installing it with the official installer")));
     manager.kill_all();
+}
+
+impl World {
+    /// A PATH of the fakes and links to the few tools the launcher and the fake installer use — without `flock`, as
+    /// on macOS (TASK-000023).
+    fn path_without_flock(&self) -> String {
+        let tools = self.dir.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        for tool in [
+            "mkdir", "cat", "rm", "sleep", "mktemp", "bash", "chmod", "printf", "cp",
+        ] {
+            let found = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|d| Path::new(d).join(tool))
+                .find(|p| p.exists())
+                .unwrap_or_else(|| panic!("{tool} not found"));
+            std::os::unix::fs::symlink(found, tools.join(tool)).unwrap();
+        }
+        format!("{}:{}", self.bin().display(), tools.display())
+    }
+
+    /// The launcher run directly by `/bin/sh` (no terminal) with auto-install on and `path`.
+    fn launcher(&self, path: &str) -> std::process::Child {
+        std::fs::create_dir_all(self.tmp()).unwrap();
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(LAUNCHER)
+            .args(["sh", "1", "", "", ""])
+            .env_clear()
+            .env("HOME", self.home())
+            .env("PATH", path)
+            .env("XDG_CACHE_HOME", self.dir.path().join("cache"))
+            .env("TMPDIR", self.tmp())
+            .current_dir(self.project())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn lock_folder(&self) -> PathBuf {
+        self.dir.path().join("cache/kodare/claude-install.lock.d")
+    }
+}
+
+#[test]
+fn without_flock_a_lock_folder_still_installs_once() {
+    // TASK-000023: macOS has no flock(1); the launcher locks with a `mkdir` lock folder instead.
+    let w = World::new();
+    let (installer, runs) = w.fake_installer();
+    w.fake_curl(&format!("cp '{}' \"$out\"", installer.display()));
+    let path = w.path_without_flock();
+    let children: Vec<_> = (0..3).map(|_| w.launcher(&path)).collect();
+    let mut waited = false;
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("installed-claude-in:"), "{text}");
+        waited |= text.contains("Waiting for the Claude Code installation in another terminal");
+    }
+    assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 1);
+    assert!(waited, "the others waited for the lock");
+    assert!(!w.lock_folder().exists(), "the lock folder is removed");
+    assert!(w.tmp_is_empty(), "the downloaded installer is removed");
+}
+
+#[test]
+fn without_flock_a_lock_left_by_a_closed_terminal_is_taken_over() {
+    // TASK-000023: the owner of the lock folder is gone (its terminal was closed mid-install).
+    let w = World::new();
+    let (installer, runs) = w.fake_installer();
+    w.fake_curl(&format!("cp '{}' \"$out\"", installer.display()));
+    let mut gone = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    let pid = gone.id();
+    gone.wait().unwrap();
+    std::fs::create_dir_all(w.lock_folder()).unwrap();
+    std::fs::write(w.lock_folder().join("pid"), format!("{pid}\n")).unwrap();
+    let out = w
+        .launcher(&w.path_without_flock())
+        .wait_with_output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("installed-claude-in:"), "{text}");
+    assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 1);
+    assert!(!w.lock_folder().exists());
 }
 
 #[test]
@@ -567,13 +755,14 @@ fn a_file_named_claude_opened_in_another_program_is_not_claude() {
         .unwrap();
     manager.write(&id, b"echo ready\n").unwrap();
     eventually("shell ready", &out, |t| t.contains("ready"));
-    // argv[1] is the file name (GNU tail accepts options after it).
-    manager.write(&id, b"tail claude -f\n").unwrap();
+    // argv[1] is the file name; `cat claude -` then waits on the terminal. (The report was `tail claude -f`, which
+    // only GNU tail accepts: BSD tail on macOS takes no option after a file and ends at once.)
+    manager.write(&id, b"cat claude -\n").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while manager.foreground(&id).unwrap() != Foreground::Other {
         assert!(
             Instant::now() < deadline,
-            "tail on a file named claude never reported as another program"
+            "cat on a file named claude never reported as another program"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
