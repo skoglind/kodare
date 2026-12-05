@@ -29,7 +29,7 @@ export type TerminalSettingsStore = StoreApi<TerminalSettings>;
 
 /**
  * The scrollback of a project's terminals once it has been in the background for BACKGROUND_TRIM_MS (T-INV-71,
- * STAB-19, D-276): xterm.js keeps about 2.3 KB per 160-column line (measured: workspace/quality/
+ * STAB-19, D-276): xterm.js keeps about 2.3 KB per 160-column line (measured: .kodare/workspace/quality/
  * memory-startup-2026-11-30.md), so 5 000 lines are about 12 MB per terminal, against 23 MB at the default 10 000 and
  * 230 MB at the 100 000 maximum. Lowering it drops the oldest lines; the active project keeps the setting.
  */
@@ -152,6 +152,7 @@ export function createTerminalHost(
         notify={notify}
         install={install}
         links={events.links}
+        trust={gates?.trust}
         onCwd={(cwd) => events.setCwd?.(projectId, role, cwd)}
         onOutput={() => {
           if (!events.isActive?.(projectId)) events.activity?.getState().markUnseen(projectId);

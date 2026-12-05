@@ -1,6 +1,6 @@
 // One wording for the states the widgets share (T-INV-45, WA-38; the conventions in
-// `workspace/project/architecture.md`, "Widget conventions"): loading, a failed refresh with data shown, Git missing
-// or no repository, how old the data is, and how to ask again. A widget's own states (a missing CLI, a site to
+// `.kodare/workspace/project/architecture.md`, "Widget conventions"): loading, a failed refresh with data shown, Git
+// missing or no repository, how old the data is, and how to ask again. A widget's own states (a missing CLI, a site to
 // confirm) say what is missing in its own words and end with what to do.
 import { visible } from "./git/visible";
 

@@ -1,4 +1,4 @@
-// Asking for the setup guide from elsewhere (TASK-000087): Settings › Global's "Run the guide…" sets it, the app shell
+// Asking for the setup guide from elsewhere (TASK-000087): Settings' "Setup guide…" sets it, the app shell
 // shows the guide and clears it when the guide closes. Framework-free.
 import { createStore } from "zustand/vanilla";
 

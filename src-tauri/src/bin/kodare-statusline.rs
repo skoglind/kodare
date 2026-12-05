@@ -6,7 +6,7 @@
 //! `kodare-statusline hook` is the command hook Kodare registers for the Claude Code sessions it starts (T-HOOK-02,
 //! `claude_hooks.rs`); Claude Code waits for it at every prompt, tool and turn end, so it is here for the same reason.
 
-#[allow(dead_code)] // only `apply` is used here (T-INV-12)
+#[allow(dead_code)] // only `current` is used here (T-INV-12)
 #[path = "../child_env.rs"]
 mod child_env;
 #[allow(dead_code)] // the app's reading side is not used here
@@ -33,15 +33,22 @@ mod platform {
             false
         }
     }
-    /// Starting the hook's command (`statusline.rs`): Linux's parent-death signal.
+    /// Where the chained statusline command runs: here, or on the host from the Flatpak (T-PUB-07a).
+    pub(crate) use super::platform_host as host;
+    /// Starting the hook's command (`statusline.rs`): Linux's parent-death signal (nothing on macOS).
     pub(crate) use super::platform_process as process;
     /// Where the snapshot and the hook files go (`statusline.rs`, `claude_hooks.rs`).
     pub(crate) use super::platform_runtime::runtime_dir;
 }
+#[allow(dead_code)] // only `launch` is used here
+#[path = "../platform/host.rs"]
+mod platform_host;
 #[allow(dead_code)] // only `die_with_parent` is used here
-#[path = "../platform/process.rs"]
+#[cfg_attr(not(target_os = "macos"), path = "../platform/process.rs")]
+#[cfg_attr(target_os = "macos", path = "../platform/macos/process.rs")]
 mod platform_process;
-#[path = "../platform/runtime.rs"]
+#[cfg_attr(not(target_os = "macos"), path = "../platform/runtime.rs")]
+#[cfg_attr(target_os = "macos", path = "../platform/macos/runtime.rs")]
 mod platform_runtime;
 #[path = "../platform/webkit_vars.rs"]
 mod platform_webkit_vars;

@@ -1,0 +1,205 @@
+# The Flatpak and the snap, rehearsed (TASK-000047, TASK-000039): run by hand only (workflow_dispatch), in the owner's
+# repositories (guarded with `github.repository_owner == 'skoglind'`, as macos.yml's build: also the private one, where
+# packaging problems are found before a release; the guard names no repository, as the export allows no private name).
+# It builds both exactly as release.yml's jobs do — the same actions at the same commits, the same Flathub image, the
+# same manifest step without the tag check (tests/packages-rehearsal.test.ts keeps them equal) — then installs each on
+# a clean runner and starts it on Xvfb with this checkout as its project (build/linux-smoke.sh: still running, a Kodare
+# window, a terminal shell, a screenshot). It publishes nothing and names no secret. Artifacts kept 7 days.
+#
+# - flatpak-sources, flatpak: release.yml's jobs (the bundles flatpak-x86_64 / flatpak-aarch64).
+# - flatpak-run: `flatpak install --user` of the bundle beside the manifest's GNOME runtime from Flathub, then
+#   `flatpak run app.kodare.Kodare --version` and the start (artifact rehearse-flatpak-<arch>).
+# - snap: release.yml's build (snapcore/action-build, LXD, the real build-snaps), then `snap install --dangerous
+#   --classic` and the start as an installed snap (artifacts snap-<arch> and rehearse-snap-<arch>).
+name: Flatpak and Snap rehearsal
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-rehearsal-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  flatpak-sources:
+    if: github.repository_owner == 'skoglind'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.7"
+          enable-cache: false
+      - name: The offline cargo and npm sources (flatpak-builder-tools at its pinned commit)
+        run: flatpak/generate-sources.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flatpak-sources
+          path: flatpak/generated/
+          if-no-files-found: error
+          retention-days: 7
+
+  flatpak:
+    if: github.repository_owner == 'skoglind'
+    needs: flatpak-sources
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51@sha256:c9ef2bd7f2458a5c9066ad991017f3b7545f8ba6cffdac262f0785f952ff682f
+      # The x86_64 runner's disk is too small for the SDK extensions and the build (2026-12-04: "Not enough disk
+      # space" installing node22): the runner's preinstalled toolkits Kodare's build does not use are mounted here
+      # and emptied by the first step.
+      options: >-
+        --privileged -v /usr/share/dotnet:/runner-unused/dotnet -v /usr/local/lib/android:/runner-unused/android
+        -v /opt/ghc:/runner-unused/ghc -v /opt/hostedtoolcache:/runner-unused/hostedtoolcache
+    steps:
+      - name: Room on the runner's disk
+        run: |
+          df -h /
+          find /runner-unused -mindepth 2 -maxdepth 2 -exec rm -rf {} +
+          df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: flatpak-sources
+          path: flatpak/generated
+      - name: The version and the manifest of the checkout (no tag to compare with)
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          version=$(build/version.sh)
+          printf '%s\n' "$version" >build/version-pin
+          echo "Version $version"
+          build/flatpak-repo.sh local-manifest flatpak/app.kodare.Kodare.yml flatpak/app.kodare.Kodare.ci.yml
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3 # v6.8
+        with:
+          manifest-path: flatpak/app.kodare.Kodare.ci.yml
+          arch: ${{ matrix.arch }}
+          branch: stable
+          bundle: kodare-${{ matrix.arch }}.flatpak
+          artifact-name: flatpak-${{ matrix.arch }}
+          build-dir: /tmp/flatpak-app
+          state-dir: /tmp/flatpak-builder
+          repo-dir: /tmp/flatpak-repo
+          cache: "false"
+          restore-cache: "false"
+          save-cache: "false"
+
+  flatpak-run:
+    if: github.repository_owner == 'skoglind'
+    needs: flatpak
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: flatpak-${{ matrix.arch }}
+          path: bundle
+      - name: Flatpak, Xvfb and the tools of the start
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak xvfb dbus x11-utils x11-apps imagemagick
+      - name: Install the bundle beside its runtime from Flathub
+        run: |
+          runtime=$(sed -n 's/^runtime-version: "\(.*\)"$/\1/p' flatpak/app.kodare.Kodare.yml)
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub "org.gnome.Platform//$runtime"
+          flatpak install --user -y --noninteractive bundle/kodare-${{ matrix.arch }}.flatpak
+          flatpak info --user app.kodare.Kodare
+          flatpak run app.kodare.Kodare --version
+      - name: Start it
+        run: build/linux-smoke.sh rehearse 45 flatpak run app.kodare.Kodare "$GITHUB_WORKSPACE"
+      - name: After a failed start, again with --safe-rendering and Mesa's log (diagnosis only)
+        if: failure()
+        run: >-
+          build/linux-smoke.sh rehearse/safe-rendering 45 flatpak run --env=LIBGL_DEBUG=verbose --env=EGL_LOG_LEVEL=debug
+          app.kodare.Kodare --safe-rendering "$GITHUB_WORKSPACE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: rehearse-flatpak-${{ matrix.arch }}
+          path: rehearse/
+          if-no-files-found: warn
+          retention-days: 7
+
+  snap:
+    if: github.repository_owner == 'skoglind'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The architecture
+        id: arch
+        run: echo "arch=$(dpkg --print-architecture)" >> "$GITHUB_OUTPUT"
+      - name: The version, pinned for snapcraft (it builds a copy of the checkout without its history)
+        run: |
+          version=$(build/version.sh)
+          printf '%s\n' "$version" >build/version-pin
+          echo "Version $version"
+      - uses: snapcore/action-build@3bdaa03e1ba6bf59a65f84a751d943d549a54e79 # v1.3.0
+        id: build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: snap-${{ steps.arch.outputs.arch }}
+          path: ${{ steps.build.outputs.snap }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Install it as a classic snap
+        env:
+          SNAP_FILE: ${{ steps.build.outputs.snap }}
+        run: |
+          sudo snap install --dangerous --classic "$SNAP_FILE"
+          snap list kodare
+          /snap/bin/kodare --version
+      - name: Xvfb and the tools of the start
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb dbus x11-utils x11-apps imagemagick
+      - name: Start it
+        run: build/linux-smoke.sh rehearse 45 /snap/bin/kodare "$GITHUB_WORKSPACE"
+      # Diagnosis only (the job has failed already): the same start with Kodare's rendering cure and Mesa's own log,
+      # to tell a rendering crash from anything else (2026-12-04: the amd64 snap died in Mesa's libgallium on Xvfb).
+      - name: After a failed start, again with --safe-rendering and Mesa's log
+        if: failure()
+        env:
+          LIBGL_DEBUG: verbose
+          EGL_LOG_LEVEL: debug
+          MESA_DEBUG: "1"
+        run: build/linux-smoke.sh rehearse/safe-rendering 45 /snap/bin/kodare --safe-rendering "$GITHUB_WORKSPACE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: rehearse-snap-${{ steps.arch.outputs.arch }}
+          path: rehearse/
+          if-no-files-found: warn
+          retention-days: 7

@@ -499,10 +499,7 @@ function GithubBody({
     return (
       <>
         <p className="widget__note">
-          No GitHub repository for this project: none of its Git remotes is on github.com. The
-          widget lists only the project&apos;s own repositories; those of Git repositories in
-          folders under it can be ticked in its settings, where the widget can also be hidden for
-          this project.
+          No GitHub repository: no Git remote of this project is on github.com.
         </p>
         {settings}
       </>
@@ -510,10 +507,7 @@ function GithubBody({
   if (data.kind === "noneChosen")
     return (
       <>
-        <p className="widget__note">
-          None of this project&apos;s GitHub repositories is ticked, or those ticked are no longer
-          found under its folder. Tick the repositories to show in its GitHub settings.
-        </p>
+        <p className="widget__note">No repository ticked, or the ticked ones are gone.</p>
         {settings}
       </>
     );
@@ -527,11 +521,7 @@ function GithubBody({
   if (data.kind === "notRepository")
     return (
       <>
-        <p className="widget__note">
-          {NOT_REPOSITORY_TEXT} There are no remotes to find its GitHub repository from. Git
-          repositories in folders under it can be ticked in its GitHub settings, or the widget can
-          be hidden for this project there.
-        </p>
+        <p className="widget__note">{NOT_REPOSITORY_TEXT}</p>
         {settings}
       </>
     );

@@ -8,7 +8,7 @@ import type { PtyHandlers } from "../ipc/commands";
 import type { AiToolStatus, SessionStatus, SpawnResult } from "../ipc/types";
 import type { ClaudeWorklog } from "./claudeWorklog";
 import { createTerminalGate } from "../state/terminalGate";
-import { asksTrust, createProjectTrust } from "../state/projectTrust";
+import { asksTrust, createProjectTrust, type ProjectTrustStore } from "../state/projectTrust";
 import { applyTheme, DEFAULT_LOOK, lookStore, themeStore } from "../ui/appearance";
 import { setShortcutOverrides } from "../ui/shortcuts";
 import { setHomeFolders } from "../state/homeFolder";
@@ -253,6 +253,7 @@ function setup(
     role?: "claude" | "personal";
     worklog?: ClaudeWorklog;
     links?: TerminalLinks;
+    trust?: ProjectTrustStore;
   } = {},
 ) {
   /** What the fake backend reports for every session on the next status tick. */
@@ -286,6 +287,12 @@ function setup(
     ),
     clipboardRead: vi.fn((which: string) => Promise.resolve<string | null>(`${which}-text`)),
     clipboardWrite: vi.fn(() => Promise.resolve()),
+    /** The backend's resume line as of now (TASK-000106). */
+    worklogResumeLine: vi.fn((_id: string, _cwd: string | null) =>
+      Promise.resolve(
+        "Kodare: read ../.kodare/worklog/README.md. Do not start any work until I say so.",
+      ),
+    ),
   };
   const status = createStatusPoller(ipc, {
     intervalMs: 1000,
@@ -316,6 +323,7 @@ function setup(
     onOutput,
     onBusy,
     links: over.links,
+    trust: over.trust,
   };
   const view = render(
     over.strict ? (
@@ -719,7 +727,8 @@ describe("TerminalPane input and menu (T-M2-05)", () => {
 
     it("offers Resume anyway, which types the line into that session and then goes", async () => {
       const worklog = fakeWorklog(() => Promise.resolve());
-      const { resolve } = setup({ worklog });
+      const { resolve, ipc } = setup({ worklog });
+      ipc.worklogResumeLine.mockResolvedValue(LINE);
       await resolve({ resumeWithheld: LINE });
       const bar = screen.getByRole("group", { name: "Worklog resume" });
       expect(bar.textContent).toContain("not trusted");
@@ -728,6 +737,43 @@ describe("TerminalPane input and menu (T-M2-05)", () => {
       });
       expect(worklog.resume).toHaveBeenCalledWith("s1", LINE);
       expect(screen.queryByRole("group", { name: "Worklog resume" })).toBeNull();
+    });
+
+    it("types the line named from the AI workspace of now, not the one of the session's start (TASK-000106)", async () => {
+      // The session started while the AI workspace was `workspace`; it was switched to `.kodare` (the global
+      // default) while Claude Code ran. The line withheld at the start is not what is typed.
+      const NOW =
+        "Kodare: read ../.kodare/worklog/README.md. Do not start any work until I say so.";
+      const worklog = fakeWorklog(() => Promise.resolve());
+      const { resolve, ipc } = setup({ worklog });
+      ipc.worklogResumeLine.mockResolvedValue(NOW);
+      await resolve({ resumeWithheld: LINE, cwd: "src" });
+      expect(ipc.worklogResumeLine).not.toHaveBeenCalled();
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Resume anyway" }));
+      });
+      // Asked when clicked, for the directory the session started in.
+      expect(ipc.worklogResumeLine).toHaveBeenCalledWith("p1", "src");
+      expect(worklog.resume).toHaveBeenCalledWith("s1", NOW);
+      expect(worklog.resume.mock.calls.flat().join(" ")).not.toContain("workspace/worklog");
+    });
+
+    it("types nothing and says why when there is no line now, and stays", async () => {
+      const worklog = fakeWorklog(() => Promise.resolve());
+      const { resolve, ipc, notify } = setup({ worklog });
+      ipc.worklogResumeLine.mockRejectedValue({
+        kind: "Unavailable",
+        message: "the AI workspace elsewhere has no worklog now",
+      });
+      await resolve({ resumeWithheld: LINE });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Resume anyway" }));
+      });
+      expect(worklog.resume).not.toHaveBeenCalled();
+      expect(notify).toHaveBeenLastCalledWith(
+        "Could not resume from the worklog: the AI workspace elsewhere has no worklog now",
+      );
+      expect(screen.getByRole("button", { name: "Resume anyway" })).toBeTruthy();
     });
 
     it("says why when it could not be typed, and stays", async () => {
@@ -758,6 +804,74 @@ describe("TerminalPane input and menu (T-M2-05)", () => {
       const b = setup({ role: "personal", worklog: fakeWorklog(() => Promise.resolve()) });
       await b.resolve({ resumeWithheld: LINE });
       expect(screen.queryByRole("group", { name: "Worklog resume" })).toBeNull();
+    });
+
+    describe("when the project's trust changes while the session runs (TASK-000116)", () => {
+      /** A trust store whose project `p1` is known untrusted. */
+      const untrusted = async () => {
+        const trust = createProjectTrust({
+          status: async () => ({ trusted: false, root: "/home/u/beta" }),
+          set: async (_id, trusted) => ({ trusted, root: "/home/u/beta" }),
+        });
+        trust.getState().load("p1");
+        await act(async () => {});
+        return trust;
+      };
+      const bar = () => screen.queryByRole("group", { name: "Worklog resume" });
+
+      it("trusting keeps Resume anyway for the running session and says the next start asks by itself", async () => {
+        const trust = await untrusted();
+        const worklog = fakeWorklog(() => Promise.resolve());
+        const { resolve, ipc } = setup({ worklog, trust });
+        ipc.worklogResumeLine.mockResolvedValue(LINE);
+        await resolve({ resumeWithheld: LINE });
+        expect(bar()!.textContent).toContain("not trusted");
+        await act(async () => {
+          await trust.getState().set("p1", true);
+        });
+        expect(bar()!.textContent).not.toContain("not trusted");
+        expect(bar()!.textContent).toContain("next start asks by itself");
+        // The running Claude Code still has not read the worklog: the click still types the line.
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "Resume anyway" }));
+        });
+        expect(worklog.resume).toHaveBeenCalledWith("s1", LINE);
+        expect(bar()).toBeNull();
+      });
+
+      it("revoking again shows the first text; a dismissed bar does not come back", async () => {
+        const trust = await untrusted();
+        const { resolve } = setup({ worklog: fakeWorklog(() => Promise.resolve()), trust });
+        await resolve({ resumeWithheld: LINE });
+        await act(async () => {
+          await trust.getState().set("p1", true);
+        });
+        await act(async () => {
+          await trust.getState().set("p1", false);
+        });
+        expect(bar()!.textContent).toContain("not trusted");
+        fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+        await act(async () => {
+          await trust.getState().set("p1", true);
+        });
+        await act(async () => {
+          await trust.getState().set("p1", false);
+        });
+        expect(bar()).toBeNull();
+      });
+
+      it("revoking does not bring a bar to a session started in a trusted project", async () => {
+        const trust = await untrusted();
+        await act(async () => {
+          await trust.getState().set("p1", true);
+        });
+        const { resolve } = setup({ worklog: fakeWorklog(() => Promise.resolve()), trust });
+        await resolve();
+        await act(async () => {
+          await trust.getState().set("p1", false);
+        });
+        expect(bar()).toBeNull();
+      });
     });
   });
 
@@ -1086,6 +1200,35 @@ describe("TerminalPane activity and directories (T-M2-07)", () => {
         vi.advanceTimersByTime(1000); // unchanged: not reported again
       });
       expect(onCwd.mock.calls).toEqual([["."], ["lib"]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the header follows the shell out of the project; only folders inside it are recorded (TASK-000131)", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    setHomeFolders(["/home/u"]);
+    try {
+      const { onCwd, resolve, setStatus, view } = setup();
+      await resolve();
+      const header = () => view.container.querySelector(".terminal__dir")?.textContent;
+      expect(header()).toBe("~/beta/src"); // the recorded folder until the first status
+      // `cd /tmp`: no folder inside the project (cwd null), the shell's own folder for the header.
+      setStatus({ cwd: null, dir: "/tmp" });
+      await act(async () => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(header()).toBe("/tmp");
+      expect(onCwd.mock.calls).toEqual([["src"]]);
+      setStatus({ cwd: "lib", dir: "/home/u/beta/lib" });
+      await act(async () => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(header()).toBe("~/beta/lib");
+      expect(onCwd.mock.calls).toEqual([["src"], ["lib"]]);
+      expect(headerDir("/home/u/beta", "lib", ["/home/u"], "/run/media/x\u202E")).toBe(
+        "/run/media/x\uFFFD",
+      );
     } finally {
       vi.useRealTimers();
     }

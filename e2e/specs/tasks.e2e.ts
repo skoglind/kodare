@@ -16,7 +16,7 @@
 // The app starts with alpha and beta (wdio.conf.ts), on a fresh temporary folder per spec.
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expectSaved, keysClosingWindow, openContextMenu } from "../helpers";
+import { expectSaved, keysClosingWindow, openContextMenu, clickElement } from "../helpers";
 import { E2E_PROJECTS } from "../paths";
 
 const BETA = E2E_PROJECTS[1]!;
@@ -354,26 +354,28 @@ describe("T-TASK-d Tasks tab and widget", () => {
     await browser.switchToWindow(main);
   });
 
-  it("Settings › Project turns the Tasks widget and the Tasks tab off and on, each on its own (TASK-000051)", async () => {
-    await $(`${B} [role='tablist'][aria-label='Right panel']`).$("button=Settings").click();
-    const view = $(`${B} .settings`);
-    await view.waitForDisplayed({ timeout: 5_000 });
+  it("the Tasks widget (⋯ › Remove, + Add widget) and the Tasks tab (the row's ⌄) turn off and on, each on its own (TASK-000051, TASK-000109)", async () => {
+    const tabsMenuItem = async (label: string) => {
+      await $(`${B} button.panel__tabs-more`).click();
+      await $("[role='menu'][aria-label='Tabs']").$(`button*=${label}`).click();
+    };
     // The widget off: the tab stays.
-    await view.$("label=Tasks").$("input").click();
-    await expectSaved();
-    await expect(widget()).not.toExist({ wait: 5_000 });
-    await expect(leftTab("tasks")).toBeDisplayed();
-    // The tab off as well.
-    await view.$("label=Tasks tab").$("input").click();
-    await expectSaved();
-    await expect(leftTab("tasks")).not.toExist({ wait: 5_000 });
-    // The tab on alone, then the widget.
-    await view.$("label=Tasks tab").$("input").click();
-    await expect(leftTab("tasks")).toBeDisplayed({ wait: 5_000 });
-    await expect(widget()).not.toExist();
-    await view.$("label=Tasks").$("input").click();
-    await expectSaved();
     await leftTab("workspace").click();
+    await clickElement(widget().$("button[aria-label='Tasks options']"));
+    await $("[role='menu'][aria-label='Tasks options']").$("button*=Remove from Workspace").click();
+    await expect(widget()).not.toExist({ wait: 5_000 });
+    await expect(leftTab("tasks")).toExist();
+    // The tab off as well.
+    await tabsMenuItem("Tasks");
+    await expect(leftTab("tasks")).not.toExist({ wait: 5_000 });
+    // The tab on alone (selected, so in the row), then the widget.
+    await tabsMenuItem("Tasks");
+    await expect(leftTab("tasks")).toBeDisplayed({ wait: 5_000 });
+    await expect(leftTab("tasks")).toHaveAttribute("aria-selected", "true");
+    await leftTab("workspace").click();
+    await expect(widget()).not.toExist();
+    await clickElement($(`${B} button.widgets__add`));
+    await $("[role='menu'][aria-label='Add widget']").$("button*=Tasks in progress").click();
     await expect(widget()).toBeDisplayed({ wait: 5_000 });
     expect(existsSync(DIR)).toBe(true);
   });

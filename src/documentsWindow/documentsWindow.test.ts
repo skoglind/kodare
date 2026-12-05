@@ -162,6 +162,7 @@ describe("the messages between the two places", () => {
       view: "decision:DEC-000001",
     });
     expect(parseMessage({ kind: "show", id: "a.txt" })).toEqual({ kind: "show", id: "a.txt" });
+    expect(parseMessage({ kind: "terminals", extra: 1 })).toEqual({ kind: "terminals" });
     expect(parseMessage({ kind: "run", command: "rm" })).toBeNull();
     expect(parseMessage(null)).toBeNull();
   });
@@ -211,6 +212,7 @@ function link(openIn: OpenIn = "panel") {
   };
   const setting = { openIn };
   const showPanel = vi.fn();
+  const showTerminals = vi.fn();
   const windowFilesChanged = vi.fn();
   const notify = vi.fn();
   let panel: DocumentsStoreApi | undefined;
@@ -219,6 +221,7 @@ function link(openIn: OpenIn = "panel") {
     openIn: () => setting.openIn,
     documents: (id) => (id === "p1" ? panel : undefined),
     showPanel,
+    showTerminals,
     windowFilesChanged,
     notify,
   });
@@ -227,7 +230,18 @@ function link(openIn: OpenIn = "panel") {
   void l.start();
   const tabs = (list: WindowTab[]) => onEvent({ kind: "tabs", projectId: "p1", tabs: list });
   const message = (body: unknown) => onEvent({ kind: "message", projectId: "p1", body });
-  return { l, ipc, setting, showPanel, windowFilesChanged, notify, docs, tabs, message };
+  return {
+    l,
+    ipc,
+    setting,
+    showPanel,
+    showTerminals,
+    windowFilesChanged,
+    notify,
+    docs,
+    tabs,
+    message,
+  };
 }
 
 const tab = (id: string, unsaved = false): WindowTab => ({
@@ -238,6 +252,14 @@ const tab = (id: string, unsaved = false): WindowTab => ({
 });
 
 describe("the main window's link to the Documents window", () => {
+  it("shows the project's terminals, not Documents, when the window's terminal met the gate (TASK-000117)", async () => {
+    const { showPanel, showTerminals, message } = link();
+    await flush();
+    message({ kind: "terminals" });
+    expect(showTerminals).toHaveBeenCalledWith("p1");
+    expect(showPanel).not.toHaveBeenCalled();
+  });
+
   it("opens files in the panel by default, and in the window when the setting says so", async () => {
     const { ipc, setting, docs } = link();
     docs.store.getState().open("a.txt", { preview: true });

@@ -135,6 +135,10 @@ pub fn set_by_kodare() -> bool {
 
 /// The line "Copy diagnostics" shows: what [`enable`] did, and the other rendering variables the environment sets.
 pub fn report_line() -> String {
+    // macOS (TASK-000122): WKWebView, the system's WebKit, reads none of WebKitGTK's switches.
+    if cfg!(target_os = "macos") {
+        return "the system's WKWebView (WebKitGTK's rendering switches do not apply)".into();
+    }
     let base = state()
         .map(State::describe)
         .unwrap_or_else(|| "not decided".into());

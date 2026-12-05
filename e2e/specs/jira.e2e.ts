@@ -24,7 +24,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { deepText } from "../helpers";
+import { deepText, showLeftTab } from "../helpers";
 import {
   E2E_APP_OUTPUT,
   E2E_APPLICATION,
@@ -42,6 +42,14 @@ const WIDGET = `${B} section.widget[aria-labelledby$='-jira-title']`;
 const OWN_JQL = "project = E2E AND labels = kodare";
 /** The token as it travels: HTTP Basic `email:token`. */
 const BASIC = Buffer.from(`${E2E_JIRA_EMAIL}:${E2E_JIRA_TOKEN}`).toString("base64");
+/** Screenshots of the Jira settings steps (for the UI review) go to $E2E_SHOTS when it is set. */
+const SHOTS = process.env.E2E_SHOTS;
+
+async function shot(name: string) {
+  if (!SHOTS) return;
+  mkdirSync(SHOTS, { recursive: true });
+  await browser.saveScreenshot(join(SHOTS, `jira-${name}.png`));
+}
 
 // ---- The fake Jira -------------------------------------------------------------------------------------------------
 
@@ -340,7 +348,7 @@ describe("Jira widget, issue document and token canary (T-INV-47, WA-39, SEC-14)
     const file = join(E2E_TMP, "config/kodare/settings.json");
     writeJson(file, { ...readJson(file), jira: { url: E2E_JIRA_SITE, email: E2E_JIRA_EMAIL } });
     await $(`.tab__label[title='${BETA}']`).click();
-    await $(B).$("button=Jira").click();
+    await showLeftTab(B, "Jira");
   });
 
   after(async () => {
@@ -437,6 +445,40 @@ describe("Jira widget, issue document and token canary (T-INV-47, WA-39, SEC-14)
     expect(seen.jql[seen.jql.length - 1]).toBe(`${OWN_JQL} ORDER BY updated DESC`);
     expect(seen.unauthorized).toBe(0);
     expect(seen.unknown).toEqual([]);
+  });
+
+  it("Settings › Jira is the set-up in steps, each done one a line; Test connection names the account (TASK-000113)", async () => {
+    await $(`${B} [role='tablist'][aria-label='Right panel']`).$("button=Settings").click();
+    const step = (name: string) => $(`${B} .settings section[aria-label='${name}']`);
+    const text = (name: string) =>
+      browser.execute(
+        (sel: string) => document.querySelector(sel)?.textContent ?? "",
+        `${B} .settings section[aria-label='${name}']`,
+      );
+    await expect(step("Step 1: Site and e-mail")).toBeExisting({ wait: 10_000 });
+    await browser.waitUntil(
+      async () => (await text("Step 2: API token")).includes("KODARE_JIRA_TOKEN"),
+      { timeout: 10_000, timeoutMsg: "the token step does not name the environment's token" },
+    );
+    expect(await text("Step 1: Site and e-mail")).toContain(`jira.e2e.invalid · ${E2E_JIRA_EMAIL}`);
+    expect(await text("Step 4: What to show")).toContain(`Own search: ${OWN_JQL}`);
+    // Set up: no step is open, so the set-up has no field.
+    await expect($(`${B} .jira-steps input`)).not.toBeExisting();
+    await step("Step 1: Site and e-mail").scrollIntoView();
+    await step("Step 3: Test connection").$("button=Test connection").click();
+    await browser.waitUntil(
+      async () => (await text("Step 3: Test connection")).includes("Connected as E2E User."),
+      { timeout: 10_000, timeoutMsg: "the connection test did not name the account" },
+    );
+    await shot("settings-steps-done");
+    // Change opens the token step alone: an empty password field (the token is never read back).
+    await $(`${B} button[aria-label='Change: API token']`).click();
+    await expect(step("Step 2: API token").$("input[type='password']")).toHaveValue("");
+    await expect($(`${B} button[aria-label='Change: What to show']`)).toBeDisabled();
+    await shot("settings-token-step");
+    await step("Step 2: API token").$("button=Cancel").click();
+    await expect($(`${B} .jira-steps input`)).not.toBeExisting();
+    expect(seen.unauthorized).toBe(0);
   });
 
   it("the token never reaches a file, the app's output, the page, an IPC answer or a child (SEC-14, AC-M11-03)", async () => {

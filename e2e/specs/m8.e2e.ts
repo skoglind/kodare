@@ -1,7 +1,7 @@
 // M8 end-to-end (TASK-000071, AC-M8-07 E, AC-M8-08 E; TASK-000073, AC-M8-13 / -14 / -15): Settings › This project ›
-// Integration shows Kodare's parts of a project — the AI workspace, KODARE.md, the CLAUDE.md block — with their
-// states; "Create" makes a file that does not exist; opening a project changed nothing (auto-install is off by
-// default). Then the initialization: the preview shows the exact line; with an idle shell in the upper terminal,
+// Kodare in this project (TASK-000111) shows Kodare's parts of a project — the AI workspace, KODARE.md, the CLAUDE.md
+// block — with their states; "Create" makes a file that does not exist; opening a project changed nothing
+// (auto-install is off by default). Then the initialization: the preview shows the exact line; with an idle shell in the upper terminal,
 // "Start Claude Code with this line" starts a (fake) Claude Code with it as its first prompt — nothing typed into the
 // shell — and Kodare writes `running` into init-status.json, the setup decision once, and the Activity row. Beta has
 // the AI workspace `workspace/` (wdio.conf.ts) and neither file.
@@ -21,14 +21,14 @@ describe("M8 — the integration view", () => {
     expect(existsSync(join(BETA, "CLAUDE.md"))).toBe(false);
     await $(`.tab__label[title='${BETA}']`).click();
     await $(`${B} [role='tablist'][aria-label='Right panel']`).$("button=Settings").click();
-    const view = $(`${B} [role='group'][aria-label='Integration status']`);
+    const view = $(`${B} section[aria-labelledby='settings-project-integration']`);
     await view.waitForDisplayed({ timeout: 10_000 });
     await expect(view).toHaveText(expect.stringContaining("workspace is ready"), { wait: 10_000 });
     await expect(view).toHaveText(expect.stringContaining("KODARE.md does not exist"));
     await expect(view).toHaveText(expect.stringContaining("CLAUDE.md does not exist"));
-    await expect(view.$$("button=Create")).toBeElementsArrayOfSize(2);
-    const creates = await view.$$("button=Create");
-    await creates[0]!.click();
+    // One step each with its one action (TASK-000111): Create.
+    await expect(view.$("button=Create CLAUDE.md")).toExist();
+    await view.$("button=Create KODARE.md").click();
     // A success is the green notice at the bottom right (TASK-000085).
     await expectSaved("KODARE.md created.", 10_000);
     expect(readFileSync(join(BETA, "KODARE.md"), "utf8")).toContain("# Working in Kodare");
@@ -59,12 +59,12 @@ describe("M8 — the integration view", () => {
     // A decisions folder, so the setup decision can be created.
     mkdirSync(join(BETA, "workspace/decisions"), { recursive: true });
 
-    const view = $(`${B} [role='group'][aria-label='Integration status']`);
+    const view = $(`${B} section[aria-labelledby='settings-project-integration']`);
     await expect(view).toHaveText(expect.stringContaining("Not initialized yet"), {
       wait: 10_000,
     });
     await view.$("button=Initialize…").click();
-    const card = $(`${B} .settings__integration`);
+    const card = $(`${B} [role='alertdialog']`);
     await card.$("pre.settings__line").waitForDisplayed({ timeout: 10_000 });
     const line =
       "Read .kodare/prompts/workspace-init.md in the project root folder and follow the instructions in it.";

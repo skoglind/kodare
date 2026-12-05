@@ -9,7 +9,7 @@ Terminal=false
 Categories=Development;IDE;
 Keywords=Claude;terminal;editor;IDE;AI;
 StartupNotify=true
-StartupWMClass=kodare
+StartupWMClass=app.kodare.Kodare
 Actions=decisions;tasks;
 
 [Desktop Action decisions]

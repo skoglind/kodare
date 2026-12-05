@@ -99,6 +99,51 @@ describe("CloseDialog", () => {
     expect(answer).toHaveBeenCalledWith("close");
   });
 
+  it("the Documents window's terminals: the window named in the title, each project's terminal listed (TASK-000117)", () => {
+    const store = setup();
+    act(() =>
+      store.setState({
+        answer: vi.fn(),
+        question: {
+          kind: "jobs",
+          window: true,
+          subject: "the Documents window",
+          items: [
+            { projectId: "p1", project: "alpha", role: "documents", claude: false },
+            { projectId: "p2", project: "beta", role: "documents", claude: false },
+          ],
+        },
+      }),
+    );
+    const dialog = screen.getByRole("alertdialog", {
+      name: "Close the Documents window and end running jobs?",
+    });
+    expect(
+      within(dialog)
+        .getAllByRole("listitem")
+        .map((li) => li.textContent),
+    ).toEqual([
+      "alpha: Documents window terminal (a running program)",
+      "beta: Documents window terminal (a running program)",
+    ]);
+    act(() =>
+      store.setState({
+        question: {
+          kind: "jobs",
+          window: true,
+          subject: "the Documents window",
+          items: [],
+          unknown: "no answer",
+        },
+      }),
+    );
+    expect(
+      screen.getByRole("alertdialog", {
+        name: "Close the Documents window without checking for running jobs?",
+      }),
+    ).toBeInTheDocument();
+  });
+
   it("an idle Claude Code with unsent prompt text is named as such (PR-B-13)", () => {
     const store = setup();
     act(() =>

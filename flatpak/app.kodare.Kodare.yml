@@ -14,9 +14,11 @@
 #   flatpak run --command=flatpak-builder-lint org.flatpak.Builder manifest flatpak/app.kodare.Kodare.yml
 #   flatpak run app.kodare.Kodare
 #
-# Kodare needs code changes before it works in the sandbox (terminals, Claude Code's hooks and statusline, the
-# kodare-decision command run by Claude Code on the host): T-PUB-07a..h in the roadmap. Until they are in, this
-# builds and starts, but the terminals run inside the sandbox.
+# A test build from a working tree instead of the tag: flatpak/build-local.sh (writes a local variant of this file).
+#
+# In the sandbox Kodare runs the user's programs on the host (terminals, Claude Code, git, gh: flatpak-spawn --host,
+# src-tauri/src/platform/host.rs, T-PUB-07a/b) and Claude Code on the host runs Kodare's helpers through
+# `flatpak run --command=… app.kodare.Kodare` (T-PUB-07d).
 id: app.kodare.Kodare
 runtime: org.gnome.Platform
 runtime-version: "51"
@@ -36,11 +38,17 @@ finish-args:
   - --share=network
   # Projects are folders anywhere in the home directory, opened by path (command line, recent projects, the
   # AI workspace beside a project) and watched with inotify; Claude Code's settings in ~/.claude and
-  # ~/.claude.json are read and the statusline entry is installed there.
+  # ~/.claude.json are read and the statusline entry is installed there. Kodare's own files are the host's
+  # ~/.config/kodare and ~/.local/state/kodare (HOST_XDG_*, not ~/.var/app: shared with a native install,
+  # TASK-000045), and deleted files go to the user's own trash in ~/.local/share/Trash; all inside home.
   - --filesystem=home
-  # Claude Code's hook settings and state files for each terminal ($XDG_RUNTIME_DIR/kodare/pty): Kodare writes
-  # them, Claude Code (on the host) reads and writes them.
+  # Claude Code's hook settings and state files for each terminal ($XDG_RUNTIME_DIR/kodare/pty) and the usage
+  # snapshot: Kodare writes them, Claude Code (on the host) and the helpers it runs read and write them. The same
+  # path inside and outside the sandbox.
   - --filesystem=xdg-run/kodare:create
+  # The backups taken before every save ($XDG_RUNTIME_DIR/kodare-backups, "Restore backup…"): without this they
+  # would be in the sandbox's own runtime folder and gone when Kodare closes.
+  - --filesystem=xdg-run/kodare-backups:create
   # The terminals run the user's shell, claude, git and gh on the host (flatpak-spawn --host), as an IDE must.
   - --talk-name=org.freedesktop.Flatpak
   # The Jira API token in the Secret Service (keyring crate).
@@ -81,7 +89,11 @@ modules:
       - install -Dm755 -t /app/bin src-tauri/target/release/kodare src-tauri/target/release/kodare-statusline
         src-tauri/target/release/kodare-decision src-tauri/target/release/kodare-task
       - install -Dm644 flatpak/app.kodare.Kodare.desktop /app/share/applications/app.kodare.Kodare.desktop
-      - install -Dm644 flatpak/app.kodare.Kodare.metainfo.xml /app/share/metainfo/app.kodare.Kodare.metainfo.xml
+      # The MetaInfo of the version built (its <release> first, so `flatpak info` shows it; TASK-000127), from the
+      # template the other packages use, with this package's desktop entry as the launchable.
+      - >-
+        node build/metainfo.ts --version "$(build/version.sh)" --desktop-id app.kodare.Kodare.desktop
+        /app/share/metainfo/app.kodare.Kodare.metainfo.xml
       - install -Dm644 src-tauri/icons/icon.svg /app/share/icons/hicolor/scalable/apps/app.kodare.Kodare.svg
       - install -Dm644 src-tauri/icons/128x128.png /app/share/icons/hicolor/128x128/apps/app.kodare.Kodare.png
       - install -Dm644 src-tauri/icons/128x128@2x.png /app/share/icons/hicolor/256x256/apps/app.kodare.Kodare.png

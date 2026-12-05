@@ -44,9 +44,9 @@ pub enum Source {
     Installer,
 }
 
+/// Where `claude` runs: here, or on the host from the Flatpak (T-PUB-07a).
 fn is_executable(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    crate::platform::host::is_executable(p)
 }
 
 /// Finds `claude`: `configured` (global `claude.path`), else on `search_path`, else `installed`.
@@ -87,7 +87,9 @@ pub fn discover_in(
 }
 
 /// The login shell's `PATH`, asked once per run (the profile may extend it); the process's own `PATH` when the shell
-/// does not answer.
+/// does not answer. On macOS the shell is asked as an interactive login shell first (`-l -i`, TASK-000122): a `PATH`
+/// set only in `~/.zshrc` (nvm, Homebrew set up there) is seen as the terminals see it; should that shell not answer
+/// in time (an rc file that waits for input), the login shell's alone.
 pub fn login_path() -> std::ffi::OsString {
     static CACHED: OnceLock<std::ffi::OsString> = OnceLock::new();
     CACHED
@@ -95,29 +97,45 @@ pub fn login_path() -> std::ffi::OsString {
             let shell = crate::pty::session::passwd_shell();
             let home = std::env::var_os("HOME").map(PathBuf::from);
             let cwd = home.as_deref().unwrap_or(Path::new("/"));
-            let marker = "__KODARE_PATH__";
-            let script = format!("printf '{marker}%s{marker}' \"$PATH\"");
-            let out = proc::run(&Spec {
-                program: shell.as_os_str(),
-                args: vec![OsStr::new("-l"), OsStr::new("-c"), OsStr::new(&script)],
-                cwd,
-                env: vec![],
-                env_remove: vec![],
-                timeout: Duration::from_secs(5),
-                max_stdout: 64 * 1024,
-            });
-            // The profile may print things: the value is between the markers.
-            out.ok()
-                .and_then(|o| {
-                    let text = String::from_utf8_lossy(&o.stdout).into_owned();
-                    let start = text.find(marker)? + marker.len();
-                    let end = start + text[start..].find(marker)?;
-                    Some(std::ffi::OsString::from(&text[start..end]))
-                })
-                .filter(|p| !p.is_empty())
+            let interactive = cfg!(target_os = "macos")
+                .then(|| shell_path(&shell, cwd, &["-l", "-i", "-c"], Duration::from_secs(3)))
+                .flatten();
+            interactive
+                .or_else(|| shell_path(&shell, cwd, &["-l", "-c"], Duration::from_secs(5)))
                 .unwrap_or_else(|| crate::child_env::var_os("PATH").unwrap_or_default())
         })
         .clone()
+}
+
+/// `$PATH` as `shell` started with `flags` (ending in `-c`) prints it; None when it does not answer in time.
+fn shell_path(
+    shell: &Path,
+    cwd: &Path,
+    flags: &[&str],
+    timeout: Duration,
+) -> Option<std::ffi::OsString> {
+    let marker = "__KODARE_PATH__";
+    let script = format!("printf '{marker}%s{marker}' \"$PATH\"");
+    let mut args: Vec<&OsStr> = flags.iter().map(OsStr::new).collect();
+    args.push(OsStr::new(&script));
+    let out = proc::run(&Spec {
+        program: shell.as_os_str(),
+        args,
+        cwd,
+        env: vec![],
+        env_remove: vec![],
+        timeout,
+        max_stdout: 64 * 1024,
+    });
+    // The profile may print things: the value is between the markers.
+    out.ok()
+        .and_then(|o| {
+            let text = String::from_utf8_lossy(&o.stdout).into_owned();
+            let start = text.find(marker)? + marker.len();
+            let end = start + text[start..].find(marker)?;
+            Some(std::ffi::OsString::from(&text[start..end]))
+        })
+        .filter(|p| !p.is_empty())
 }
 
 /// [`discover_in`] with the global settings, the login shell's `PATH` and `~/.local/bin/claude`.

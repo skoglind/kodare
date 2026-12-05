@@ -5,7 +5,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kodare_lib::app_state::{AppState, InboxWindowState};
+use kodare_lib::app_state::{AppState, DocumentsTerminal, InboxWindowState};
 use kodare_lib::documents_window::{
     wants_documents_window, DocumentsMainEvent, DocumentsWindowEvent, DocumentsWindowHub,
     WindowTab, MAX_QUEUED, TITLE,
@@ -96,7 +96,7 @@ fn a_closed_projects_tab_lists_are_dropped() {
     // Nothing unsaved is left to ask about.
     let (channel, _seen) = window();
     hub.listen(channel);
-    assert!(hub.close_requested());
+    assert!(hub.close_requested(false));
 }
 
 #[test]
@@ -207,17 +207,45 @@ fn a_message_for_the_main_window_needs_an_open_project_and_a_listener() {
 fn closing_with_unsaved_documents_asks_the_window_first() {
     let hub = open_hub();
     // Nothing unsaved: it closes.
-    assert!(hub.close_requested());
+    assert!(hub.close_requested(false));
     hub.set_window_tabs("s1".into(), vec![tab("a.md", true)]);
     // No page listens: it cannot ask, so it closes.
-    assert!(hub.close_requested());
+    assert!(hub.close_requested(false));
     let (channel, seen) = window();
     hub.listen(channel);
-    assert!(!hub.close_requested());
+    assert!(!hub.close_requested(false));
     assert_eq!(seen.lock().unwrap().last().unwrap()["closeAsked"], 1);
     // Saved or discarded: it closes.
     hub.set_window_tabs("s1".into(), vec![tab("a.md", false)]);
-    assert!(hub.close_requested());
+    assert!(hub.close_requested(false));
+}
+
+#[test]
+fn closing_while_a_command_runs_in_its_terminal_asks_the_window_first() {
+    // TASK-000117: as with unsaved documents, the page asks (its close question for running jobs).
+    let hub = open_hub();
+    // No page listens: it cannot ask, so it closes.
+    assert!(hub.close_requested(true));
+    let (channel, seen) = window();
+    hub.listen(channel);
+    assert!(!hub.close_requested(true));
+    assert_eq!(seen.lock().unwrap().last().unwrap()["closeAsked"], 1);
+    // The command ended: it closes.
+    assert!(hub.close_requested(false));
+    // Close anyway: the next request closes although the command still runs, once only.
+    hub.confirm_jobs();
+    assert!(hub.close_requested(true));
+    assert!(!hub.close_requested(true));
+    // A confirmation not used by a close does not outlive it.
+    hub.confirm_jobs();
+    assert!(hub.close_requested(false));
+    assert!(!hub.close_requested(true));
+    // Nor a reload of the page.
+    hub.confirm_jobs();
+    hub.page_loading();
+    let (channel, _seen) = window();
+    hub.listen(channel);
+    assert!(!hub.close_requested(true));
 }
 
 #[test]
@@ -315,4 +343,65 @@ fn the_documents_window_state_is_read_with_defaults_and_kept_plausible() {
     assert!(odd.documents_window.open);
     let json = serde_json::to_value(AppState::default()).unwrap();
     assert!(json.get("documentsWindow").is_some(), "camelCase key");
+}
+
+#[test]
+fn the_terminal_pane_is_kept_in_app_json_hidden_by_default_and_in_bounds() {
+    // TASK-000100: shown or not and its share of the height; an older file has none.
+    let old: AppState = serde_json::from_value(json!({ "version": 1 })).unwrap();
+    assert_eq!(old.documents_terminal, DocumentsTerminal::default());
+    assert!(!old.documents_terminal.visible);
+    let odd = AppState {
+        documents_terminal: DocumentsTerminal {
+            visible: true,
+            split: 7.0,
+        },
+        ..AppState::default()
+    }
+    .normalized();
+    assert_eq!(odd.documents_terminal.split, DocumentsTerminal::SPLIT_MAX);
+    let nan = DocumentsTerminal {
+        visible: false,
+        split: f64::NAN,
+    }
+    .normalized();
+    assert_eq!(nan.split, DocumentsTerminal::SPLIT_DEFAULT);
+    let json = serde_json::to_value(AppState::default()).unwrap();
+    assert_eq!(
+        json["documentsTerminal"],
+        json!({ "visible": false, "split": 0.35 })
+    );
+}
+
+#[test]
+fn the_window_gets_its_terminal_pane_with_its_state() {
+    // TASK-000100: loaded at the start (sent), set by its page (kept, not sent back).
+    let hub = open_hub();
+    let (channel, seen) = window();
+    hub.listen(channel);
+    hub.set_terminal(
+        DocumentsTerminal {
+            visible: true,
+            split: 0.5,
+        },
+        true,
+    );
+    hub.set_terminal(
+        DocumentsTerminal {
+            visible: false,
+            split: 0.01,
+        },
+        false,
+    );
+    hub.sync(vec![project("s1", "my-project")], Some("s1".into()));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert_eq!(
+        seen[1]["terminal"],
+        json!({ "visible": true, "split": 0.5 })
+    );
+    assert_eq!(
+        seen[2]["terminal"],
+        json!({ "visible": false, "split": 0.1 })
+    );
 }

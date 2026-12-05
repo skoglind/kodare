@@ -20,17 +20,20 @@ export type GlobalSettingsStore = StoreApi<GlobalSettingsState>;
 export const createGlobalSettingsStore = (): GlobalSettingsStore =>
   createStore<GlobalSettingsState>(() => ({ settings: null, version: null, widgetsDraft: null }));
 
-/** The widget order and visibility before settings are loaded: every widget, shown (REQ-WS-04). */
+/** The widget order and visibility before settings are loaded, as the backend's default (REQ-WS-04): every widget
+ * shown but the tabs of their own Jira, Activity and Changelog (TASK-000109). */
 export const DEFAULT_WIDGETS: readonly WidgetSetting[] = [
   { id: "decisions", visible: true },
   { id: "tasks", visible: true },
-  { id: "jira", visible: true },
+  // The tabs of their own start off (TASK-000109, DEC-000051 `default_tabs`: Tasks and Decisions only); the tab
+  // row's ⌄ turns them on.
+  { id: "jira", visible: false },
   { id: "github", visible: true },
   { id: "git", visible: true },
   { id: "agents", visible: true },
   { id: "claude", visible: true },
-  { id: "activity", visible: true },
-  { id: "changelog", visible: true },
+  { id: "activity", visible: false },
+  { id: "changelog", visible: false },
   { id: "tasksTab", visible: true },
   { id: "decisionsTab", visible: true },
 ];

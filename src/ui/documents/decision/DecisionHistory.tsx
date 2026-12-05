@@ -184,9 +184,9 @@ export function DecisionHistory({
         <p>{unavailableText(project.summary.unavailable)}</p>
         {project.summary.unavailable.reason === "noFolder" &&
           (initialize ? (
-            <DialogButton onClick={initialize}>Initialize structure</DialogButton>
+            <DialogButton onClick={initialize}>Create folders</DialogButton>
           ) : (
-            <p>Initialize structure in Settings › Project › AI workspace creates it.</p>
+            <p>Create folders in Settings › Project › AI workspace creates it.</p>
           ))}
       </div>
     );

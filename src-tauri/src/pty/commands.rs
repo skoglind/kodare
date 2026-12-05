@@ -10,7 +10,7 @@ use tauri::State;
 
 use super::claude;
 use super::hooks::{hook_command, ClaudeStatus, HookFiles};
-use super::manager::{Foreground, PtyManager, Role};
+use super::manager::{Foreground, PtyManager, Role, Slot};
 use super::session::{passwd_shell, ExitInfo, SessionEvent, SpawnSpec};
 use crate::error::{AppError, AppResult};
 use crate::project::registry::Registry;
@@ -25,7 +25,8 @@ pub struct SpawnResult {
     /// Set when the requested directory could not be used and the root was used instead (AC-M2-25).
     pub notice: Option<String>,
     /// The worklog resume line Claude Code was not started with because the user does not trust the project
-    /// (T-INV-30, DEC-000013 `resume_trusted`): the pane offers "Resume anyway", which types it. Claude terminals only.
+    /// (T-INV-30, DEC-000013 `resume_trusted`): the pane offers "Resume anyway", which types the line named from the AI
+    /// workspace of that moment (`worklog_resume_line`, TASK-000106), not this one. Claude terminals only.
     pub resume_withheld: Option<String>,
 }
 
@@ -206,8 +207,9 @@ pub fn decision_env(
 }
 
 /// The private folder put on terminals' `PATH` (`$XDG_RUNTIME_DIR/kodare/bin`, 0700) with one entry: a link
-/// `kodare-decision` → `program`, replaced atomically when it points elsewhere. None without a usable runtime folder
-/// or when `program` does not exist (a build without the CLI): the terminals then get no `PATH` change.
+/// `kodare-decision` → `program`, replaced atomically when it points elsewhere (from the Flatpak a script instead,
+/// [`flatpak_wrapper`]). None without a usable runtime folder or when `program` does not exist (a build without the
+/// CLI): the terminals then get no `PATH` change.
 pub fn decision_bin_dir(runtime_dir: Option<&Path>, program: &Path) -> Option<PathBuf> {
     let runtime = runtime_dir.filter(|d| d.is_absolute())?;
     if !program.is_absolute() || !program.is_file() {
@@ -217,21 +219,80 @@ pub fn decision_bin_dir(runtime_dir: Option<&Path>, program: &Path) -> Option<Pa
     let bin = ours.join("bin");
     crate::statusline::private_dir(&ours).ok()?;
     crate::statusline::private_dir(&bin).ok()?;
-    link_into(&bin, DECISION_BIN, program).then_some(bin)
+    link_into(&bin, DECISION_BIN, program).map(|_| bin)
 }
 
-/// Makes `bin/name` a link to `program`, replaced atomically when it points elsewhere; false when it cannot.
-fn link_into(bin: &Path, name: &str, program: &Path) -> bool {
+/// The script `bin/<name>` the host's terminals run a CLI of the Flatpak `app_id` by (T-PUB-07d, TASK-000044): the
+/// host has no `/app/bin`, so it starts the CLI in the app's sandbox, which sees the same AI workspace (the home
+/// folder) and the variables the terminal passes (`KODARE_PROJECT`, `KODARE_AIWS`).
+pub fn flatpak_wrapper(name: &str, app_id: &str) -> String {
+    format!(
+        "#!/bin/sh\n# Kodare (Flatpak): runs {name} in the app's sandbox.\nexec flatpak run --command={name} {app_id} \
+         \"$@\"\n"
+    )
+}
+
+/// Makes `bin/name` run `program`: a link to it, replaced atomically when it points elsewhere — from the Flatpak the
+/// [`flatpak_wrapper`] script instead. The path a terminal runs it by (`program`, or the script); None when it cannot.
+fn link_into(bin: &Path, name: &str, program: &Path) -> Option<PathBuf> {
+    link_into_for(
+        bin,
+        name,
+        program,
+        crate::statusline_install::flatpak_app().as_deref(),
+    )
+}
+
+/// [`link_into`] for the Flatpak `app_id` (None: not in a Flatpak).
+pub fn link_into_for(
+    bin: &Path,
+    name: &str,
+    program: &Path,
+    app_id: Option<&str>,
+) -> Option<PathBuf> {
     let link = bin.join(name);
+    if let Some(app_id) = app_id {
+        return write_script(&link, &flatpak_wrapper(name, app_id)).then_some(link);
+    }
     if std::fs::read_link(&link).ok().as_deref() == Some(program) {
-        return true;
+        return Some(program.to_path_buf());
     }
     let temp = bin.join(format!(".{name}.{}", std::process::id()));
     let _ = std::fs::remove_file(&temp);
     if std::os::unix::fs::symlink(program, &temp).is_err() {
-        return false;
+        return None;
     }
     if std::fs::rename(&temp, &link).is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return None;
+    }
+    Some(program.to_path_buf())
+}
+
+/// Makes `path` an executable file (0700) holding `text`, replaced atomically unless it already is exactly that.
+fn write_script(path: &Path, text: &str) -> bool {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let current = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .and_then(|_| std::fs::read_to_string(path).ok());
+    if current.as_deref() == Some(text) {
+        return true;
+    }
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp = dir.join(format!(".{name}.{}", std::process::id()));
+    let _ = std::fs::remove_file(&temp);
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&temp)
+        .and_then(|mut f| f.write_all(text.as_bytes()));
+    if written.is_err() || std::fs::rename(&temp, path).is_err() {
         let _ = std::fs::remove_file(&temp);
         return false;
     }
@@ -252,7 +313,7 @@ pub fn task_env(
         (Some(bin), Some(program))
             if bin.is_absolute() && program.is_absolute() && program.is_file() =>
         {
-            link_into(bin, TASK_BIN, program).then_some(program)
+            link_into(bin, TASK_BIN, program)
         }
         _ => None,
     };
@@ -287,6 +348,11 @@ fn decision_env_for(
     let bin = program
         .as_deref()
         .and_then(|p| decision_bin_dir(runtime.as_deref(), p));
+    // From the Flatpak the terminals run the script in the private folder, not `/app/bin`'s program (T-PUB-07d).
+    let program = match (&bin, crate::statusline_install::flatpak_app()) {
+        (Some(bin), Some(_)) => Some(bin.join(DECISION_BIN)),
+        _ => program,
+    };
     let (mut set, mut remove) = decision_env(
         Some(root),
         aiws.as_deref(),
@@ -310,7 +376,7 @@ fn decision_env_for(
 /// the resume line withheld in a project the user does not trust ([`crate::worklog::Resume::withheld`]), only when
 /// Claude Code is started. `first_prompt`: the user's "Start Claude Code with this line" (the initialization,
 /// REQ-INIT-05, TASK-000073): Claude Code starts with it instead of the resume line, also with auto-start off.
-fn session_spec(
+pub(super) fn session_spec(
     role: Role,
     (root, project_id): (&Path, &uuid::Uuid),
     dir: PathBuf,
@@ -424,17 +490,8 @@ pub fn pty_spawn(
         (Some(a), Some(b)) => Some(format!("{a} {b}")),
         (a, b) => a.or(b),
     };
-    let sink = move |event: SessionEvent| {
-        // A failed send means the page is gone; the session ends with the project or the next spawn.
-        let _ = match event {
-            SessionEvent::Output(bytes) => on_output.send(InvokeResponseBody::Raw(bytes)),
-            SessionEvent::Exit(exit) => match serde_json::to_string(&ExitMessage { exit }) {
-                Ok(json) => on_output.send(InvokeResponseBody::Json(json)),
-                Err(_) => Ok(()),
-            },
-        };
-    };
-    let session_id = manager.spawn_with(session_id, &id, role, spec, sink, hooks)?;
+    let session_id =
+        manager.spawn_with(session_id, &id, role, spec, channel_sink(on_output), hooks)?;
     // The project may have been closed while the shell started (F-T-M2-02-03).
     if registry.root(&id).is_err() {
         let _ = manager.kill(&session_id);
@@ -446,6 +503,22 @@ pub fn pty_spawn(
         notice,
         resume_withheld,
     })
+}
+
+/// A session's events onto its page's channel: raw bytes for output, `{ exit }` last.
+pub(super) fn channel_sink(
+    on_output: Channel<InvokeResponseBody>,
+) -> impl Fn(SessionEvent) + Send + 'static {
+    move |event: SessionEvent| {
+        // A failed send means the page is gone; the session ends with the project or the next spawn.
+        let _ = match event {
+            SessionEvent::Output(bytes) => on_output.send(InvokeResponseBody::Raw(bytes)),
+            SessionEvent::Exit(exit) => match serde_json::to_string(&ExitMessage { exit }) {
+                Ok(json) => on_output.send(InvokeResponseBody::Json(json)),
+                Err(_) => Ok(()),
+            },
+        };
+    }
 }
 
 /// The longest first prompt (the frontend's `promptable`, D-305).
@@ -551,8 +624,12 @@ pub fn pty_ack(manager: State<'_, PtyManager>, session_id: String, bytes: u64) -
 pub struct SessionStatus {
     pub session_id: String,
     pub foreground: Foreground,
-    /// The shell's directory relative to the project root; `None` when unknown or outside the root.
+    /// The shell's directory relative to the project root; `None` when unknown or outside the root (recorded in
+    /// `project.json`, REQ-TERM-11).
     pub cwd: Option<String>,
+    /// The shell's directory wherever it is (absolute), for the pane's header (REQ-TERM-13: the header follows `cd`
+    /// out of the project too, TASK-000131); `None` when unknown.
+    pub dir: Option<String>,
     /// Claude Code's state from its hooks (T-HOOK-02), in a Claude terminal Kodare started it in with them; `None`
     /// otherwise (the frontend then keeps its rules without hooks).
     pub claude: Option<ClaudeStatus>,
@@ -569,6 +646,17 @@ pub fn pty_status(
     manager: State<'_, PtyManager>,
     session_ids: Vec<String>,
 ) -> AppResult<Vec<SessionStatus>> {
+    statuses(&registry, &manager, session_ids, None)
+}
+
+/// [`pty_status`]'s answer; with `only`, sessions of another slot are left out like unknown ones (the Documents
+/// window's terminals, TASK-000100).
+pub(super) fn statuses(
+    registry: &Registry,
+    manager: &PtyManager,
+    session_ids: Vec<String>,
+    only: Option<Slot>,
+) -> AppResult<Vec<SessionStatus>> {
     if session_ids.len() > MAX_STATUS_SESSIONS {
         return Err(AppError::Invalid(format!(
             "at most {MAX_STATUS_SESSIONS} terminals per status request"
@@ -577,6 +665,9 @@ pub fn pty_status(
     let mut roots: std::collections::HashMap<String, Option<PathBuf>> = Default::default();
     let mut out = Vec::with_capacity(session_ids.len());
     for session_id in session_ids {
+        if only.is_some_and(|slot| manager.slot(&session_id).ok() != Some(slot)) {
+            continue;
+        }
         let (Ok(foreground), Ok(project)) = (
             manager.foreground(&session_id),
             manager.project_of(&session_id),
@@ -592,19 +683,38 @@ pub fn pty_status(
                     .and_then(|r| r.canonicalize().ok())
             })
             .clone();
-        let cwd = match (&root, manager.cwd(&session_id)) {
-            (Some(root), Ok(Some(dir))) if dir.is_dir() => relative_to(root, &dir),
-            _ => None,
-        };
+        let (cwd, dir) = status_dirs(root.as_deref(), manager.cwd(&session_id).ok().flatten());
         let claude = manager.claude_status(&session_id).ok().flatten();
         out.push(SessionStatus {
             session_id,
             foreground,
             cwd,
+            dir,
             claude,
         });
     }
     Ok(out)
+}
+
+/// A status's two directories from the shell's `dir` (as `/proc/<pid>/cwd` names it, here or on the host): relative
+/// to the canonical `root` when it is an existing directory inside it (recorded, REQ-TERM-11), and the shell's
+/// folder wherever it is, for the header. A deleted folder reads as "<path> (deleted)": the header shows `<path>`.
+/// The header's folder is not checked here: in a Flatpak the shell runs on the host, whose folders outside the
+/// shared ones (`/etc`, `/usr`, `/run/media`, …) are not the sandbox's (TASK-000131).
+pub fn status_dirs(root: Option<&Path>, dir: Option<PathBuf>) -> (Option<String>, Option<String>) {
+    let Some(dir) = dir else {
+        return (None, None);
+    };
+    let cwd = match root {
+        Some(root) if dir.is_dir() => relative_to(root, &dir),
+        _ => None,
+    };
+    let text = dir.to_string_lossy();
+    let shown = match text.strip_suffix(" (deleted)") {
+        Some(gone) if !dir.is_dir() => gone.to_owned(),
+        _ => text.into_owned(),
+    };
+    (cwd, Some(shown))
 }
 
 /// The shell's current directory relative to the project root, or `None` when unknown or outside the root (only
@@ -623,6 +733,66 @@ pub fn pty_cwd(
         .cwd(&session_id)?
         .filter(|dir| dir.is_dir())
         .and_then(|dir| relative_to(&root, &dir)))
+}
+
+#[cfg(test)]
+mod status_dir_tests {
+    use super::*;
+
+    #[test]
+    fn the_header_folder_follows_the_shell_out_of_the_project() {
+        // TASK-000131: `cd /tmp` left the header at the project's folder (the status had only the recorded cwd).
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside = outside.path().canonicalize().unwrap();
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        assert_eq!(
+            status_dirs(Some(&root), Some(root.join("src"))),
+            (Some("src".into()), Some(s(&root.join("src"))))
+        );
+        assert_eq!(
+            status_dirs(Some(&root), Some(root.clone())),
+            (Some(".".into()), Some(s(&root)))
+        );
+        assert_eq!(
+            status_dirs(Some(&root), Some(outside.clone())),
+            (None, Some(s(&outside)))
+        );
+        // A host folder the sandbox does not have: shown, not recorded.
+        let host_only = PathBuf::from("/nonexistent-host-folder/etc");
+        assert_eq!(
+            status_dirs(Some(&root), Some(host_only.clone())),
+            (None, Some(s(&host_only)))
+        );
+        assert_eq!(
+            status_dirs(None, Some(outside.clone())),
+            (None, Some(s(&outside)))
+        );
+        assert_eq!(status_dirs(Some(&root), None), (None, None));
+    }
+
+    #[test]
+    fn a_deleted_folder_is_shown_by_its_name_and_not_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let gone = root.join("gone (deleted)");
+        assert_eq!(
+            status_dirs(Some(&root), Some(gone)),
+            (None, Some(root.join("gone").to_string_lossy().into_owned()))
+        );
+        // A real folder of that name keeps it.
+        let real = root.join("kept (deleted)");
+        std::fs::create_dir(&real).unwrap();
+        assert_eq!(
+            status_dirs(Some(&root), Some(real.clone())),
+            (
+                Some("kept (deleted)".into()),
+                Some(real.to_string_lossy().into_owned())
+            )
+        );
+    }
 }
 
 #[cfg(test)]

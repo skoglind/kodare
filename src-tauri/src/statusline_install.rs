@@ -138,12 +138,31 @@ pub(crate) fn live_path(exe: &Path) -> PathBuf {
     PathBuf::from(s.strip_suffix(" (deleted)").unwrap_or(&s).to_owned())
 }
 
+/// The command that runs the small helper from the Flatpak `app_id` (T-PUB-07d, TASK-000044): Claude Code runs on the
+/// host, where the app's `/app/bin` does not exist, so the helper is started in the app's sandbox. It sees the same
+/// configuration and runtime folders as the app.
+pub fn flatpak_helper(app_id: &str) -> String {
+    format!("flatpak run --command={HOOK_BINARY} {app_id}")
+}
+
+/// The Flatpak application id Kodare runs as, when it runs in a Flatpak sandbox.
+pub(crate) fn flatpak_app() -> Option<String> {
+    crate::platform::host::sandboxed().then(crate::platform::host::app_id)
+}
+
 /// The `statusLine` value Kodare installs for the binary at `exe`: the small `kodare-statusline` next to it when it is
-/// there (D-090), else `kodare statusline`.
+/// there (D-090), else `kodare statusline`; from the Flatpak, [`flatpak_helper`].
 pub fn hook_value(exe: &Path) -> Value {
+    hook_value_for(exe, flatpak_app().as_deref())
+}
+
+/// [`hook_value`] for the Flatpak `app_id` (None: not in a Flatpak).
+pub fn hook_value_for(exe: &Path, app_id: Option<&str>) -> Value {
     let exe = live_path(exe);
     let small = exe.with_file_name(HOOK_BINARY);
-    let command = if small.is_file() {
+    let command = if let Some(app_id) = app_id {
+        flatpak_helper(app_id)
+    } else if small.is_file() {
         quoted(&small)
     } else {
         format!("{} statusline", quoted(&exe))
@@ -151,9 +170,20 @@ pub fn hook_value(exe: &Path) -> Value {
     serde_json::json!({ "type": "command", "command": command })
 }
 
+/// Whether `command` is [`flatpak_helper`] for some application id (letters, digits, `.`, `_`, `-`).
+fn is_flatpak_helper(command: &str) -> bool {
+    command.strip_prefix(&flatpak_helper("")).is_some_and(|id| {
+        !id.is_empty()
+            && id.contains('.')
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    })
+}
+
 /// Kodare's hook, from this or another Kodare binary (a moved install still counts as Kodare's; Install repairs it).
 /// Only the forms Kodare writes: a single-quoted path whose file name is `kodare…`, then ` statusline` — or the
-/// quoted `kodare-statusline`.
+/// quoted `kodare-statusline`, or the Flatpak's [`flatpak_helper`].
 fn is_hook(v: &Value) -> bool {
     if v.get("type").and_then(Value::as_str) != Some("command") {
         return false;
@@ -161,6 +191,9 @@ fn is_hook(v: &Value) -> bool {
     let Some(c) = v.get("command").and_then(Value::as_str) else {
         return false;
     };
+    if is_flatpak_helper(c) {
+        return true;
+    }
     let path = c
         .strip_suffix(" statusline")
         .filter(|p| p.starts_with('\'') && p.ends_with('\''))
@@ -415,7 +448,20 @@ pub fn backup(dir: &Path, bytes: &[u8]) -> AppResult<PathBuf> {
             stamp(ms)
         ))
     };
-    let mut n = 0;
+    // After the highest counter already used in this millisecond, not the first free one: a pruned `…-000` reused by
+    // a later copy would sort as the oldest and be pruned at once.
+    let same_ms = format!("{BACKUP_PREFIX}{}-", stamp(ms));
+    let mut n = backups(dir)
+        .iter()
+        .filter_map(|p| {
+            let file = p.file_name()?.to_str()?;
+            file.strip_prefix(&same_ms)?
+                .strip_suffix(BACKUP_SUFFIX)?
+                .parse::<u32>()
+                .ok()
+        })
+        .max()
+        .map_or(0, |m| m + 1);
     let mut path = name(n);
     while path.exists() {
         n += 1;
@@ -664,7 +710,7 @@ pub fn uninstall(settings: &Path, config_dir: &Path, version: Option<&str>) -> A
 /// Where Kodare runs from. In an AppImage the binary is inside a mount that goes away when Kodare exits, so the
 /// AppImage file itself (`$APPIMAGE`) is used, and the hook becomes `'<appimage>' statusline` (T-PUB-06). Only when
 /// this binary is inside the AppImage's own mount (`$APPDIR`): a Kodare started from a shell that inherited another
-/// AppImage's variables keeps its own path.
+/// AppImage's variables keeps its own path. In the snap, the `current` path instead of the revision's (T-PUB-08d).
 fn exe() -> AppResult<PathBuf> {
     let current = std::env::current_exe()
         .map_err(|e| AppError::Io(format!("where Kodare runs from: {e}")))?;
@@ -673,7 +719,28 @@ fn exe() -> AppResult<PathBuf> {
         std::env::var_os("APPIMAGE").map(PathBuf::from),
         std::env::var_os("APPDIR").map(PathBuf::from),
     )
+    .or_else(|| snap_exe(&current, std::env::var_os("SNAP").map(PathBuf::from)))
     .unwrap_or(current))
+}
+
+/// In the snap, `current` (`/snap/kodare/<revision>/usr/bin/kodare`, as `current_exe` resolves it) by the snap's
+/// `current` link (`/snap/kodare/current/usr/bin/kodare`): snapd keeps only the last revisions, so the revision's
+/// path in Claude Code's settings would break at a later refresh (T-PUB-08d). Only when `current` is inside `$SNAP`
+/// and the `current` path names an existing file (a Kodare started from a shell that inherited a snap's variables
+/// keeps its own path); `is_hook` takes either form as Kodare's, so an install from a revision path is repaired.
+/// `current_exe` resolves links: where `/snap` is a link (Fedora, Arch, openSUSE: `/snap` → `/var/lib/snapd/snap`),
+/// `current` is under the resolved `$SNAP`, and the hook still names `/snap/kodare/current/…` (TASK-000035).
+pub(crate) fn snap_exe(current: &Path, snap: Option<PathBuf>) -> Option<PathBuf> {
+    let snap = snap.filter(|s| s.is_absolute())?;
+    let inside = match current.strip_prefix(&snap) {
+        Ok(inside) => inside.to_path_buf(),
+        Err(_) => current
+            .strip_prefix(std::fs::canonicalize(&snap).ok()?)
+            .ok()?
+            .to_path_buf(),
+    };
+    let stable = snap.parent()?.join("current").join(inside);
+    stable.is_file().then_some(stable)
 }
 
 /// The AppImage file to name in the hook, when `current` runs from inside that AppImage's mount.
@@ -762,6 +829,70 @@ mod tests {
     }
 
     #[test]
+    fn a_snap_hook_names_the_current_link_not_the_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let snaps = dir.path().join("snap/kodare");
+        let revision = snaps.join("42");
+        std::fs::create_dir_all(revision.join("usr/bin")).unwrap();
+        for f in ["kodare", HOOK_BINARY] {
+            std::fs::write(revision.join("usr/bin").join(f), b"").unwrap();
+        }
+        std::os::unix::fs::symlink("42", snaps.join("current")).unwrap();
+        let inside = revision.join("usr/bin/kodare");
+        let stable = snaps.join("current/usr/bin/kodare");
+        assert_eq!(
+            snap_exe(&inside, Some(revision.clone())),
+            Some(stable.clone())
+        );
+        // The hook: the small binary by the `current` path.
+        let hook = hook_value(&stable);
+        assert_eq!(
+            hook["command"],
+            format!(
+                "'{}'",
+                snaps.join("current/usr/bin").join(HOOK_BINARY).display()
+            )
+        );
+        assert!(is_hook(&hook));
+        // An install from the revision path is still Kodare's (status shows it as another path, Install repairs it).
+        let old = hook_value(&inside);
+        assert!(is_hook(&old));
+        assert_ne!(old, hook);
+        // Outside $SNAP, no $SNAP, a relative one, or no `current` link: the binary's own path.
+        assert_eq!(
+            snap_exe(Path::new("/usr/bin/kodare"), Some(revision.clone())),
+            None
+        );
+        assert_eq!(snap_exe(&inside, None), None);
+        assert_eq!(
+            snap_exe(&inside, Some(PathBuf::from("snap/kodare/42"))),
+            None
+        );
+        std::fs::remove_file(snaps.join("current")).unwrap();
+        assert_eq!(snap_exe(&inside, Some(revision)), None);
+    }
+
+    #[test]
+    fn a_snap_hook_names_the_current_link_where_snap_is_a_link() {
+        // Fedora: `/snap` → `/var/lib/snapd/snap`; `$SNAP` is `/snap/kodare/42`, `current_exe` the resolved path.
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("var/lib/snapd/snap");
+        let revision = real.join("kodare/42");
+        std::fs::create_dir_all(revision.join("usr/bin")).unwrap();
+        std::fs::write(revision.join("usr/bin/kodare"), b"").unwrap();
+        std::os::unix::fs::symlink("42", real.join("kodare/current")).unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("snap")).unwrap();
+        let current = std::fs::canonicalize(revision.join("usr/bin/kodare")).unwrap();
+        let snap = dir.path().join("snap/kodare/42");
+        assert_eq!(
+            snap_exe(&current, Some(snap.clone())),
+            Some(dir.path().join("snap/kodare/current/usr/bin/kodare"))
+        );
+        // A binary outside the (resolved) $SNAP keeps its own path.
+        assert_eq!(snap_exe(Path::new("/usr/bin/kodare"), Some(snap)), None);
+    }
+
+    #[test]
     fn claude_config_dir_is_honoured_only_when_absolute() {
         let home = Some("/home/u".into());
         let at = |d: Option<&str>| settings_location_from(d.map(Into::into), home.clone());
@@ -782,6 +913,37 @@ mod tests {
             Some(PathBuf::from("/home/u/.claude/settings.json"))
         );
         assert_eq!(settings_location_from(None, Some("rel".into())).path, None);
+    }
+
+    #[test]
+    fn the_flatpak_runs_its_helper_in_its_sandbox_and_knows_it_as_its_own() {
+        let exe = Path::new("/app/bin/kodare");
+        let hook = hook_value_for(exe, Some("app.kodare.Kodare"));
+        assert_eq!(
+            hook["command"],
+            "flatpak run --command=kodare-statusline app.kodare.Kodare"
+        );
+        assert!(is_hook(&hook));
+        // Another application id (a development build) is Kodare's too; anything else is not.
+        let cmd = |c: &str| serde_json::json!({ "type": "command", "command": c });
+        assert!(is_hook(&cmd(
+            "flatpak run --command=kodare-statusline app.kodare.Kodare.Devel"
+        )));
+        for other in [
+            "flatpak run --command=kodare-statusline ",
+            "flatpak run --command=kodare-statusline app",
+            "flatpak run --command=kodare-statusline app.kodare.Kodare; rm -rf ~",
+            "flatpak run --command=kodare-statusline app.kodare.Kodare hook",
+            "flatpak run --command=other app.kodare.Kodare",
+        ] {
+            assert!(!is_hook(&cmd(other)), "{other}");
+        }
+        // Natively the binary's own helper, as before (none next to this path: `kodare statusline`).
+        assert_eq!(
+            hook_value_for(exe, None)["command"],
+            "'/app/bin/kodare' statusline"
+        );
+        assert_eq!(hook_value(exe), hook_value_for(exe, None));
     }
 
     #[test]

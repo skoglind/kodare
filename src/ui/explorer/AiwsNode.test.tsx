@@ -90,6 +90,7 @@ function setup(initial: AiwsStatus | null, explorer: Partial<ExplorerState> = {}
     clipboardWrite: vi.fn(async () => undefined),
     searchStart: vi.fn(async () => "s"),
     searchCancel: vi.fn(async () => undefined),
+    fsListFiles: vi.fn(async () => ({ files: [], limited: false })),
   };
   const statusListeners = new Set<(s: AiwsStatus) => void>();
   let current = initial;

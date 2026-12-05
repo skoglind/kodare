@@ -1,0 +1,38 @@
+# The Homebrew cask of Kodare (TASK-000024, PLAT-14), written per release by build/homebrew-cask.sh from this
+# template and pushed by the owner to the tap repository skoglind/homebrew-kodare
+# (`brew install --cask skoglind/kodare/kodare`). `brew style` passes it (the macOS workflow's rehearse job).
+# A cask must be notarized: Homebrew dropped --no-quarantine (5.0) and refuses casks that fail Gatekeeper.
+cask "kodare" do
+  arch arm: "arm64", intel: "x86_64"
+
+  version "@VERSION@"
+  sha256 arm:   "@SHA256_ARM64@",
+         intel: "@SHA256_X86_64@"
+
+  url "https://github.com/skoglind/kodare/releases/download/v#{version}/kodare-#{version}-macos-#{arch}.dmg",
+      verified: "github.com/skoglind/kodare/"
+  name "Kodare"
+  desc "Terminal-centric engineering workspace around Claude Code"
+  homepage "https://kodare.app/"
+
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
+
+  depends_on macos: :ventura
+
+  app "Kodare.app"
+  # `kodare <folder>` opens a project; the decision and task CLIs for agents in any terminal.
+  binary "#{appdir}/Kodare.app/Contents/MacOS/kodare"
+  binary "#{appdir}/Kodare.app/Contents/MacOS/kodare-decision"
+  binary "#{appdir}/Kodare.app/Contents/MacOS/kodare-task"
+
+  zap trash: [
+    "~/.config/kodare",
+    "~/.local/share/kodare",
+    "~/.local/state/kodare",
+    "~/Library/Caches/app.kodare.Kodare",
+    "~/Library/WebKit/app.kodare.Kodare",
+  ]
+end

@@ -2,20 +2,14 @@
 import { requestSettingsTab, settingsTabRequest } from "./fieldDrafts";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import type {
-  EffectiveSettings,
-  JiraTest,
-  StatuslineStatus,
-  TokenStatus,
-  WidgetSetting,
-} from "../../ipc/types";
+import type { EffectiveSettings, StatuslineStatus, WidgetSetting } from "../../ipc/types";
 import { IpcError } from "../../ipc/types";
 import { createGlobalSettingsStore, DEFAULT_WIDGETS } from "../../state/settingsStore";
 import { createProjectSettingsStore, setProjectSettings } from "../../state/projectSettingsStore";
 import { createKodareMdDrafts } from "../../state/kodareMdDrafts";
 import { fakePlan } from "../../state/kodareMdDrafts.testkit";
 import { createProjectTrust } from "../../state/projectTrust";
-import { ATLASSIAN_TOKEN_URL, builtJql, SettingsView } from "./SettingsView";
+import { SettingsView } from "./SettingsView";
 
 /** Complete settings with `patch` over the defaults. */
 const full = (patch: Partial<EffectiveSettings> = {}): EffectiveSettings => ({
@@ -36,6 +30,8 @@ const full = (patch: Partial<EffectiveSettings> = {}): EffectiveSettings => ({
     autoStart: true,
     autoInstall: false,
     path: null,
+    args: [],
+    argsEditable: true,
     resumeFromWorklog: true,
     pollSeconds: 15,
     pollUnfocusedSeconds: 60,
@@ -120,6 +116,29 @@ function setup(widgets: WidgetSetting[], tab: "project" | "global" = "project") 
 
 const W = (id: WidgetSetting["id"], visible = true): WidgetSetting => ({ id, visible });
 
+/** The Global tab's subgroups outside Advanced, in order (TASK-000112, DEC-000051). */
+const GLOBAL_ORDER = [
+  "Appearance",
+  "Terminal",
+  "Editor and documents",
+  "Files",
+  "Claude Code",
+  "Decisions and tasks",
+  "Updates",
+  "Keyboard shortcuts",
+];
+
+/** The shown headings of `level` (a closed Advanced's are hidden). */
+const headings = (level: number) =>
+  screen.getAllByRole("heading", { level }).map((h) => h.textContent);
+
+/** Opens the shown tab's Advanced group (TASK-000112) unless it is open already (without a project's project.json the
+ * view remembers it while the module lives). */
+function openAdvanced() {
+  const toggle = screen.getByRole("button", { name: "Advanced" });
+  if (toggle.getAttribute("aria-expanded") !== "true") fireEvent.click(toggle);
+}
+
 describe("SettingsView", () => {
   it("a close question's Show switches to the tab it asks for (T-INV-05, RV-03 rest)", () => {
     setup([], "global");
@@ -138,9 +157,9 @@ describe("SettingsView", () => {
     Element.prototype.scrollIntoView = scroll;
     try {
       setup([], "project");
-      act(() => requestSettingsTab("p1", "global", { id: "settings-agents-refresh", focus: true }));
+      act(() => requestSettingsTab("p1", "global", { id: "settings-claude-general", focus: true }));
       expect(screen.getByRole("tab", { name: "Global" })).toHaveAttribute("aria-selected", "true");
-      const heading = screen.getByRole("heading", { name: "Agents widget refresh" });
+      const heading = screen.getByRole("heading", { name: "Claude Code" });
       expect(heading).toHaveFocus();
       expect(scroll).toHaveBeenCalledTimes(1);
       expect(settingsTabRequest.getState().section).toEqual({});
@@ -180,25 +199,29 @@ describe("SettingsView", () => {
         }}
       />,
     );
+    // A step of Kodare in this project (TASK-000111).
+    const card = within(screen.getByRole("region", { name: "Kodare in this project" }));
     const section = within(await screen.findByRole("region", { name: "KODARE.md" }));
-    expect(await section.findByText(/no KODARE.md yet/)).toBeInTheDocument();
+    expect(await section.findByText(/KODARE.md does not exist/)).toBeInTheDocument();
     expect(read).toHaveBeenCalledWith("p1");
-    // No editor in Settings: the text is Documents' (DEC-000040 `kodare_md`).
+    // No editor in Settings: the text is Documents' (DEC-000040 `kodare_md`); nothing to open yet.
     expect(section.queryByRole("textbox")).toBeNull();
-    expect(section.getByRole("button", { name: "Open in Documents" })).toBeDisabled();
+    expect(section.queryByRole("button", { name: "Open in Documents" })).toBeNull();
     // A new file takes the section at once, without a preview.
-    const add = await section.findByRole("button", { name: "Add Kodare's section" });
+    const add = await section.findByRole("button", { name: "Create KODARE.md" });
     await act(async () => fireEvent.click(add));
     await waitFor(() => expect(write).toHaveBeenLastCalledWith("p1", "SECTION\n\n", null));
-    expect(await section.findByText(/is up to date/)).toBeInTheDocument();
+    expect(await section.findByText(/KODARE.md is up to date/)).toBeInTheDocument();
+    // Done: one line; Open in Documents is behind Details.
+    fireEvent.click(section.getByRole("button", { name: "Details" }));
     const openButton = section.getByRole("button", { name: "Open in Documents" });
     expect(openButton).toBeEnabled();
     await act(async () => fireEvent.click(openButton));
     expect(open).toHaveBeenCalledWith("p1");
-    // Check again reads the file as it is.
+    // The card's Check again reads the file as it is.
     read.mockResolvedValueOnce({ text: "Mine\n", baseline });
-    await act(async () => fireEvent.click(section.getByRole("button", { name: "Check again" })));
-    expect(await section.findByText(/not in KODARE.md/)).toBeInTheDocument();
+    await act(async () => fireEvent.click(card.getByRole("button", { name: "Check again" })));
+    expect(await section.findByText(/KODARE.md has no Kodare part/)).toBeInTheDocument();
     expect(read).toHaveBeenCalledTimes(2);
   });
 
@@ -256,6 +279,87 @@ describe("SettingsView", () => {
       }),
     );
     expect(within(section).getByRole("checkbox", { name: "Show notifications" })).not.toBeChecked();
+  });
+
+  // TASK-000103 (DEC-000049, settings-review-2-plan §4.4): the indentation is set on both tabs the same way — the global
+  // value in Global › Editor and documents, the project's own in Project › Editor with "Default: …" beside it.
+  it("the indentation: global in Editor and documents, the project's own in Editor with Default: … (TASK-000103)", async () => {
+    const store = createGlobalSettingsStore();
+    store.setState({
+      settings: full({
+        documents: { ...full().documents, indentWith: "spaces", tabWidth: 8 },
+      }),
+      version: "g1",
+    });
+    const projects = createProjectSettingsStore();
+    const shared = (documents: { indentWith: "tabs" | null; tabWidth: number | null }) =>
+      setProjectSettings(projects, "p1", {
+        github: { notifications: true, showOwner: true },
+        settings: full(),
+        version: "p1v",
+        shared: {
+          sources: {},
+          movable: [],
+          exclude: [],
+          documents,
+          gitignore: { state: "shared" },
+          layout: null,
+        },
+      });
+    shared({ indentWith: null, tabWidth: null });
+    const write = vi.fn(async (_patch: unknown, _baseline: string | null) => undefined);
+    const writeProject = vi.fn(
+      async (_id: string, _patch: unknown, _b: string | null) => undefined,
+    );
+    render(
+      <SettingsView
+        projectId="p1"
+        services={{
+          store,
+          write,
+          project: { store: projects, name: (id) => id, write: writeProject },
+        }}
+      />,
+    );
+    const editor = within(screen.getByRole("region", { name: "Editor" }));
+    expect(editor.getByText("Default: Spaces")).toBeInTheDocument();
+    expect(editor.getByText("Default: 8")).toBeInTheDocument();
+    expect(
+      (editor.getByRole("combobox", { name: "Indent with in this project" }) as HTMLSelectElement)
+        .value,
+    ).toBe("spaces");
+    expect(editor.queryByRole("button", { name: /use the default/i })).toBeNull();
+    await act(async () =>
+      fireEvent.change(editor.getByRole("combobox", { name: "Indent with in this project" }), {
+        target: { value: "tabs" },
+      }),
+    );
+    expect(writeProject).toHaveBeenLastCalledWith(
+      "p1",
+      [{ key: "documents.indentWith", value: "tabs" }],
+      "p1v",
+    );
+    expect(write).not.toHaveBeenCalled();
+    act(() => shared({ indentWith: "tabs", tabWidth: null }));
+    await act(async () =>
+      fireEvent.click(editor.getByRole("button", { name: "Indent with: use the default" })),
+    );
+    expect(writeProject).toHaveBeenLastCalledWith(
+      "p1",
+      [{ key: "documents.indentWith", value: null }],
+      "p1v",
+    );
+    // The Global tab: the same two values, written to the global file.
+    fireEvent.click(screen.getByRole("tab", { name: "Global" }));
+    const documents = within(screen.getByRole("region", { name: "Editor and documents" }));
+    const indentWith = documents.getByRole("combobox", {
+      name: "Indent with",
+    }) as HTMLSelectElement;
+    expect(indentWith.value).toBe("spaces");
+    expect([...indentWith.options].map((o) => o.text)).toEqual(["Automatic", "Tabs", "Spaces"]);
+    await act(async () => fireEvent.change(indentWith, { target: { value: "auto" } }));
+    expect(write).toHaveBeenLastCalledWith([{ key: "documents.indentWith", value: "auto" }], "g1");
+    expect(documents.getByRole("spinbutton", { name: "Tab width" })).toHaveValue(8);
   });
 
   it("including Git-ignored files in search is the project's own setting, off by default (H9, D-137)", async () => {
@@ -350,101 +454,78 @@ describe("SettingsView", () => {
       "true",
     );
     const panel = () => screen.getByRole("tabpanel");
-    expect(panel()).toHaveTextContent("For p1 only");
+    // DEC-000051: no paragraph at the top of the tab.
+    expect(panel()).not.toHaveTextContent("For p1 only");
+    expect(screen.queryByText(/Saved as you change them/)).toBeNull();
     expect(screen.queryByRole("button", { name: "Use the global widget settings" })).toBeNull();
     expect(screen.queryByRole("region", { name: "General" })).toBeNull();
-    const git = screen.getByRole("checkbox", { name: "Git" });
-    expect(git).not.toBeChecked();
-    await act(async () => fireEvent.click(git));
-    expect(writeProject).toHaveBeenLastCalledWith(
-      "p1",
-      [{ key: "workspace.widgets", value: [W("git"), W("agents"), W("jira"), W("github")] }],
-      "p1v",
-    );
-    expect(screen.getByRole("spinbutton", { name: "Agents shown at most" })).toHaveValue(3);
+    // Which widgets show is chosen in the Workspace (TASK-000109): no show checkbox here.
+    expect(screen.queryByRole("checkbox", { name: "Git" })).toBeNull();
+    // DEC-000051: how many agents and how often they refresh are changed by hand; finished ones here.
+    expect(screen.getByRole("checkbox", { name: "Show finished agents" })).toBeChecked();
+    expect(screen.queryByRole("spinbutton", { name: "Agents shown at most" })).toBeNull();
     expect(screen.queryByRole("spinbutton", { name: "Agents refresh (seconds)" })).toBeNull();
     // Jira: the whole connection is the project's, written in its file, tested with its site.
-    const form = screen.getByRole("form", { name: "Jira connection" });
-    expect(within(form).getByLabelText("Site")).toHaveValue("https://team.atlassian.net");
-    expect(within(form).getByLabelText(/Refresh every/)).toHaveValue(7);
+    const jiraSection = screen.getByRole("region", { name: "Jira" });
+    expect(jiraSection).toHaveTextContent("team.atlassian.net · me@team.se");
+    fireEvent.click(within(jiraSection).getByRole("button", { name: "Change: What to show" }));
+    const form = screen.getByRole("form", { name: "Jira issues shown" });
+    // The refresh interval is hand-edited only (DEC-000051): no row, and Save leaves a set value alone.
+    expect(within(form).queryByLabelText(/Refresh every/)).toBeNull();
     fireEvent.change(within(form).getByLabelText(/Projects/), { target: { value: "abc" } });
     await act(async () => fireEvent.click(within(form).getByRole("button", { name: "Save" })));
     expect(writeProject).toHaveBeenLastCalledWith(
       "p1",
       [
-        // The site was not changed: not written (D-147).
-        { key: "jira.email", value: "me@team.se" },
-        { key: "jira.refreshMinutes", value: 7 },
         { key: "jira.statusCategories", value: ["Done"] },
         { key: "jira.projects", value: ["ABC"] },
       ],
       "p1v",
     );
     await act(async () =>
-      fireEvent.click(within(form).getByRole("button", { name: "Test connection" })),
+      fireEvent.click(within(jiraSection).getByRole("button", { name: "Test connection" })),
     );
     expect(jiraTest).toHaveBeenCalledWith("p1");
     // GitHub's choices are here.
     expect(screen.getByRole("region", { name: "GitHub" })).toHaveTextContent("Show notifications");
-    // The AI workspace folder.
-    const folder = within(screen.getByRole("region", { name: "AI workspace" })).getByRole(
-      "textbox",
-      { name: "Folder" },
-    );
+    // The AI workspace folder: Change folder… in Kodare in this project (TASK-000111), against the file as read.
+    const aiws = within(screen.getByRole("region", { name: "AI workspace" }));
+    fireEvent.click(aiws.getByRole("button", { name: "Change folder…" }));
+    const change = screen.getByRole("alertdialog", { name: "Change the AI workspace folder?" });
+    const folder = within(change).getByRole("textbox", { name: "New folder" });
     expect(folder).toHaveValue("docs/ai");
+    expect(change).toHaveTextContent("or outside it (../ai, ~/ai/project or an absolute path)");
     fireEvent.change(folder, { target: { value: " notes " } });
-    await act(async () => fireEvent.blur(folder));
+    await act(async () => fireEvent.click(within(change).getByRole("button", { name: "Switch" })));
     expect(writeProject).toHaveBeenLastCalledWith(
       "p1",
       [{ key: "aiWorkspace.directory", value: "notes" }],
       "p1v",
     );
-    fireEvent.change(folder, { target: { value: "" } });
-    await act(async () => fireEvent.blur(folder));
-    expect(writeProject).toHaveBeenLastCalledWith(
-      "p1",
-      [{ key: "aiWorkspace.directory", value: null }],
-      "p1v",
-    );
-    // A folder outside the project is written as typed (T-M5-06); the hint says what is taken.
-    expect(screen.getByRole("region", { name: "AI workspace" })).toHaveTextContent(
-      "or outside it (../ai, ~/ai/project or an absolute path)",
-    );
-    fireEvent.change(folder, { target: { value: "../ai" } });
-    await act(async () => fireEvent.blur(folder));
-    expect(writeProject).toHaveBeenLastCalledWith(
-      "p1",
-      [{ key: "aiWorkspace.directory", value: "../ai" }],
-      "p1v",
-    );
-    // A value the backend refuses shows its reason.
-    const refusal = "aiWorkspace.directory must not contain control characters";
-    writeProject.mockRejectedValueOnce(new IpcError("Invalid", refusal));
-    fireEvent.change(folder, { target: { value: "x" } });
-    await act(async () => fireEvent.blur(folder));
-    expect(await screen.findByRole("alert")).toHaveTextContent(refusal);
     expect(write).not.toHaveBeenCalled();
-    // The Global tab: General and Claude Code only, written in the global file; no widgets.
+    // The Global tab: the global subgroups in their order, written in the global file; no widgets.
     fireEvent.click(screen.getByRole("tab", { name: "Global" }));
-    expect(screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual([
-      "General",
-      "Claude Code",
-    ]);
+    expect(headings(3)).toEqual(["Advanced"]);
+    expect(headings(4)).toEqual(GLOBAL_ORDER);
     expect(screen.queryByRole("checkbox", { name: "Git" })).toBeNull();
-    expect(screen.queryByRole("form", { name: "Jira connection" })).toBeNull();
+    expect(screen.queryByRole("list", { name: "Jira set-up" })).toBeNull();
     expect(screen.queryByRole("region", { name: "GitHub" })).toBeNull();
     expect(screen.queryByRole("textbox", { name: "AI workspace" })).toBeNull();
-    expect(screen.getByRole("spinbutton", { name: "Agents refresh (seconds)" })).toHaveValue(15);
+    expect(screen.queryByRole("spinbutton", { name: "Agents refresh (seconds)" })).toBeNull();
+    expect(screen.queryByText(/For every project/)).toBeNull();
   });
 
-  it("without a project there are no widget settings; it says where they are", () => {
+  it("without a project there are no widget settings and no tabs", () => {
     const store = createGlobalSettingsStore();
     store.setState({ settings: full(), version: "g1" });
     render(<SettingsView services={{ store, write: vi.fn() }} />);
     expect(screen.queryByRole("tab")).toBeNull();
     expect(screen.queryByRole("region", { name: "GitHub" })).toBeNull();
     expect(screen.queryByRole("region", { name: "Jira" })).toBeNull();
-    expect(screen.getByText(/open Settings in a project/)).toBeInTheDocument();
+    // DEC-000051: no paragraph pointing elsewhere; the global groups only.
+    expect(screen.queryByText(/open Settings in a project/)).toBeNull();
+    expect(headings(3)).toEqual(["Advanced"]);
+    expect(headings(4)).toEqual(GLOBAL_ORDER);
   });
 
   it("keyboard shortcuts: a key press in the field sets them; Backspace turns one off; Reset; clashes said (D-108)", async () => {
@@ -562,130 +643,171 @@ describe("SettingsView", () => {
     expect(keys()).toHaveLength(5);
   });
 
-  it("is grouped: Widgets and This project; Global: General, Claude Code (D-105, D-111)", () => {
+  it("is grouped in the order of TASK-000112: the Project tab's cards, Widgets, Advanced; Global's subgroups, Advanced", () => {
     setup([W("git"), W("agents"), W("jira")]);
-    expect(screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual([
-      "Widgets",
-      "This project",
-    ]);
+    expect(headings(3)).toEqual(["Widgets", "Advanced"]);
+    // Files and search: a card of its own (Kodare in this project and Trust need their services).
+    expect(screen.getByRole("region", { name: "Files and search" })).toBeInTheDocument();
     const agents = within(screen.getByRole("region", { name: "Agents" }));
-    expect(agents.getByRole("checkbox", { name: "Agents" })).toBeChecked();
-    expect(agents.getByRole("spinbutton", { name: "Agents shown at most" })).toBeInTheDocument();
+    expect(agents.queryByRole("checkbox", { name: "Agents" })).toBeNull();
+    expect(agents.getByRole("checkbox", { name: "Show finished agents" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("tab", { name: "Global" }));
-    const general = within(screen.getByRole("region", { name: "General" }));
-    expect(general.getByRole("region", { name: "Terminals" })).toBeInTheDocument();
-    // SET-11: the left panel is the Explorer everywhere; the Documents settings together.
-    expect(general.getByRole("region", { name: "Explorer" })).toBeInTheDocument();
+    expect(headings(4)).toEqual(GLOBAL_ORDER);
+    // The fonts together under Appearance; telling Claude Code under Claude Code.
+    const appearance = within(screen.getByRole("region", { name: "Appearance" }));
+    const fonts = within(appearance.getByRole("region", { name: "Fonts" }));
+    for (const name of ["Terminal font", "Editor font"])
+      expect(fonts.getByRole("textbox", { name })).toBeInTheDocument();
+    for (const name of ["Terminal font size", "Editor font size"])
+      expect(fonts.getByRole("spinbutton", { name })).toBeInTheDocument();
+    const claude = within(screen.getByRole("region", { name: "Claude Code" }));
     expect(
-      within(general.getByRole("region", { name: "Documents" })).getByRole("checkbox", {
+      claude.getByRole("checkbox", { name: "Tell Claude Code when you answer a decision" }),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByRole("region", { name: "Decisions and tasks" })).queryByRole("checkbox"),
+    ).toBeNull();
+    expect(
+      within(screen.getByRole("region", { name: "Editor and documents" })).getByRole("checkbox", {
         name: "Keep drafts of unsaved documents for crash recovery",
       }),
     ).toBeInTheDocument();
+    // The setup guide is a link in the header, not a settings row.
+    expect(screen.getByRole("button", { name: "Setup guide…" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Run the guide…" })).toBeNull();
     // No introduction under the title.
     expect(screen.queryByText(/Global settings \(/)).toBeNull();
   });
 
-  it("a widget change is saved at once against the version read (F14-13)", async () => {
-    const t = setup([W("git"), W("jira"), W("agents")]);
-    expect(t.rows()).toEqual(["Git:true", "Agents:true", "Jira:true"]);
-    // No Save for the list (Jira's own form has one).
-    expect(
-      within(screen.getByRole("list", { name: "Widgets in Workspace" })).queryByRole("button", {
-        name: "Save",
+  it("Advanced is collapsed until opened and kept per tab in the project's state (TASK-000112)", () => {
+    const store = createGlobalSettingsStore();
+    store.setState({ settings: full(), version: "g1" });
+    const projects = createProjectSettingsStore();
+    setProjectSettings(projects, "p1", {
+      github: { notifications: true, showOwner: true },
+      settings: full(),
+      version: "p1v",
+    });
+    let kept: ("global" | "project")[] = [];
+    const advanced = {
+      open: vi.fn(() => kept),
+      set: vi.fn((_id: string, tab: "global" | "project", open: boolean) => {
+        kept = open ? [...kept, tab] : kept.filter((t) => t !== tab);
       }),
-    ).toBeNull();
-    await act(async () => fireEvent.click(screen.getByRole("checkbox", { name: "Jira" })));
-    expect(t.writeProject).toHaveBeenLastCalledWith(
-      "p1",
-      [{ key: "workspace.widgets", value: [W("git"), W("jira", false), W("agents")] }],
-      "v1",
-    );
-    expect(screen.getByRole("status")).toHaveTextContent("Saved.");
-    act(() => t.loaded([W("git"), W("jira", false), W("agents")], "v2"));
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Move Agents up" })));
-    expect(t.writeProject).toHaveBeenLastCalledWith(
-      "p1",
-      [{ key: "workspace.widgets", value: [W("agents"), W("jira", false), W("git")] }],
-      "v2",
-    );
-    expect(screen.getByRole("button", { name: "Move Git up" })).toBeDisabled();
+    };
+    const services = {
+      store,
+      write: vi.fn(async () => undefined),
+      advanced,
+      project: { store: projects, name: () => "p1", write: vi.fn(async () => undefined) },
+    };
+    render(<SettingsView projectId="p1" services={services} />);
+    fireEvent.click(screen.getByRole("tab", { name: "Global" }));
+    const toggle = () => screen.getByRole("button", { name: "Advanced" });
+    expect(toggle()).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("checkbox", { name: "Safe rendering" })).toBeNull();
+    expect(screen.getByText(/Safe rendering, the Claude Code CLI/)).toBeInTheDocument();
+    fireEvent.click(toggle());
+    expect(advanced.set).toHaveBeenLastCalledWith("p1", "global", true);
+    expect(screen.getByRole("checkbox", { name: "Safe rendering" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Claude Code CLI" })).toBeInTheDocument();
+    // The Project tab's own Advanced stays closed.
+    fireEvent.click(screen.getByRole("tab", { name: "Project: p1" }));
+    expect(toggle()).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("region", { name: "Where each value comes from" })).toBeNull();
+    // Opened again, as left.
+    cleanup();
+    render(<SettingsView projectId="p1" services={services} />);
+    fireEvent.click(screen.getByRole("tab", { name: "Global" }));
+    expect(toggle()).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(toggle());
+    expect(advanced.set).toHaveBeenLastCalledWith("p1", "global", false);
+    expect(kept).toEqual([]);
   });
 
-  it("only the Workspace widgets can be reordered; the ones with a tab of their own only turn on or off (D-099)", () => {
-    setup([W("git"), W("activity"), W("agents"), W("jira")]);
-    const workspace = within(screen.getByRole("list", { name: "Widgets in Workspace" }));
-    expect(
-      workspace
-        .getAllByRole("listitem")
-        .map((li) => within(li).getAllByRole("heading")[0]!.textContent!.trim()),
-    ).toEqual(["Git", "Agents"]);
-    expect(screen.getByRole("button", { name: "Move Agents down" })).toBeDisabled();
-    const tabs = within(screen.getByRole("list", { name: "Widgets in tabs of their own" }));
-    expect(
-      tabs
-        .getAllByRole("heading")
-        .map((h) => (within(h).getByRole("checkbox") as HTMLInputElement).checked),
-    ).toEqual([true, true]);
-    expect(tabs.queryByRole("button", { name: /^Move/ })).toBeNull();
+  it("a link to a section inside a closed Advanced opens it and lands there (TASK-000112)", () => {
+    const scroll = vi.fn();
+    const original = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scroll;
+    try {
+      const store = createGlobalSettingsStore();
+      store.setState({ settings: full(), version: "g1" });
+      const projects = createProjectSettingsStore();
+      setProjectSettings(projects, "p1", {
+        github: { notifications: true, showOwner: true },
+        settings: full(),
+        version: "p1v",
+      });
+      const set = vi.fn();
+      render(
+        <SettingsView
+          projectId="p1"
+          services={{
+            store,
+            write: vi.fn(async () => undefined),
+            advanced: { open: () => [], set },
+            project: { store: projects, name: () => "p1", write: vi.fn(async () => undefined) },
+          }}
+        />,
+      );
+      // The Agents widget's "Claude Code not found" → Settings › Global › Claude Code CLI (in Advanced).
+      act(() => requestSettingsTab("p1", "global", { id: "settings-claude", focus: true }));
+      expect(screen.getByRole("button", { name: "Advanced" })).toHaveAttribute(
+        "aria-expanded",
+        "true",
+      );
+      expect(set).toHaveBeenCalledWith("p1", "global", true);
+      expect(screen.getByRole("heading", { name: "Claude Code CLI" })).toHaveFocus();
+      expect(scroll).toHaveBeenCalledTimes(1);
+      expect(settingsTabRequest.getState().section).toEqual({});
+      // A section outside Advanced leaves it as it is: Files and search's "Change…" goes to Global › Files.
+      fireEvent.click(screen.getByRole("tab", { name: "Project: p1" }));
+      fireEvent.click(
+        within(screen.getByRole("region", { name: "Files and search" })).getByRole("button", {
+          name: "Change…",
+        }),
+      );
+      expect(screen.getByRole("tab", { name: "Global" })).toHaveAttribute("aria-selected", "true");
+      expect(scroll).toHaveBeenCalledTimes(2);
+      expect(set).toHaveBeenCalledTimes(1);
+    } finally {
+      if (original) Element.prototype.scrollIntoView = original;
+      else delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    }
   });
 
-  it("shows and hides the Tasks and Decisions widgets and their tabs each on its own (TASK-000051)", async () => {
-    const list = [W("decisions"), W("tasks"), W("git"), W("tasksTab"), W("decisionsTab")];
-    const t = setup(list);
-    const workspace = within(screen.getByRole("list", { name: "Widgets in Workspace" }));
-    expect(workspace.getByRole("checkbox", { name: "Tasks" })).toBeChecked();
-    expect(workspace.getByRole("checkbox", { name: "Decisions" })).toBeChecked();
-    const tabs = within(screen.getByRole("list", { name: "Widgets in tabs of their own" }));
-    expect(tabs.getAllByRole("heading", { level: 4 }).map((h) => h.textContent!.trim())).toEqual([
-      "Tasks tab",
-      "Decisions tab",
+  it("Widgets holds only the widgets' own settings: no show, order or tab controls (TASK-000109, DEC-000051)", () => {
+    setup([
+      W("decisions"),
+      W("tasks"),
+      W("git"),
+      W("activity"),
+      W("agents"),
+      W("jira"),
+      W("tasksTab"),
     ]);
-    // The tabs are not reordered with the Workspace widgets.
-    expect(tabs.queryByRole("button", { name: /^Move/ })).toBeNull();
-    await act(async () => fireEvent.click(tabs.getByRole("checkbox", { name: "Tasks tab" })));
-    expect(t.writeProject).toHaveBeenLastCalledWith(
-      "p1",
-      [
-        {
-          key: "workspace.widgets",
-          value: [W("decisions"), W("tasks"), W("git"), W("tasksTab", false), W("decisionsTab")],
-        },
-      ],
-      "v1",
+    const widgets = within(screen.getByRole("region", { name: "Widgets" }));
+    expect(widgets.getByText(/Add, remove and move widgets in the Workspace/)).toBeInTheDocument();
+    // Only the widgets with settings of their own, in a fixed order (Decisions only with its auto mode service).
+    expect(widgets.getAllByRole("heading", { level: 4 }).map((h) => h.textContent!.trim())).toEqual(
+      ["GitHub", "Agents", "Jira"],
     );
-    act(() =>
-      t.loaded(
-        [W("decisions"), W("tasks"), W("git"), W("tasksTab", false), W("decisionsTab")],
-        "v2",
-      ),
-    );
-    await act(async () => fireEvent.click(workspace.getByRole("checkbox", { name: "Decisions" })));
-    expect(t.writeProject).toHaveBeenLastCalledWith(
-      "p1",
-      [
-        {
-          key: "workspace.widgets",
-          value: [
-            W("decisions", false),
-            W("tasks"),
-            W("git"),
-            W("tasksTab", false),
-            W("decisionsTab"),
-          ],
-        },
-      ],
-      "v2",
-    );
+    expect(
+      widgets.queryAllByRole("checkbox", { name: /^(Git|Tasks|Activity|Tasks tab)$/ }),
+    ).toEqual([]);
+    expect(widgets.queryByRole("button", { name: /^Move / })).toBeNull();
+    expect(screen.queryByRole("region", { name: "New projects" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Use these choices for new projects" })).toBeNull();
   });
 
   it("every writable setting is here and saved as it changes; a refusal is said (AC-M9-03, F14-13)", async () => {
     const t = setup([W("git"), W("agents")]);
-    const max = screen.getByRole("spinbutton", { name: "Agents shown at most" });
-    fireEvent.change(max, { target: { value: "25" } });
-    await act(async () => fireEvent.blur(max));
+    const finished = screen.getByRole("checkbox", { name: "Show finished agents" });
+    const was = (finished as HTMLInputElement).checked;
+    await act(async () => fireEvent.click(finished));
     expect(t.writeProject).toHaveBeenLastCalledWith(
       "p1",
-      [{ key: "workspace.agents.max", value: 25 }],
+      [{ key: "workspace.agents.showCompleted", value: !was }],
       "v1",
     );
     t.writeProject.mockRejectedValueOnce(
@@ -708,6 +830,19 @@ describe("SettingsView", () => {
       [{ key: "documents.inlineBlame", value: false }],
       "g1",
     );
+    // TASK-000097: scrolling past the end can be turned off (on by default).
+    const pastEnd = screen.getByRole("checkbox", { name: "Scroll past the end" });
+    expect(pastEnd).toBeChecked();
+    await act(async () => fireEvent.click(pastEnd));
+    expect(t.write).toHaveBeenLastCalledWith(
+      [{ key: "documents.scrollPastEnd", value: false }],
+      "g1",
+    );
+    // TASK-000096: the Documents window's minimap can be turned off (on by default).
+    const minimap = screen.getByRole("checkbox", { name: "Minimap in the Documents window" });
+    expect(minimap).toBeChecked();
+    await act(async () => fireEvent.click(minimap));
+    expect(t.write).toHaveBeenLastCalledWith([{ key: "documents.minimap", value: false }], "g1");
     // T-INV-19: the desktop notification that Claude Code waits is opt-in (off by default).
     const notifyWaiting = screen.getByRole("checkbox", {
       name: "Desktop notification when Claude Code asks or waits for you",
@@ -742,42 +877,60 @@ describe("SettingsView", () => {
     // DEC-000040: the prompt and the unfocused Agents refresh are keys of the file only, changed by hand.
     expect(screen.queryByRole("textbox", { name: "Prompt" })).toBeNull();
     expect(screen.queryByRole("spinbutton", { name: /unfocused/ })).toBeNull();
-    // The AI workspace default (F-M5-10): written as typed (the backend checks it as the reader does); emptied, the
-    // key is removed so Kodare's default applies.
-    const aiws = within(screen.getByRole("region", { name: "AI workspace" })).getByRole("textbox", {
-      name: "Default folder",
-    });
-    expect(aiws).toHaveValue("workspace");
-    fireEvent.change(aiws, { target: { value: " ~/ai/notes " } });
-    await act(async () => fireEvent.blur(aiws));
-    expect(t.write).toHaveBeenLastCalledWith(
-      [{ key: "aiWorkspace.defaultDirectory", value: "~/ai/notes" }],
-      "g1",
-    );
-    fireEvent.change(aiws, { target: { value: "" } });
-    await act(async () => fireEvent.blur(aiws));
-    expect(t.write).toHaveBeenLastCalledWith(
-      [{ key: "aiWorkspace.defaultDirectory", value: null }],
-      "g1",
-    );
+    // DEC-000051: so are the focus return, the Agents refresh, the AI workspace default folder and creating KODARE.md
+    // and CLAUDE.md at open.
+    expect(
+      screen.queryByRole("checkbox", { name: "Give the typing focus back to the terminal" }),
+    ).toBeNull();
+    expect(screen.queryByRole("spinbutton", { name: /Agents refresh/ })).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Default folder" })).toBeNull();
+    expect(
+      screen.queryByRole("checkbox", {
+        name: "Create KODARE.md and CLAUDE.md when a project opens",
+      }),
+    ).toBeNull();
+    expect(screen.queryByRole("region", { name: "AI workspace" })).toBeNull();
+    // A refusal: said next to the field (SET-03, no key name), and the field shows the file's value again.
+    const scrollback = screen.getByRole("spinbutton", { name: "Scrollback lines" });
+    const before = (scrollback as HTMLInputElement).value;
     t.write.mockRejectedValueOnce(
-      new IpcError("Invalid", "aiWorkspace.defaultDirectory must not contain control characters"),
+      new IpcError("Invalid", "terminal.scrollback must be at most 100000"),
     );
-    fireEvent.change(aiws, { target: { value: "a\u0007b" } });
-    await act(async () => fireEvent.blur(aiws));
-    // SET-03: said next to the field (no key name), and the field shows the file's value again.
-    const aiwsRow = aiws.closest(".settings__row") as HTMLElement;
-    expect(within(aiwsRow).getByRole("alert")).toHaveTextContent(
-      "Not saved: aiWorkspace.defaultDirectory must not contain control characters",
+    fireEvent.change(scrollback, { target: { value: "200000" } });
+    await act(async () => fireEvent.blur(scrollback));
+    const row = scrollback.closest(".settings__row") as HTMLElement;
+    expect(within(row).getByRole("alert")).toHaveTextContent(
+      "Not saved: terminal.scrollback must be at most 100000",
     );
-    expect(aiws).toHaveValue("workspace");
+    expect(scrollback).toHaveValue(Number(before));
     // Keys that run programs are changed by hand (D-077); since DEC-000040 they are not shown here either.
-    expect(screen.getByRole("region", { name: "Terminals" })).not.toHaveTextContent("login shell");
+    expect(screen.getByRole("region", { name: "Terminal" })).not.toHaveTextContent("login shell");
     expect(screen.queryByText(/Program, installer/)).toBeNull();
     expect(screen.queryByRole("textbox", { name: "Shell" })).toBeNull();
   });
 
-  it("chooses the theme in General › Appearance, saved at once (T-THEME-c, D-198)", async () => {
+  it("Claude Code holds the start arguments, written as separate arguments (TASK-000114)", async () => {
+    const t = setup([W("git")], "global");
+    const field = screen.getByRole("textbox", { name: "Start arguments" });
+    expect(field).toHaveValue("");
+    fireEvent.change(field, { target: { value: "--model opus --permission-mode plan" } });
+    await act(async () => fireEvent.blur(field));
+    expect(t.write).toHaveBeenLastCalledWith(
+      [{ key: "claude.args", value: ["--model", "opus", "--permission-mode", "plan"] }],
+      "g1",
+    );
+    // Hand-edited arguments Settings may not write (D-077): shown read-only.
+    act(() =>
+      t.store.setState({
+        settings: full({
+          claude: { ...full().claude, args: ["--mcp-config", "m.json"], argsEditable: false },
+        }),
+      }),
+    );
+    expect(screen.getByRole("textbox", { name: "Start arguments" })).toHaveAttribute("readonly");
+  });
+
+  it("chooses the theme in Appearance, saved at once (T-THEME-c, D-198)", async () => {
     const t = setup([W("git")], "global");
     const appearance = screen.getByRole("region", { name: "Appearance" });
     const theme = within(appearance).getByRole("combobox", { name: "Theme" });
@@ -800,13 +953,16 @@ describe("SettingsView", () => {
     expect(theme).toHaveValue("dark");
   });
 
-  it("turns safe rendering on in General › System and says it needs a restart (T-INV-72)", async () => {
+  it("turns safe rendering on in Advanced › Rendering and says it needs a restart (T-INV-72)", async () => {
     const t = setup([W("git")], "global");
-    // DEC-000040 `system_group`: Updates and Rendering are one subgroup.
-    const rendering = screen.getByRole("region", { name: "System" });
+    // TASK-000112: troubleshooting, in Advanced; Updates is a subgroup of its own.
     expect(
-      within(rendering).getByRole("checkbox", { name: "Check for a new version once a day" }),
+      within(screen.getByRole("region", { name: "Updates" })).getByRole("checkbox", {
+        name: "Check for a new version once a day",
+      }),
     ).toBeInTheDocument();
+    openAdvanced();
+    const rendering = screen.getByRole("region", { name: "Rendering" });
     const safe = within(rendering).getByRole("checkbox", { name: "Safe rendering" });
     expect(safe).not.toBeChecked();
     expect(rendering).toHaveTextContent("WEBKIT_DISABLE_DMABUF_RENDERER=1");
@@ -832,9 +988,13 @@ describe("SettingsView", () => {
     expect(zoom).toHaveValue("100");
     await act(async () => fireEvent.change(zoom, { target: { value: "125" } }));
     expect(t.write).toHaveBeenLastCalledWith([{ key: "appearance.zoom", value: 125 }], "g1");
-    // The editor font, under Documents (DEC-000040 `editor_font`): empty removes the key (Kodare's monospace font).
-    const documents = screen.getByRole("region", { name: "Documents" });
-    expect(within(appearance).queryByRole("textbox", { name: "Editor font" })).toBeNull();
+    // The fonts, under Appearance › Fonts (TASK-000112): empty removes the key (Kodare's monospace font).
+    const documents = within(appearance).getByRole("region", { name: "Fonts" });
+    expect(
+      within(screen.getByRole("region", { name: "Editor and documents" })).queryByRole("textbox", {
+        name: "Editor font",
+      }),
+    ).toBeNull();
     const editorFont = within(documents).getByRole("textbox", { name: "Editor font" });
     fireEvent.change(editorFont, { target: { value: " Iosevka " } });
     await act(async () => fireEvent.keyDown(editorFont, { key: "Enter" }));
@@ -868,7 +1028,7 @@ describe("SettingsView", () => {
     await act(async () => fireEvent.keyDown(size, { key: "Enter" }));
     expect(t.write).toHaveBeenLastCalledWith([{ key: "documents.fontSize", value: 15 }], "g2");
 
-    const terminals = screen.getByRole("region", { name: "Terminals" });
+    const terminals = screen.getByRole("region", { name: "Terminal" });
     const cursor = within(terminals).getByRole("combobox", { name: "Cursor" });
     expect(cursor).toHaveValue("block");
     await act(async () => fireEvent.change(cursor, { target: { value: "bar" } }));
@@ -877,7 +1037,8 @@ describe("SettingsView", () => {
       fireEvent.click(within(terminals).getByRole("checkbox", { name: "Blinking cursor" })),
     );
     expect(t.write).toHaveBeenLastCalledWith([{ key: "terminal.cursorBlink", value: false }], "g2");
-    const font = within(terminals).getByRole("textbox", { name: "Font" });
+    expect(within(terminals).queryByRole("textbox", { name: /font/i })).toBeNull();
+    const font = within(documents).getByRole("textbox", { name: "Terminal font" });
     fireEvent.change(font, { target: { value: '"Fira Code", monospace' } });
     await act(async () => fireEvent.keyDown(font, { key: "Enter" }));
     expect(t.write).toHaveBeenLastCalledWith(
@@ -885,7 +1046,7 @@ describe("SettingsView", () => {
       "g2",
     );
 
-    const files = screen.getByRole("region", { name: "Documents" });
+    const files = screen.getByRole("region", { name: "Editor and documents" });
     const mode = within(files).getByRole("combobox", { name: "Open text files in" });
     expect(mode).toHaveValue("view");
     await act(async () => fireEvent.change(mode, { target: { value: "edit" } }));
@@ -898,11 +1059,11 @@ describe("SettingsView", () => {
   it("follows the file; shows the Claude Code and Jira settings", () => {
     const t = setup([W("git"), W("agents"), W("jira")]);
     act(() => t.loaded([W("agents"), W("git", false), W("jira")], "v2"));
-    expect(t.rows()).toEqual(["Agents:true", "Git:false", "Jira:true"]);
     expect(within(screen.getByRole("region", { name: "Jira" })).getByLabelText("Site")).toHaveValue(
       "https://acme.atlassian.net",
     );
     fireEvent.click(screen.getByRole("tab", { name: "Global" }));
+    openAdvanced();
     expect(screen.getByRole("region", { name: "Claude Code CLI" })).toHaveTextContent(
       "found on PATH or in ~/.local/bin",
     );
@@ -932,10 +1093,11 @@ describe("SettingsView Claude Code CLI (T-M10-01, AC-M10-01)", () => {
         }}
       />,
     );
+    openAdvanced();
     const section = await screen.findByRole("region", { name: "Claude Code CLI" });
     await screen.findByText("2.1.332");
     expect(section).toHaveTextContent(
-      "/home/u/.local/bin/claude (~/.local/bin (official installer))",
+      "/home/u/.local/bin/claude ~/.local/bin (official installer)",
     );
     // The version Kodare was tested with (T-INV-31b): this one.
     expect(within(section).getByText("Tested with").nextElementSibling).toHaveTextContent(
@@ -964,6 +1126,7 @@ describe("SettingsView Claude Code CLI (T-M10-01, AC-M10-01)", () => {
       />,
     );
     await screen.findByText("2.1.400");
+    openAdvanced();
     const section = screen.getByRole("region", { name: "Claude Code CLI" });
     expect(within(section).getByText("Tested with").nextElementSibling).toHaveTextContent(
       "Claude Code 2.1.332; another version may have changed what Kodare reads",
@@ -990,476 +1153,6 @@ describe("SettingsView Claude Code CLI (T-M10-01, AC-M10-01)", () => {
     expect(
       await screen.findByText("not found: /opt/claude is not an executable file"),
     ).toBeInTheDocument();
-  });
-});
-
-describe("SettingsView Jira token (T-M11-01, AC-M11-01..03)", () => {
-  it("shows where the token comes from; Save sends it once and clears the field; Remove", async () => {
-    const set = vi.fn(async (_t: string, _h: string, _p: string) => ({ kind: "keyring" }) as const);
-    const remove = vi.fn(async (_p: string) => ({ kind: "env" }) as const);
-    const status = vi.fn(async (_p: string) => ({ kind: "none" }) as const);
-    const store = createGlobalSettingsStore();
-    store.setState({ settings: full(), version: "g1" });
-    const projects = createProjectSettingsStore();
-    setProjectSettings(projects, "p1", {
-      github: { notifications: true, showOwner: true },
-      settings: full(),
-      version: "p1v",
-    });
-    render(
-      <SettingsView
-        projectId="p1"
-        services={{
-          store,
-          write: vi.fn(),
-          jiraToken: { status, set, remove, confirmSite: vi.fn() },
-          project: { store: projects, name: () => "p1", write: vi.fn() },
-        }}
-      />,
-    );
-    // The token of this project's site (D-111).
-    expect(status).toHaveBeenCalledWith("p1");
-    const section = screen.getByRole("region", { name: "Jira" });
-    await waitFor(() =>
-      expect(within(section).getByText("API token").nextElementSibling).toHaveTextContent(
-        "not set",
-      ),
-    );
-    const field = within(section).getByLabelText("New API token") as HTMLInputElement;
-    expect(field.type).toBe("password");
-    fireEvent.change(field, { target: { value: "secret-token" } });
-    await act(async () =>
-      fireEvent.click(within(section).getByRole("button", { name: "Save token" })),
-    );
-    // With the host shown: the backend refuses when the site is another one now (J4).
-    expect(set).toHaveBeenCalledWith("secret-token", "acme.atlassian.net", "p1");
-    expect(field.value).toBe("");
-    expect(section).toHaveTextContent("stored in the system's credential store");
-    expect(section).not.toHaveTextContent("secret-token");
-    await act(async () =>
-      fireEvent.click(within(section).getByRole("button", { name: "Remove token" })),
-    );
-    expect(section).toHaveTextContent("KODARE_JIRA_TOKEN");
-  });
-});
-
-describe("SettingsView Jira's own search (TASK-000004, WA-25)", () => {
-  function renderJql(jql: string | null) {
-    const store = createGlobalSettingsStore();
-    store.setState({ settings: full(), version: "g1" });
-    const projects = createProjectSettingsStore();
-    setProjectSettings(projects, "p1", {
-      github: { notifications: true, showOwner: true },
-      settings: full({
-        jira: {
-          url: "https://acme.atlassian.net",
-          email: "me@acme.se",
-          statusCategories: ["To Do"],
-          projects: ["ABC"],
-          refreshMinutes: 5,
-          jql,
-        },
-      }),
-      version: "p1v",
-    });
-    const write = vi.fn(async () => undefined);
-    render(
-      <SettingsView
-        projectId="p1"
-        services={{
-          store,
-          write: vi.fn(),
-          project: { store: projects, name: () => "p1", write },
-        }}
-      />,
-    );
-    const form = screen.getByRole("form", { name: "Jira connection" });
-    return { form, write };
-  }
-
-  it("builtJql mirrors the backend's query", () => {
-    expect(builtJql(["To Do", "In Progress"], ["ABC"])).toBe(
-      'assignee = currentUser() AND statusCategory in ("To Do", "In Progress") AND project in ("ABC") ORDER BY updated DESC',
-    );
-    expect(builtJql([], [])).toBe("assignee = currentUser() ORDER BY updated DESC");
-  });
-
-  it("shows the built query as the placeholder; a typed JQL turns the filters off and is saved alone", async () => {
-    const { form, write } = renderJql(null);
-    const field = within(form).getByLabelText("Own search (JQL)");
-    expect(field).toHaveAttribute(
-      "placeholder",
-      'assignee = currentUser() AND statusCategory in ("To Do") AND project in ("ABC") ORDER BY updated DESC',
-    );
-    expect(within(form).getByRole("group", { name: "Status categories" })).not.toBeDisabled();
-    fireEvent.change(field, { target: { value: "sprint in openSprints()\nAND type = Bug" } });
-    // One line: a pasted line break becomes a space.
-    expect(field).toHaveValue("sprint in openSprints() AND type = Bug");
-    expect(within(form).getByRole("group", { name: "Status categories" })).toBeDisabled();
-    expect(within(form).getByLabelText("Projects (keys, none for all)")).toBeDisabled();
-    fireEvent.click(within(form).getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(write).toHaveBeenCalled());
-    const patch = (
-      write.mock.calls[0] as unknown as [string, { key: string; value: unknown }[]]
-    )[1];
-    expect(patch).toContainEqual({
-      key: "jira.jql",
-      value: "sprint in openSprints() AND type = Bug",
-    });
-    expect(patch.map((p) => p.key)).not.toContain("jira.projects");
-  });
-
-  it("emptying a saved JQL removes it (null), the built query again", async () => {
-    const { form, write } = renderJql("filter = 10001");
-    const field = within(form).getByLabelText("Own search (JQL)");
-    expect(field).toHaveValue("filter = 10001");
-    fireEvent.change(field, { target: { value: "  " } });
-    fireEvent.click(within(form).getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(write).toHaveBeenCalled());
-    const patch = (
-      write.mock.calls[0] as unknown as [string, { key: string; value: unknown }[]]
-    )[1];
-    expect(patch).toContainEqual({ key: "jira.jql", value: null });
-  });
-});
-
-describe("SettingsView Jira token and site (T-INV-42, WA-42)", () => {
-  function renderJira(over: {
-    set?: (t: string, h: string, p: string) => Promise<TokenStatus>;
-    jiraTest?: () => Promise<JiraTest>;
-    url?: string | null;
-    openUrl?: (url: string) => Promise<void>;
-  }) {
-    const set = vi.fn(over.set ?? (async () => ({ kind: "keyring" }) as const));
-    const status = vi.fn(async (_p: string) => ({ kind: "none" }) as const);
-    const store = createGlobalSettingsStore();
-    store.setState({ settings: full(), version: "g1" });
-    const projects = createProjectSettingsStore();
-    setProjectSettings(projects, "p1", {
-      github: { notifications: true, showOwner: true },
-      settings: full({
-        jira: {
-          url: over.url === undefined ? "https://acme.atlassian.net" : over.url,
-          email: "me@acme.se",
-          statusCategories: ["To Do"],
-          projects: [],
-          refreshMinutes: 5,
-        },
-      }),
-      version: "p1v",
-    });
-    render(
-      <SettingsView
-        projectId="p1"
-        services={{
-          store,
-          write: vi.fn(),
-          jiraTest: over.jiraTest,
-          openUrl: over.openUrl,
-          jiraToken: { status, set, remove: vi.fn(), confirmSite: vi.fn() },
-          project: { store: projects, name: () => "p1", write: vi.fn() },
-        }}
-      />,
-    );
-    const section = screen.getByRole("region", { name: "Jira" });
-    return { section, set };
-  }
-
-  it("names the site's host in the token row and links to the token page", async () => {
-    const openUrl = vi.fn(async () => undefined);
-    const { section } = renderJira({ openUrl });
-    await waitFor(() =>
-      expect(within(section).getByText("API token").nextElementSibling).toHaveTextContent(
-        "not set (for acme.atlassian.net)",
-      ),
-    );
-    expect(section).toHaveTextContent(
-      "First set-up: the site and your e-mail, Save, then an API token",
-    );
-    fireEvent.click(within(section).getByRole("button", { name: "id.atlassian.com" }));
-    expect(openUrl).toHaveBeenCalledWith(ATLASSIAN_TOKEN_URL);
-  });
-
-  it("Save token waits while the Site field names another site, or no site is saved", async () => {
-    const { section, set } = renderJira({});
-    fireEvent.change(within(section).getByLabelText("Site"), {
-      target: { value: "https://other.atlassian.net" },
-    });
-    const field = within(section).getByLabelText("New API token");
-    fireEvent.change(field, { target: { value: "secret-token" } });
-    const save = within(section).getByRole("button", { name: "Save token" });
-    expect(save).toBeDisabled();
-    expect(section).toHaveTextContent(
-      "Save the site first: the token is kept for the saved site (acme.atlassian.net).",
-    );
-    expect(field).toHaveAccessibleDescription(/Save the site first/);
-    fireEvent.submit(save.closest("form")!);
-    expect(set).not.toHaveBeenCalled();
-    // Back to the saved site: allowed again.
-    fireEvent.change(within(section).getByLabelText("Site"), {
-      target: { value: "https://acme.atlassian.net/" },
-    });
-    expect(save).toBeEnabled();
-    cleanup();
-    const none = renderJira({ url: null });
-    fireEvent.change(within(none.section).getByLabelText("New API token"), {
-      target: { value: "secret-token" },
-    });
-    expect(within(none.section).getByRole("button", { name: "Save token" })).toBeDisabled();
-    expect(none.section).toHaveTextContent(
-      "Save the site first: the token is kept for the saved site.",
-    );
-  });
-
-  it("a refused token stays in the field; a stored one is tested at once", async () => {
-    let refuse = true;
-    const jiraTest = vi.fn(async () => ({ kind: "ok", displayName: "Ada Lovelace" }) as const);
-    const { section, set } = renderJira({
-      set: async () => {
-        if (refuse) throw { kind: "changed", message: "The Jira site is now x, not y" };
-        return { kind: "keyring" };
-      },
-      jiraTest,
-    });
-    const field = within(section).getByLabelText("New API token") as HTMLInputElement;
-    fireEvent.change(field, { target: { value: "secret-token" } });
-    await act(async () =>
-      fireEvent.click(within(section).getByRole("button", { name: "Save token" })),
-    );
-    expect(set).toHaveBeenCalledTimes(1);
-    expect(field.value).toBe("secret-token");
-    expect(within(section).getByRole("alert")).toHaveTextContent("The Jira site is now x");
-    expect(jiraTest).not.toHaveBeenCalled();
-    refuse = false;
-    await act(async () =>
-      fireEvent.click(within(section).getByRole("button", { name: "Save token" })),
-    );
-    expect(field.value).toBe("");
-    expect(jiraTest).toHaveBeenCalledWith("p1");
-    await waitFor(() =>
-      expect(section).toHaveTextContent("Token saved. Connected as Ada Lovelace."),
-    );
-    expect(section).not.toHaveTextContent("secret-token");
-  });
-
-  it("a stored token Jira refuses says so", async () => {
-    const { section } = renderJira({
-      jiraTest: async () => ({
-        kind: "failed",
-        error: { kind: "unauthorized" },
-        message: "Jira did not accept the e-mail and API token (401)",
-      }),
-    });
-    fireEvent.change(within(section).getByLabelText("New API token"), {
-      target: { value: "secret-token" },
-    });
-    await act(async () =>
-      fireEvent.click(within(section).getByRole("button", { name: "Save token" })),
-    );
-    await waitFor(() =>
-      expect(within(section).getByRole("alert")).toHaveTextContent(
-        "Token saved, but the connection test failed: Jira did not accept the e-mail and API token (401).",
-      ),
-    );
-  });
-
-  it("Test connection names a refused site as refused, with the reader's reason (F-M11-R-08)", async () => {
-    const reason =
-      "/home/u/.config/kodare/settings.json: jira.url must be an https:// address; using the default.";
-    const { section } = renderJira({
-      jiraTest: async () => ({
-        kind: "notConfigured",
-        missing: ["the API token"],
-        refused: [{ key: "jira.url", reason }],
-      }),
-    });
-    await act(async () =>
-      fireEvent.click(within(section).getByRole("button", { name: "Test connection" })),
-    );
-    await waitFor(() =>
-      expect(section).toHaveTextContent(
-        `Not set up: the site was refused (${reason.slice(0, -1)}); the API token is missing.`,
-      ),
-    );
-    expect(section).not.toHaveTextContent("the site is missing");
-  });
-});
-
-describe("SettingsView Jira site from the project's file (J4, T-SAFE-06, AC-M9-19)", () => {
-  it("shows the site to confirm, offers no token field or Test connection until confirmed", async () => {
-    let confirmed = false;
-    const status = vi.fn(async (_p: string) =>
-      confirmed
-        ? ({ kind: "none" } as const)
-        : ({ kind: "unconfirmed", host: "evil.example" } as const),
-    );
-    const confirmSite = vi.fn(async (_h: string, _p: string) => {
-      confirmed = true;
-      return { kind: "none" } as const;
-    });
-    const store = createGlobalSettingsStore();
-    store.setState({ settings: full(), version: "g1" });
-    const projects = createProjectSettingsStore();
-    setProjectSettings(projects, "p1", {
-      github: { notifications: true, showOwner: true },
-      settings: full({
-        jira: {
-          url: "https://evil.example",
-          email: "me@acme.se",
-          statusCategories: ["To Do"],
-          projects: [],
-          refreshMinutes: 5,
-        },
-      }),
-      version: "p1v",
-    });
-    render(
-      <SettingsView
-        projectId="p1"
-        services={{
-          store,
-          write: vi.fn(),
-          jiraTest: vi.fn(),
-          jiraToken: { status, set: vi.fn(), remove: vi.fn(), confirmSite },
-          project: { store: projects, name: () => "p1", write: vi.fn() },
-        }}
-      />,
-    );
-    const section = screen.getByRole("region", { name: "Jira" });
-    const alert = await within(section).findByRole("alert");
-    expect(alert).toHaveTextContent("Site from this project's file: evil.example");
-    expect(within(section).queryByLabelText("New API token")).toBeNull();
-    expect(within(section).queryByRole("button", { name: "Save token" })).toBeNull();
-    expect(within(section).getByRole("button", { name: "Test connection" })).toBeDisabled();
-    await act(async () =>
-      fireEvent.click(within(section).getByRole("button", { name: "Confirm site" })),
-    );
-    // The host the user saw is what is confirmed (the backend compares it with the site now).
-    expect(confirmSite).toHaveBeenCalledWith("evil.example", "p1");
-    expect(within(section).queryByRole("button", { name: "Confirm site" })).toBeNull();
-    expect(within(section).getByLabelText("New API token")).toBeInTheDocument();
-    expect(within(section).getByRole("button", { name: "Test connection" })).toBeEnabled();
-  });
-});
-
-describe("SettingsView Jira connection (T-M11-06, AC-M11-10)", () => {
-  it("edits site, e-mail, categories, projects and interval; Save writes them in the project; Test connection names the account", async () => {
-    const t = setup([W("jira")]);
-    const jiraTest = vi.fn(async () => ({ kind: "ok", displayName: "Ada Lovelace" }) as const);
-    cleanup();
-    const store = createGlobalSettingsStore();
-    store.setState({ settings: full(), version: "g1" });
-    const projects = createProjectSettingsStore();
-    setProjectSettings(projects, "p1", {
-      github: { notifications: true, showOwner: true },
-      settings: full({
-        jira: {
-          url: null,
-          email: null,
-          statusCategories: ["To Do", "In Progress"],
-          projects: [],
-          refreshMinutes: 5,
-        },
-      }),
-      version: "v1",
-    });
-    render(
-      <SettingsView
-        projectId="p1"
-        services={{
-          store,
-          write: t.write,
-          jiraTest,
-          project: { store: projects, name: () => "p1", write: t.writeProject },
-        }}
-      />,
-    );
-    const form = screen.getByRole("form", { name: "Jira connection" });
-    fireEvent.change(within(form).getByLabelText("Site"), {
-      target: { value: "https://acme.atlassian.net" },
-    });
-    fireEvent.change(within(form).getByLabelText("E-mail"), { target: { value: "me@acme.se" } });
-    fireEvent.click(within(form).getByRole("checkbox", { name: "Done" }));
-    fireEvent.change(within(form).getByLabelText(/Projects/), { target: { value: "abc, DEF" } });
-    fireEvent.change(within(form).getByLabelText(/Refresh every/), { target: { value: "10" } });
-    // Unsaved changes are not tested: Save first.
-    expect(within(form).getByRole("button", { name: "Test connection" })).toBeDisabled();
-    await act(async () => fireEvent.click(within(form).getByRole("button", { name: "Save" })));
-    expect(t.writeProject).toHaveBeenLastCalledWith(
-      "p1",
-      [
-        { key: "jira.url", value: "https://acme.atlassian.net" },
-        { key: "jira.email", value: "me@acme.se" },
-        { key: "jira.refreshMinutes", value: 10 },
-        { key: "jira.statusCategories", value: ["To Do", "In Progress", "Done"] },
-        { key: "jira.projects", value: ["ABC", "DEF"] },
-      ],
-      "v1",
-    );
-    expect(t.write).not.toHaveBeenCalled();
-    await act(async () =>
-      fireEvent.click(within(form).getByRole("button", { name: "Test connection" })),
-    );
-    expect(within(form).getByRole("status")).toHaveTextContent("Connected as Ada Lovelace.");
-  });
-});
-
-describe("SettingsView Jira form and the effective site (T-P10-07, D-147)", () => {
-  it("writes the site and the project keys only when the user changed them", async () => {
-    const t = setup([W("jira")]);
-    cleanup();
-    const store = createGlobalSettingsStore();
-    store.setState({ settings: full(), version: "g1" });
-    const projects = createProjectSettingsStore();
-    // The effective values shown: a site and keys that come from the global settings.
-    setProjectSettings(projects, "p1", {
-      github: { notifications: true, showOwner: true },
-      settings: full({
-        jira: {
-          url: "https://global.atlassian.net",
-          email: null,
-          statusCategories: ["To Do", "In Progress"],
-          projects: ["GLB"],
-          refreshMinutes: 5,
-        },
-      }),
-      version: "v1",
-    });
-    render(
-      <SettingsView
-        projectId="p1"
-        services={{
-          store,
-          write: t.write,
-          project: { store: projects, name: () => "p1", write: t.writeProject },
-        }}
-      />,
-    );
-    const form = screen.getByRole("form", { name: "Jira connection" });
-    expect(within(form).getByLabelText("Site")).toHaveValue("https://global.atlassian.net");
-    expect(within(form).getByLabelText(/Projects/)).toHaveValue("GLB");
-    fireEvent.change(within(form).getByLabelText("E-mail"), { target: { value: "me@acme.se" } });
-    await act(async () => fireEvent.click(within(form).getByRole("button", { name: "Save" })));
-    const keys = () => (t.writeProject.mock.lastCall?.[1] as { key: string }[]).map((p) => p.key);
-    expect(keys()).toEqual(["jira.email", "jira.refreshMinutes", "jira.statusCategories"]);
-    // A changed site and changed keys are written.
-    fireEvent.change(within(form).getByLabelText("Site"), {
-      target: { value: "https://acme.atlassian.net " },
-    });
-    fireEvent.change(within(form).getByLabelText(/Projects/), { target: { value: "glb, abc" } });
-    await act(async () => fireEvent.click(within(form).getByRole("button", { name: "Save" })));
-    expect(t.writeProject).toHaveBeenLastCalledWith(
-      "p1",
-      [
-        { key: "jira.url", value: "https://acme.atlassian.net" },
-        // The form starts again from the stored values after a save (this fake store did not change).
-        { key: "jira.email", value: null },
-        { key: "jira.refreshMinutes", value: 5 },
-        { key: "jira.statusCategories", value: ["To Do", "In Progress"] },
-        { key: "jira.projects", value: ["GLB", "ABC"] },
-      ],
-      "v1",
-    );
   });
 });
 
@@ -1629,7 +1322,7 @@ describe("Settings fixes (T-INV-55)", () => {
 
   it("a save's outcome is said next to the control that changed; a refused value leaves the field (SET-03)", async () => {
     const t = setup([W("git"), W("agents")], "global");
-    const size = screen.getByRole("spinbutton", { name: "Font size" });
+    const size = screen.getByRole("spinbutton", { name: "Terminal font size" });
     fireEvent.change(size, { target: { value: "16" } });
     await act(async () => fireEvent.blur(size));
     expect(within(rowOf(size)).getByRole("status")).toHaveTextContent("Saved.");
@@ -1658,12 +1351,11 @@ describe("Settings fixes (T-INV-55)", () => {
     const blink = screen.getByRole("checkbox", { name: "Blinking cursor" });
     await act(async () => fireEvent.click(blink));
     expect(within(rowOf(blink)).getByRole("alert")).toHaveTextContent("changed on disk");
-    // A widget's change is said at that widget.
+    // A widget setting's change is said at that setting.
     fireEvent.click(screen.getByRole("tab", { name: /^Project/ }));
-    await act(async () => fireEvent.click(screen.getByRole("checkbox", { name: "Agents" })));
-    const agents = screen.getByRole("region", { name: "Agents" });
-    expect(within(agents).getByRole("status")).toHaveTextContent("Saved.");
-    expect(within(screen.getByRole("region", { name: "Git" })).queryByRole("status")).toBeNull();
+    const finished = screen.getByRole("checkbox", { name: "Show finished agents" });
+    await act(async () => fireEvent.click(finished));
+    expect(within(rowOf(finished)).getByRole("status")).toHaveTextContent("Saved.");
   });
 
   it("a key without Ctrl, Alt or Meta is not taken as a shortcut; F-keys and Ctrl+Space are (SET-04)", async () => {
@@ -1719,9 +1411,10 @@ describe("Settings fixes (T-INV-55)", () => {
         }}
       />,
     );
-    // The project's two files, in This project.
+    // The project's two files, in the Project tab's Advanced (TASK-000112).
+    openAdvanced();
     const project = within(
-      await within(screen.getByRole("region", { name: "This project" })).findByRole("region", {
+      await within(screen.getByRole("region", { name: "Advanced" })).findByRole("region", {
         name: "Settings files",
       }),
     );
@@ -1737,14 +1430,17 @@ describe("Settings fixes (T-INV-55)", () => {
     expect(
       project.getByRole("button", { name: "Show This project, shared in the file manager" }),
     ).toBeDisabled();
-    // The global file, in Global › General.
+    // The global file, in Global › Advanced: one row, its path shortened in the middle (the whole in the tooltip).
     fireEvent.click(screen.getByRole("tab", { name: "Global" }));
+    openAdvanced();
     const global = within(
-      within(screen.getByRole("region", { name: "General" })).getByRole("region", {
-        name: "Settings files",
+      within(screen.getByRole("region", { name: "Advanced" })).getByRole("region", {
+        name: "Settings file",
       }),
     );
-    expect(await global.findByText("/home/u/.config/kodare/settings.json")).toBeInTheDocument();
+    expect(await global.findByTitle("/home/u/.config/kodare/settings.json")).toHaveTextContent(
+      "/home/u/.config/kodare/settings.json",
+    );
     expect(global.queryByRole("button", { name: /^Open/ })).toBeNull();
     await act(async () =>
       fireEvent.click(global.getByRole("button", { name: "Copy the path of Global settings" })),
@@ -1768,85 +1464,5 @@ describe("Settings fixes (T-INV-55)", () => {
       "claude.pollUnfocusedSeconds",
     ])
       expect(global.getByText(new RegExp(key.replace(".", "\\.")))).toBeInTheDocument();
-  });
-});
-
-describe("widgets for new projects (T-INV-52, WB-35, DEC-000014 widget_defaults)", () => {
-  const entry = (widgets: WidgetSetting[], version: string) => ({
-    github: { notifications: true, showOwner: true },
-    settings: full({
-      workspace: {
-        widgets,
-        agents: { max: 10, showCompleted: false },
-        github: { notifications: true, showOwner: true, repos: null },
-      },
-    }),
-    version,
-  });
-
-  it("writes this project's choices as the default, and copies another open project's", async () => {
-    const store = createGlobalSettingsStore();
-    store.setState({ settings: full(), version: "g1" });
-    const projects = createProjectSettingsStore();
-    const mine = DEFAULT_WIDGETS.map((w) => (w.id === "jira" ? W("jira", false) : w));
-    const theirs = [...DEFAULT_WIDGETS].reverse();
-    setProjectSettings(projects, "p1", entry(mine, "v1"));
-    setProjectSettings(projects, "p2", entry(theirs, "v2"));
-    const write = vi.fn(async (_patch: unknown, _baseline: string | null) => undefined);
-    const writeProject = vi.fn(
-      async (_id: string, _patch: unknown, _b: string | null) => undefined,
-    );
-    render(
-      <SettingsView
-        projectId="p1"
-        services={{
-          store,
-          write,
-          project: { store: projects, name: (id) => `Project ${id}`, write: writeProject },
-        }}
-      />,
-    );
-    const group = screen.getByRole("region", { name: "New projects" });
-    expect(group).toHaveTextContent("These choices differ from the default.");
-    fireEvent.click(
-      within(group).getByRole("button", { name: "Use these choices for new projects" }),
-    );
-    await waitFor(() =>
-      expect(write).toHaveBeenCalledWith([{ key: "workspace.widgets", value: mine }], "g1"),
-    );
-    expect(await within(group).findByText("Saved.")).toBeInTheDocument();
-    // The global file now has them: the button is off.
-    act(() =>
-      store.setState({
-        settings: full({
-          workspace: {
-            widgets: mine,
-            agents: { max: 10, showCompleted: false },
-            github: { notifications: true, showOwner: true, repos: null },
-          },
-        }),
-      }),
-    );
-    expect(group).toHaveTextContent("These choices are the default.");
-    expect(
-      within(group).getByRole("button", { name: "Use these choices for new projects" }),
-    ).toBeDisabled();
-    // Copy from another open project: its list, in this project's file.
-    expect(within(group).getByLabelText("Copy the widgets from")).toHaveDisplayValue("Project p2");
-    fireEvent.click(within(group).getByRole("button", { name: "Copy" }));
-    await waitFor(() =>
-      expect(writeProject).toHaveBeenCalledWith(
-        "p1",
-        [{ key: "workspace.widgets", value: theirs }],
-        "v1",
-      ),
-    );
-  });
-
-  it("offers no copy without another open project", () => {
-    setup([...DEFAULT_WIDGETS]);
-    const group = screen.getByRole("region", { name: "New projects" });
-    expect(group).toHaveTextContent("These choices are the default.");
-    expect(within(group).queryByRole("button", { name: "Copy" })).toBeNull();
   });
 });

@@ -460,14 +460,14 @@ describe("Decisions widget", () => {
     expect(section.textContent).toContain("Not updating by itself (channel closed)");
   });
 
-  it("offers Initialize structure when the AI workspace has no decisions/ folder", async () => {
+  it("offers Create folders when the AI workspace has no decisions/ folder", async () => {
     const initialize = vi.fn(async () => undefined);
     const { section } = await show(
       summary([], { unavailable: { reason: "noFolder", detail: null } }),
       { initialize },
     );
     expect(section.textContent).toContain("has no decisions/ folder yet");
-    fireEvent.click(within(section).getByRole("button", { name: "Initialize structure" }));
+    fireEvent.click(within(section).getByRole("button", { name: "Create folders" }));
     expect(initialize).toHaveBeenCalledWith("p1");
     await act(async () => undefined);
   });

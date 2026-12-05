@@ -317,6 +317,10 @@ fn sample() -> serde_json::Value {
             collapsed: vec!["git".into()],
             activity_shown: Some("kodare".into()),
         },
+        // TASK-000112: the Settings view's open Advanced groups.
+        settings_view: kodare_lib::project::state::SettingsViewState {
+            advanced: vec!["global".into()],
+        },
     };
     let open_result = OpenResult {
         id: "session-1".into(),
@@ -363,6 +367,11 @@ fn sample() -> serde_json::Value {
                 always_on_top: true,
                 ..Default::default()
             },
+            // Its terminal pane (TASK-000100).
+            documents_terminal: kodare_lib::app_state::DocumentsTerminal {
+                visible: true,
+                split: 0.3,
+            },
             ..AppState::default()
         },
         notices: vec!["notice".into()],
@@ -373,6 +382,7 @@ fn sample() -> serde_json::Value {
     global.terminal.shell = Some("/bin/bash".into());
     global.explorer.exclude = vec!["target".into()];
     global.claude.path = Some("/home/u/.local/bin/claude".into());
+    global.claude.args = vec!["--model".into(), "opus".into()];
     global.jira.url = Some("https://example.atlassian.net".into());
     global.jira.email = Some("u@example.com".into());
     global.jira.projects = vec!["ABC".into()];
@@ -409,6 +419,11 @@ fn sample() -> serde_json::Value {
             movable: vec!["aiWorkspace.directory".into()],
             // T-INV-76 (SET-07): the project's own exclude patterns.
             exclude: vec!["dist".into()],
+            // TASK-000103: the project's own indentation (here tabs, the global width).
+            documents: settings::ProjectDocuments {
+                indent_with: Some(settings::IndentWith::Tabs),
+                tab_width: None,
+            },
             gitignore: kodare_lib::project::gitignore::GitignoreStatus::Offer {
                 current: Some("*\n".into()),
                 proposed: "*\n!config.json\n".into(),
@@ -661,6 +676,7 @@ fn sample() -> serde_json::Value {
             session_id: "s1".into(),
             foreground: kodare_lib::pty::manager::Foreground::Claude,
             cwd: Some("src".into()),
+            dir: Some("/home/u/proj/src".into()),
             // T-HOOK-02: Claude Code's hook state and this terminal's own usage snapshot.
             claude: Some(kodare_lib::pty::hooks::ClaudeStatus {
                 state: kodare_lib::claude_hooks::ClaudeState::Busy,
@@ -1376,6 +1392,12 @@ fn sample() -> serde_json::Value {
             settings::CursorStyle::Underline,
         ],
         "textModes": [settings::TextMode::View, settings::TextMode::Edit],
+        // TASK-000103: `documents.indentWith`'s values.
+        "indentWiths": [
+            settings::IndentWith::Auto,
+            settings::IndentWith::Tabs,
+            settings::IndentWith::Spaces,
+        ],
         // `update_check` (T-INV-27) and every install kind.
         "updateCheck": kodare_lib::update_check::UpdateCheck {
             current: "26.4.0373".into(),
@@ -1390,6 +1412,9 @@ fn sample() -> serde_json::Value {
             kodare_lib::update_check::InstallKind::DnfRepository,
             kodare_lib::update_check::InstallKind::Rpm,
             kodare_lib::update_check::InstallKind::Deb,
+            kodare_lib::update_check::InstallKind::Flatpak,
+            kodare_lib::update_check::InstallKind::MacApp,
+            kodare_lib::update_check::InstallKind::Homebrew,
             kodare_lib::update_check::InstallKind::Other,
         ],
         // The Decision Inbox window's channel (`inbox_listen`, T-M7-06).
@@ -1461,6 +1486,11 @@ fn sample() -> serde_json::Value {
             always_on_top: false,
             reopen_at_start: true,
             close_asked: 1,
+            // Its terminal pane (TASK-000100).
+            terminal: kodare_lib::app_state::DocumentsTerminal {
+                visible: true,
+                split: 0.4,
+            },
         },
         "documentsWindowMessage": kodare_lib::documents_window::DocumentsWindowEvent::Message {
             project_id: "session-1".into(),

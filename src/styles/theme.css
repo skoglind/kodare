@@ -117,8 +117,18 @@
 }
 
 /*
- * The light palette (T-THEME-b, TH-03; values from workspace/quality/inventory-2026-11-28/theme.md section 5, accepted
- * as a start in DEC-000017): kodare.se's hues darkened for a white page. Shown when the backend resolves
+ * macOS's fonts (TASK-000122): WKWebView's generic `monospace` is Courier, so the system's monospace font (SF Mono
+ * through `ui-monospace`, else Menlo) comes first; the UI takes the system font. `<html data-platform="mac">` is set
+ * by the backend's initialization script on macOS only (src-tauri/src/appearance.rs): Linux keeps the lists above.
+ */
+:root[data-platform="mac"] {
+  --font-ui: -apple-system, BlinkMacSystemFont, "Helvetica Neue", system-ui, sans-serif;
+  --font-mono: ui-monospace, Menlo, monospace;
+}
+
+/*
+ * The light palette (T-THEME-b, TH-03; values from .kodare/workspace/quality/inventory-2026-11-28/theme.md section 5,
+ * accepted as a start in DEC-000017): kodare.se's hues darkened for a white page. Shown when the backend resolves
  * `appearance.theme` to light (src-tauri/src/appearance.rs, T-THEME-c). Shared with the dark palette:
  * --sync-warning, --paper, --paper-selection, --icon-jira, --icon-jira-mark, the fonts; --md-pre-bg (= --bg) and
  * --icon-decision (= --warning) and --icon-task (= --accent) follow the palette through var().

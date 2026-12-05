@@ -3,6 +3,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { toIpcError } from "./errors";
 import type {
   EditorConfig,
+  DocumentsTerminalStatus,
   Look,
   CloseReason,
   DiffScope,
@@ -78,6 +79,7 @@ import type {
   JiraCommentsResult,
   ClaudeTest,
   SpawnResult,
+  TerminalFollow,
   TerminalRole,
   WorklogInfo,
   AiwsStatus,
@@ -379,6 +381,12 @@ export interface Ipc {
    */
   worklogEnsure(id: string): Promise<WorklogInfo | null>;
   /**
+   * The resume line "Resume anyway" types into the project's Claude Code that started in `cwd` (as `ptySpawn` reported
+   * it), named from the AI workspace that is effective now, not when the terminal started (TASK-000106). Rejects with
+   * the reason when there is none.
+   */
+  worklogResumeLine(id: string, cwd: string | null): Promise<string>;
+  /**
    * The project's effective AI workspace: value, source, path and state, and the location used before the setting
    * changed (D-119); creates nothing (REQ-AIW-04).
    */
@@ -467,13 +475,16 @@ export interface Ipc {
   fsListFiles(id: string, showExcluded: boolean): Promise<FileList>;
   /**
    * Starts a content search (cancelling the project's previous one); returns its id. Hits stream to `handlers`
-   * (AC-M3-31). A query that matches an empty string (`*`) is refused with `Invalid`.
+   * (AC-M3-31). A query that matches an empty string (`*`) is refused with `Invalid`. `scope`: the wire path of the
+   * project folder searched ("" or absent = the whole project, TASK-000102); a path that is not a real folder inside
+   * the project is refused (`NotFound`, `NotADirectory`, `OutsideRoot`, `Invalid` for a link).
    */
   searchStart(
     id: string,
     query: string,
     showExcluded: boolean,
     handlers: SearchHandlers,
+    scope?: string,
   ): Promise<string>;
   searchCancel(searchId: string): Promise<void>;
   /** Receives batches of changed paths of watched directories (T-M4-02, ADR-0005). */
@@ -637,8 +648,42 @@ export interface Ipc {
   documentsWindowReturned(seq: number, docs: unknown[]): Promise<void>;
   /** Documents window: "Always on top" and "Open at start", applied and saved. */
   documentsWindowOptionsSet(alwaysOnTop: boolean, reopenAtStart: boolean): Promise<void>;
-  /** Documents window: closes it (with unsaved documents its page asked first); Kodare goes on. */
-  documentsWindowClose(): Promise<void>;
+  /**
+   * Documents window: closes it (with unsaved documents its page asked first); Kodare goes on. `jobsConfirmed`: the
+   * user confirmed ending the commands running in its terminals (TASK-000117).
+   */
+  documentsWindowClose(jobsConfirmed: boolean): Promise<void>;
+  /** Documents window: its terminal pane shown or not, and its share of the height (TASK-000100), kept in app.json. */
+  documentsWindowTerminalSet(visible: boolean, split: number): Promise<void>;
+  /**
+   * Documents window: starts its terminal of project `id` (replacing a running one) in `cwd` (relative to the root) or
+   * the root; a plain shell behind the terminal gate (TASK-000100). Its other `documentsTerminal*` commands reach only
+   * such sessions.
+   */
+  documentsTerminalSpawn(
+    id: string,
+    cwd: string | null,
+    cols: number,
+    rows: number,
+    handlers: PtyHandlers,
+  ): Promise<SpawnResult>;
+  documentsTerminalWrite(sessionId: string, data: string): Promise<void>;
+  documentsTerminalWriteBinary(sessionId: string, data: Uint8Array): Promise<void>;
+  documentsTerminalResize(sessionId: string, cols: number, rows: number): Promise<void>;
+  documentsTerminalAck(sessionId: string, bytes: number): Promise<void>;
+  documentsTerminalKill(sessionId: string): Promise<void>;
+  /** Foreground program and directory of the Documents window's terminals (its status poller). */
+  documentsTerminalStatus(sessionIds: string[]): Promise<SessionStatus[]>;
+  /**
+   * Follows a document (DEC-000049): `cd` to folder `path` (a wire path, guarded) of project `id` in the Documents
+   * window's terminal, typed only at an idle prompt; `busy` when a command runs (nothing typed).
+   */
+  documentsTerminalCd(id: string, path: string): Promise<TerminalFollow>;
+  /**
+   * Main window (TASK-000117): the Documents window's terminals of the open projects `ids` and what runs in them, for
+   * the close questions about running jobs.
+   */
+  ptyDocumentsStatus(ids: string[]): Promise<DocumentsTerminalStatus[]>;
 }
 
 /** Receivers for one search's channel: hit batches in order, then the end once. */
@@ -804,6 +849,7 @@ export const tauriIpc: Ipc = {
   fsCreateFile: (id, dir, name, root) => call("fs_create_file", { id, path: dir, name, root }),
   fsCreateDir: (id, dir, name, root) => call("fs_create_dir", { id, path: dir, name, root }),
   worklogEnsure: (id) => call("worklog_ensure", { id }),
+  worklogResumeLine: (id, cwd) => call("worklog_resume_line", { id, cwd }),
   aiwsStatus: (id) => call("aiws_status", { id }),
   managedBlockPlan: (text, name, version, body, placement, confirmed) =>
     call("managed_block_plan", { text, name, version, body, placement, confirmed }),
@@ -830,10 +876,10 @@ export const tauriIpc: Ipc = {
   fsDuplicate: (id, path, root) => call("fs_duplicate", { id, path, root }),
   fsTrash: (id, path, root) => call("fs_trash", { id, path, root }),
   fsListFiles: (id, showExcluded) => call("fs_list_files", { id, showExcluded }),
-  searchStart: (id, query, showExcluded, handlers) => {
+  searchStart: (id, query, showExcluded, handlers, scope = "") => {
     const channel = new Channel<unknown>();
     channel.onmessage = (m) => routeSearchMessage(m, handlers);
-    return call("search_start", { id, query, showExcluded, onHits: channel });
+    return call("search_start", { id, query, showExcluded, scope, onHits: channel });
   },
   searchCancel: (searchId) => call("search_cancel", { searchId }),
   watchListen: (onBatch) => {
@@ -947,5 +993,23 @@ export const tauriIpc: Ipc = {
   documentsWindowReturned: (seq, docs) => call("documents_window_returned", { seq, docs }),
   documentsWindowOptionsSet: (alwaysOnTop, reopenAtStart) =>
     call("documents_window_options_set", { alwaysOnTop, reopenAtStart }),
-  documentsWindowClose: () => call("documents_window_close"),
+  documentsWindowClose: (jobsConfirmed) => call("documents_window_close", { jobsConfirmed }),
+  documentsWindowTerminalSet: (visible, split) =>
+    call("documents_window_terminal_set", { visible, split }),
+  documentsTerminalSpawn: (id, cwd, cols, rows, handlers) => {
+    const channel = new Channel<unknown>();
+    channel.onmessage = (m) => routePtyMessage(m, handlers);
+    return call("documents_terminal_spawn", { id, cwd, cols, rows, onOutput: channel });
+  },
+  documentsTerminalWrite: (sessionId, data) =>
+    call("documents_terminal_write", { sessionId, data }),
+  documentsTerminalWriteBinary: (sessionId, data) =>
+    call("documents_terminal_write_binary", { sessionId, data: [...data] }),
+  documentsTerminalResize: (sessionId, cols, rows) =>
+    call("documents_terminal_resize", { sessionId, cols, rows }),
+  documentsTerminalAck: (sessionId, bytes) => call("documents_terminal_ack", { sessionId, bytes }),
+  documentsTerminalKill: (sessionId) => call("documents_terminal_kill", { sessionId }),
+  documentsTerminalStatus: (sessionIds) => call("documents_terminal_status", { sessionIds }),
+  ptyDocumentsStatus: (ids) => call("pty_documents_status", { ids }),
+  documentsTerminalCd: (id, path) => call("documents_terminal_cd", { id, path }),
 };

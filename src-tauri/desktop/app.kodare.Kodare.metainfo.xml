@@ -3,10 +3,14 @@
      the installed file, /usr/share/metainfo/app.kodare.Kodare.metainfo.xml, with build/metainfo.ts, which fills in
      the two placeholders: the screenshot's release tag (v<version>) and the releases (one for this version and one
      for every earlier CHANGELOG section). build/metainfo-check.sh validates the result (appstreamcli, as CI does).
-     The ID is the one D-181 gave Kodare (the Flatpak's, flatpak/app.kodare.Kodare.metainfo.xml), and since
-     TASK-000043 also the app's Tauri identifier; the launchable is the desktop file these packages install,
-     Kodare.desktop (Tauri names it after productName, with no setting to change that; the entry names the windows'
-     app id, kodare, as its StartupWMClass). -->
+     The Flatpak's and the snap's builds write theirs from it too, each with its own desktop entry as the launchable
+     (flatpak/app.kodare.Kodare.yml, snap/snapcraft.yaml; TASK-000127, TASK-000130).
+     The ID is the one D-181 gave Kodare (the Flatpak's), and since
+     TASK-000043 also the app's Tauri identifier and its windows' app id; the launchable is the desktop file the RPM
+     and the .deb install, app.kodare.Kodare.desktop (Tauri names it Kodare.desktop, after productName, with no
+     setting to change that: build/release.sh renames it in the packages, TASK-000125). The AppImage keeps
+     Kodare.desktop, and build/release.sh gives it a MetaInfo of its own with that launchable (TASK-000129); its
+     entry names the app id as StartupWMClass. -->
 <component type="desktop-application">
   <id>app.kodare.Kodare</id>
   <metadata_license>CC0-1.0</metadata_license>
@@ -42,7 +46,7 @@
     </p>
   </description>
 
-  <launchable type="desktop-id">Kodare.desktop</launchable>
+  <launchable type="desktop-id">app.kodare.Kodare.desktop</launchable>
   <provides>
     <binary>kodare</binary>
     <binary>kodare-decision</binary>

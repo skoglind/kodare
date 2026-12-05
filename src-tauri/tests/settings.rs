@@ -140,7 +140,8 @@ fn missing_files_yield_documented_defaults() {
             "explorer": { "exclude": [], "showExcluded": false, "showKodareFolder": false },
             "search": { "includeIgnored": false },
             "aiWorkspace": { "defaultDirectory": "workspace", "projectDirectory": null },
-            "claude": { "autoStart": true, "autoInstall": true, "path": null, "resumeFromWorklog": true,
+            "claude": { "autoStart": true, "autoInstall": true, "path": null, "args": [], "argsEditable": true,
+                        "resumeFromWorklog": true,
                         "pollSeconds": 15, "pollUnfocusedSeconds": 60, "notifyWaiting": false,
                         "followTheme": true,
                         "models": ["default", "opus", "sonnet", "haiku", "fable"],
@@ -148,13 +149,13 @@ fn missing_files_yield_documented_defaults() {
             "workspace": { "widgets": [
                 { "id": "decisions", "visible": true },
                 { "id": "tasks", "visible": true },
-                { "id": "jira", "visible": true },
+                { "id": "jira", "visible": false },
                 { "id": "github", "visible": true },
                 { "id": "git", "visible": true },
                 { "id": "agents", "visible": true },
                 { "id": "claude", "visible": true },
-                { "id": "activity", "visible": true },
-                { "id": "changelog", "visible": true },
+                { "id": "activity", "visible": false },
+                { "id": "changelog", "visible": false },
                 { "id": "tasksTab", "visible": true },
                 { "id": "decisionsTab", "visible": true }
             ], "agents": { "max": 10, "showCompleted": false },
@@ -163,7 +164,8 @@ fn missing_files_yield_documented_defaults() {
                       "projects": [], "refreshMinutes": 5, "jql": null },
             "keyboard": { "shortcuts": {} },
             "documents": { "keepDrafts": false, "fontFamily": "", "fontSize": 13.0, "defaultMode": "view",
-                           "tabWidth": 4, "inlineBlame": true, "openIn": "panel" },
+                           "indentWith": "auto", "tabWidth": 4, "inlineBlame": true, "scrollPastEnd": true, "minimap": true,
+                           "openIn": "panel" },
             "appearance": { "theme": "system", "zoom": 100 },
             "updates": { "check": false },
             "integration": { "autoInstall": false },
@@ -1465,6 +1467,173 @@ fn tell_claude_is_on_by_default_global_and_writable() {
     assert!(!bad.notices.is_empty());
     assert!(settings::WRITABLE.contains(&"decisions.tellClaude"));
     assert!(!settings::PROJECT_WRITABLE.contains(&"decisions.tellClaude"));
+}
+
+mod claude_args {
+    //! TASK-000114: Claude Code's start arguments (`claude.args`).
+    use super::*;
+    use serde_json::json;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[test]
+    fn none_by_default_global_only_and_editable() {
+        let none = settings::load(Some(&fixture(None, None).config), None);
+        assert!(none.settings.claude.args.is_empty());
+        assert!(none.settings.claude.args_editable);
+        // A project's file cannot change how Claude Code runs.
+        let f = fixture(
+            Some(r#"{ "claude": { "args": ["--model", "opus"] } }"#),
+            Some(r#"{ "claude": { "args": ["--mcp-config", "x.json"] } }"#),
+        );
+        let loaded = settings::load(Some(&f.config), Some(&f.root));
+        assert_eq!(loaded.settings.claude.args, args(&["--model", "opus"]));
+        assert!(loaded.settings.claude.args_editable);
+        assert!(loaded
+            .notices
+            .iter()
+            .any(|n| n.contains("claude.args is only read from global settings")));
+        assert!(settings::WRITABLE.contains(&"claude.args"));
+        assert!(!settings::PROJECT_WRITABLE.contains(&"claude.args"));
+    }
+
+    #[test]
+    fn hand_edited_arguments_are_read_as_given_but_not_editable_in_settings() {
+        let f = fixture(
+            Some(r#"{ "claude": { "args": ["--mcp-config", "/a b/mcp.json", "--model=opus"] } }"#),
+            None,
+        );
+        let loaded = settings::load(Some(&f.config), None);
+        assert_eq!(
+            loaded.settings.claude.args,
+            args(&["--mcp-config", "/a b/mcp.json", "--model=opus"])
+        );
+        assert!(!loaded.settings.claude.args_editable);
+        assert!(loaded.notices.is_empty(), "{:?}", loaded.notices);
+    }
+
+    #[test]
+    fn what_cannot_be_passed_unchanged_is_refused_with_a_notice() {
+        let long = "x".repeat(settings::CLAUDE_ARG_LEN_MAX + 1);
+        let many = vec!["--verbose"; settings::CLAUDE_ARGS_MAX + 1];
+        for (value, why) in [
+            (json!("--model opus"), "must be an array of strings"),
+            (json!(["--model", 5]), "must be an array of strings"),
+            (json!([""]), "empty argument"),
+            (json!(["a\u{0}b"]), "control character"),
+            (json!(["a\nb"]), "control character"),
+            (json!(["a\u{1b}[31m"]), "control character"),
+            (json!(["a\\b"]), "backslash"),
+            (json!([long]), "characters"),
+            (json!(many), "at most 32 arguments"),
+        ] {
+            let f = fixture(
+                Some(&json!({ "claude": { "args": value } }).to_string()),
+                None,
+            );
+            let loaded = settings::load(Some(&f.config), None);
+            assert!(loaded.settings.claude.args.is_empty(), "{value}");
+            assert!(
+                loaded
+                    .notices
+                    .iter()
+                    .any(|n| n.contains("claude.args") && n.contains(why)),
+                "{value}: {:?}",
+                loaded.notices
+            );
+        }
+        assert_eq!(
+            settings::claude_args_problem(&args(&["--verbose"; 32])),
+            None
+        );
+    }
+
+    #[test]
+    fn settings_writes_only_arguments_that_run_no_program_and_skip_no_question() {
+        // D-077: the frontend's write; a hand-edited file may hold anything the reader takes.
+        for ok in [
+            &[][..],
+            &["--model", "opus"][..],
+            &["--model=claude-opus-5-5", "--effort", "high"][..],
+            &["--permission-mode", "plan", "--verbose"][..],
+            &["--permission-mode=default", "--model", "opus[1m]"][..],
+        ] {
+            assert_eq!(
+                settings::claude_args_settings_problem(&args(ok)),
+                None,
+                "{ok:?}"
+            );
+            assert_eq!(
+                settings::claude_args_write_problem(&json!(ok)),
+                None,
+                "{ok:?}"
+            );
+        }
+        for (bad, named) in [
+            (&["--settings", "{}"][..], "\"--settings\""),
+            (&["--mcp-config", "x.json"][..], "\"--mcp-config\""),
+            (
+                &["--dangerously-skip-permissions"][..],
+                "\"--dangerously-skip-permissions\"",
+            ),
+            (
+                &["--permission-mode", "acceptEdits"][..],
+                "\"--permission-mode acceptEdits\"",
+            ),
+            (
+                &["--permission-mode=bypassPermissions"][..],
+                "\"--permission-mode=bypassPermissions\"",
+            ),
+            (&["--model", "--settings"][..], "\"--model --settings\""),
+            (&["--model"][..], "\"--model\""),
+            (&["--model", "a b"][..], "\"--model a b\""),
+            (&["--verbose", "hello"][..], "\"hello\""),
+            (&["--allowedTools", "Bash"][..], "\"--allowedTools\""),
+        ] {
+            let why = settings::claude_args_settings_problem(&args(bad));
+            assert!(
+                why.as_deref().is_some_and(|w| w.contains(named)),
+                "{bad:?}: {why:?}"
+            );
+            assert!(
+                settings::claude_args_write_problem(&json!(bad)).is_some(),
+                "{bad:?}"
+            );
+        }
+        // Removing the key may always be written; a value the reader refuses is refused by it.
+        assert_eq!(
+            settings::claude_args_write_problem(&serde_json::Value::Null),
+            None
+        );
+        assert!(settings::claude_args_write_problem(&json!(["a\\b"]))
+            .is_some_and(|w| w.contains("backslash")));
+    }
+
+    #[test]
+    fn a_written_value_round_trips_through_the_preserving_write() {
+        use settings::{write_global, Expected};
+        let f = fixture(Some(r#"{ "claude": { "autoStart": true } }"#), None);
+        write_global(
+            &f.config,
+            &[("claude.args".into(), json!(["--model", "opus"]))],
+            Expected::Any,
+            None,
+        )
+        .unwrap();
+        let loaded = settings::load(Some(&f.config), None);
+        assert_eq!(loaded.settings.claude.args, args(&["--model", "opus"]));
+        assert!(loaded.settings.claude.auto_start);
+        // An empty argument is not written (the reader's check).
+        assert!(write_global(
+            &f.config,
+            &[("claude.args".into(), json!(["--model", ""]))],
+            Expected::Any,
+            None,
+        )
+        .is_err());
+    }
 }
 
 #[test]
@@ -2830,16 +2999,18 @@ mod tab_width {
     }
 
     #[test]
-    fn defaults_to_4_is_read_global_only_and_writable() {
+    fn defaults_to_4_and_is_writable_globally_and_per_project() {
         assert_eq!(load("{}").settings.documents.tab_width, 4);
         let loaded = load(r#"{ "documents": { "tabWidth": 8 } }"#);
         assert!(loaded.notices.is_empty(), "{:?}", loaded.notices);
         assert_eq!(loaded.settings.documents.tab_width, 8);
         assert!(settings::WRITABLE.contains(&"documents.tabWidth"));
-        assert!(!settings::PROJECT_WRITABLE.contains(&"documents.tabWidth"));
+        // TASK-000103: a project may set its own (mod indentation).
+        assert!(settings::PROJECT_WRITABLE.contains(&"documents.tabWidth"));
         let f = fixture(None, Some(r#"{ "documents": { "tabWidth": 2 } }"#));
         let loaded = settings::load(Some(&f.config), Some(&f.root));
-        assert_eq!(loaded.settings.documents.tab_width, 4);
+        assert!(loaded.notices.is_empty(), "{:?}", loaded.notices);
+        assert_eq!(loaded.settings.documents.tab_width, 2);
     }
 
     #[test]
@@ -2878,6 +3049,227 @@ mod tab_width {
             None
         )
         .is_err());
+    }
+}
+
+/// TASK-000103 (DEC-000049): the indentation — `documents.indentWith` and `documents.tabWidth` — globally and per
+/// project; a project's own value wins over the global one, the local file over config.json, and both are shareable.
+mod indentation {
+    use super::*;
+    use kodare_lib::settings::{write_global, write_project, Expected, IndentWith, ProjectSource};
+    use serde_json::json;
+
+    fn shared(f: &Fixture, text: &str) {
+        fs::write(f.root.join(".kodare/config.json"), text).unwrap();
+    }
+
+    #[test]
+    fn indent_with_defaults_to_auto_and_both_keys_are_writable_and_shareable() {
+        let f = fixture(None, None);
+        let loaded = settings::load(Some(&f.config), Some(&f.root));
+        assert_eq!(loaded.settings.documents.indent_with, IndentWith::Auto);
+        assert_eq!(
+            loaded.shared.unwrap().documents,
+            settings::ProjectDocuments::default()
+        );
+        for key in ["documents.indentWith", "documents.tabWidth"] {
+            assert!(settings::WRITABLE.contains(&key), "{key}");
+            assert!(settings::PROJECT_WRITABLE.contains(&key), "{key}");
+            assert!(settings::PROJECT_OVERRIDES.contains(&key), "{key}");
+            assert!(settings::SHAREABLE.contains(&key), "{key}");
+        }
+        for (value, want) in [
+            ("auto", IndentWith::Auto),
+            ("tabs", IndentWith::Tabs),
+            ("spaces", IndentWith::Spaces),
+        ] {
+            let f = fixture(
+                Some(&format!(
+                    r#"{{ "documents": {{ "indentWith": "{value}" }} }}"#
+                )),
+                None,
+            );
+            let loaded = settings::load(Some(&f.config), None);
+            assert!(loaded.notices.is_empty(), "{:?}", loaded.notices);
+            assert_eq!(loaded.settings.documents.indent_with, want);
+        }
+    }
+
+    #[test]
+    fn a_bad_value_falls_back_with_a_notice_in_every_file_and_is_never_written() {
+        for bad in [r#""tab""#, "true", "4", r#""Spaces""#] {
+            let text = format!(r#"{{ "documents": {{ "indentWith": {bad}, "tabWidth": 0 }} }}"#);
+            let f = fixture(Some(&text), Some(&text));
+            shared(&f, &text);
+            let loaded = settings::load(Some(&f.config), Some(&f.root));
+            assert_eq!(
+                loaded.settings.documents.indent_with,
+                IndentWith::Auto,
+                "{bad}"
+            );
+            assert_eq!(loaded.settings.documents.tab_width, 4, "{bad}");
+            for file in [
+                f.config.join("settings.json"),
+                f.root.join(".kodare/settings.json"),
+                f.root.join(".kodare/config.json"),
+            ] {
+                let file = file.display().to_string();
+                for key in ["documents.indentWith", "documents.tabWidth"] {
+                    assert!(
+                        loaded
+                            .notices
+                            .iter()
+                            .any(|n| n.contains(&file) && n.contains(key)),
+                        "{bad} {file} {key}: {:?}",
+                        loaded.notices
+                    );
+                }
+            }
+            assert_eq!(
+                loaded.shared.unwrap().documents,
+                settings::ProjectDocuments::default()
+            );
+        }
+        let f = fixture(Some("{}"), None);
+        assert!(write_global(
+            &f.config,
+            &[("documents.indentWith".into(), json!("tab"))],
+            Expected::Any,
+            None
+        )
+        .is_err());
+        assert!(write_project(
+            &f.root,
+            &[("documents.indentWith".into(), json!("tab"))],
+            Expected::Any,
+            None
+        )
+        .is_err());
+        assert!(write_project(
+            &f.root,
+            &[("documents.tabWidth".into(), json!(17))],
+            Expected::Any,
+            None
+        )
+        .is_err());
+        assert!(!f.root.join(".kodare/config.json").exists());
+        assert!(!f.root.join(".kodare/settings.json").exists());
+    }
+
+    #[test]
+    fn the_project_wins_over_the_global_value_and_its_local_file_over_config_json() {
+        let global = r#"{ "documents": { "indentWith": "spaces", "tabWidth": 8 } }"#;
+        // Global only.
+        let f = fixture(Some(global), None);
+        let loaded = settings::load(Some(&f.config), Some(&f.root));
+        assert_eq!(loaded.settings.documents.indent_with, IndentWith::Spaces);
+        assert_eq!(loaded.settings.documents.tab_width, 8);
+        // config.json sets the indentation; the global width stays.
+        shared(&f, r#"{ "documents": { "indentWith": "tabs" } }"#);
+        let loaded = settings::load(Some(&f.config), Some(&f.root));
+        assert!(loaded.notices.is_empty(), "{:?}", loaded.notices);
+        assert_eq!(loaded.settings.documents.indent_with, IndentWith::Tabs);
+        assert_eq!(loaded.settings.documents.tab_width, 8);
+        let sharing = loaded.shared.unwrap();
+        assert_eq!(sharing.documents.indent_with, Some(IndentWith::Tabs));
+        assert_eq!(sharing.documents.tab_width, None);
+        assert_eq!(
+            sharing.sources.get("documents.indentWith"),
+            Some(&ProjectSource::Shared)
+        );
+        assert_eq!(sharing.sources.get("documents.tabWidth"), None);
+        // The local file wins over config.json, key by key.
+        fs::write(
+            f.root.join(".kodare/settings.json"),
+            r#"{ "documents": { "indentWith": "auto", "tabWidth": 2 } }"#,
+        )
+        .unwrap();
+        let loaded = settings::load(Some(&f.config), Some(&f.root));
+        assert!(loaded.notices.is_empty(), "{:?}", loaded.notices);
+        assert_eq!(loaded.settings.documents.indent_with, IndentWith::Auto);
+        assert_eq!(loaded.settings.documents.tab_width, 2);
+        let sharing = loaded.shared.unwrap();
+        assert_eq!(
+            sharing.documents,
+            settings::ProjectDocuments {
+                indent_with: Some(IndentWith::Auto),
+                tab_width: Some(2),
+            }
+        );
+        assert_eq!(
+            sharing.sources.get("documents.indentWith"),
+            Some(&ProjectSource::Local)
+        );
+        assert_eq!(
+            sharing.sources.get("documents.tabWidth"),
+            Some(&ProjectSource::Local)
+        );
+        // Both are offered to move to config.json.
+        assert!(sharing.movable.contains(&"documents.indentWith".to_owned()));
+        assert!(sharing.movable.contains(&"documents.tabWidth".to_owned()));
+        // Without a project the global values apply.
+        let global_only = settings::load(Some(&f.config), None);
+        assert_eq!(
+            global_only.settings.documents.indent_with,
+            IndentWith::Spaces
+        );
+        assert_eq!(global_only.settings.documents.tab_width, 8);
+    }
+
+    #[test]
+    fn a_project_write_goes_to_config_json_and_null_brings_the_default_back() {
+        let f = fixture(Some(r#"{ "documents": { "tabWidth": 8 } }"#), None);
+        write_project(
+            &f.root,
+            &[
+                ("documents.indentWith".into(), json!("spaces")),
+                ("documents.tabWidth".into(), json!(2)),
+            ],
+            Expected::Any,
+            None,
+        )
+        .unwrap();
+        // Shared with the project: written to config.json, not the local file.
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(f.root.join(".kodare/config.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            written,
+            json!({ "documents": { "indentWith": "spaces", "tabWidth": 2 } })
+        );
+        assert!(!f.root.join(".kodare/settings.json").exists());
+        let loaded = settings::load(Some(&f.config), Some(&f.root));
+        assert_eq!(loaded.settings.documents.indent_with, IndentWith::Spaces);
+        assert_eq!(loaded.settings.documents.tab_width, 2);
+        // "Use the default": null removes the key; the global value applies again.
+        write_project(
+            &f.root,
+            &[("documents.tabWidth".into(), serde_json::Value::Null)],
+            Expected::Any,
+            None,
+        )
+        .unwrap();
+        let loaded = settings::load(Some(&f.config), Some(&f.root));
+        assert_eq!(loaded.settings.documents.tab_width, 8);
+        assert_eq!(loaded.shared.unwrap().documents.tab_width, None);
+    }
+
+    #[test]
+    fn a_broken_edit_of_a_project_file_keeps_its_previous_indentation() {
+        let f = fixture(
+            None,
+            Some(r#"{ "documents": { "indentWith": "tabs", "tabWidth": 3 } }"#),
+        );
+        let first = settings::load(Some(&f.config), Some(&f.root));
+        assert_eq!(first.settings.documents.indent_with, IndentWith::Tabs);
+        fs::write(
+            f.root.join(".kodare/settings.json"),
+            r#"{ "documents": { "indentWith": "tab", "tabWidth": 99 } }"#,
+        )
+        .unwrap();
+        let loaded = settings::load(Some(&f.config), Some(&f.root));
+        assert_eq!(loaded.settings.documents.indent_with, IndentWith::Tabs);
+        assert_eq!(loaded.settings.documents.tab_width, 3);
     }
 }
 
@@ -2936,6 +3328,132 @@ mod inline_blame {
         assert!(write_global(
             &f.config,
             &[("documents.inlineBlame".into(), json!("off"))],
+            Expected::Any,
+            None
+        )
+        .is_err());
+    }
+}
+
+/// TASK-000097: `documents.scrollPastEnd`, the editor scrolling on past the last line (as Sublime Text).
+mod scroll_past_end {
+    use super::*;
+    use kodare_lib::settings::{write_global, Expected};
+    use serde_json::json;
+
+    fn load(global: &str) -> settings::SettingsLoaded {
+        settings::load(Some(&fixture(Some(global), None).config), None)
+    }
+
+    #[test]
+    fn defaults_to_on_is_read_global_only_and_writable() {
+        assert!(load("{}").settings.documents.scroll_past_end);
+        let loaded = load(r#"{ "documents": { "scrollPastEnd": false } }"#);
+        assert!(loaded.notices.is_empty(), "{:?}", loaded.notices);
+        assert!(!loaded.settings.documents.scroll_past_end);
+        assert!(settings::WRITABLE.contains(&"documents.scrollPastEnd"));
+        assert!(!settings::PROJECT_WRITABLE.contains(&"documents.scrollPastEnd"));
+        // A project's file cannot turn it off.
+        let f = fixture(None, Some(r#"{ "documents": { "scrollPastEnd": false } }"#));
+        let loaded = settings::load(Some(&f.config), Some(&f.root));
+        assert!(loaded.settings.documents.scroll_past_end);
+    }
+
+    #[test]
+    fn refuses_what_is_not_a_boolean_and_writes_one() {
+        for bad in ["0", r#""off""#] {
+            let loaded = load(&format!(
+                r#"{{ "documents": {{ "scrollPastEnd": {bad} }} }}"#
+            ));
+            assert!(loaded.settings.documents.scroll_past_end, "{bad}");
+            assert!(
+                loaded
+                    .notices
+                    .iter()
+                    .any(|n| n.contains("documents.scrollPastEnd")),
+                "{bad}: {:?}",
+                loaded.notices
+            );
+        }
+        let f = fixture(Some("{}"), None);
+        write_global(
+            &f.config,
+            &[("documents.scrollPastEnd".into(), json!(false))],
+            Expected::Any,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !settings::load(Some(&f.config), None)
+                .settings
+                .documents
+                .scroll_past_end
+        );
+        assert!(write_global(
+            &f.config,
+            &[("documents.scrollPastEnd".into(), json!("no"))],
+            Expected::Any,
+            None
+        )
+        .is_err());
+    }
+}
+
+/// TASK-000096: `documents.minimap`, the overview at the editor's right edge in the Documents window.
+mod minimap {
+    use super::*;
+    use kodare_lib::settings::{write_global, Expected};
+    use serde_json::json;
+
+    fn load(global: &str) -> settings::SettingsLoaded {
+        settings::load(Some(&fixture(Some(global), None).config), None)
+    }
+
+    #[test]
+    fn defaults_to_on_is_read_global_only_and_writable() {
+        assert!(load("{}").settings.documents.minimap);
+        let loaded = load(r#"{ "documents": { "minimap": false } }"#);
+        assert!(loaded.notices.is_empty(), "{:?}", loaded.notices);
+        assert!(!loaded.settings.documents.minimap);
+        assert!(settings::WRITABLE.contains(&"documents.minimap"));
+        assert!(!settings::PROJECT_WRITABLE.contains(&"documents.minimap"));
+        // A project's file cannot turn it off.
+        let f = fixture(None, Some(r#"{ "documents": { "minimap": false } }"#));
+        let loaded = settings::load(Some(&f.config), Some(&f.root));
+        assert!(loaded.settings.documents.minimap);
+    }
+
+    #[test]
+    fn refuses_what_is_not_a_boolean_and_writes_one() {
+        for bad in ["1", r#""off""#] {
+            let loaded = load(&format!(r#"{{ "documents": {{ "minimap": {bad} }} }}"#));
+            assert!(loaded.settings.documents.minimap, "{bad}");
+            assert!(
+                loaded
+                    .notices
+                    .iter()
+                    .any(|n| n.contains("documents.minimap")),
+                "{bad}: {:?}",
+                loaded.notices
+            );
+        }
+        let f = fixture(Some("{}"), None);
+        write_global(
+            &f.config,
+            &[("documents.minimap".into(), json!(false))],
+            Expected::Any,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !settings::load(Some(&f.config), None)
+                .settings
+                .documents
+                .minimap
+        );
+        assert!(write_global(
+            &f.config,
+            &[("documents.minimap".into(), json!("no"))],
             Expected::Any,
             None
         )

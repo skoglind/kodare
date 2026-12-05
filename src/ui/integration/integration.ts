@@ -1,8 +1,8 @@
 // The project's integration status (M8, REQ-INT-06 / -07, AC-M8-07 / -08; TASK-000071): Kodare's parts of a project —
 // the AI workspace, KODARE.md with Kodare's section, CLAUDE.md with Kodare's block — and what each needs. Computed when
 // a project opens (at most one unobtrusive notice when something is missing or outdated) and shown in Settings › This
-// project › Integration. With `integration.autoInstall` on, a file that does not exist is created at open; a file that
-// exists is never changed here (any change to it is previewed in its own section first, AC-M8-06).
+// project › Kodare in this project (TASK-000111). With `integration.autoInstall` on, a file that does not exist is
+// created at open; a file that exists is never changed here (any change to it is previewed in its step first, AC-M8-06).
 import { toIpcError } from "../../ipc/errors";
 import type { AiwsStatus, BlockState } from "../../ipc/types";
 import type { ManagedFileServices } from "./ClaudeMdSection";
@@ -139,7 +139,7 @@ export interface OpenDeps extends IntegrationServices {
  * At project open (REQ-INT-07, AC-M8-08): with auto-install on, creates the files that do not exist (and only those);
  * then shows at most one notice naming what needs the user — an outdated, hand-changed or broken part, an AI
  * workspace that cannot be used. A missing file or a part that cannot be read is shown in Settings › This project ›
- * Integration only (D-324); nothing is thrown.
+ * Kodare in this project only (D-324); nothing is thrown.
  */
 export async function onProjectOpen(projectId: string, deps: OpenDeps): Promise<void> {
   try {
@@ -169,7 +169,9 @@ export async function onProjectOpen(projectId: string, deps: OpenDeps): Promise<
     const name = deps.projectName(projectId);
     const parts = [
       ...(created.length > 0 ? [`created ${created.join(" and ")}`] : []),
-      ...(open.length > 0 ? [`${open.join("; ")} (Settings › This project › Integration)`] : []),
+      ...(open.length > 0
+        ? [`${open.join("; ")} (Settings › This project › Kodare in this project)`]
+        : []),
     ];
     deps.notify(`Kodare in ${name}: ${parts.join("; ")}.`);
   } catch {

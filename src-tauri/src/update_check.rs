@@ -12,8 +12,10 @@
 //! - **What is read:** `{"version": "26.4.380"}` (other fields are ignored). The release page opened from the notice
 //!   is built from that version ([`release_page`]), never taken from the answer.
 //! - **How the notice reads** depends on how this Kodare was installed ([`InstallKind`]): the AppImage
-//!   (`$APPIMAGE`), the RPM (with or without Kodare's dnf repository) and the .deb at `/usr/bin/kodare`, or another
-//!   place (a build of its own). Development builds (no `KODARE_VERSION`) never check by themselves.
+//!   (`$APPIMAGE`), the RPM (with or without Kodare's dnf repository) and the .deb at `/usr/bin/kodare`, a Flatpak
+//!   (updated by `flatpak update` or the software centre, never by Kodare; TASK-000045), the macOS app
+//!   (`Kodare.app`, from the .dmg or the Homebrew cask; TASK-000024: no self-update there either), or another place
+//!   (a build of its own). Development builds (no `KODARE_VERSION`) never check by themselves.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -98,6 +100,12 @@ pub enum InstallKind {
     Rpm,
     /// The .deb (dpkg knows the package): the new .deb is installed by hand.
     Deb,
+    /// A Flatpak (`/.flatpak-info`, TASK-000045): `flatpak update` (or the software centre) updates it from its remote.
+    Flatpak,
+    /// The macOS app (`<name>.app/Contents/MacOS/kodare`) from the .dmg: the new .dmg is downloaded (TASK-000024).
+    MacApp,
+    /// The macOS app installed by the Homebrew cask (a `Caskroom/kodare` folder): `brew upgrade --cask kodare`.
+    Homebrew,
     /// Anywhere else (a build of its own, `~/.local/bin`): the release page only.
     Other,
 }
@@ -106,9 +114,14 @@ pub enum InstallKind {
 const PACKAGE_EXE: &str = "/usr/bin/kodare";
 /// The text a `.repo` file of Kodare's dnf repository holds (`https://kodare.app/rpm/kodare.repo`).
 const DNF_REPOSITORY: &str = "kodare.app/rpm";
+/// Homebrew's cask folders (Apple silicon, Intel), relative to the root; the cask's own folder is `kodare` in one.
+const CASKROOMS: [&str; 2] = ["opt/homebrew/Caskroom", "usr/local/Caskroom"];
 
 /// This Kodare's install kind.
 pub fn install_kind() -> InstallKind {
+    if crate::xdg::flatpak() {
+        return InstallKind::Flatpak;
+    }
     let exe = std::env::current_exe().unwrap_or_default();
     install_kind_at(
         &exe,
@@ -128,6 +141,16 @@ pub fn install_kind_at(
     if crate::statusline_install::appimage_exe(exe, appimage, appdir).is_some() {
         return InstallKind::AppImage;
     }
+    if in_mac_app(exe) {
+        return if CASKROOMS
+            .iter()
+            .any(|c| root.join(c).join("kodare").is_dir())
+        {
+            InstallKind::Homebrew
+        } else {
+            InstallKind::MacApp
+        };
+    }
     if exe != Path::new(PACKAGE_EXE) {
         return InstallKind::Other;
     }
@@ -141,6 +164,22 @@ pub fn install_kind_at(
         return InstallKind::Rpm;
     }
     InstallKind::Other
+}
+
+/// Whether `exe` is the binary of a macOS app bundle: `<name>.app/Contents/MacOS/<exe>`.
+fn in_mac_app(exe: &Path) -> bool {
+    let Some(macos) = exe.parent() else {
+        return false;
+    };
+    let Some(contents) = macos.parent() else {
+        return false;
+    };
+    macos.file_name().is_some_and(|n| n == "MacOS")
+        && contents.file_name().is_some_and(|n| n == "Contents")
+        && contents
+            .parent()
+            .and_then(Path::extension)
+            .is_some_and(|x| x == "app")
 }
 
 /// Whether a `.repo` file in `<root>/etc/yum.repos.d` names Kodare's dnf repository.
@@ -235,7 +274,7 @@ impl Gate {
     /// For this user (`$XDG_STATE_HOME/kodare`, else `$HOME/.local/state/kodare`); none without either.
     pub fn system() -> Option<Self> {
         Self::from_env(
-            std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
+            crate::xdg::base_var("XDG_STATE_HOME"),
             std::env::var_os("HOME").map(PathBuf::from),
         )
     }
@@ -515,6 +554,18 @@ mod tests {
     }
 
     #[test]
+    fn a_flatpak_is_its_own_kind_for_the_frontend() {
+        assert_eq!(
+            serde_json::to_value(InstallKind::Flatpak).unwrap(),
+            serde_json::json!("flatpak")
+        );
+        // Outside a sandbox (the tests' case) the kind comes from the binary's place, never Flatpak.
+        if !crate::xdg::flatpak() {
+            assert_ne!(install_kind(), InstallKind::Flatpak);
+        }
+    }
+
+    #[test]
     fn install_kinds() {
         let root = tempfile::tempdir().unwrap();
         let r = root.path();
@@ -554,6 +605,20 @@ mod tests {
             ),
             InstallKind::AppImage
         );
+        // The macOS app: from the .dmg, or from the Homebrew cask (TASK-000024).
+        let app = Path::new("/Applications/Kodare.app/Contents/MacOS/kodare");
+        assert_eq!(install_kind_at(app, None, None, r), InstallKind::MacApp);
+        assert_eq!(
+            install_kind_at(
+                Path::new("/Applications/Kodare/MacOS/kodare"),
+                None,
+                None,
+                r
+            ),
+            InstallKind::Other
+        );
+        std::fs::create_dir_all(r.join("opt/homebrew/Caskroom/kodare")).unwrap();
+        assert_eq!(install_kind_at(app, None, None, r), InstallKind::Homebrew);
         // Variables inherited from another AppImage do not make an installed Kodare one.
         assert_eq!(
             install_kind_at(pkg, Some(image), Some("/tmp/.mount_Other".into()), r),

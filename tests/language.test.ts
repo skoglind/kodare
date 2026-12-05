@@ -148,6 +148,7 @@ describe("the UI is English (AC-M3-45)", () => {
     ]);
   });
 
+  // It reads every source file: seconds on a slow runner (macOS Intel, TASK-000023).
   it("no Swedish in the frontend's strings", () => {
     const problems: string[] = [];
     for (const path of files(join(root, "src"), /\.tsx?$/)) {
@@ -159,7 +160,7 @@ describe("the UI is English (AC-M3-45)", () => {
       }
     }
     expect(problems).toEqual([]);
-  });
+  }, 30_000);
 
   it("no Swedish in the backend's strings (user-facing errors)", () => {
     const problems: string[] = [];

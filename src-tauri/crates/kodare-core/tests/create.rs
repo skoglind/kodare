@@ -239,7 +239,7 @@ fn child_creator() {
     let decisions = PathBuf::from(decisions);
     let i: usize = i.parse().unwrap();
     let go = decisions.parent().unwrap().join("go");
-    let dir = beneath::open_path(&decisions, libc::O_PATH | libc::O_DIRECTORY).unwrap();
+    let dir = beneath::open_path(&decisions, beneath::O_PATH | libc::O_DIRECTORY).unwrap();
     let start = Instant::now();
     while !go.exists() {
         assert!(start.elapsed() < Duration::from_secs(30), "never started");

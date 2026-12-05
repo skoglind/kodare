@@ -6,8 +6,8 @@
 //! signal's number to a pipe (async-signal-safe); a thread reads it and does the work.
 //!
 //! Shutdown: a logind delay inhibitor holds the shutdown until the same close has run ([`crate::platform::shutdown`]).
-//! Logout has no such signal: KDE either closes the window (the normal close) or systemd sends SIGTERM (manual check
-//! S-B6).
+//! Logout has no such signal natively: KDE either closes the window (the normal close) or systemd sends SIGTERM (manual
+//! check S-B6). In a Flatpak the Inhibit portal's session monitor runs the close at logout instead (TASK-000046).
 
 use std::io::Read;
 
@@ -56,7 +56,7 @@ pub fn watch_signals(
     Ok(())
 }
 
-/// Starts the signal handling and the logind inhibitor for the app (from `setup`). Failures are logged: Kodare then
+/// Starts the signal handling and the session-end inhibitor (logind, or the portal in a Flatpak) for the app (from `setup`). Failures are logged: Kodare then
 /// ends on these signals as before.
 pub fn start<R: Runtime>(app: &AppHandle<R>) {
     let handle = app.clone();
@@ -70,11 +70,11 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
     }
     let handle = app.clone();
     let _ = std::thread::Builder::new()
-        .name("kodare-logind".into())
+        .name("kodare-session-end".into())
         .spawn(move || {
             let shutdown = || crate::window::session_end(&handle, "shutdown");
             if let Err(e) = crate::platform::shutdown::inhibit_shutdown(shutdown) {
-                crate::diag_warn!("session-end", "kodare: no shutdown inhibitor (logind): {e}");
+                crate::diag_warn!("session-end", "kodare: no session-end inhibitor ({e})");
             }
         });
 }

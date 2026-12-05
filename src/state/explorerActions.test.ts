@@ -55,6 +55,18 @@ describe("menu (AC-M3-15)", () => {
     ]);
   });
 
+  it("a real folder can be searched on its own; a file, a link or the root cannot (TASK-000102)", () => {
+    const of = (e: DirEntry) => menuActions({ kind: "entry", entry: e });
+    expect(of(entry("src", "dir")).at(-1)).toBe("searchInFolder");
+    expect(of(entry("src/a.ts", "file"))).not.toContain("searchInFolder");
+    expect(of(entry("link", "dir", { symlink: true }))).not.toContain("searchInFolder");
+    expect(of(entry("out", "dir", { symlink: true, outsideRoot: true }))).not.toContain(
+      "searchInFolder",
+    );
+    expect(menuActions({ kind: "root" })).not.toContain("searchInFolder");
+    expect(menuLabel("searchInFolder", { kind: "root" })).toBe("Search in folder…");
+  });
+
   it("New and Paste go into a folder itself, a file's folder, or the root", () => {
     expect(folderOf({ kind: "entry", entry: entry("src", "dir") })).toBe("src");
     expect(folderOf({ kind: "entry", entry: entry("src/a.ts", "file") })).toBe("src");

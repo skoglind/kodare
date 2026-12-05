@@ -4,7 +4,8 @@
 // - Resume (REQ-WLOG-03) is not typed: the backend starts Claude Code with the resume line as its first prompt
 //   (`claude "<line>"`), which Claude Code takes once it is ready, after its own trust question (F-T-M4-15-02). In a
 //   project the user does not trust the backend withholds the line (T-INV-30, DEC-000013 `resume_trusted`); the
-//   pane's "Resume anyway" types it here (`resume`), under the safe-send rules below.
+//   pane's "Resume anyway" asks the backend for the line again, named from the AI workspace effective at that moment
+//   (`worklogResumeLine`, TASK-000106), and types it here (`resume`), under the safe-send rules below.
 // - The worklog folder in a typed line is named from where Claude Code runs: relative to the terminal's directory
 //   when the AI workspace is inside the project (`..` up from a subfolder, STAB-17), else absolute.
 // - Save: after the user confirmed a close (closeFlow.ts), a line asking Claude to bring the worklog up to date is

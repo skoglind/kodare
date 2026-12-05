@@ -12,6 +12,14 @@
 //! an emptied variable is removed, as it was before the chain), the hook's `/usr/share` after them leaves
 //! `XDG_DATA_DIRS`, and what was set outright is removed. Kodare itself keeps its environment (GTK and WebKit need
 //! it). Without `$APPDIR` nothing changes.
+//!
+//! The classic snap (T-PUB-08c, [`snap_changes`]): `snap run` adds `SNAP` and `SNAP_*` (snapd's `snap/snapenv`; a
+//! classic app keeps `HOME` and `XDG_RUNTIME_DIR`), `snap-exec` adds the app's `environment:` from `meta/snap.yaml`
+//! (GTK's, Mesa's and GStreamer's paths inside `$SNAP`), and an older snapd's menu entry runs it through
+//! `env BAMF_DESKTOP_FILE_HINT=/var/lib/snapd/desktop/applications/<snap>_<app>.desktop`. The scrub removes `SNAP`
+//! and `SNAP_*` (as VS Code's terminals do), every entry inside `$SNAP` from any variable (a variable left empty is
+//! removed, as is one left at the program's default, `SNAP_DEFAULTS`), snapd's `SNAP_LIBRARY_PATH` entries from
+//! `LD_LIBRARY_PATH` and that menu hint. Without `$SNAP` nothing changes.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -79,6 +87,83 @@ pub fn changes(
     out
 }
 
+/// Lists snap/snapcraft.yaml sets to the program's own default plus a `$SNAP` entry: once the `$SNAP` entry is gone,
+/// what is left is that default, so the variable is removed as it was before `snap run`.
+const SNAP_DEFAULTS: &[(&str, &str)] = &[
+    // glvnd's compiled-in EGL vendor folders (the snap appends its own Mesa entry).
+    (
+        "__EGL_VENDOR_LIBRARY_DIRS",
+        "/etc/glvnd/egl_vendor.d:/usr/share/glvnd/egl_vendor.d",
+    ),
+];
+
+/// The changes that give a child the environment from before `snap run` (T-PUB-08c), for the environment `vars`:
+/// (name, Some(value)) sets, (name, None) removes. Empty when `SNAP` is not an absolute path below a folder (snapd
+/// sets `/snap/<snap>/<revision>`, `/var/lib/snapd/snap/…` on Fedora).
+pub fn snap_changes(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Vec<(OsString, Option<OsString>)> {
+    let vars: Vec<(OsString, OsString)> = vars.into_iter().collect();
+    let get = |name: &str| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v);
+    let Some(snap) = get("SNAP")
+        .map(Path::new)
+        .filter(|d| d.is_absolute() && d.parent().is_some_and(|p| p.parent().is_some()))
+    else {
+        return Vec::new();
+    };
+    let instance = get("SNAP_INSTANCE_NAME")
+        .or_else(|| get("SNAP_NAME"))
+        .map(|n| n.as_bytes().to_vec());
+    let library_path: Vec<&[u8]> = get("SNAP_LIBRARY_PATH")
+        .map(|v| {
+            v.as_bytes()
+                .split(|b| *b == b':')
+                .filter(|e| !e.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for (key, value) in &vars {
+        let name = key.as_bytes();
+        if name == b"SNAP" || name.starts_with(b"SNAP_") {
+            out.push((key.clone(), None));
+        } else if name == b"BAMF_DESKTOP_FILE_HINT" {
+            let hint = instance
+                .as_ref()
+                .map(|i| [b"/var/lib/snapd/desktop/applications/".as_slice(), i, b"_"].concat());
+            if hint.is_some_and(|h| value.as_bytes().starts_with(&h)) {
+                out.push((key.clone(), None));
+            }
+        } else {
+            let ld = name == b"LD_LIBRARY_PATH";
+            let inside = |e: &[u8]| {
+                let path = Path::new(OsStr::from_bytes(e));
+                (path.is_absolute() && path.starts_with(snap)) || (ld && library_path.contains(&e))
+            };
+            if let Some(change) = without_entries(value, inside) {
+                let default = SNAP_DEFAULTS
+                    .iter()
+                    .any(|(k, d)| key == k && change.as_deref() == Some(OsStr::new(d)));
+                out.push((key.clone(), if default { None } else { change }));
+            }
+        }
+    }
+    out
+}
+
+/// `value` without the entries `drop` picks: None when nothing changes, Some(None) when nothing is left.
+fn without_entries(value: &OsStr, drop: impl Fn(&[u8]) -> bool) -> Option<Option<OsString>> {
+    let entries: Vec<&[u8]> = value.as_bytes().split(|b| *b == b':').collect();
+    let kept: Vec<&[u8]> = entries.iter().copied().filter(|e| !drop(e)).collect();
+    if kept.len() == entries.len() {
+        return None;
+    }
+    if kept.iter().all(|e| e.is_empty()) {
+        return Some(None);
+    }
+    Some(Some(OsString::from_vec(kept.join(&b':'))))
+}
+
 /// `value` without its entries inside `appdir` (and, for `XDG_DATA_DIRS`, the hook's `/usr/share` right after them):
 /// None when nothing changes, Some(None) when nothing is left.
 fn without_appdir(value: &OsStr, appdir: &Path, data_dirs: bool) -> Option<Option<OsString>> {
@@ -109,11 +194,16 @@ fn without_appdir(value: &OsStr, appdir: &Path, data_dirs: bool) -> Option<Optio
     Some(Some(OsString::from_vec(kept.join(&b':'))))
 }
 
-/// [`changes`] for this process's environment, and without `WEBKIT_FORCE_SANDBOX` (T-INV-29) or
+/// [`changes`] and [`snap_changes`] for this process's environment, and without `WEBKIT_FORCE_SANDBOX` (T-INV-29) or
 /// `WEBKIT_DISABLE_DMABUF_RENDERER` (T-INV-72) when Kodare set them for its own web processes: a WebKit app started
-/// from a Kodare terminal keeps its own choice.
+/// from a Kodare terminal keeps its own choice. None from a Flatpak sandbox: the user's programs run on the host and
+/// start from the host's environment, which has none of this (`platform::host`, T-PUB-07a).
 pub fn current() -> Vec<(OsString, Option<OsString>)> {
+    if crate::platform::host::sandboxed() {
+        return Vec::new();
+    }
     let mut out = changes(std::env::vars_os());
+    out.extend(snap_changes(std::env::vars_os()));
     if crate::platform::web_sandbox::set_by_kodare() {
         out.push((crate::platform::web_sandbox::FORCE.into(), None));
     }
@@ -123,20 +213,14 @@ pub fn current() -> Vec<(OsString, Option<OsString>)> {
     out
 }
 
-/// The value of `name` a child gets (before its own additions): e.g. the `PATH` to look programs up in.
+/// The value of `name` a child gets (before its own additions): e.g. the `PATH` to look programs up in. From a Flatpak
+/// sandbox, the host's (T-PUB-07a).
 pub fn var_os(name: &str) -> Option<OsString> {
+    if crate::platform::host::sandboxed() {
+        return crate::platform::host::env_var(name);
+    }
     match current().into_iter().find(|(k, _)| k == name) {
         Some((_, value)) => value,
         None => std::env::var_os(name),
-    }
-}
-
-/// Applies [`current`] to a `std::process::Command` (before the caller's own changes).
-pub fn apply(command: &mut std::process::Command) {
-    for (key, value) in current() {
-        match value {
-            Some(v) => command.env(key, v),
-            None => command.env_remove(key),
-        };
     }
 }

@@ -3,6 +3,7 @@
 // shortcuts (src/ui/shortcuts.ts: Ctrl+P, F6, F11, …) are stopped before they reach the terminal, in the capture phase,
 // except those in `TERMINAL_KEEPS` (Ctrl+N, DEC-000015).
 import type { Foreground } from "../ipc/types";
+import { IS_MAC } from "../ui/platform";
 import type { KeyLike } from "../ui/shortcuts";
 
 export type TerminalKeyAction = "copy" | "paste" | "contextPaste" | "find";
@@ -17,7 +18,9 @@ export type TerminalKeyAction = "copy" | "paste" | "contextPaste" | "find";
 export function terminalKeyAction(
   e: KeyLike & { code?: string },
   hasSelection = false,
+  mac: boolean = IS_MAC,
 ): TerminalKeyAction | null {
+  if (mac) return macTerminalKeyAction(e);
   if (!e.ctrlKey || e.altKey || e.metaKey) return null;
   const key = /^[a-z]$/i.test(e.key) ? e.key.toLowerCase() : (e.code ?? "");
   switch (key) {
@@ -33,6 +36,18 @@ export function terminalKeyAction(
     default:
       return null;
   }
+}
+
+/**
+ * macOS (TASK-000122): every Ctrl key reaches the program (Ctrl+C interrupts, Ctrl+V is ^V — Claude Code attaches an
+ * image with it, as in Terminal.app), and Cmd never does. Cmd+C and Cmd+V are left to the app's Edit menu: its Copy
+ * copies xterm's selection (xterm answers the copy event) and its Paste arrives as a paste event, which the pane
+ * sanitizes like every native paste (`sanitizePaste`). Only Cmd+F, the find bar, is the pane's own.
+ */
+function macTerminalKeyAction(e: KeyLike & { code?: string }): TerminalKeyAction | null {
+  if (!e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return null;
+  const key = /^[a-z]$/i.test(e.key) ? e.key.toLowerCase() : (e.code ?? "");
+  return key === "f" || key === "KeyF" ? "find" : null;
 }
 
 /** What a plain Ctrl+V does (J6, D-147). */

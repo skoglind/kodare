@@ -73,9 +73,16 @@ impl Theme {
     /// A window's initialization script: `data-theme` on `<html>` before the page's own scripts and styles. At
     /// document start `<html>` may not exist yet; it is then set as soon as the parser adds it.
     pub fn init_script(self) -> String {
+        // macOS (TASK-000122): `<html data-platform="mac">` too, before the first paint — the stylesheet's macOS
+        // fonts (`ui-monospace, Menlo`, the system UI font) key on it. Linux's script is unchanged.
+        let platform = if cfg!(target_os = "macos") {
+            "r.dataset.platform=\"mac\";"
+        } else {
+            ""
+        };
         format!(
             "(()=>{{const t=\"{}\";const set=()=>{{const r=document.documentElement;if(!r)return false;\
-             r.dataset.theme=t;return true}};if(!set()){{const o=new MutationObserver(()=>{{if(set())o.disconnect()}});\
+             r.dataset.theme=t;{platform}return true}};if(!set()){{const o=new MutationObserver(()=>{{if(set())o.disconnect()}});\
              o.observe(document,{{childList:true}})}}}})()",
             self.name()
         )

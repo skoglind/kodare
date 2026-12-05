@@ -9,13 +9,13 @@
 //!
 //! A project has two files (Q2, D-132, D-137, D-147): the shareable `<root>/.kodare/config.json`, committed with the
 //! project ([`SHAREABLE`] keys only: Jira's site and project keys, the widgets' choice and order, an AI workspace folder
-//! inside the project, the project's own exclude patterns), and the local `<root>/.kodare/settings.json`. Read order:
+//! inside the project, the project's own exclude patterns, its indentation), and the local `<root>/.kodare/settings.json`. Read order:
 //! global < config.json < settings.json. A key config.json may not hold (e-mail, absolute or outside paths, anything
 //! machine-specific) is reported and ignored there.
 //!
 //! Project settings are untrusted (ADR-0002): only `explorer.exclude`, `aiWorkspace.directory`,
-//! `search.includeIgnored`, the GitHub widget's choices and the widgets' choices with Jira's site and filter
-//! ([`PROJECT_OVERRIDES`], D-109, D-111) are read from them.
+//! `search.includeIgnored`, the GitHub widget's choices, the widgets' choices with Jira's site and filter and the
+//! indentation ([`PROJECT_OVERRIDES`], D-109, D-111, TASK-000103) are read from them.
 //! Global-only keys such as `terminal.shell` (command execution) or `claude.autoInstall` are ignored there with a
 //! notice.
 //!
@@ -36,7 +36,8 @@ pub const SETTINGS_FILE: &str = "settings.json";
 pub const SHARED_CONFIG_FILE: &str = "config.json";
 /// The keys `.kodare/config.json` may set (D-137): Jira's site and project keys, the widgets' choice and order, the
 /// AI workspace folder when it is a relative path inside the project, and the project's own `explorer.exclude`
-/// patterns (SET-07, D-198: they describe the repository, not the machine). Everything else — the e-mail, tokens,
+/// patterns (SET-07, D-198: they describe the repository, not the machine) and its indentation (`documents.indentWith`,
+/// `documents.tabWidth`, TASK-000103: a convention of the code, as `.editorconfig` is). Everything else — the e-mail, tokens,
 /// absolute paths and paths outside the project, machine-specific values — stays in the local `settings.json`.
 pub const SHAREABLE: &[&str] = &[
     "jira.url",
@@ -45,12 +46,14 @@ pub const SHAREABLE: &[&str] = &[
     "workspace.widgets",
     "aiWorkspace.directory",
     "explorer.exclude",
+    "documents.indentWith",
+    "documents.tabWidth",
 ];
 pub const DEFAULT_AI_WORKSPACE: &str = "workspace";
 pub const FONT_SIZE_MIN: f64 = 6.0;
 pub const FONT_SIZE_MAX: f64 = 72.0;
 /// The most scrollback lines per terminal (T-INV-71, STAB-19, D-276): about 230 MB of the web process per terminal at
-/// 160 columns (xterm.js keeps about 2.3 KB per line; workspace/quality/memory-startup-2026-11-30.md).
+/// 160 columns (xterm.js keeps about 2.3 KB per line; .kodare/workspace/quality/memory-startup-2026-11-30.md).
 pub const SCROLLBACK_MAX: u32 = 100_000;
 /// The prompt of new shells unless set (F14-09).
 pub const DEFAULT_PROMPT: &str = "> ";
@@ -72,7 +75,8 @@ pub const CLAUDE_CHOICES_MAX: usize = 20;
 pub const CLAUDE_CHOICE_LEN_MAX: usize = 64;
 /// The default size of the editor's text (`documents.fontSize`, T-INV-73, DOC-06), as the terminal's.
 pub const EDITOR_FONT_SIZE_DEFAULT: f64 = 13.0;
-/// `documents.tabWidth` (T-INV-61, DOC-02, D-197): how many columns a tab is shown as in the editor.
+/// `documents.tabWidth` (T-INV-61, DOC-02, D-197): how many columns a tab is shown as in the editor, and the spaces per
+/// level when `documents.indentWith` is `spaces` (TASK-000103). A project may set its own.
 pub const TAB_WIDTH_MIN: u32 = 1;
 pub const TAB_WIDTH_MAX: u32 = 16;
 pub const TAB_WIDTH_DEFAULT: u32 = 4;
@@ -118,6 +122,91 @@ pub fn prompt_problem(prompt: &str) -> Option<String> {
     None
 }
 
+/// `claude.args` (TASK-000114, DEC-000051): the most arguments, and the longest one in characters.
+pub const CLAUDE_ARGS_MAX: usize = 32;
+pub const CLAUDE_ARG_LEN_MAX: usize = 1024;
+
+/// Why `args` cannot be Claude Code's start arguments (`claude.args`, TASK-000114), if they cannot: more than
+/// [`CLAUDE_ARGS_MAX`], an empty one, one over [`CLAUDE_ARG_LEN_MAX`] characters, or one with a control character (a
+/// NUL cannot be an argument at all) or a backslash (fish reads a backslash inside single quotes specially, so the
+/// launcher could not pass it on unchanged, as for `claude.path`). Each is given to Claude Code as one argument; no
+/// shell splits or expands it.
+pub fn claude_args_problem(args: &[String]) -> Option<String> {
+    if args.len() > CLAUDE_ARGS_MAX {
+        return Some(format!("may hold at most {CLAUDE_ARGS_MAX} arguments"));
+    }
+    if args.iter().any(String::is_empty) {
+        return Some("may not hold an empty argument".into());
+    }
+    if args.iter().any(|a| a.chars().count() > CLAUDE_ARG_LEN_MAX) {
+        return Some(format!(
+            "may not hold an argument over {CLAUDE_ARG_LEN_MAX} characters"
+        ));
+    }
+    if args
+        .iter()
+        .any(|a| a.chars().any(|c| c == '\\' || c.is_control()))
+    {
+        return Some("may not contain a backslash or a control character".into());
+    }
+    None
+}
+
+/// The start arguments Settings may write (`claude.args`, TASK-000114, D-077): only ones that neither make Claude
+/// Code run another program (`--settings` hooks, `--mcp-config`, `--plugin-dir`, …) nor skip one of its permission
+/// questions (`--dangerously-skip-permissions`, `--permission-mode acceptEdits`, `--allowedTools`, …): `--model
+/// <name>`, `--effort <level>`, `--permission-mode default|plan` (each also as `--flag=value`) and `--verbose`. A name
+/// or level is a word of letters, digits and `.-_[]` not starting with `-`. Any other argument is taken from a
+/// hand-edited settings.json only, never from the frontend: a compromised page could otherwise turn its settings into
+/// command execution at the next start. Names the first argument Settings may not write.
+pub fn claude_args_settings_problem(args: &[String]) -> Option<String> {
+    let word = |v: &str| {
+        (1..=CLAUDE_CHOICE_LEN_MAX).contains(&v.chars().count())
+            && !v.starts_with('-')
+            && v.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']'))
+    };
+    let value_ok = |flag: &str, v: &str| match flag {
+        "--model" | "--effort" => word(v),
+        "--permission-mode" => matches!(v, "default" | "plan"),
+        _ => false,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let ok = if arg == "--verbose" {
+            true
+        } else if let Some((flag, v)) = arg.split_once('=') {
+            value_ok(flag, v)
+        } else if matches!(arg, "--model" | "--effort" | "--permission-mode") {
+            i += 1;
+            args.get(i).is_some_and(|v| value_ok(arg, v))
+        } else {
+            false
+        };
+        if !ok {
+            let shown = match args.get(i) {
+                Some(v) if v != arg => format!("{arg} {v}"),
+                _ => arg.to_owned(),
+            };
+            return Some(format!(
+                "Settings only sets --model, --effort, --permission-mode default or plan, and --verbose; \
+                 \"{shown}\" is set in settings.json by hand"
+            ));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// What `settings_write_global` says about a `claude.args` value the frontend sends (D-077), if it may not write it:
+/// [`claude_args_problem`], then [`claude_args_settings_problem`]. `null` (removing the key) may always be written; a
+/// value of another shape is left to the settings reader's own check.
+pub fn claude_args_write_problem(value: &serde_json::Value) -> Option<String> {
+    let args: Vec<String> = serde_json::from_value(value.clone()).ok()?;
+    claude_args_problem(&args).or_else(|| claude_args_settings_problem(&args))
+}
+
 /// Keys that are only valid in global settings.
 const GLOBAL_ONLY: &[&str] = &[
     "terminal.fontSize",
@@ -134,6 +223,7 @@ const GLOBAL_ONLY: &[&str] = &[
     "claude.resumeFromWorklog",
     "claude.autoInstall",
     "claude.path",
+    "claude.args",
     "claude.pollSeconds",
     "claude.pollUnfocusedSeconds",
     "claude.notifyWaiting",
@@ -147,8 +237,9 @@ const GLOBAL_ONLY: &[&str] = &[
     "documents.fontFamily",
     "documents.fontSize",
     "documents.defaultMode",
-    "documents.tabWidth",
     "documents.inlineBlame",
+    "documents.scrollPastEnd",
+    "documents.minimap",
     "documents.openIn",
     "appearance.theme",
     "appearance.zoom",
@@ -163,7 +254,8 @@ const GLOBAL_ONLY: &[&str] = &[
 /// leaves out keeps the value of the global file (where they were kept before D-111), else the default. Nothing that
 /// runs a program. Jira's site is among them: the API token is kept per site, so it only ever goes to the site it was
 /// saved for, and the environment's token only to the global file's site; a site only a project's file names is used
-/// once the user confirmed it for that project (J4, `jira_site`).
+/// once the user confirmed it for that project (J4, `jira_site`). The indentation too (TASK-000103): a project's
+/// tabs or spaces and width over the global default.
 pub const PROJECT_OVERRIDES: &[&str] = &[
     "workspace.widgets",
     "workspace.agents.max",
@@ -173,12 +265,16 @@ pub const PROJECT_OVERRIDES: &[&str] = &[
     "jira.statusCategories",
     "jira.projects",
     "jira.refreshMinutes",
+    "documents.indentWith",
+    "documents.tabWidth",
 ];
 /// Keys that hold secrets: never read from any settings file (REQ-CRED-01); the Jira token lives in the system's
 /// credential store (M11). Present, they get a notice.
 const SECRETS: &[&str] = &["jira.token", "jira.apiToken"];
 /// Global keys the frontend may write (`settings_write_global`, AC-M9-03). Keys that run programs or download and
 /// run an installer (`terminal.shell`, `claude.path`, `claude.autoInstall`) are changed by hand only, so a compromised page cannot turn its settings into command execution (D-077).
+/// `claude.args` is here, but `settings_write_global` writes only the arguments [`claude_args_settings_problem`]
+/// allows (TASK-000114).
 pub const WRITABLE: &[&str] = &[
     "terminal.fontSize",
     "terminal.fontFamily",
@@ -193,6 +289,7 @@ pub const WRITABLE: &[&str] = &[
     "aiWorkspace.defaultDirectory",
     "claude.autoStart",
     "claude.resumeFromWorklog",
+    "claude.args",
     "claude.pollSeconds",
     "claude.pollUnfocusedSeconds",
     "claude.notifyWaiting",
@@ -212,8 +309,11 @@ pub const WRITABLE: &[&str] = &[
     "documents.fontFamily",
     "documents.fontSize",
     "documents.defaultMode",
+    "documents.indentWith",
     "documents.tabWidth",
     "documents.inlineBlame",
+    "documents.scrollPastEnd",
+    "documents.minimap",
     "documents.openIn",
     "appearance.theme",
     "appearance.zoom",
@@ -241,6 +341,9 @@ pub const WIDGET_IDS: &[&str] = &[
     "tasksTab",
     "decisionsTab",
 ];
+/// The widgets off in the default list (TASK-000109, DEC-000051 `default_tabs`): the tabs of their own but Tasks and
+/// Decisions. A list that names them keeps its choice; the tab row's ⌄ turns them on.
+pub const WIDGETS_OFF_BY_DEFAULT: &[&str] = &["jira", "activity", "changelog"];
 /// A tab a list does not name follows its widget's choice (TASK-000051): a list written before the tabs had entries
 /// of their own keeps what it showed — a hidden Tasks widget had no Tasks tab either.
 pub const TAB_FOLLOWS: &[(&str, &str)] = &[("tasksTab", "tasks"), ("decisionsTab", "decisions")];
@@ -254,8 +357,8 @@ const PROJECT_ONLY: &[&str] = &[
     "jira.jql",
 ];
 /// Project keys the frontend may write (`settings_write_project`, D-103, D-111): the widgets' choices, Jira's site
-/// and filter, the AI workspace folder (a plain relative path) and the project's own exclude patterns (SET-07);
-/// nothing that runs a program.
+/// and filter, the AI workspace folder (a plain relative path), the project's own exclude patterns (SET-07) and its
+/// indentation (TASK-000103); nothing that runs a program.
 pub const PROJECT_WRITABLE: &[&str] = &[
     "aiWorkspace.directory",
     "explorer.exclude",
@@ -272,6 +375,8 @@ pub const PROJECT_WRITABLE: &[&str] = &[
     "jira.projects",
     "jira.refreshMinutes",
     "jira.jql",
+    "documents.indentWith",
+    "documents.tabWidth",
 ];
 const SHARED: &[&str] = &["explorer.exclude"];
 /// Upper bounds for `explorer.exclude` (D-027).
@@ -375,10 +480,20 @@ pub struct DocumentsSettings {
     pub font_size: f64,
     /// `documents.defaultMode`: the mode a text or code file with a View opens in (default `view`, REQ-DOC-08).
     pub default_mode: TextMode,
-    /// `documents.tabWidth`: columns per tab in the editor ([`TAB_WIDTH_MIN`]..=[`TAB_WIDTH_MAX`], default 4; T-INV-61).
+    /// `documents.indentWith`: what Tab and Enter indent with where a file does not tell (TASK-000103, DEC-000049):
+    /// `auto` (the language's usual indentation, default), `tabs` or `spaces`. A project may set its own.
+    pub indent_with: IndentWith,
+    /// `documents.tabWidth`: columns per tab in the editor, and spaces per level with `indentWith: spaces`
+    /// ([`TAB_WIDTH_MIN`]..=[`TAB_WIDTH_MAX`], default 4; T-INV-61). A project may set its own.
     pub tab_width: u32,
     /// `documents.inlineBlame`: the caret line's Git blame in the editor (D-097; default on; T-INV-35, WA-08).
     pub inline_blame: bool,
+    /// `documents.scrollPastEnd`: the editor scrolls on past the last line by about a view's height, as Sublime Text's
+    /// `scroll_past_end` (TASK-000097; default on).
+    pub scroll_past_end: bool,
+    /// `documents.minimap`: a narrow overview of the whole text at the editor's right edge in the Documents window,
+    /// with the visible part marked; a click or drag scrolls there (TASK-000096; default on).
+    pub minimap: bool,
     /// `documents.openIn`: where files, diffs and histories open — the Documents panel or the Documents window
     /// (TASK-000090, DEC-000042 `setting`; default the panel).
     pub open_in: OpenIn,
@@ -391,8 +506,11 @@ impl Default for DocumentsSettings {
             font_family: String::new(),
             font_size: EDITOR_FONT_SIZE_DEFAULT,
             default_mode: TextMode::View,
+            indent_with: IndentWith::Auto,
             tab_width: TAB_WIDTH_DEFAULT,
             inline_blame: true,
+            scroll_past_end: true,
+            minimap: true,
             open_in: OpenIn::Panel,
         }
     }
@@ -414,6 +532,29 @@ impl TextMode {
         match value {
             "view" => Some(Self::View),
             "edit" => Some(Self::Edit),
+            _ => None,
+        }
+    }
+}
+
+/// What Tab and Enter indent with where neither `.editorconfig` nor the file itself tells (`documents.indentWith`,
+/// TASK-000103, DEC-000049): the language's usual indentation, tabs, or spaces (`documents.tabWidth` per level).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum IndentWith {
+    #[default]
+    Auto,
+    Tabs,
+    Spaces,
+}
+
+impl IndentWith {
+    /// The setting's value as written in settings.json; None for anything else.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "auto" => Some(Self::Auto),
+            "tabs" => Some(Self::Tabs),
+            "spaces" => Some(Self::Spaces),
             _ => None,
         }
     }
@@ -590,6 +731,13 @@ pub struct ClaudeSettings {
     pub auto_install: bool,
     /// Absolute path of the `claude` executable; `None` searches `PATH` and `~/.local/bin`.
     pub path: Option<String>,
+    /// `claude.args` (TASK-000114): given to Claude Code, each as one argument, when Kodare starts it in the upper
+    /// terminal — after `--settings <hooks file>`, before the first prompt. Global only: a project's file cannot change
+    /// how Claude Code runs. Default empty.
+    pub args: Vec<String>,
+    /// Whether Settings may write `args` as they are ([`claude_args_settings_problem`]); false: shown read-only and
+    /// changed in settings.json by hand.
+    pub args_editable: bool,
     /// Type the "read the worklog and continue" line when Claude Code starts in the Claude terminal (REQ-WLOG-03).
     pub resume_from_worklog: bool,
     /// How often the Agents source asks `claude agents --json` while shown, focused / not focused (AC-M10-04).
@@ -613,6 +761,8 @@ impl Default for ClaudeSettings {
             auto_start: true,
             auto_install: true,
             path: None,
+            args: Vec::new(),
+            args_editable: true,
             resume_from_worklog: true,
             poll_seconds: 15,
             poll_unfocused_seconds: 60,
@@ -716,7 +866,7 @@ impl Default for WorkspaceSettings {
                 .iter()
                 .map(|id| WidgetSetting {
                     id: (*id).to_owned(),
-                    visible: true,
+                    visible: !WIDGETS_OFF_BY_DEFAULT.contains(id),
                 })
                 .collect(),
             agents: AgentsSettings::default(),
@@ -781,6 +931,7 @@ pub const SHORTCUT_IDS: &[&str] = &[
     "nextDecision",
     "decisionInbox",
     "documentsWindow",
+    "documentsTerminal",
     "saveDocument",
     "saveDocumentAs",
     "saveAllDocuments",
@@ -915,6 +1066,9 @@ pub struct ProjectSettings {
     pub jira_projects: Option<Vec<String>>,
     pub jira_refresh_minutes: Option<u32>,
     pub jira_jql: Option<String>,
+    /// The project's own indentation (TASK-000103); `None` keeps the global value.
+    pub indent_with: Option<IndentWith>,
+    pub tab_width: Option<u32>,
     /// Whether the file sets `explorer.exclude` (an empty list included): a set list wins over config.json's, as every
     /// other key (Q2). Not sent with the settings.
     #[serde(skip)]
@@ -945,11 +1099,22 @@ pub struct SharedConfig {
     /// The project's own `explorer.exclude` patterns (SET-07), from the file `sources` names for it; the effective list
     /// adds them to the global ones.
     pub exclude: Vec<String>,
+    /// The project's own indentation (TASK-000103), from the files `sources` names; `None`: the global value applies.
+    pub documents: ProjectDocuments,
     /// Whether Git sees `config.json`, and the offered change of `.kodare/.gitignore` when it does not.
     pub gitignore: crate::project::gitignore::GitignoreStatus,
     /// In the Kodare layout (the AI workspace is `.kodare/`, TASK-000078): what of `.kodare/` is shared in Git, chosen
     /// per folder (DEC-000025); `config.json` follows it and the `gitignore` offer does not apply. None otherwise.
     pub layout: Option<crate::project::layout::ShareStatus>,
+}
+
+/// The editor settings a project sets itself (TASK-000103): what Settings › Project shows as its own, beside
+/// "Default: …" (the global value).
+#[derive(Debug, Clone, PartialEq, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDocuments {
+    pub indent_with: Option<IndentWith>,
+    pub tab_width: Option<u32>,
 }
 
 /// Settings as seen by one project (or globally when no project is given).
@@ -1348,6 +1513,32 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// `documents.tabWidth` (T-INV-61, TASK-000103): [`TAB_WIDTH_MIN`]..=[`TAB_WIDTH_MAX`] columns, in the global file
+    /// and a project's.
+    fn tab_width(&mut self) -> Option<u32> {
+        let width = self.get::<u32>("documents.tabWidth", "a whole number of columns")?;
+        if (TAB_WIDTH_MIN..=TAB_WIDTH_MAX).contains(&width) {
+            Some(width)
+        } else {
+            self.reject(
+                "documents.tabWidth",
+                &format!("must be between {TAB_WIDTH_MIN} and {TAB_WIDTH_MAX}"),
+            );
+            None
+        }
+    }
+
+    /// `documents.indentWith` (TASK-000103): `"auto"`, `"tabs"` or `"spaces"`, in the global file and a project's.
+    fn indent_with(&mut self) -> Option<IndentWith> {
+        const CHOICES: &str = "\"auto\", \"tabs\" or \"spaces\"";
+        let with = self.get::<String>("documents.indentWith", CHOICES)?;
+        let parsed = IndentWith::parse(&with);
+        if parsed.is_none() {
+            self.reject("documents.indentWith", &format!("must be {CHOICES}"));
+        }
+        parsed
+    }
+
     /// An AI workspace folder (`aiWorkspace.directory`, `aiWorkspace.defaultDirectory`): any relative or absolute
     /// path, see [`crate::aiws::resolve::value_problem`] (T-M5-01). Where a project's value may lead is decided when
     /// it is used (D-112), not here.
@@ -1689,6 +1880,10 @@ pub fn load_global(path: &Path, notices: &mut Vec<String>) -> GlobalSettings {
         if r.failed("claude.path") {
             s.claude.path = p.claude.path;
         }
+        if r.failed("claude.args") {
+            s.claude.args = p.claude.args;
+            s.claude.args_editable = p.claude.args_editable;
+        }
         if r.failed("claude.pollSeconds") {
             s.claude.poll_seconds = p.claude.poll_seconds;
         }
@@ -1758,8 +1953,17 @@ pub fn load_global(path: &Path, notices: &mut Vec<String>) -> GlobalSettings {
         if r.failed("documents.tabWidth") {
             s.documents.tab_width = p.documents.tab_width;
         }
+        if r.failed("documents.indentWith") {
+            s.documents.indent_with = p.documents.indent_with;
+        }
         if r.failed("documents.inlineBlame") {
             s.documents.inline_blame = p.documents.inline_blame;
+        }
+        if r.failed("documents.scrollPastEnd") {
+            s.documents.scroll_past_end = p.documents.scroll_past_end;
+        }
+        if r.failed("documents.minimap") {
+            s.documents.minimap = p.documents.minimap;
         }
         if r.failed("documents.openIn") {
             s.documents.open_in = p.documents.open_in;
@@ -1885,6 +2089,15 @@ pub fn read_global_keys(r: &mut Reader<'_>, s: &mut GlobalSettings) {
             r.reject("claude.path", "must be an absolute path");
         }
     }
+    if let Some(args) = r.get::<Vec<String>>("claude.args", "an array of strings") {
+        match claude_args_problem(&args) {
+            Some(problem) => r.reject("claude.args", &problem),
+            None => {
+                s.claude.args_editable = claude_args_settings_problem(&args).is_none();
+                s.claude.args = args;
+            }
+        }
+    }
     for (key, slot) in [
         ("claude.pollSeconds", &mut s.claude.poll_seconds),
         (
@@ -1920,6 +2133,12 @@ pub fn read_global_keys(r: &mut Reader<'_>, s: &mut GlobalSettings) {
     }
     if let Some(blame) = r.get::<bool>("documents.inlineBlame", "true or false") {
         s.documents.inline_blame = blame;
+    }
+    if let Some(past) = r.get::<bool>("documents.scrollPastEnd", "true or false") {
+        s.documents.scroll_past_end = past;
+    }
+    if let Some(minimap) = r.get::<bool>("documents.minimap", "true or false") {
+        s.documents.minimap = minimap;
     }
     if let Some(check) = r.get::<bool>("updates.check", "true or false") {
         s.updates.check = check;
@@ -2019,15 +2238,11 @@ fn read_look_keys(r: &mut Reader<'_>, s: &mut GlobalSettings) {
             None => r.reject("documents.openIn", &format!("must be {PLACES}")),
         }
     }
-    if let Some(width) = r.get::<u32>("documents.tabWidth", "a whole number of columns") {
-        if (TAB_WIDTH_MIN..=TAB_WIDTH_MAX).contains(&width) {
-            s.documents.tab_width = width;
-        } else {
-            r.reject(
-                "documents.tabWidth",
-                &format!("must be between {TAB_WIDTH_MIN} and {TAB_WIDTH_MAX}"),
-            );
-        }
+    if let Some(width) = r.tab_width() {
+        s.documents.tab_width = width;
+    }
+    if let Some(with) = r.indent_with() {
+        s.documents.indent_with = with;
     }
     if let Some(days) = r.get::<u32>("decisions.archiveAfterDays", "a whole number of days") {
         if days <= ARCHIVE_DAYS_MAX {
@@ -2147,6 +2362,16 @@ pub fn load_project(root: &Path, notices: &mut Vec<String>) -> ProjectSettings {
             shared.ai_workspace.directory.is_some(),
         ),
         ("explorer.exclude", local.exclude_set, shared.exclude_set),
+        (
+            "documents.indentWith",
+            local.indent_with.is_some(),
+            shared.indent_with.is_some(),
+        ),
+        (
+            "documents.tabWidth",
+            local.tab_width.is_some(),
+            shared.tab_width.is_some(),
+        ),
     ] {
         if in_local {
             sources.insert(key.to_owned(), ProjectSource::Local);
@@ -2158,6 +2383,8 @@ pub fn load_project(root: &Path, notices: &mut Vec<String>) -> ProjectSettings {
     local.jira_projects = local.jira_projects.or(shared.jira_projects);
     local.jira_jql = local.jira_jql.or(shared.jira_jql);
     local.widgets = local.widgets.or(shared.widgets);
+    local.indent_with = local.indent_with.or(shared.indent_with);
+    local.tab_width = local.tab_width.or(shared.tab_width);
     local.ai_workspace.directory = local
         .ai_workspace
         .directory
@@ -2212,6 +2439,12 @@ fn load_shared(root: &Path, notices: &mut Vec<String>) -> ProjectSettings {
             s.explorer.exclude = p.explorer.exclude;
             s.exclude_set = p.exclude_set;
         }
+        if r.failed("documents.indentWith") {
+            s.indent_with = p.indent_with;
+        }
+        if r.failed("documents.tabWidth") {
+            s.tab_width = p.tab_width;
+        }
     }
     remember(
         &path,
@@ -2239,6 +2472,8 @@ pub fn read_shared_keys(r: &mut Reader, s: &mut ProjectSettings) {
         s.explorer.exclude = exclude;
         s.exclude_set = true;
     }
+    s.indent_with = r.indent_with();
+    s.tab_width = r.tab_width();
     let local_only: Vec<&str> = PROJECT_ONLY
         .iter()
         .chain(PROJECT_OVERRIDES)
@@ -2325,6 +2560,12 @@ fn load_local(root: &Path, notices: &mut Vec<String>) -> ProjectSettings {
         if r.failed("jira.jql") {
             s.jira_jql = p.jira_jql;
         }
+        if r.failed("documents.indentWith") {
+            s.indent_with = p.indent_with;
+        }
+        if r.failed("documents.tabWidth") {
+            s.tab_width = p.tab_width;
+        }
     }
     remember(
         &path,
@@ -2362,12 +2603,15 @@ pub fn read_project_keys(r: &mut Reader, s: &mut ProjectSettings) {
     s.jira_email = r.jira_email();
     s.jira_refresh_minutes = r.jira_refresh_minutes();
     s.jira_jql = r.jira_jql();
+    s.indent_with = r.indent_with();
+    s.tab_width = r.tab_width();
 }
 
 /// Merges global and (optional) project settings: project exclude patterns extend the global ones; the widgets'
-/// choices a project sets replace the global ones (D-109).
+/// choices a project sets replace the global ones (D-109), its indentation the global one (TASK-000103).
 pub fn merge(global: GlobalSettings, project: Option<ProjectSettings>) -> EffectiveSettings {
     let mut exclude = global.explorer.exclude;
+    let mut documents = global.documents;
     let mut project_directory = None;
     let mut workspace = global.workspace;
     let mut jira = global.jira;
@@ -2400,6 +2644,12 @@ pub fn merge(global: GlobalSettings, project: Option<ProjectSettings>) -> Effect
             jira.refresh_minutes = minutes;
         }
         jira.jql = p.jira_jql;
+        if let Some(with) = p.indent_with {
+            documents.indent_with = with;
+        }
+        if let Some(width) = p.tab_width {
+            documents.tab_width = width;
+        }
         for pattern in p.explorer.exclude {
             if !exclude.contains(&pattern) {
                 exclude.push(pattern);
@@ -2424,7 +2674,7 @@ pub fn merge(global: GlobalSettings, project: Option<ProjectSettings>) -> Effect
         workspace,
         jira,
         keyboard: global.keyboard,
-        documents: global.documents,
+        documents,
         appearance: global.appearance,
         updates: global.updates,
         integration: global.integration,
@@ -2454,6 +2704,13 @@ pub fn load(config_dir: Option<&Path>, project_root: Option<&Path>) -> SettingsL
         .as_ref()
         .map(|p| p.explorer.exclude.clone())
         .unwrap_or_default();
+    let project_documents = project
+        .as_ref()
+        .map(|p| ProjectDocuments {
+            indent_with: p.indent_with,
+            tab_width: p.tab_width,
+        })
+        .unwrap_or_default();
     let settings = merge(global, project);
     if let Some(problem) = crate::fs::exclude::Exclude::problem(&settings.explorer.exclude) {
         notices.push(format!(
@@ -2465,6 +2722,7 @@ pub fn load(config_dir: Option<&Path>, project_root: Option<&Path>) -> SettingsL
         sources: project_sources.unwrap_or_default(),
         movable: movable_keys(root),
         exclude: project_exclude,
+        documents: project_documents,
         gitignore: crate::project::gitignore::status(root),
         layout: crate::project::layout::is_layout(
             root,

@@ -19,7 +19,6 @@
 import { createStore, type StoreApi } from "zustand/vanilla";
 import type { ClaudeStatus, SessionStatus, TerminalRole } from "../ipc/types";
 import type { SaveOutcome } from "../terminal/claudeWorklog";
-import type { SessionOwner } from "../terminal/statusPoller";
 import * as D from "./documents";
 import type { DocumentsStoreApi } from "./documentsStore";
 
@@ -43,10 +42,16 @@ export interface OtherUnsaved {
   show(): void;
 }
 
+/** Which terminal a running job is in: one of the main window's two, or the Documents window's (TASK-000117). */
+export type JobTerminal = TerminalRole | "documents";
+
+/** A terminal's status with whose terminal it is, as the close questions read it. */
+export type TerminalOfProject = SessionStatus & { projectId: string; role: JobTerminal };
+
 export interface JobItem {
   projectId: string;
   project: string;
-  role: TerminalRole;
+  role: JobTerminal;
   /** Claude Code runs in it (otherwise another program). */
   claude: boolean;
   /** Claude Code is idle by its hooks, but its prompt holds text not sent (PR-B-13): the close would lose it. */
@@ -68,7 +73,14 @@ export interface SavingItem {
 export type CloseQuestion =
   | { kind: "saving"; window: boolean; items: SavingItem[] }
   | { kind: "unsaved"; window: boolean; items: UnsavedItem[] }
-  | { kind: "jobs"; window: boolean; items: JobItem[]; unknown?: string };
+  | {
+      kind: "jobs";
+      window: boolean;
+      items: JobItem[];
+      unknown?: string;
+      /** What closes, named in the title when it is not Kodare or a project ("the Documents window", TASK-000117). */
+      subject?: string;
+    };
 
 export type CloseAnswer = "save" | "discard" | "close" | "cancel";
 
@@ -88,8 +100,11 @@ export interface CloseFlowDeps {
   other?(projectId: string): readonly OtherUnsaved[];
   /** Shows a document: its project active, Documents visible, its tab active (its save dialog, a failed save). */
   show(projectId: string, docId: string): void;
-  /** The status of the projects' terminals now; rejects when they cannot be checked. */
-  terminals(projectIds: readonly string[]): Promise<(SessionStatus & SessionOwner)[]>;
+  /**
+   * The status of the projects' terminals now — the Documents window's too (TASK-000117); rejects when they cannot
+   * be checked.
+   */
+  terminals(projectIds: readonly string[]): Promise<TerminalOfProject[]>;
   /**
    * Whether the Claude Code in a terminal session may have unsent text in its prompt (the unsent-input proxy,
    * T-SAFE-02). An idle Claude Code with unsent text is listed with the running jobs (PR-B-13).
@@ -142,6 +157,39 @@ export const isRunningJob = (
   (foreground === "claude" && !(claude?.state === "idle" && claude.detail !== "background"));
 
 const itemKey = (i: { projectId: string; id: string }) => `${i.projectId}\0${i.id}`;
+
+/**
+ * The question about running jobs, or null when nothing runs: the terminals listed with a job (an idle Claude Code
+ * with unsent prompt text too, PR-B-13); a failed check asks anyway, saying so (F-T-M4-06-06). The Documents window
+ * asks with it too (TASK-000117).
+ */
+export async function jobsQuestion(
+  terminals: () => Promise<TerminalOfProject[]>,
+  names: ReadonlyMap<string, string>,
+  window: boolean,
+  unsentOf?: (sessionId: string) => boolean,
+): Promise<Extract<CloseQuestion, { kind: "jobs" }> | null> {
+  try {
+    const jobs = (await terminals()).flatMap((s): JobItem[] => {
+      const running = isRunningJob(s.foreground, s.claude);
+      // Idle by its hooks, but the user's text is still in its prompt: closing would lose it (PR-B-13).
+      const unsent = !running && s.foreground === "claude" && !!unsentOf?.(s.sessionId);
+      if (!running && !unsent) return [];
+      const item: JobItem = {
+        projectId: s.projectId,
+        project: names.get(s.projectId) ?? "",
+        role: s.role,
+        claude: s.foreground === "claude",
+      };
+      return [unsent ? { ...item, unsent: true } : item];
+    });
+    return jobs.length > 0 ? { kind: "jobs", window, items: jobs } : null;
+  } catch (e) {
+    const reason =
+      e instanceof Error ? e.message : String((e as { message?: unknown })?.message ?? e);
+    return { kind: "jobs", window, items: [], unknown: reason };
+  }
+}
 
 export function createCloseFlow(deps: CloseFlowDeps): CloseFlow {
   let answered: ((answer: CloseAnswer) => void) | null = null;
@@ -256,27 +304,12 @@ export function createCloseFlow(deps: CloseFlowDeps): CloseFlow {
     }
     // Always asked: the answer also records each terminal's directory (AC-M4-12). A failed check asks anyway.
     const names = new Map(deps.projects().map((p) => [p.id, p.name]));
-    let question: CloseQuestion | null = null;
-    try {
-      const jobs = (await deps.terminals(projectIds)).flatMap((s): JobItem[] => {
-        const running = isRunningJob(s.foreground, s.claude);
-        // Idle by its hooks, but the user's text is still in its prompt: closing would lose it (PR-B-13).
-        const unsent = !running && s.foreground === "claude" && !!deps.unsent?.(s.sessionId);
-        if (!running && !unsent) return [];
-        const item: JobItem = {
-          projectId: s.projectId,
-          project: names.get(s.projectId) ?? "",
-          role: s.role,
-          claude: s.foreground === "claude",
-        };
-        return [unsent ? { ...item, unsent: true } : item];
-      });
-      if (jobs.length > 0) question = { kind: "jobs", window: options.window, items: jobs };
-    } catch (e) {
-      const reason =
-        e instanceof Error ? e.message : String((e as { message?: unknown })?.message ?? e);
-      question = { kind: "jobs", window: options.window, items: [], unknown: reason };
-    }
+    const question = await jobsQuestion(
+      () => deps.terminals(projectIds),
+      names,
+      options.window,
+      deps.unsent,
+    );
     if (question && (await askFirst(question)) !== "close") return false;
     // Confirmed: only now is Claude Code asked to save its status (S-B2), while everything is still open.
     const save = await deps.claudeSave?.(projectIds).catch(() => null);

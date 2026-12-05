@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kodare_lib::pty::manager::{PtyManager, Role};
+use kodare_lib::pty::manager::{PtyManager, Role, Slot};
 use kodare_lib::pty::session::{session_members, SessionEvent, SpawnSpec};
 
 mod support;
@@ -14,7 +14,13 @@ fn sh(cwd: &Path) -> SpawnSpec {
         program: PathBuf::from("/bin/sh"),
         args: vec![],
         cwd: cwd.to_path_buf(),
-        env: vec![("PS1".into(), "$ ".into()), ("ENV".into(), "".into())],
+        // An empty HISTFILE: the interactive shell (bash as `sh`) keeps no history, so the commands typed here never
+        // end up in the user's own `~/.bash_history` (TASK-000115).
+        env: vec![
+            ("PS1".into(), "$ ".into()),
+            ("ENV".into(), "".into()),
+            ("HISTFILE".into(), "".into()),
+        ],
         env_remove: vec![],
         cols: 80,
         rows: 24,
@@ -45,6 +51,21 @@ fn eventually(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
     }
 }
 
+/// The output once it has stopped changing for 300 ms (at most 5 s): a command's echo can still be arriving after the
+/// shell already counts as busy (the macOS runners, TASK-000023), so a snapshot taken at once is not "before".
+fn quiet(out: &Out) -> String {
+    let mut before = text(out);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        let now = text(out);
+        if now == before || Instant::now() > deadline {
+            return now;
+        }
+        before = now;
+    }
+}
+
 fn gone(sid: i32) -> bool {
     session_members(sid).is_empty()
 }
@@ -67,7 +88,7 @@ fn two_sessions_are_isolated() {
         text(&out_a).contains("marker-a\r\n")
     });
     assert_eq!(
-        std::fs::read_link(format!("/proc/{}/cwd", m.pid(&b).unwrap())).unwrap(),
+        kodare_lib::platform::process::cwd(m.pid(&b).unwrap()).unwrap(),
         root
     );
     m.write(&b, b"echo \"b:${ONLY_A:-unset}\"\n").unwrap();
@@ -188,12 +209,9 @@ fn dropping_the_manager_ends_every_session_and_its_jobs() {
     // kill_all waits for the grace period and sends SIGKILL before returning, so everything is gone at once
     // (allowing a moment for init to reap reparented jobs; without an init, as in CI's container, they stay zombies).
     eventually("all gone", Duration::from_millis(500), || {
-        members.iter().all(|p| {
-            std::fs::read_to_string(format!("/proc/{p}/stat")).map_or(true, |stat| {
-                stat.rsplit_once(')')
-                    .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
-            })
-        })
+        members
+            .iter()
+            .all(|p| kodare_lib::platform::process::session_tty(*p).is_none_or(|s| s.zombie))
     });
 }
 
@@ -440,6 +458,62 @@ mod decision_env {
             assert_eq!(remove, vec![OsString::from(ENV_TASK)]);
         }
     }
+
+    #[test]
+    fn from_the_flatpak_the_clis_are_scripts_that_run_them_in_the_sandbox() {
+        // T-PUB-07d: the host's terminals have no /app/bin; `kodare-decision` runs `flatpak run --command=…`.
+        use kodare_lib::pty::commands::{flatpak_wrapper, link_into_for};
+        let bin = tempfile::tempdir().unwrap();
+        let fake = tempfile::tempdir().unwrap();
+        // A `flatpak` that prints its arguments, first on PATH.
+        crate::support::write_script(&fake.path().join("flatpak"), r#"printf '%s|' "$@""#);
+        let program = Path::new("/app/bin/kodare-decision");
+        let ran = link_into_for(bin.path(), DECISION_BIN, program, Some("app.kodare.Kodare"))
+            .expect("the script");
+        assert_eq!(ran, bin.path().join(DECISION_BIN));
+        let text = std::fs::read_to_string(&ran).unwrap();
+        assert_eq!(text, flatpak_wrapper(DECISION_BIN, "app.kodare.Kodare"));
+        assert_eq!(
+            std::fs::metadata(&ran).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let path = std::env::join_paths([
+            bin.path(),
+            fake.path(),
+            Path::new("/usr/bin"),
+            Path::new("/bin"),
+        ])
+        .unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", "kodare-decision list 'a b'"])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "run|--command=kodare-decision|app.kodare.Kodare|list|a b|"
+        );
+        // Unchanged when it is already the script; a link from a native Kodare is replaced by it, and back.
+        let before = std::fs::metadata(&ran).unwrap().modified().unwrap();
+        link_into_for(bin.path(), DECISION_BIN, program, Some("app.kodare.Kodare")).unwrap();
+        assert_eq!(std::fs::metadata(&ran).unwrap().modified().unwrap(), before);
+        let native = link_into_for(
+            bin.path(),
+            DECISION_BIN,
+            Path::new("/usr/bin/kodare-decision"),
+            None,
+        );
+        assert_eq!(
+            native.as_deref(),
+            Some(Path::new("/usr/bin/kodare-decision"))
+        );
+        assert_eq!(
+            std::fs::read_link(&ran).unwrap(),
+            Path::new("/usr/bin/kodare-decision")
+        );
+        link_into_for(bin.path(), DECISION_BIN, program, Some("app.kodare.Kodare")).unwrap();
+        assert!(std::fs::symlink_metadata(&ran).unwrap().is_file());
+    }
 }
 
 // No AC: review F-T-M2-08-06.
@@ -565,8 +639,7 @@ fn cd_in_terminal_types_only_into_an_idle_lower_shell() {
     });
     cd_in_terminal(&m, &root, "p", Path::new("it's dir")).unwrap();
     eventually("cd", Duration::from_secs(5), || {
-        std::fs::read_link(format!("/proc/{}/cwd", m.pid(&personal).unwrap())).ok()
-            == Some(root.join("it's dir"))
+        kodare_lib::platform::process::cwd(m.pid(&personal).unwrap()) == Some(root.join("it's dir"))
     });
     // Outside the root, or a file: refused.
     assert_eq!(
@@ -587,8 +660,7 @@ fn cd_in_terminal_types_only_into_an_idle_lower_shell() {
     std::fs::create_dir(root.join("second")).unwrap();
     cd_in_terminal(&m, &root, "p", Path::new("second")).unwrap();
     eventually("second cd", Duration::from_secs(5), || {
-        std::fs::read_link(format!("/proc/{}/cwd", m.pid(&personal).unwrap())).ok()
-            == Some(root.join("second"))
+        kodare_lib::platform::process::cwd(m.pid(&personal).unwrap()) == Some(root.join("second"))
     });
     assert!(!text(&out).contains("should-not-runcd"), "{}", text(&out));
     // Busy: nothing is typed — not into the busy shell, never into the upper terminal (F-T-M3-06-11).
@@ -596,7 +668,7 @@ fn cd_in_terminal_types_only_into_an_idle_lower_shell() {
     eventually("busy", Duration::from_secs(5), || {
         m.busy(&personal).unwrap()
     });
-    let before = text(&out);
+    let before = quiet(&out);
     assert_eq!(
         cd_in_terminal(&m, &root, "p", Path::new(""))
             .unwrap_err()
@@ -657,4 +729,160 @@ fn kodare_writes_reach_claude_code_only_while_it_is_the_foreground_program() {
     assert!(m.write_if_claude(&upper, b"\r").is_err());
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(text(&out), before, "something was typed into the shell");
+}
+
+fn cwd_of(m: &PtyManager, id: &str) -> Option<PathBuf> {
+    kodare_lib::platform::process::cwd(m.pid(id).unwrap())
+}
+
+#[test]
+fn the_documents_windows_terminal_is_a_slot_of_its_own_and_ends_with_the_window() {
+    // TASK-000100: one per project beside the main window's two; closing the window ends only its shells.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let m = PtyManager::default();
+    let (_o1, s1) = sink();
+    let (_o2, s2) = sink();
+    let (_o3, s3) = sink();
+    let personal = m.spawn("p", Role::Personal, sh(&root), s1).unwrap();
+    let docs = m.spawn_documents("p", sh(&root), s2).unwrap();
+    let other = m.spawn_documents("q", sh(&root), s3).unwrap();
+    assert_eq!(m.slot(&docs).unwrap(), Slot::Documents);
+    assert_eq!(m.slot(&personal).unwrap(), Slot::Main(Role::Personal));
+    assert_eq!(m.session_of("p", Role::Personal), Some(personal.clone()));
+    assert_eq!(m.session_in("p", Slot::Documents), Some(docs.clone()));
+    // Starting it again replaces only it.
+    let docs_pid = m.pid(&docs).unwrap();
+    let (_o4, s4) = sink();
+    let again = m.spawn_documents("p", sh(&root), s4).unwrap();
+    assert_eq!(m.slot(&docs).unwrap_err().kind(), "UnknownSession");
+    eventually("old shell gone", Duration::from_secs(5), || gone(docs_pid));
+    assert!(m.slot(&personal).is_ok());
+    // The window closes: its shells end, the main window's stay.
+    let (again_pid, other_pid) = (m.pid(&again).unwrap(), m.pid(&other).unwrap());
+    m.kill_documents();
+    eventually("documents shells gone", Duration::from_secs(5), || {
+        gone(again_pid) && gone(other_pid)
+    });
+    assert_eq!(m.len(), 1);
+    assert!(!gone(m.pid(&personal).unwrap()));
+    // Closing a project ends its Documents-window shell too.
+    let (_o5, s5) = sink();
+    let docs = m.spawn_documents("p", sh(&root), s5).unwrap();
+    let pid = m.pid(&docs).unwrap();
+    m.kill_project("p");
+    eventually("project shells gone", Duration::from_secs(5), || gone(pid));
+    assert!(m.is_empty());
+}
+
+#[test]
+fn a_command_in_the_documents_windows_terminal_counts_as_busy_for_its_close() {
+    // TASK-000117: the window's close asks while a command runs there; the main window's terminals do not count.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let m = PtyManager::default();
+    let (out, s) = sink();
+    let (_po, ps) = sink();
+    let personal = m.spawn("p", Role::Personal, sh(&root), ps).unwrap();
+    assert!(!m.documents_busy(), "no Documents-window terminal");
+    let docs = m.spawn_documents("p", sh(&root), s).unwrap();
+    assert_eq!(
+        m.documents_sessions(),
+        vec![(docs.clone(), "p".to_string())]
+    );
+    m.write(&docs, b"echo idle-now\n").unwrap();
+    eventually("prompt", Duration::from_secs(5), || {
+        text(&out).contains("idle-now\r\n")
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!m.documents_busy());
+    // A job in the main window's terminal is the main window's question, not the Documents window's.
+    m.write(&personal, b"sleep 1000\n").unwrap();
+    eventually("main busy", Duration::from_secs(5), || {
+        m.busy(&personal).unwrap()
+    });
+    assert!(!m.documents_busy());
+    m.write(&docs, b"sleep 1000\n").unwrap();
+    eventually("documents busy", Duration::from_secs(5), || {
+        m.documents_busy()
+    });
+    m.write(&docs, b"\x03").unwrap();
+    eventually("idle again", Duration::from_secs(5), || !m.documents_busy());
+    // Killed (the user confirmed the close): nothing is left to ask about.
+    m.write(&docs, b"sleep 1000\n").unwrap();
+    eventually("documents busy", Duration::from_secs(5), || {
+        m.documents_busy()
+    });
+    m.kill(&docs).unwrap();
+    assert!(!m.documents_busy());
+    assert!(m.documents_sessions().is_empty());
+    m.kill_all();
+}
+
+#[test]
+fn following_a_document_types_the_cd_only_at_an_idle_prompt() {
+    // TASK-000100, DEC-000049: idle → typed; there already → nothing; a command runs → busy, nothing typed.
+    use kodare_lib::pty::documents::{follow, Follow};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("src/it's here")).unwrap();
+    std::fs::write(root.join("file"), "").unwrap();
+    let m = PtyManager::default();
+    assert_eq!(
+        follow(&m, &root, "p", Path::new("src")).unwrap_err().kind(),
+        "Unavailable",
+        "no terminal yet"
+    );
+    let (out, s) = sink();
+    let docs = m.spawn_documents("p", sh(&root), s).unwrap();
+    // The main window's lower terminal is never typed into.
+    let (personal_out, ps) = sink();
+    let _personal = m.spawn("p", Role::Personal, sh(&root), ps).unwrap();
+    eventually("prompt", Duration::from_secs(5), || {
+        text(&out).contains("$ ")
+    });
+    assert_eq!(
+        follow(&m, &root, "p", Path::new("src/it's here")).unwrap(),
+        Follow::Typed
+    );
+    eventually("cd", Duration::from_secs(5), || {
+        cwd_of(&m, &docs) == Some(root.join("src/it's here"))
+    });
+    assert_eq!(
+        follow(&m, &root, "p", Path::new("src/it's here")).unwrap(),
+        Follow::Here
+    );
+    assert!(!text(&personal_out).contains("cd --"));
+    // Outside the root, or not a folder: refused.
+    assert_eq!(
+        follow(&m, &root, "p", Path::new("..")).unwrap_err().kind(),
+        "OutsideRoot"
+    );
+    assert_eq!(
+        follow(&m, &root, "p", Path::new("file"))
+            .unwrap_err()
+            .kind(),
+        "NotADirectory"
+    );
+    // A running command is never interrupted.
+    m.write(&docs, b"sleep 5\n").unwrap();
+    eventually("busy", Duration::from_secs(5), || m.busy(&docs).unwrap());
+    let before = quiet(&out);
+    assert_eq!(
+        follow(&m, &root, "p", Path::new("src")).unwrap(),
+        Follow::Busy
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        text(&out),
+        before,
+        "something was typed into the busy terminal"
+    );
+    assert_eq!(cwd_of(&m, &docs), Some(root.join("src/it's here")));
+    // Its shell exited: nothing to follow.
+    m.write(&docs, b"\x03exit\n").unwrap();
+    eventually("exited", Duration::from_secs(5), || {
+        follow(&m, &root, "p", Path::new("src")).ok() == Some(Follow::Ended)
+    });
+    m.kill_all();
 }

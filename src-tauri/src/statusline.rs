@@ -258,15 +258,28 @@ pub fn chain_within(
     timeout: std::time::Duration,
 ) -> i32 {
     use std::os::unix::process::CommandExt;
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(command)
-        .env(DEPTH_ENV, "1")
+    // Without the AppImage's additions (T-INV-12, PLAT-03): `'<appimage>' statusline` runs through AppRun again.
+    let mut env = crate::child_env::current();
+    env.push((DEPTH_ENV.into(), Some("1".into())));
+    // Here, or on the host from the Flatpak, where Claude Code and the user's command are (T-PUB-07a, D-entry of
+    // TASK-000044: it gets the host's session environment, not Claude Code's).
+    let launch = crate::platform::host::launch(
+        std::ffi::OsStr::new("/bin/sh"),
+        &["-c".into(), command.into()],
+        None,
+        env,
+    );
+    let mut cmd = Command::new(&launch.program);
+    cmd.args(&launch.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
-    // Without the AppImage's additions (T-INV-12, PLAT-03): `'<appimage>' statusline` runs through AppRun again.
-    crate::child_env::apply(&mut cmd);
+    for (key, value) in &launch.env {
+        match value {
+            Some(v) => cmd.env(key, v),
+            None => cmd.env_remove(key),
+        };
+    }
     // Its own process group, killed with us (F-M12-S-08): nothing is left running when Claude Code ends the hook.
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {

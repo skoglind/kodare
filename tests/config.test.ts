@@ -276,6 +276,8 @@ describe("permissions (REQ-SEC-03)", () => {
     "allow-pty-busy",
     "allow-pty-cwd",
     "allow-pty-status", // batched terminal status (F-M2-A-02, D-024)
+    // TASK-000117: the Documents window's terminals of the closing projects, for the close question about running jobs.
+    "allow-pty-documents-status",
     "allow-pty-ack", // output flow control (AC-M2-11, F-M2-T-02)
     // Files: project id + relative path only, through the path guard (T-M3-01, AC-M3-09).
     "allow-fs-list-dir",
@@ -286,6 +288,7 @@ describe("permissions (REQ-SEC-03)", () => {
     "allow-fs-create-file",
     "allow-fs-create-dir",
     "allow-worklog-ensure",
+    "allow-worklog-resume-line", // TASK-000106: "Resume anyway" types the resume line named from the AI workspace now
     "allow-aiws-status", // T-M5-01: the effective AI workspace and its state (nothing created)
     "allow-managed-block-plan", // TASK-000069: a managed block's install planned on given text (no file access)
     "allow-aiws-confirm", // T-M5-01 (D-112): records a confirmed outside path in Kodare's own aiws-trust.json
@@ -451,8 +454,9 @@ describe("permissions (REQ-SEC-03)", () => {
   ];
 
   // The Documents window's own capability (TASK-000090, ADR-0001 least privilege): the Documents panel's commands for
-  // its file tabs, through the same registry and path guard, and its own window commands. No terminals, Explorer
-  // file operations, settings writes, trust changes, decisions, tasks, network or core window permission.
+  // its file tabs, through the same registry and path guard, its own window commands and its own terminal (TASK-000100).
+  // No main-window terminals, Explorer file operations, settings writes, trust changes, decisions, tasks, network or
+  // core window permission.
   const DOCUMENTS_WINDOW_PERMISSIONS = [
     // A file tab's read and save (baseline-checked, backed up), its image bytes, as in the panel.
     "allow-fs-read-file",
@@ -489,11 +493,25 @@ describe("permissions (REQ-SEC-03)", () => {
     "allow-documents-window-returned", // its unsaved documents handed back before a project closes
     "allow-documents-window-options-set", // "Always on top" and "Open at start"
     "allow-documents-window-close", // closes this window only (after its own questions)
+    // Its terminal pane (TASK-000100, DEC-000049): whether it shows and its height in app.json, and a shell per
+    // project through its own commands, which reach only the Documents window's sessions (never the main window's
+    // terminals, even with a session id); the `cd` that follows the document is typed only at an idle prompt.
+    "allow-documents-window-terminal-set",
+    "allow-documents-terminal-spawn", // a plain shell behind the same terminal gate and start-directory check
+    "allow-documents-terminal-write",
+    "allow-documents-terminal-write-binary",
+    "allow-documents-terminal-resize",
+    "allow-documents-terminal-ack",
+    "allow-documents-terminal-kill",
+    "allow-documents-terminal-status",
+    "allow-documents-terminal-cd", // guarded folder, quoted, idle shell only (as terminal_cd)
+    "allow-clipboard-read", // pasting into its terminal
+    "allow-fs-stat", // TASK-000117: Ctrl+click on a path in its terminal's output opens it only when it is a project file
   ];
 
   it("each registered command is granted, and each granted app permission names a registered command", () => {
     // Cross-check only: the expected set itself is the literal list above.
-    expect(APP_PERMISSIONS).toHaveLength(164);
+    expect(APP_PERMISSIONS).toHaveLength(166);
     // Every command is granted to one of the four windows; a secondary window's own commands to it only.
     const granted = new Set([
       ...APP_PERMISSIONS,
@@ -553,7 +571,11 @@ describe("permissions (REQ-SEC-03)", () => {
     expect(rust("src-tauri/src/documents_window.rs")).toContain(
       'pub const DOCUMENTS_URL: &str = "index.html?mode=documents";',
     );
-    for (const p of permissionIds(cap)) expect(p, p).not.toMatch(/^(core|dialog|fs|shell):/);
+    for (const p of permissionIds(cap)) {
+      expect(p, p).not.toMatch(/^(core|dialog|fs|shell):/);
+      // Its terminal has its own commands (TASK-000100); the main window's terminals are out of reach.
+      expect(p, p).not.toMatch(/^allow-pty-|^allow-terminal-/);
+    }
     for (const forbidden of [
       "allow-pty-spawn",
       "allow-pty-write",
@@ -893,7 +915,14 @@ describe("command arguments (F-M2-T-09, AC-M3-09)", () => {
   it("search commands take a project id (start) or only a search id (cancel) (AC-M3-09 exception)", () => {
     const start = rustCommands.find((c) => c.name === "search_start")!;
     const cancel = rustCommands.find((c) => c.name === "search_cancel")!;
-    expect([...start.params.keys()].sort()).toEqual(["id", "onHits", "query", "showExcluded"]);
+    // `scope`: the folder searched, a wire path inside the project checked by the guard (TASK-000102).
+    expect([...start.params.keys()].sort()).toEqual([
+      "id",
+      "onHits",
+      "query",
+      "scope",
+      "showExcluded",
+    ]);
     expect([...cancel.params.keys()]).toEqual(["searchId"]);
   });
 
@@ -907,6 +936,8 @@ describe("command arguments (F-M2-T-09, AC-M3-09)", () => {
       "aiws_dismiss_previous",
       "aiws_init_structure",
       "aiws_take_ownership",
+      // TASK-000100: the Documents window's terminal follows a document's folder, guarded as terminal_cd.
+      "documents_terminal_cd",
       "git_blame",
       // T-INV-36: a path of the repository, plain components only, named to Git as a `:(top,literal)` pathspec of a
       // commit's trees (no work-tree file is read).
@@ -994,6 +1025,9 @@ describe("command arguments (F-M2-T-09, AC-M3-09)", () => {
       ["root", "Option<RootKind>"],
     ]);
     expect(rust("src-tauri/src/pty/cd.rs")).toMatch(/let dir = resolve_in_root\(root, rel\)\?;/);
+    expect(rust("src-tauri/src/pty/documents.rs")).toMatch(
+      /let dir = resolve_in_root\(root, rel\)\?;/,
+    );
     // page_open_external: a project id and a wire path, decoded and guarded (T-M4-12).
     expect([...rustCommands.find((c) => c.name === "page_open_external")!.params]).toEqual([
       ["id", "String"],
@@ -1052,10 +1086,14 @@ describe("settings lists agree between Rust and TypeScript (T-M9-08, F-M9-Q-04)"
       (m) => m[1],
     );
     expect(tsIds).toEqual(list(settings, "WIDGET_IDS"));
+    // The default list names every widget once, in the same order, off where the backend's default is off
+    // (TASK-000109: the tabs of their own but Tasks and Decisions).
     const defaults = read("src/state/settingsStore.ts");
-    expect(
-      [...defaults.matchAll(/\{ id: "([A-Za-z]+)", visible: true \}/g)].map((m) => m[1]),
-    ).toEqual(tsIds);
+    const entries = [...defaults.matchAll(/\{ id: "([A-Za-z]+)", visible: (true|false) \}/g)];
+    expect(entries.map((m) => m[1])).toEqual(tsIds);
+    expect(entries.filter((m) => m[2] === "false").map((m) => m[1])).toEqual(
+      list(settings, "WIDGETS_OFF_BY_DEFAULT"),
+    );
   });
 });
 
@@ -1100,6 +1138,31 @@ describe("desktop entries offer the Decision Inbox (T-M7-06) and the Tasks windo
     actions(template, "{{exec}}");
   });
 
+  it("the RPM and the .deb install it as app.kodare.Kodare.desktop, the windows' app id (TASK-000125)", () => {
+    // The bundler names it after productName, with no setting for it: build/release.sh renames it in both packages
+    // (kodare-repack, built with the other release tools) and checks the result; the AppImage keeps Kodare.desktop.
+    expect(`${tauriConf.productName}.desktop`).toBe("Kodare.desktop");
+    const release = read("build/release.sh");
+    expect(release).toContain("bundler_entry=Kodare.desktop");
+    expect(release).toContain(`desktop_entry=${tauriConf.identifier}.desktop`);
+    expect(release).toMatch(/-p kodare-decision -p kodare-task \\\n\s+-p kodare-repack/);
+    expect(release).toContain(
+      '"$target/release/kodare-repack" "$pkg" "/usr/share/applications/$bundler_entry" \\\n' +
+        '      "/usr/share/applications/$desktop_entry"',
+    );
+    expect(release).toContain('echo "$2 still has /usr/share/applications/$bundler_entry"');
+    expect(read("src-tauri/Cargo.toml")).toMatch(/^members = \[.*"crates\/kodare-repack"\]$/m);
+    // The install test and the local install use the same name; the local install drops its old kodare.desktop.
+    const installTest = read("build/install-test.sh");
+    expect(installTest).toContain(
+      "local desktop=/usr/share/applications/app.kodare.Kodare.desktop",
+    );
+    expect(installTest).toContain("[ ! -e /usr/share/applications/Kodare.desktop ]");
+    const local = read("build/install-local.sh");
+    expect(local).toContain('printf \'%s\\n\' "$entry" > "$apps/app.kodare.Kodare.desktop"');
+    expect(local).toContain('rm -f "$apps/kodare.desktop"');
+  });
+
   it("the Flatpak / Snap entry and the local install have them too", () => {
     actions(read("flatpak/app.kodare.Kodare.desktop"), "kodare");
     // The Snap rewrites the main Exec line only (every action's line starts `Exec=kodare --`).
@@ -1131,6 +1194,9 @@ describe("dependency watch and the pinned Rust toolchain (T-INV-10, SEC-01, STAB
       "ci.yml: ${{ steps.rust.outputs.channel }}",
       "ci.yml: ${{ steps.rust.outputs.channel }}",
       "ci.yml: ${{ steps.rust.outputs.channel }}",
+      // The macOS build (TASK-000023) and its universal build (TASK-000122).
+      "macos.yml: ${{ steps.rust.outputs.channel }}",
+      "macos.yml: ${{ steps.rust.outputs.channel }}",
       // The build job and the sbom job (T-INV-26).
       "release.yml: ${{ steps.rust.outputs.channel }}",
       "release.yml: ${{ steps.rust.outputs.channel }}",
@@ -1165,13 +1231,27 @@ describe("dependency watch and the pinned Rust toolchain (T-INV-10, SEC-01, STAB
     expect(audit).toMatch(/run: cargo-audit audit\n/);
   });
 
-  it("every workflow job runs only in the public repository", () => {
+  it("every workflow job runs only in the public repository (macOS builds also in the owner's private one)", () => {
+    // macos.yml's build, universal and rehearse and the packages rehearsal (run by hand) also run in the owner's private
+    // repository, to find problems before a release; the guard names no repository (the export allows no private
+    // name). Nothing else does.
+    const ownerOnly = new Set([
+      "macos.yml: build",
+      "macos.yml: universal",
+      "macos.yml: rehearse",
+      "packages-rehearsal.yml: flatpak-sources",
+      "packages-rehearsal.yml: flatpak",
+      "packages-rehearsal.yml: flatpak-run",
+      "packages-rehearsal.yml: snap",
+    ]);
     for (const w of workflows) {
       const jobs = (parse(w.text) as { jobs: Record<string, { if?: string }> }).jobs;
-      for (const [id, job] of Object.entries(jobs))
-        expect(job.if ?? "", `${w.name}: ${id}`).toContain(
-          "github.repository == 'skoglind/kodare'",
-        );
+      for (const [id, job] of Object.entries(jobs)) {
+        const name = `${w.name}: ${id}`;
+        if (ownerOnly.has(name))
+          expect(job.if ?? "", name).toMatch(/^github\.repository_owner == 'skoglind'( &&|$)/);
+        else expect(job.if ?? "", name).toContain("github.repository == 'skoglind/kodare'");
+      }
     }
   });
 
@@ -1210,7 +1290,10 @@ describe("the Linux build base (T-INV-22, PLAT-02, DEC-000016)", () => {
           ? [...(m?.include?.map((i) => i.runner) ?? []), ...(m?.runner ?? [])]
           : [job["runs-on"]];
         expect(runners.length, `${file}: ${id}`).toBeGreaterThan(0);
-        for (const r of runners) expect(r, `${file}: ${id}`).toMatch(/^ubuntu-24\.04(-arm)?$/);
+        // macos.yml's macOS jobs (TASK-000023) run on the macOS 15 images, Apple silicon and Intel.
+        const allowed =
+          file === "macos.yml" ? /^(ubuntu-24\.04|macos-15(-intel)?)$/ : /^ubuntu-24\.04(-arm)?$/;
+        for (const r of runners) expect(r, `${file}: ${id}`).toMatch(allowed);
       }
   });
 
@@ -1251,7 +1334,15 @@ describe("the Linux build base (T-INV-22, PLAT-02, DEC-000016)", () => {
       parse(read(".github/workflows/release.yml")) as { on: { push: { tags: string[] } } }
     ).on;
     expect(on.push.tags).toEqual(["v*", "test-*"]);
-    for (const id of ["publish", "dnf-repo", "apt-repo", "snap"])
+    for (const id of [
+      "publish",
+      "dnf-repo",
+      "apt-repo",
+      "snap",
+      "flatpak-sources",
+      "flatpak",
+      "flatpak-repo",
+    ])
       expect(job("release.yml", id).if, id).toContain("startsWith(github.ref_name, 'v')");
     // The version check applies to a v* tag only; the on-main check to every tag.
     const check = build.steps.find((s) => s.run?.includes("merge-base --is-ancestor"));
@@ -1595,7 +1686,7 @@ describe("release pipeline hardening (T-INV-26, SEC-05, SEC-06, SEC-08, PLAT-05,
       .filter(([id, j]) => id !== "build" && JSON.stringify(j).includes("secrets."))
       .map(([id]) => id)
       .sort();
-    expect(withSecrets).toEqual(["apt-repo", "aur", "dnf-repo", "publish", "snap"]);
+    expect(withSecrets).toEqual(["apt-repo", "aur", "dnf-repo", "flatpak-repo", "publish", "snap"]);
     for (const [id, j] of Object.entries(jobs))
       expect(j.environment, id).toBe(withSecrets.includes(id) ? "release" : undefined);
     // Never for a test-* tag (D-205), and no secret at the workflow level.
@@ -1616,7 +1707,12 @@ describe("release pipeline hardening (T-INV-26, SEC-05, SEC-06, SEC-08, PLAT-05,
     const imports = Object.entries(jobs).flatMap(([id, j]) =>
       j.steps.filter((s) => s.env?.RPM_GPG_PRIVATE_KEY !== undefined).map((s) => ({ id, s })),
     );
-    expect(imports.map((i) => i.id).sort()).toEqual(["apt-repo", "dnf-repo", "publish"]);
+    expect(imports.map((i) => i.id).sort()).toEqual([
+      "apt-repo",
+      "dnf-repo",
+      "flatpak-repo",
+      "publish",
+    ]);
     for (const { id, s } of imports) {
       expect(s.run, id).toBe("build/signing-key.sh import");
       expect(s.env, id).toEqual({
@@ -1766,5 +1862,264 @@ describe("release pipeline hardening (T-INV-26, SEC-05, SEC-06, SEC-08, PLAT-05,
       "`sudo wget -qO /etc/apt/keyrings/kodare.asc https://kodare.app/apt/kodare.asc`",
     );
     expect(securityMd).toContain("`sudo rpm --import https://kodare.app/rpm/kodare.gpg`");
+  });
+});
+
+describe("the website pushes rebase with a git identity (TASK-000104)", () => {
+  // dnf-repo and apt-repo push to the website repository at the same time; the loser's retry `git pull --rebase`
+  // replays its commit and needs a committer identity. `git -c user.name=…` on the commit alone does not reach the
+  // rebase (release 26.4.0881: "empty ident name"), so the checkout's config must hold it before the commit.
+  type Step = { run?: string; "working-directory"?: string };
+  const jobs = (
+    parse(read(".github/workflows/release.yml")) as {
+      jobs: Record<string, { concurrency?: { group: string }; steps: Step[] }>;
+    }
+  ).jobs;
+  const name = 'git config user.name "github-actions[bot]"';
+  const email = 'git config user.email "41898282+github-actions[bot]@users.noreply.github.com"';
+
+  for (const id of ["dnf-repo", "apt-repo", "flatpak-repo"]) {
+    it(`${id} sets the identity in the site checkout before its commit and the retry's rebase`, () => {
+      const job = jobs[id];
+      if (!job) throw new Error(`release.yml has no job ${id}`);
+      const pushes = job.steps.filter((s) => s.run?.includes("git pull --rebase"));
+      expect(pushes).toHaveLength(1);
+      const [push] = pushes;
+      expect(push?.["working-directory"]).toBe("site");
+      const lines = (push?.run ?? "").split("\n").map((l) => l.trim());
+      const at = (pred: (l: string) => boolean) => lines.findIndex(pred);
+      const iName = at((l) => l === name);
+      const iEmail = at((l) => l === email);
+      const iCommit = at((l) => l.startsWith("git commit "));
+      const iPull = at((l) => l.startsWith("git pull --rebase "));
+      expect(iName, "git config user.name").toBeGreaterThanOrEqual(0);
+      expect(iEmail, "git config user.email").toBeGreaterThanOrEqual(0);
+      expect(iCommit).toBeGreaterThan(Math.max(iName, iEmail));
+      expect(iPull).toBeGreaterThan(iCommit);
+      // No per-command identity that would leave the rebase without one.
+      expect(push?.run).not.toMatch(/git\s+-c\s+user\./);
+    });
+  }
+
+  it("keeps a separate concurrency group per job (a shared one could drop a release's push)", () => {
+    expect(jobs["dnf-repo"]?.concurrency?.group).toBe("dnf-repo");
+    expect(jobs["apt-repo"]?.concurrency?.group).toBe("apt-repo");
+    expect(jobs["flatpak-repo"]?.concurrency?.group).toBe("flatpak-repo");
+  });
+});
+
+describe("macOS (TASK-000023, TASK-000024, PLAT-13, PLAT-14)", () => {
+  type Step = {
+    uses?: string;
+    run?: string;
+    if?: string;
+    env?: Record<string, string>;
+    with?: Record<string, unknown>;
+  };
+  type Job = {
+    "runs-on": string;
+    if?: string;
+    needs?: string;
+    environment?: string;
+    permissions?: Record<string, string>;
+    strategy?: { matrix: { include?: Record<string, string>[]; arch?: string[] } };
+    steps: Step[];
+  };
+  const text = read(".github/workflows/macos.yml");
+  const workflow = parse(text) as {
+    on: Record<string, unknown>;
+    permissions: Record<string, string>;
+    jobs: Record<string, Job>;
+  };
+  const job = (id: string) => {
+    const j = workflow.jobs[id];
+    if (!j) throw new Error(`macos.yml has no job ${id}`);
+    return j;
+  };
+  const runs = (j: Job) => j.steps.map((s) => s.run ?? "").join("\n");
+  const macConf = JSON.parse(read("src-tauri/tauri.macos.conf.json"));
+
+  it("runs only when the owner starts it (macOS minutes are expensive)", () => {
+    expect(Object.keys(workflow.on)).toEqual(["workflow_dispatch"]);
+    expect(workflow.permissions).toEqual({ contents: "read" });
+  });
+
+  it("builds and tests on Apple silicon and Intel: vitest, clippy, cargo test, an unsigned app and .dmg", () => {
+    const build = job("build");
+    expect(build.strategy?.matrix.include?.map((i) => [i.runner, i.target])).toEqual([
+      ["macos-15", "aarch64-apple-darwin"],
+      ["macos-15-intel", "x86_64-apple-darwin"],
+    ]);
+    const r = runs(build);
+    expect(r).toContain("npx vitest run");
+    expect(r).toContain("cargo clippy --workspace --all-targets -- -D warnings");
+    expect(r).toContain("cargo test --workspace");
+    expect(r).toContain("build/release-macos.sh --target ${{ matrix.target }}");
+    // No secret ever reaches the job that runs npm and cargo code.
+    expect(JSON.stringify(build)).not.toContain("secrets.");
+    expect(build.environment).toBeUndefined();
+    const upload = build.steps.find((s) => s.uses?.startsWith("actions/upload-artifact@"));
+    expect(upload?.with?.name).toBe("macos-${{ matrix.arch }}");
+  });
+
+  it("signs, notarizes and attaches only for a release tag, in the environment release, without npm or cargo", () => {
+    for (const id of ["sign", "attach"]) {
+      expect(job(id).if, id).toContain("startsWith(github.ref, 'refs/tags/v')");
+      expect(job(id).environment, id).toBe("release");
+      expect(runs(job(id)), id).not.toMatch(/\b(npm|npx|cargo)\b/);
+    }
+    const sign = job("sign");
+    expect(sign.needs).toBe("build");
+    expect(runs(sign)).toContain('build/macos-sign.sh "$zip" signed');
+    expect(runs(sign)).toContain("build/macos-keychain.sh import");
+    // Every step after the check runs only when the secrets are there; the keychain is removed in any case.
+    const check = sign.steps.findIndex((s) => s.run?.includes('echo "present=1"'));
+    expect(check).toBeGreaterThanOrEqual(0);
+    for (const s of sign.steps.slice(check + 1, -1))
+      expect(s.if, JSON.stringify(s)).toBe("steps.secrets.outputs.present == '1'");
+    expect(sign.steps.at(-1)).toMatchObject({
+      if: "always()",
+      run: "build/macos-keychain.sh delete",
+    });
+    // Only the attach job may write, and only the release's contents.
+    expect(job("attach").permissions).toEqual({ contents: "write" });
+    expect(job("build").permissions).toBeUndefined();
+    expect(sign.permissions).toBeUndefined();
+    expect(runs(job("attach"))).toContain('gh release upload "$GITHUB_REF_NAME"');
+    expect(runs(job("attach"))).toContain("build/homebrew-cask.sh");
+  });
+
+  it("names Tauri's Apple secrets and the release key's only where they are used", () => {
+    const named = [...text.matchAll(/\$\{\{ secrets\.(\w+)/g)].map((m) => m[1]).sort();
+    expect([...new Set(named)]).toEqual([
+      "APPLE_API_ISSUER",
+      "APPLE_API_KEY",
+      "APPLE_API_PRIVATE_KEY",
+      "APPLE_CERTIFICATE",
+      "APPLE_CERTIFICATE_PASSWORD",
+      "APPLE_ID",
+      "APPLE_PASSWORD",
+      "APPLE_TEAM_ID",
+      "RPM_GPG_PASSPHRASE",
+      "RPM_GPG_PRIVATE_KEY",
+    ]);
+    // The release key only in attach (environment release, no npm or cargo).
+    for (const [id, j] of Object.entries(workflow.jobs))
+      expect(JSON.stringify(j).includes("RPM_GPG"), id).toBe(id === "attach");
+  });
+
+  it("attach signs SHA256SUMS-macos with the release key, as publish signs SHA256SUMS (TASK-000122)", () => {
+    const release = parse(read(".github/workflows/release.yml")) as { env: Record<string, string> };
+    expect(
+      (workflow as unknown as { env: Record<string, string> }).env.RELEASE_SIGNER_FINGERPRINT,
+    ).toBe(release.env.RELEASE_SIGNER_FINGERPRINT);
+    const attach = job("attach");
+    const at = (pred: (s: Step) => boolean) => attach.steps.findIndex(pred);
+    const sums = at((s) => s.run?.includes("xargs sha256sum > SHA256SUMS-macos") ?? false);
+    const imported = at((s) => s.run === "build/signing-key.sh import");
+    const sign = at((s) => s.run === "build/signing-key.sh sign-sums attach/SHA256SUMS-macos");
+    const forget = at((s) => s.run === 'rm -f "$RUNNER_TEMP/rpm-passphrase"');
+    const upload = at((s) => s.run?.includes("gh release upload") ?? false);
+    expect(sums).toBeGreaterThanOrEqual(0);
+    expect(imported).toBeGreaterThan(sums);
+    expect(attach.steps[imported]?.env).toEqual({
+      RPM_GPG_PRIVATE_KEY: "${{ secrets.RPM_GPG_PRIVATE_KEY }}",
+      RPM_GPG_PASSPHRASE: "${{ secrets.RPM_GPG_PASSPHRASE }}",
+    });
+    expect(sign).toBeGreaterThan(imported);
+    expect(forget).toBeGreaterThan(sign);
+    expect(attach.steps[forget]?.if).toBe("always()");
+    expect(upload).toBeGreaterThan(sign);
+    expect(attach.steps[upload]?.run).toContain("attach/* --clobber");
+  });
+
+  it("rehearses the release without Apple and without secrets: self-signed hardened runtime, the cask, a start", () => {
+    const rehearse = job("rehearse");
+    expect(rehearse.needs).toBe("build");
+    expect(rehearse.if).toContain("inputs.rehearse");
+    expect(JSON.stringify(rehearse)).not.toContain("secrets.");
+    expect(rehearse.environment).toBeUndefined();
+    // Read-only, plus the actions scope to download an earlier run's builds (artifacts_from).
+    expect(rehearse.permissions).toEqual({ contents: "read", actions: "read" });
+    expect(job("build").if).toContain("inputs.artifacts_from == ''");
+    const downloads = rehearse.steps.filter((s) =>
+      s.uses?.startsWith("actions/download-artifact@"),
+    );
+    expect(downloads.length).toBe(2);
+    for (const d of downloads)
+      expect(d.with?.["run-id"]).toBe("${{ inputs.artifacts_from || github.run_id }}");
+    const r = runs(rehearse);
+    expect(r).toContain("build/macos-keychain.sh import");
+    expect(r).toContain('build/macos-sign.sh --rehearse "$zip" signed');
+    expect(r).toContain("flags=0x10000(runtime)");
+    expect(r).toContain('build/macos-smoke.sh "$app" rehearse/smoke-signed');
+    expect(r).toContain("build/homebrew-cask.sh");
+    expect(r).toContain("brew audit --cask --strict");
+    expect(r).toContain("brew uninstall --cask --zap");
+    // The throw-away identity and its keychain go in any case.
+    const cleanup = rehearse.steps.find((s) => s.run?.includes("build/macos-keychain.sh delete"));
+    expect(cleanup?.if).toBe("always()");
+    // Only --rehearse skips Apple's steps; the release's sign job never passes it.
+    expect(runs(job("sign"))).not.toContain("--rehearse");
+    const script = read("build/macos-sign.sh");
+    expect(script).toMatch(/if \[ "\$rehearse" = 0 \]; then\n  xcrun stapler staple "\$app"/);
+    expect(script).toMatch(/if \[ "\$rehearse" = 0 \]; then\n  xcrun stapler staple "\$dmg"/);
+  });
+
+  it("builds a universal app only when asked, never into a release (TASK-000122)", () => {
+    const universal = job("universal");
+    expect(universal.if).toContain("inputs.universal");
+    expect(runs(universal)).toContain("build/release-macos.sh --target universal-apple-darwin");
+    expect(JSON.stringify(universal)).not.toContain("secrets.");
+    expect(universal.environment).toBeUndefined();
+    expect(job("sign").needs).toBe("build");
+    const script = read("build/release-macos.sh");
+    // A universal binary's otool output has a header line per architecture: only the library lines are checked.
+    expect(script).toContain("otool -L \"$1\" | awk '/^[[:space:]]/ {print $1}'");
+  });
+
+  it("bundles an app and a .dmg for macOS 13+, hardened, with its own icon, entitlements and Info.plist", () => {
+    expect(macConf.bundle.targets).toEqual(["app", "dmg"]);
+    expect(macConf.bundle.macOS.minimumSystemVersion).toBe("13.0");
+    expect(macConf.bundle.macOS.hardenedRuntime).toBe(true);
+    expect(macConf.bundle.icon).toContain("icons/icon.icns");
+    expect(readFileSync(join(root, "src-tauri/icons/icon.icns")).subarray(0, 4).toString()).toBe(
+      "icns",
+    );
+    const entitlements = read(`src-tauri/${macConf.bundle.macOS.entitlements}`);
+    // Not sandboxed and no hardened-runtime exception (see the file).
+    expect(entitlements).toMatch(/<dict\/>/);
+    expect(entitlements).not.toContain("<key>");
+    expect(read(`src-tauri/${macConf.bundle.macOS.infoPlist}`)).toContain(
+      "NSDocumentsFolderUsageDescription",
+    );
+    // The Linux packages stay as they are.
+    expect(tauriConf.bundle.targets).toEqual(["rpm", "deb", "appimage"]);
+  });
+
+  it("the build script checks the four binaries in the app and the helpers' libraries", () => {
+    const script = read("build/release-macos.sh");
+    expect(script).toContain("for b in kodare kodare-statusline $helpers; do");
+    expect(script).toContain('helpers="kodare-decision kodare-task"');
+    expect(script).toContain(
+      '"externalBin\\":[\\"binaries/kodare-decision\\",\\"binaries/kodare-task\\"]',
+    );
+    expect(script).toContain("otool -L");
+    expect(script).toContain("shasum -a 256");
+    const sign = read("build/macos-sign.sh");
+    expect(sign).toContain("--options runtime --timestamp --entitlements");
+    expect(sign).toMatch(/xcrun stapler staple "\$app"/);
+    expect(sign).toMatch(/xcrun stapler staple "\$dmg"/);
+  });
+
+  it("the Homebrew cask template is filled per release and installs the CLIs", () => {
+    const cask = read("build/homebrew/kodare.rb.in");
+    for (const placeholder of ["@VERSION@", "@SHA256_ARM64@", "@SHA256_X86_64@"])
+      expect(cask).toContain(placeholder);
+    expect(cask).toContain(
+      'url "https://github.com/skoglind/kodare/releases/download/v#{version}/kodare-#{version}-macos-#{arch}.dmg"',
+    );
+    for (const bin of ["kodare", "kodare-decision", "kodare-task"])
+      expect(cask).toContain(`binary "#{appdir}/Kodare.app/Contents/MacOS/${bin}"`);
   });
 });

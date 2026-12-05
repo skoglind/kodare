@@ -70,6 +70,8 @@ fn every_field_round_trips_in_the_documented_format() {
             "width": 1000.0, "height": 700.0, "x": 0, "y": 0, "monitor": "DP-1",
             "maximized": false, "open": true, "reopen": false, "alwaysOnTop": true
         },
+        // The Documents window's terminal pane (TASK-000100).
+        "documentsTerminal": { "visible": true, "split": 0.25 },
         // The setup guide was finished or skipped (TASK-000087).
         "guideSeen": true
     });
@@ -367,41 +369,131 @@ fn the_normal_size_is_recorded_only_while_neither_maximized_nor_fullscreen() {
     assert_eq!(unknown_size, normal);
 }
 
-// T-INV-57 (UX-20): a size saved on a large monitor is fitted to the work area of the one the window opens on.
+fn monitor(width: u32, height: u32, scale: f64) -> kodare_lib::inbox::MonitorArea {
+    kodare_lib::inbox::MonitorArea {
+        name: Some("eDP-1".into()),
+        x: 0,
+        y: 0,
+        width,
+        height,
+        scale,
+    }
+}
+
+fn geometry(width: f64, height: f64, maximize: bool) -> kodare_lib::window::FirstGeometry {
+    kodare_lib::window::FirstGeometry {
+        width,
+        height,
+        maximize,
+    }
+}
+
+// T-INV-57 (UX-20), TASK-000126: a size saved on a large monitor that does not fit the one the window opens on opens
+// maximized (the window system gives it the work area), with a normal size that fits.
 #[test]
-fn restored_size_fits_the_monitor_work_area() {
-    use kodare_lib::inbox::MonitorArea;
-    use kodare_lib::window::fitted_size;
+fn restored_size_that_does_not_fit_opens_maximized() {
+    use kodare_lib::window::{first_geometry, FRAME_ALLOWANCE};
     let saved = WindowState {
         width: 2400.0,
         height: 1300.0,
         maximized: false,
         fullscreen: false,
     };
-    let laptop = |scale: f64| MonitorArea {
-        name: Some("eDP-1".into()),
-        x: 0,
-        y: 0,
-        width: 2880,
-        height: 1720,
-        scale,
-    };
-    // 2880×1720 physical at 2× is 1440×860 logical.
-    assert_eq!(fitted_size(&saved, Some(&laptop(2.0))), (1440.0, 860.0));
-    // At 1× it fits as saved.
-    assert_eq!(fitted_size(&saved, Some(&laptop(1.0))), (2400.0, 1300.0));
+    assert_eq!(FRAME_ALLOWANCE, (32.0, 96.0));
+    // 2880×1720 physical at 2× is 1440×860 logical: maximized, normal size with room for the frame and a panel.
+    assert_eq!(
+        first_geometry(&saved, Some(&monitor(2880, 1720, 2.0))),
+        geometry(1408.0, 764.0, true)
+    );
+    // At 1× it fits as saved (a saved size needs no room to spare: the user chose it there).
+    assert_eq!(
+        first_geometry(&saved, Some(&monitor(2880, 1720, 1.0))),
+        geometry(2400.0, 1300.0, false)
+    );
+    assert_eq!(
+        first_geometry(&saved, Some(&monitor(2400, 1300, 1.0))),
+        geometry(2400.0, 1300.0, false)
+    );
+    // One dimension too large is enough; the other keeps its size when it fits with the room.
+    assert_eq!(
+        first_geometry(&saved, Some(&monitor(2880, 1290, 1.0))),
+        geometry(2400.0, 1194.0, true)
+    );
     // A fractional scale rounds down to whole logical pixels.
-    assert_eq!(fitted_size(&saved, Some(&laptop(1.5))), (1920.0, 1146.0));
-    // Unknown monitor, or a nonsense scale: the saved size as it is.
-    assert_eq!(fitted_size(&saved, None), (2400.0, 1300.0));
-    assert_eq!(fitted_size(&saved, Some(&laptop(0.0))), (2400.0, 1300.0));
-    // A work area smaller than the minimum is not trusted (never below WINDOW_MIN).
-    let tiny = MonitorArea {
-        width: 100,
-        height: 100,
-        ..laptop(1.0)
+    assert_eq!(
+        first_geometry(&saved, Some(&monitor(2880, 1720, 1.5))),
+        geometry(1888.0, 1050.0, true)
+    );
+    // Saved maximized: stays maximized, fitting or not.
+    let maximized = WindowState {
+        maximized: true,
+        ..saved.clone()
     };
-    assert_eq!(fitted_size(&saved, Some(&tiny)), (2400.0, 1300.0));
+    assert_eq!(
+        first_geometry(&maximized, Some(&monitor(2880, 1720, 1.0))),
+        geometry(2400.0, 1300.0, true)
+    );
+    // Unknown monitor, or a nonsense scale: as saved.
+    assert_eq!(
+        first_geometry(&saved, None),
+        geometry(2400.0, 1300.0, false)
+    );
+    assert_eq!(
+        first_geometry(&saved, Some(&monitor(2880, 1720, 0.0))),
+        geometry(2400.0, 1300.0, false)
+    );
+    assert_eq!(
+        first_geometry(&saved, Some(&monitor(2880, 1720, f64::NAN))),
+        geometry(2400.0, 1300.0, false)
+    );
+    // A work area smaller than the minimum is not trusted.
+    assert_eq!(
+        first_geometry(&saved, Some(&monitor(100, 100, 1.0))),
+        geometry(2400.0, 1300.0, false)
+    );
+    // A tiny but trusted area: the normal size never below WINDOW_MIN.
+    assert_eq!(
+        first_geometry(&saved, Some(&monitor(220, 220, 1.0))),
+        geometry(200.0, 200.0, true)
+    );
+}
+
+// TASK-000126: the first start (the default 1400×900) on a small screen opens maximized: KWin neither fits nor moves a
+// window larger than the work area, and GTK on Wayland reports the whole monitor as the work area, so the default size
+// must fit with room for the title bar and a panel.
+#[test]
+fn the_default_size_opens_maximized_unless_it_fits_with_room_to_spare() {
+    use kodare_lib::window::first_geometry;
+    let first = WindowState::default();
+    assert_eq!((first.width, first.height), (1400.0, 900.0));
+    // The openSUSE Plasma VM's 1280×800 (TASK-000126).
+    assert_eq!(
+        first_geometry(&first, Some(&monitor(1280, 800, 1.0))),
+        geometry(1248.0, 704.0, true)
+    );
+    // A 1366×768 laptop, a 1440×900 one (900 high: no room for the frame), a 2560×1600 one at 2×.
+    assert_eq!(
+        first_geometry(&first, Some(&monitor(1366, 768, 1.0))),
+        geometry(1334.0, 672.0, true)
+    );
+    assert_eq!(
+        first_geometry(&first, Some(&monitor(1440, 900, 1.0))),
+        geometry(1400.0, 804.0, true)
+    );
+    assert_eq!(
+        first_geometry(&first, Some(&monitor(2560, 1600, 2.0))),
+        geometry(1248.0, 704.0, true)
+    );
+    // Fits with the room: as before (the E2E display is 1600×1000; a 1920×1080 or 1680×1050 screen).
+    for (w, h) in [(1600, 1000), (1920, 1080), (1680, 1050), (3840, 2160)] {
+        assert_eq!(
+            first_geometry(&first, Some(&monitor(w, h, 1.0))),
+            geometry(1400.0, 900.0, false),
+            "{w}×{h}"
+        );
+    }
+    // No monitor known: the default as it is.
+    assert_eq!(first_geometry(&first, None), geometry(1400.0, 900.0, false));
 }
 
 // T-INV-57 (UX-07): the home folder for the terminal header's `~`, as HOME names it and canonical.

@@ -6,9 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kodare_lib::error::AppError;
 use kodare_lib::fs::exclude::Exclude;
 use kodare_lib::fs::walk::{list_files, Filter};
-use kodare_lib::search::{compile, hit_in_line, run, wildcard_regex, Hit, SearchMessage, MAX_HITS};
+use kodare_lib::search::{
+    compile, hit_in_line, run, run_within, scope_in, wildcard_regex, Hit, SearchMessage, MAX_HITS,
+};
 
 struct Tree {
     _tmp: tempfile::TempDir,
@@ -59,11 +62,22 @@ fn search(
 }
 
 fn search_with(root: &Path, query: &str, filter: Filter<'_>) -> (Vec<Hit>, SearchMessage) {
+    search_in(root, "", query, filter)
+}
+
+/// [`search_with`] limited to the folder `scope` (a wire path, checked by `scope_in`), or the whole root for "".
+fn search_in(
+    root: &Path,
+    scope: &str,
+    query: &str,
+    filter: Filter<'_>,
+) -> (Vec<Hit>, SearchMessage) {
     let re = compile(query).unwrap();
     let cancel = AtomicBool::new(false);
     let mut hits = Vec::new();
     let mut done = None;
-    run(root, &re, filter, &cancel, &mut |m| match m {
+    let scope = scope_in(root, scope).unwrap();
+    run_within(root, &scope, &re, filter, &cancel, &mut |m| match m {
         SearchMessage::Hits(batch) => {
             assert!(done.is_none(), "hits after done");
             assert!(
@@ -527,4 +541,80 @@ fn git_ignored_files_are_skipped_unless_the_project_includes_them() {
     assert!(list_files(r, filter(&ex, false), 50_000)
         .files
         .contains(&"a.tmpx".to_owned()));
+}
+
+fn files_searched(done: &SearchMessage) -> u32 {
+    match done {
+        SearchMessage::Done { files_searched, .. } => *files_searched,
+        SearchMessage::Hits(_) => unreachable!(),
+    }
+}
+
+// TASK-000102: a search limited to one folder finds, and counts, exactly the whole search's files under it: the
+// exclude globs and Git's ignore rules apply as they do from the root (an ignored or excluded folder stays empty),
+// a sibling whose name starts like the folder is not in it, and the scope is a real folder inside the project.
+#[test]
+fn a_search_can_be_limited_to_a_folder() {
+    let t = tree();
+    let r = &t.root;
+    std::fs::create_dir_all(r.join(".git")).unwrap();
+    write(r, ".gitignore", b"gen/\n*.log\n");
+    write(r, "top.rs", b"needle\n");
+    write(r, "src/a.rs", b"needle\n");
+    write(r, "src/x.log", b"needle\n");
+    write(r, "src/.gitignore", b"local.rs\n");
+    write(r, "src/local.rs", b"needle\n");
+    write(r, "src/sub/b.rs", b"needle\nneedle again\n");
+    write(r, "srcx/c.rs", b"needle\n");
+    write(r, "gen/d.rs", b"needle\n");
+    write(r, "vendor/e.rs", b"needle\n");
+    write(&t.base, "outside/o.txt", b"needle\n");
+    symlink("src/sub", r.join("sub-link")).unwrap();
+    let ex = Exclude::new(&["vendor"]);
+    let paths = |hits: &[Hit]| hits.iter().map(|h| h.path.clone()).collect::<Vec<_>>();
+
+    let (hits, done) = search_in(r, "src", "needle", filter(&ex, false));
+    assert_eq!(paths(&hits), ["src/a.rs", "src/sub/b.rs", "src/sub/b.rs"]);
+    assert_eq!(files_searched(&done), 3); // src/.gitignore, src/a.rs, src/sub/b.rs
+    assert!(!limited_of(&done));
+    let (hits, done) = search_in(r, "src/sub", "needle", filter(&ex, false));
+    assert_eq!(paths(&hits), ["src/sub/b.rs", "src/sub/b.rs"]);
+    assert_eq!(files_searched(&done), 1);
+    // The root ("" or ".") is the whole search.
+    let (all, _) = search_in(r, "", "needle", filter(&ex, false));
+    assert_eq!(all.len(), 5);
+    assert_eq!(search_in(r, ".", "needle", filter(&ex, false)).0, all);
+    // Ignored and excluded folders stay out, as from the root; "Show excluded" brings the excluded one back.
+    assert!(search_in(r, "gen", "needle", filter(&ex, false))
+        .0
+        .is_empty());
+    assert!(search_in(r, "vendor", "needle", filter(&ex, false))
+        .0
+        .is_empty());
+    assert_eq!(
+        paths(&search_in(r, "vendor", "needle", filter(&ex, true)).0),
+        ["vendor/e.rs"]
+    );
+
+    // The guard: plain names of an existing real folder inside the root.
+    assert_eq!(scope_in(r, "src/sub").unwrap(), Path::new("src/sub"));
+    assert!(matches!(
+        scope_in(r, "../outside"),
+        Err(AppError::OutsideRoot(_))
+    ));
+    assert!(matches!(
+        scope_in(r, "src/../src"),
+        Err(AppError::OutsideRoot(_))
+    ));
+    assert!(matches!(scope_in(r, "nope"), Err(AppError::NotFound(_))));
+    assert!(matches!(
+        scope_in(r, "top.rs"),
+        Err(AppError::NotADirectory(_))
+    ));
+    assert!(matches!(scope_in(r, "sub-link"), Err(AppError::Invalid(_))));
+    symlink("../outside", r.join("out-link")).unwrap();
+    assert!(matches!(
+        scope_in(r, "out-link"),
+        Err(AppError::OutsideRoot(_))
+    ));
 }

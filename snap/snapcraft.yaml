@@ -1,7 +1,12 @@
 # Snap of Kodare (T-PUB-08): classic confinement on core24, built from source.
 #
-# UNTESTED SKETCH: never built (no snapcraft / LXD on the machine it was written on). What still has to be proven
-# is listed in T-PUB-08a..e (roadmap) and workspace/quality/flatpak-feasibility-2026-11-28.md, "Snap Store".
+# Status (2026-12-03, TASK-000035): BUILT on arm64 with snapcraft 9.2.2 --destructive-mode in an Ubuntu 24.04
+# container (snap/pack-in-container.sh; build-snaps replaced by a preinstalled Node 22 and rustup there), and checked
+# unpacked at /snap/kodare/current beside core24 (snap/check-snap.sh): every ELF file has core24's interpreter and
+# resolves all its libraries inside /snap, WebKit's helper path is patched, and Kodare started on Xvfb opens its
+# window and runs WebKit's helpers from the snap. NOT yet proven: the amd64 build and this exact yaml under
+# snapcore/action-build (LXD, real build-snaps), and a run as an INSTALLED snap (snapd, `snap run`, refresh) on
+# Ubuntu 24.04 and Fedora — see .kodare/workspace/quality/flatpak-feasibility-2026-11-28.md, "Snap Store" (§4.5).
 #
 # Why classic: Kodare's terminals run the user's own shell, Claude Code (`claude`), git and gh, and Claude Code runs
 # Kodare's helpers (kodare-statusline, kodare-decision) by path — a strictly confined snap sees neither the host's
@@ -11,10 +16,14 @@
 #
 # A classic snap cannot use the gnome extension or its content snap (no interfaces under classic), so WebKitGTK 4.1
 # and GTK come from core24's archive as stage packages, and every ELF file is patched to load them from the snap
-# (enable-patchelf). WebKitGTK starts its helper processes from a path compiled into the library
-# (/usr/lib/<triplet>/webkit2gtk-4.1); T-PUB-08b points that at the snap (as Tauri's AppImage bundler does).
+# (enable-patchelf; it skips parts with override-prime, so the part `kodare` has none). snapcraft patches with the
+# patchelf 0.9 it bundles, which leaves the note program headers of the files it grows pointing at the wrong bytes —
+# Mesa's llvmpipe then crashed the amd64 snap (TASK-000039, 2026-12-04) — so the last part, `elf-notes`, repairs them
+# after every other part was primed and patched (snap/fix-elf-notes.py). WebKitGTK starts its helper processes
+# from a path compiled into the library (/usr/lib/<triplet>/webkit2gtk-4.1); T-PUB-08b points that at the snap.
 #
-# Build: `snapcraft pack` (LXD or Multipass), or snapcore/action-build in the release workflow (job `snap`).
+# Build: `snapcraft pack` (LXD or Multipass), snapcore/action-build in the release workflow (job `snap`), or without
+# snapd: snap/pack-in-container.sh pack (then `check` / `run`).
 name: kodare
 title: Kodare
 base: core24
@@ -30,7 +39,9 @@ description: |
   sponsored by Anthropic; "Claude" and "Claude Code" are Anthropic's names for their products.
 
   Licence: MIT with the Commons Clause (source-available, not OSI open source): https://github.com/skoglind/kodare
-# MIT with the Commons Clause is no SPDX expression; the store's non-SPDX value for licences that are not open source.
+# MIT with the Commons Clause is no SPDX expression. `Proprietary` is the store's non-SPDX value; snapcraft 9.2 warns
+# it is deprecated and suggests `proprietary`, but `snap pack` (snapd 2.78) refuses that ("unknown license"), as it
+# does `LicenseRef-…` and `MIT AND Commons-Clause` (checked 2026-12-03), so the warning stays.
 license: Proprietary
 contact: mailto:info@kodare.app
 issues: https://github.com/skoglind/kodare/issues
@@ -49,12 +60,27 @@ apps:
     command: usr/bin/kodare
     desktop: usr/share/applications/kodare.desktop
     common-id: app.kodare.Kodare
-    # GTK's data inside the snap. These variables reach the programs Kodare starts in its terminals unless Kodare
-    # removes them there (T-PUB-08c).
+    # GTK's data inside the snap. Kodare removes these (every value inside $SNAP), SNAP and SNAP_* again from what
+    # its terminals and child processes inherit (child_env::snap_changes, T-PUB-08c).
     environment:
       GSETTINGS_SCHEMA_DIR: $SNAP/usr/share/glib-2.0/schemas
       GDK_PIXBUF_MODULE_FILE: $SNAP/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/gdk-pixbuf-2.0/2.10.0/loaders.cache
       GIO_MODULE_DIR: $SNAP/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/gio/modules
+      # Mesa 25.2 from the stage packages (WebKit's EGL / GBM): libEGL_mesa and libgallium load through the patched
+      # RPATHs, but glvnd's vendor list, the GBM backend, the DRI drivers and Mesa's driconf defaults are found by
+      # compiled-in /usr/lib/<triplet>, /usr/share and /etc paths, which are the host's. The vendor list: the host's
+      # first (a proprietary driver's entry loads the host's library; Mesa's entry names libEGL_mesa.so.0, which
+      # resolves to the snap's through libEGL's RPATH), then the snap's own Mesa entry for a host without one
+      # (checked: without it, in a container with no Mesa, WebKit's web process aborts "Could not create default EGL
+      # display: EGL_BAD_PARAMETER").
+      __EGL_VENDOR_LIBRARY_DIRS: /etc/glvnd/egl_vendor.d:/usr/share/glvnd/egl_vendor.d:$SNAP/usr/share/glvnd/egl_vendor.d
+      GBM_BACKENDS_PATH: $SNAP/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/gbm
+      LIBGL_DRIVERS_PATH: $SNAP/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/dri
+      DRIRC_CONFIGDIR: $SNAP/usr/share/drirc.d
+      # GStreamer (WebKit's media) from the snap, not the host's plugins of another version (or none: Fedora's are in
+      # /usr/lib64).
+      GST_PLUGIN_SYSTEM_PATH_1_0: $SNAP/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/gstreamer-1.0
+      GST_PLUGIN_SCANNER_1_0: $SNAP/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner
   # `kodare.decision` on the host; Claude Code reaches it through the PATH Kodare gives its terminals (the
   # executable's own folder), so this is for running it by hand.
   decision:
@@ -77,6 +103,7 @@ parts:
       - curl
       - file
       - pkg-config
+      - python3
       - libwebkit2gtk-4.1-dev
       - libgtk-3-dev
       - librsvg2-dev
@@ -106,7 +133,9 @@ parts:
       install -Dm755 -t "$CRAFT_PART_INSTALL/usr/bin" src-tauri/target/release/kodare \
         src-tauri/target/release/kodare-statusline src-tauri/target/release/kodare-decision \
         src-tauri/target/release/kodare-task
-      install -Dm644 flatpak/app.kodare.Kodare.metainfo.xml \
+      # The MetaInfo of the version built (its <release> first), from the template the other packages use, with the
+      # snap's desktop entry as the launchable (TASK-000130; the Flatpak's build does the same, TASK-000127).
+      node build/metainfo.ts --version "$v" --desktop-id kodare.desktop \
         "$CRAFT_PART_INSTALL/usr/share/metainfo/app.kodare.Kodare.metainfo.xml"
       install -Dm644 LICENSE "$CRAFT_PART_INSTALL/usr/share/doc/kodare/LICENSE"
       install -Dm644 dist/third-party-licenses.txt "$CRAFT_PART_INSTALL/usr/share/doc/kodare/third-party-licenses.txt"
@@ -114,10 +143,34 @@ parts:
       sed -e '/^Exec=kodare --/!s|^Exec=.*|Exec=kodare %F|' -e 's|^Icon=.*|Icon=${SNAP}/meta/gui/icon.svg|' \
         flatpak/app.kodare.Kodare.desktop > kodare.desktop
       install -Dm644 kodare.desktop "$CRAFT_PART_INSTALL/usr/share/applications/kodare.desktop"
-    override-prime: |
-      craftctl default
+      # GTK's and WebKit's data, prepared here on the part's install folder (where the stage packages are already
+      # unpacked) and not in override-prime: snapcraft's enable-patchelf skips every file a part with override-prime
+      # primes (snapcraft/parts/lifecycle.py; checked: with override-prime no ELF file got the snap's interpreter).
+      cd "$CRAFT_PART_INSTALL"
+      lib="usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR"
+      # WebKitGTK's helper processes and injected bundle (T-PUB-08b): the library's compiled-in folder
+      # /usr/lib/<triplet>/webkit2gtk-4.1 would be the host's (only a DEVELOPER_MODE WebKit reads WEBKIT_EXEC_PATH),
+      # so it is patched to $SNAP's `webkit`, a link to the staged folder (a path no longer than the original fits in
+      # the string's place). `current`, not the revision: the revision is not known at build time, and snapd does
+      # not refresh a running snap (refresh awareness).
+      ln -sfn "$lib/webkit2gtk-4.1" webkit
+      python3 "$CRAFT_PROJECT_DIR/snap/patch-webkit-path.py" "$lib/libwebkit2gtk-4.1.so.0" \
+        "/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/webkit2gtk-4.1" "/snap/$CRAFT_PROJECT_NAME/current/webkit"
       glib-compile-schemas usr/share/glib-2.0/schemas
       # The pixbuf loaders' cache with the snap's paths (/snap/kodare/current/...).
-      loaders="usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/gdk-pixbuf-2.0/2.10.0"
-      "/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders" "$CRAFT_PRIME/$loaders"/loaders/*.so |
-        sed "s|$CRAFT_PRIME|/snap/kodare/current|g" > "$loaders/loaders.cache"
+      loaders="$lib/gdk-pixbuf-2.0/2.10.0"
+      "/usr/lib/$CRAFT_ARCH_TRIPLET_BUILD_FOR/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders" "$PWD/$loaders"/loaders/*.so |
+        sed "s|$PWD|/snap/$CRAFT_PROJECT_NAME/current|g" > "$loaders/loaders.cache"
+
+  # The note program headers (PT_NOTE, PT_GNU_PROPERTY) of every primed ELF file pointed back at their sections, after
+  # snapcraft's patchelf 0.9 moved the sections but not the headers (snap/fix-elf-notes.py says why). `after: [kodare]`
+  # primes this part after `kodare` and the patching that follows that part's prime step.
+  elf-notes:
+    after: [kodare]
+    plugin: nil
+    build-packages:
+      - python3
+    override-prime: |
+      craftctl default
+      python3 -I "$CRAFT_PROJECT_DIR/snap/fix-elf-notes.py" "$CRAFT_PRIME"
+      python3 -I "$CRAFT_PROJECT_DIR/snap/fix-elf-notes.py" --check "$CRAFT_PRIME"

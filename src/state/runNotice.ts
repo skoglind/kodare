@@ -33,7 +33,7 @@ export interface RunNoticeState {
 export type RunNoticeStoreApi = StoreApi<RunNoticeState>;
 
 export const DRAFTS_OFFER =
-  "Kodare can keep drafts of unsaved documents from now on, so a crash or a logout does not lose them (Settings › General).";
+  "Kodare can keep drafts of unsaved documents from now on, so a crash or a logout does not lose them (Settings › Global › Editor and documents).";
 
 const lostNow = (draftsOn: boolean) =>
   draftsOn

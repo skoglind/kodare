@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 use kodare_lib::identity::{
-    desktop_entry, move_web_data, plan_data_move, DataMove, APP_ID, LEGACY_APP_ID, WINDOW_CLASS,
+    desktop_entry, move_web_data, plan_data_move, DataMove, APP_ID, LEGACY_APP_ID,
 };
 
 fn manifest_file(rel: &str) -> String {
@@ -21,9 +21,9 @@ fn the_tauri_identifier_is_the_app_id() {
 
 #[test]
 fn every_desktop_entry_matches_the_windows_app_id() {
-    // GNOME and KDE find the entry of a window by its app id (the binary's name, WINDOW_CLASS; TASK-000093): the
-    // RPM's, the .deb's and the AppImage's entry is Kodare.desktop (the bundler's name), so it names it as
-    // StartupWMClass; the Flatpak's (and the snap's, made from it) likewise.
+    // GNOME and KDE find the entry of a window by its app id: the RPM's and the .deb's entry is named after it
+    // (TASK-000125, build/release.sh), and every entry names the id as StartupWMClass — the AppImage's is still
+    // Kodare.desktop (the bundler's name), and the snap's is made from the Flatpak's.
     for entry in [
         "desktop/kodare.desktop",
         "../flatpak/app.kodare.Kodare.desktop",
@@ -31,13 +31,12 @@ fn every_desktop_entry_matches_the_windows_app_id() {
         let text = manifest_file(entry);
         assert!(
             text.lines()
-                .any(|l| l == format!("StartupWMClass={WINDOW_CLASS}")
-                    || l == "StartupWMClass={{exec}}"),
+                .any(|l| l == format!("StartupWMClass={APP_ID}")),
             "{entry}"
         );
     }
     let local = manifest_file("../build/install-local.sh");
-    assert!(local.contains(&format!("StartupWMClass={WINDOW_CLASS}")));
+    assert!(local.contains(&format!("StartupWMClass={APP_ID}")));
     // The Flatpak owns names under its own id without --own-name: the old name is gone from the manifest.
     assert!(!manifest_file("../flatpak/app.kodare.Kodare.yml").contains(LEGACY_APP_ID));
 }
@@ -139,14 +138,14 @@ fn a_notification_names_the_desktop_entry_kodare_was_started_from() {
         ),
         "app.kodare.Kodare"
     );
-    // The Flatpak without a launcher's word; the packages' entry otherwise.
+    // The Flatpak without a launcher's word; the packages' entry otherwise (named after the app id, TASK-000125).
     assert_eq!(
         desktop_entry(None, Some("app.kodare.Kodare")),
         "app.kodare.Kodare"
     );
-    assert_eq!(desktop_entry(None, None), "Kodare");
+    assert_eq!(desktop_entry(None, None), "app.kodare.Kodare");
     // Not a desktop file, or empty: the fallback.
-    assert_eq!(launched("/usr/bin/kodare"), "Kodare");
-    assert_eq!(launched(".desktop"), "Kodare");
-    assert_eq!(desktop_entry(None, Some("")), "Kodare");
+    assert_eq!(launched("/usr/bin/kodare"), "app.kodare.Kodare");
+    assert_eq!(launched(".desktop"), "app.kodare.Kodare");
+    assert_eq!(desktop_entry(None, Some("")), "app.kodare.Kodare");
 }

@@ -12,6 +12,7 @@ import type { NoticeLevel } from "../../state/notices";
 import { parentOf } from "../../state/explorer";
 import { ContextMenu } from "../ContextMenu";
 import { matchDocumentShortcut, shortcutLabel, shortcutStore } from "../shortcuts";
+import { commandKey, otherModifier } from "../platform";
 import { runDocumentCommand, saveAll } from "./documentCommands";
 import { focusAfterDialog } from "../Dialog";
 import { DialogButton, DialogCard } from "../common/DialogCard";
@@ -19,6 +20,7 @@ import type { DocumentsServices } from "./DocumentsHost";
 import { createGlobalSettingsStore } from "../../state/settingsStore";
 import type { EditorCache } from "./CodeView";
 import { DocumentView } from "./DocumentView";
+import { DocumentsPlace } from "./editorPrefs";
 import { pruneEditors } from "./viewState";
 import { RestoreBackupDialog } from "./RestoreBackupDialog";
 import logoUrl from "../../../assets/brand/kodare-paths.svg";
@@ -217,7 +219,8 @@ export function DocumentsPanel({
       actions.activate(next.id);
       tabRefs.current.get(next.id)?.focus();
     };
-    const moveKey = e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey;
+    // Cmd+Shift+←/→ on macOS (TASK-000122).
+    const moveKey = commandKey(e) && e.shiftKey && !e.altKey && !otherModifier(e);
     if (moveKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
       actions.move(doc.id, i + (e.key === "ArrowRight" ? 1 : -1));
       // React moves the element: it keeps the focus only if asked again.
@@ -507,14 +510,17 @@ export function DocumentsPanel({
           {active ? (
             // A view that throws shows its error here; the tabs and the other documents keep working (T-INV-08).
             <ErrorBoundary key={active.id} area="This document's view">
-              <DocumentView
-                projectId={projectId}
-                doc={active}
-                cache={editors}
-                store={store}
-                services={services}
-                onRestoreBackup={isRestorable(active) ? () => setRestoring(active.id) : undefined}
-              />
+              {/* The Documents window's editors have a minimap (TASK-000096). */}
+              <DocumentsPlace.Provider value={place}>
+                <DocumentView
+                  projectId={projectId}
+                  doc={active}
+                  cache={editors}
+                  store={store}
+                  services={services}
+                  onRestoreBackup={isRestorable(active) ? () => setRestoring(active.id) : undefined}
+                />
+              </DocumentsPlace.Provider>
             </ErrorBoundary>
           ) : (
             <div className="documents__empty">

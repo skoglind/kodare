@@ -3,6 +3,71 @@
 User-facing changes in each release of Kodare. Releases and their packages:
 <https://github.com/skoglind/kodare/releases>.
 
+## Unreleased
+
+### Documents
+
+- **A terminal in the Documents window:** a shell of its own at the bottom of the Documents window (the header's
+  Terminal button) that follows the open document's folder while it waits at its prompt; a running command is never
+  interrupted (the folder is offered instead, "Go there"). Ctrl+click opens links and project files, as in the main
+  window's terminals. Closing the window while a command runs there asks first, and closing a project or Kodare lists
+  that command with the others.
+- A minimap in the Documents window's editor: a narrow overview of the whole text at the right edge, the visible part
+  marked; click, drag or scroll on it to move. Settings › Global › Editor and documents › _Minimap in the Documents window_ turns it off.
+- View and Edit scroll on past the last line by about a screen, as in Sublime Text; _Scroll past the end_ in Settings
+  › Global › Editor and documents turns it off.
+- View shows line numbers and fold markers again for code, plain text and logs (rendered views such as the Markdown
+  preview, images, trees and tables have none).
+- Indentation per project: _Indent with_ (tabs, spaces, or automatic) and _Tab width_ can be set for a project in
+  Settings › This project › Editor, over the global default; a file's `.editorconfig` and its own indentation still
+  come first.
+- A file too large to show in full names a better tool: a pager command (`less`) to copy, or open the folder in a
+  terminal or the file manager.
+
+### Explorer
+
+- Search in files can be limited to a folder: the chip below the search field picks one (the whole project by
+  default), and _Search in folder…_ in a folder's context menu starts there.
+
+### Terminals and Claude Code
+
+- The terminal header follows `cd` to any folder, also outside the project, within about a second (before, folders
+  outside the project were never shown, and the header could lag up to two seconds).
+- Start arguments for Claude Code: Settings › Global › Claude Code › Start › _Start arguments_ (for example
+  `--model opus --permission-mode plan`), given each time Kodare starts Claude Code in the upper terminal. Settings
+  accepts only a few safe arguments; others go into the settings file by hand (README › Start arguments).
+- "Resume anyway" types the resume line for the project's AI workspace as it is now, not as it was when the terminal
+  started; trusting the project while that bar shows updates its text.
+
+### Workspace and windows
+
+- The Workspace is arranged where it is: **+ Add widget** lists the widgets not shown, the ⋯ menu removes one, and
+  the left tab row stays on one line with a ⌄ chooser for the optional tabs (Tasks and Decisions by default).
+- A first window larger than the screen opens maximized instead of reaching under the panel.
+- KDE Plasma shows Kodare's icon in the title bar and task manager: the windows' app id is `app.kodare.Kodare` again,
+  and the RPM and the .deb install the menu entry as `app.kodare.Kodare.desktop` (an upgrade replaces the old
+  `Kodare.desktop`).
+
+### Settings
+
+- Settings is regrouped: the fonts are under Appearance; Claude Code has one group (start, worklog, notifications,
+  usage); each tab ends with a collapsed **Advanced** group (rendering, the Claude Code command, the initialization
+  prompt and the settings files; in a project, where each value comes from).
+- Settings › This project starts with one **Kodare in this project** card in steps — AI workspace, KODARE.md,
+  CLAUDE.md, Initialize, Share in Git — each showing its state and its next action. Another AI workspace folder is
+  chosen with _Change folder…_, which says what changes before anything is switched. "Initialize structure" is now
+  "Create folders".
+- Jira is set up in four steps (site and e-mail, API token, test, what to show); the connection is tested after each
+  step, never just because Settings opened.
+- No "Saving…" flicker, shorter texts, and a few rarely used rows are gone from the window (their keys still work in
+  the settings file; README lists them).
+
+### Installing
+
+- A Flatpak of Kodare and a classic snap are prepared but **not published yet** (README › Flatpak). In the Flatpak,
+  Claude Code, Git and the terminals run on the host and share settings with a native install; the snap's terminals
+  do not hold back snap updates.
+
 ## 26.4.0881 (beta, 2026-12-02)
 
 ### Projects and the window

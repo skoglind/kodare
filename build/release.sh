@@ -36,6 +36,14 @@
 # for <v> and every earlier CHANGELOG section and the screenshot docs/images/overview.png at the tag v<v>. It is checked
 # with appstreamcli when that is installed (build/metainfo-check.sh and CI's metainfo job check the same file).
 #
+# The RPM and the .deb install the desktop entry as /usr/share/applications/app.kodare.Kodare.desktop, the windows' app
+# id (TASK-000125: KWin finds the title bar's icon by that file name). The bundler names it after productName,
+# Kodare.desktop, with no setting for it, so the packages are rewritten with that one file renamed by kodare-repack
+# (src-tauri/crates/kodare-repack: the .deb's data and md5sums; the RPM rebuilt with the same metadata, dependencies and
+# files, and checked against the original). An upgrade from a package with Kodare.desktop removes that file. The
+# AppImage keeps Kodare.desktop (desktop integration tools name the entry themselves) and carries a MetaInfo of its own
+# whose launchable names it (TASK-000129; build/metainfo.ts --desktop-id, as the Flatpak and the snap do).
+#
 # --sign <key> signs the RPM with that GnuPG key (fingerprint or user ID; build/rpm-repo.sh sign, rpmsign from
 # rpm-sign), as the release workflow does with the dnf repository's key (T-PUB-04, D-157). Without it the RPM is
 # unsigned; the workflow signs it in its publish job instead, away from the build's npm/cargo code.
@@ -81,12 +89,18 @@ task="$target/release/kodare-task"
 # The AppStream MetaInfo (T-PUB-07g): written for this version, installed at $metainfo_path by every package.
 metainfo_path=/usr/share/metainfo/app.kodare.Kodare.metainfo.xml
 metainfo="$target/metainfo/app.kodare.Kodare.metainfo.xml"
+# The AppImage's own, with Kodare.desktop as the launchable (TASK-000129, see the top).
+metainfo_appimage="$target/metainfo-appimage/app.kodare.Kodare.metainfo.xml"
+# The desktop entry (TASK-000125, see the top): the bundler's name, and the one the RPM and the .deb install.
+bundler_entry=Kodare.desktop
+desktop_entry=app.kodare.Kodare.desktop
 # The AppImage's update information (T-PUB-10, D-192; see the top).
 update_info="gh-releases-zsync|skoglind|kodare|latest|kodare-$arch.AppImage.zsync"
 if [ "$build" = 1 ]; then
   echo "Building Kodare $version ($(build/version.sh display))"
   KODARE_VERSION="$version" CARGO_TARGET_DIR="$target" \
-    cargo build --release --locked --manifest-path src-tauri/Cargo.toml -p kodare-decision -p kodare-task
+    cargo build --release --locked --manifest-path src-tauri/Cargo.toml -p kodare-decision -p kodare-task \
+    -p kodare-repack
   # They must start without the GUI stack (AC-M6-09; also crates/kodare-{decision,task}/tests/no_gui.rs).
   for cli in "$decision" "$task"; do
     if ldd "$cli" | grep -E 'lib(gtk|gdk|webkit2gtk|javascriptcore|soup|dbus)'; then
@@ -95,12 +109,15 @@ if [ "$build" = 1 ]; then
     fi
   done
   node build/metainfo.ts --version "$version" "$metainfo"
+  node build/metainfo.ts --version "$version" --desktop-id "$bundler_entry" "$metainfo_appimage"
   if command -v appstreamcli >/dev/null; then
     appstreamcli validate --no-net "$metainfo"
+    appstreamcli validate --no-net "$metainfo_appimage"
   else
     echo "  (no appstreamcli here: the MetaInfo is validated by CI's metainfo job and build/metainfo-check.sh)"
   fi
   extra="{\"/usr/bin/kodare-decision\":\"$decision\",\"/usr/bin/kodare-task\":\"$task\",\"$metainfo_path\":\"$metainfo\"}"
+  extra_appimage=${extra/\"$metainfo\"/\"$metainfo_appimage\"}
   if [[ ",$bundles," == *,appimage,* ]]; then
     echo "AppImage tools (pinned, build/appimage-tools.sh):"
     LDAI_RUNTIME_FILE=$(build/appimage-tools.sh fetch)
@@ -108,12 +125,23 @@ if [ "$build" = 1 ]; then
     export LDAI_RUNTIME_FILE LDAI_UPDATE_INFORMATION
   fi
   KODARE_VERSION="$version" CARGO_TARGET_DIR="$target" npm run tauri build -- --bundles "$bundles" \
-    --config "{\"version\":\"$version\",\"bundle\":{\"linux\":{\"rpm\":{\"files\":$extra},\"deb\":{\"files\":$extra},\"appimage\":{\"files\":$extra}}}}"
+    --config "{\"version\":\"$version\",\"bundle\":{\"linux\":{\"rpm\":{\"files\":$extra},\"deb\":{\"files\":$extra},\"appimage\":{\"files\":$extra_appimage}}}}"
+  # The desktop entry is named after the app id in the RPM and the .deb (TASK-000125; see the top).
+  for b in ${bundles//,/ }; do
+    case "$b" in
+      rpm) pkg="$target/release/bundle/rpm/Kodare-$version-1.$arch.rpm" ;;
+      deb) pkg="$target/release/bundle/deb/Kodare_${version}_$debarch.deb" ;;
+      *) continue ;;
+    esac
+    "$target/release/kodare-repack" "$pkg" "/usr/share/applications/$bundler_entry" \
+      "/usr/share/applications/$desktop_entry"
+  done
 fi
 
-# Lists a package's files and fails unless every one of $binaries is in its usr/bin and the MetaInfo is there.
+# Lists a package's files and fails unless every one of $binaries is in its usr/bin and the MetaInfo is there, and the
+# desktop entry: app.kodare.Kodare.desktop in the RPM and the .deb, and no Kodare.desktop beside it (TASK-000125).
 check_contents() { # <kind> <package>
-  local files tmp pkg
+  local files tmp pkg entry launchable
   pkg=$(realpath "$2")
   tmp=$(mktemp -d)
   case "$1" in
@@ -122,14 +150,33 @@ check_contents() { # <kind> <package>
     # Extracting needs no FUSE; it runs the AppImage's own runtime, which this script just built.
     appimage) files=$(cd "$tmp" && "$pkg" --appimage-extract >/dev/null && cd squashfs-root && find . | sed 's|^\./|/|') ;;
   esac
+  # The AppImage's MetaInfo names its own desktop entry as the launchable (TASK-000129).
+  if [ "$1" = appimage ]; then
+    launchable=$(grep -o '<launchable type="desktop-id">[^<]*' "$tmp/squashfs-root$metainfo_path" | sed 's/.*>//')
+    if [ "$launchable" != "$bundler_entry" ]; then
+      rm -rf "$tmp"
+      echo "$2: the MetaInfo's launchable is '$launchable', not $bundler_entry" >&2
+      exit 1
+    fi
+  fi
   rm -rf "$tmp"
-  for f in "${binaries[@]/#//usr/bin/}" "$metainfo_path"; do
+  case "$1" in
+    appimage) entry=$bundler_entry ;;
+    *)
+      entry=$desktop_entry
+      if grep -qx "/usr/share/applications/$bundler_entry" <<<"$files"; then
+        echo "$2 still has /usr/share/applications/$bundler_entry" >&2
+        exit 1
+      fi
+      ;;
+  esac
+  for f in "${binaries[@]/#//usr/bin/}" "$metainfo_path" "/usr/share/applications/$entry"; do
     grep -qx "$f" <<<"$files" || {
       echo "$2 has no $f" >&2
       exit 1
     }
   done
-  echo "  $(basename "$2"): /usr/bin/{$(IFS=,; echo "${binaries[*]}")}, $metainfo_path"
+  echo "  $(basename "$2"): /usr/bin/{$(IFS=,; echo "${binaries[*]}")}, $metainfo_path, /usr/share/applications/$entry"
 }
 
 bundle="$target/release/bundle"

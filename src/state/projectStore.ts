@@ -41,6 +41,8 @@ export interface ProjectStore extends P.ProjectsModel {
   setWidgetCollapsed(id: string, widget: string, collapsed: boolean): void;
   /** The Activity widget's source choice, saved to project.json (null: all; T-INV-54). */
   setActivityShown(id: string, shown: string | null): void;
+  /** Opens or closes a Settings tab's Advanced group, saved to project.json (TASK-000112). */
+  setSettingsAdvanced(id: string, tab: P.SettingsAdvancedTab, open: boolean): void;
   /** Records a terminal's working directory (saved to project.json, used by the next session). */
   setTerminalCwd(id: string, role: TerminalRole, cwd: string): void;
   /** Shows a text notice (level `warning` unless given; T-INV-59). */
@@ -179,6 +181,7 @@ export function createProjectStore(
       setWidgetCollapsed: (id, widget, collapsed) =>
         apply(P.setWidgetCollapsed(model(), id, widget, collapsed)),
       setActivityShown: (id, shown) => apply(P.setActivityShown(model(), id, shown)),
+      setSettingsAdvanced: (id, tab, open) => apply(P.setSettingsAdvanced(model(), id, tab, open)),
       setTerminalCwd: (id, role, cwd) => apply(P.setTerminalCwd(model(), id, role, cwd)),
       notify,
       dismissNotice: (id) => set((s) => ({ notices: s.notices.filter((n) => n.id !== id) })),

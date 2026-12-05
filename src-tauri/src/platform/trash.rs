@@ -162,10 +162,10 @@ pub(crate) fn no_free_name(rel: &Path) -> AppError {
 /// Longest name used inside the trash (room for `.NNNNN.trashinfo`).
 const MAX_TRASH_NAME: usize = 230;
 
-/// `$XDG_DATA_HOME` (absolute), else `$HOME/.local/share`.
+/// `$XDG_DATA_HOME` (absolute), else `$HOME/.local/share`; the host's in a Flatpak (`crate::xdg::base_var`), so a file
+/// goes to the user's own trash, not one inside `~/.var/app` (TASK-000045).
 pub fn data_home() -> Option<PathBuf> {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
+    crate::xdg::base_var("XDG_DATA_HOME")
         .filter(|p| p.is_absolute())
         .or_else(|| {
             std::env::var_os("HOME")

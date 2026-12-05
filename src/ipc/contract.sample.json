@@ -639,6 +639,11 @@
           "git"
         ],
         "activityShown": "kodare"
+      },
+      "settingsView": {
+        "advanced": [
+          "global"
+        ]
       }
     },
     "notices": [
@@ -694,6 +699,10 @@
         "reopen": false,
         "alwaysOnTop": true
       },
+      "documentsTerminal": {
+        "visible": true,
+        "split": 0.3
+      },
       "guideSeen": false
     },
     "notices": [
@@ -748,6 +757,11 @@
         "autoStart": true,
         "autoInstall": true,
         "path": "/home/u/.local/bin/claude",
+        "args": [
+          "--model",
+          "opus"
+        ],
+        "argsEditable": true,
         "resumeFromWorklog": true,
         "pollSeconds": 15,
         "pollUnfocusedSeconds": 60,
@@ -801,11 +815,11 @@
           },
           {
             "id": "activity",
-            "visible": true
+            "visible": false
           },
           {
             "id": "changelog",
-            "visible": true
+            "visible": false
           },
           {
             "id": "tasksTab",
@@ -849,8 +863,11 @@
         "fontFamily": "",
         "fontSize": 13.0,
         "defaultMode": "view",
+        "indentWith": "auto",
         "tabWidth": 4,
         "inlineBlame": true,
+        "scrollPastEnd": true,
+        "minimap": true,
         "openIn": "panel"
       },
       "appearance": {
@@ -890,6 +907,10 @@
       "exclude": [
         "dist"
       ],
+      "documents": {
+        "indentWith": "tabs",
+        "tabWidth": null
+      },
       "gitignore": {
         "state": "offer",
         "current": "*\n",
@@ -1161,12 +1182,14 @@
     "TooLarge",
     "Binary",
     "Changed",
-    "BackupFailed"
+    "BackupFailed",
+    "Gated"
   ],
   "sessionStatus": {
     "sessionId": "s1",
     "foreground": "claude",
     "cwd": "src",
+    "dir": "/home/u/proj/src",
     "claude": {
       "state": "busy",
       "event": "PreToolUse",
@@ -2173,6 +2196,11 @@
     "view",
     "edit"
   ],
+  "indentWiths": [
+    "auto",
+    "tabs",
+    "spaces"
+  ],
   "updateCheck": {
     "current": "26.4.0373",
     "latest": "26.4.0380",
@@ -2186,6 +2214,9 @@
     "dnfRepository",
     "rpm",
     "deb",
+    "flatpak",
+    "macApp",
+    "homebrew",
     "other"
   ],
   "inboxSnapshot": {
@@ -2265,7 +2296,11 @@
     },
     "alwaysOnTop": false,
     "reopenAtStart": true,
-    "closeAsked": 1
+    "closeAsked": 1,
+    "terminal": {
+      "visible": true,
+      "split": 0.4
+    }
   },
   "documentsWindowMessage": {
     "kind": "message",

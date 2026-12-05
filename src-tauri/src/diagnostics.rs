@@ -46,7 +46,7 @@ impl Log {
     /// The log for this user (`$XDG_STATE_HOME/kodare`, else `$HOME/.local/state/kodare`); None without either.
     pub fn system() -> Option<Self> {
         Self::from_env(
-            std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
+            crate::xdg::base_var("XDG_STATE_HOME"),
             std::env::var_os("HOME").map(PathBuf::from),
         )
     }
@@ -228,6 +228,8 @@ pub struct System {
     pub kernel: String,
     pub arch: String,
     pub desktop: String,
+    /// How this Kodare was installed ([`install_line`], TASK-000045): the package, or the Flatpak and its runtime.
+    pub install: String,
     /// WebKit's web-process sandbox (T-INV-29): on, off and why.
     pub web_sandbox: String,
     /// WebKit's rendering (T-INV-72): the workaround in force and the rendering variables the environment sets.
@@ -251,6 +253,10 @@ impl System {
             kernel,
             arch: std::env::consts::ARCH.into(),
             desktop,
+            install: install_line(
+                crate::update_check::install_kind(),
+                system::flatpak_info().as_deref(),
+            ),
             web_sandbox: crate::platform::web_sandbox::state()
                 .map(crate::platform::web_sandbox::State::describe)
                 .unwrap_or_else(|| "not decided".into()),
@@ -258,6 +264,27 @@ impl System {
             startup: startup_line(READY_MS.get().copied()),
             memory: memory_line(),
         }
+    }
+}
+
+/// "Flatpak, runtime org.gnome.Platform/aarch64/51 (branch stable, Flatpak 1.16.1)", "RPM (Kodare's dnf
+/// repository)", …: how this Kodare was installed, with the Flatpak's runtime from `/.flatpak-info` (`flatpak_info`).
+pub fn install_line(kind: crate::update_check::InstallKind, flatpak_info: Option<&str>) -> String {
+    use crate::update_check::InstallKind;
+    match kind {
+        InstallKind::AppImage => "AppImage".into(),
+        InstallKind::DnfRepository => "RPM (Kodare's dnf repository)".into(),
+        InstallKind::Rpm => "RPM".into(),
+        InstallKind::Deb => ".deb".into(),
+        InstallKind::Flatpak => format!(
+            "Flatpak, runtime {}",
+            flatpak_info
+                .and_then(crate::platform::system::flatpak_runtime)
+                .unwrap_or_else(|| "unknown".into())
+        ),
+        InstallKind::MacApp => "macOS app (.dmg)".into(),
+        InstallKind::Homebrew => "macOS app (Homebrew cask)".into(),
+        InstallKind::Other => "no package (a build of its own, or copied by hand)".into(),
     }
 }
 
@@ -295,15 +322,20 @@ pub fn startup_line(ready_ms: Option<u64>) -> String {
 }
 
 /// The resident memory of this process and of the WebKit processes below it (the web page, network, GPU; a sandboxed
-/// one under its `bwrap`), from `/proc` ([`crate::platform::process`]).
+/// one under its `bwrap`), from `/proc` ([`crate::platform::process`]); on macOS WKWebView's helper processes that
+/// work for Kodare.
 pub fn memory_line() -> String {
     use crate::platform::process;
     let Some(backend) = process::resident_kib(None) else {
         return "unknown (no /proc)".into();
     };
-    let processes = process::table();
+    // macOS (TASK-000122): WKWebView's helpers are launchd's children, found by the process they work for.
+    #[cfg(target_os = "macos")]
+    let helpers = process::webkit_helpers();
+    #[cfg(not(target_os = "macos"))]
+    let helpers = webkit_below(&process::table(), std::process::id());
     let (mut web, mut count) = (0u64, 0usize);
-    for pid in webkit_below(&processes, std::process::id()) {
+    for pid in helpers {
         if let Some(kib) = process::resident_kib(Some(pid)) {
             web += kib;
             count += 1;
@@ -368,6 +400,7 @@ pub fn report(log: Option<&Log>, version: &str, system: &System) -> String {
     out.push_str(&format!("System: {}\n", system.os));
     out.push_str(&format!("Kernel: {} ({})\n", system.kernel, system.arch));
     out.push_str(&format!("Desktop: {}\n", system.desktop));
+    out.push_str(&format!("Installed as: {}\n", system.install));
     out.push_str(&format!("Web process sandbox: {}\n", system.web_sandbox));
     out.push_str(&format!("Rendering: {}\n", system.rendering));
     out.push_str(&format!("Start-up: {}\n", system.startup));
@@ -684,6 +717,31 @@ mod tests {
     }
 
     #[test]
+    fn the_install_line_names_the_package_or_the_flatpak_and_its_runtime() {
+        use crate::update_check::InstallKind;
+        let info = "[Application]\nruntime=runtime/org.gnome.Platform/aarch64/51\nbranch=stable\n";
+        // The runtime is read on Linux only; macOS has no Flatpak (TASK-000023).
+        let runtime = if cfg!(target_os = "linux") {
+            "org.gnome.Platform/aarch64/51 (branch stable)"
+        } else {
+            "unknown"
+        };
+        assert_eq!(
+            install_line(InstallKind::Flatpak, Some(info)),
+            format!("Flatpak, runtime {runtime}")
+        );
+        assert_eq!(
+            install_line(InstallKind::Flatpak, None),
+            "Flatpak, runtime unknown"
+        );
+        assert_eq!(
+            install_line(InstallKind::DnfRepository, Some(info)),
+            "RPM (Kodare's dnf repository)"
+        );
+        assert_eq!(install_line(InstallKind::Deb, None), ".deb");
+    }
+
+    #[test]
     fn a_report_holds_the_system_and_the_newest_entries_redacted() {
         let t = tempfile::tempdir().unwrap();
         let home = t.path().to_str().unwrap().to_owned();
@@ -693,6 +751,7 @@ mod tests {
             kernel: "6.1".into(),
             arch: "x86_64".into(),
             desktop: "KDE (wayland)".into(),
+            install: "RPM".into(),
             web_sandbox: "on (bubblewrap)".into(),
             rendering: "default (GPU buffers)".into(),
             startup: startup_line(Some(840)),
@@ -702,6 +761,7 @@ mod tests {
         assert!(empty.contains("Version: 0.1.0 · build 1\n"));
         assert!(empty.contains("System: Fedora Linux 44\n"));
         assert!(empty.contains("Kernel: 6.1 (x86_64)\n"));
+        assert!(empty.contains("Installed as: RPM\n"));
         assert!(empty.contains("Web process sandbox: on (bubblewrap)\n"));
         assert!(empty.contains("Rendering: default (GPU buffers)\n"));
         assert!(empty.contains(

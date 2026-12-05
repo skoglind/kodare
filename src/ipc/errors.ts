@@ -18,6 +18,7 @@ export const KINDS: readonly AppErrorKind[] = [
   "Binary",
   "Changed",
   "BackupFailed",
+  "Gated",
 ];
 
 /** What the backend's messages say right after a path ("src/a.rs does not exist", "a.txt is not a folder"). */

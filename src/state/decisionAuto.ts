@@ -63,8 +63,9 @@ export interface DecisionAutoState {
   at: number;
   /** The user stepped in on decision `decisionId` (any interaction, or Pause): a running countdown stops for good. */
   pause(projectId: string, decisionId: string): void;
-  /** The project's level and countdown (Settings › Project): stored by the backend, then applied here. */
-  set(projectId: string, level: DecisionAutoLevel, seconds: number): Promise<DecisionAutoSettings>;
+  /** The project's level and countdown (Settings › Project): stored by the backend, then applied here. Without
+   * `seconds` the countdown is the one in Kodare's config now (set there by hand, DEC-000051), read first. */
+  set(projectId: string, level: DecisionAutoLevel, seconds?: number): Promise<DecisionAutoSettings>;
   /** Reads the project's setting again. */
   reload(projectId: string): void;
   /** Stops every timer (page teardown, tests). */
@@ -354,7 +355,9 @@ export function createDecisionAuto(
         runTicker();
       },
       async set(projectId, level, seconds) {
-        const settings = await services.set(projectId, level, seconds);
+        // Without `seconds`: the countdown in the file now, which may have been changed by hand (DEC-000051).
+        const countdown = seconds ?? (await services.status(projectId)).countdownSeconds;
+        const settings = await services.set(projectId, level, countdown);
         if (!disposed) {
           putProject(projectId, { kind: "ready", settings });
           evaluate();

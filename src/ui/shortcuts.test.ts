@@ -2,7 +2,11 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_SHORTCUTS,
+  displayKeys,
   isFunctionKey,
+  LINUX_SHORTCUTS,
+  MAC_SHORTCUTS,
+  matchDocumentShortcut,
   keysOf,
   matchShortcut,
   modifiersOf,
@@ -13,9 +17,13 @@ import {
   shortcutLabel,
   shortcutProblem,
   shortcutStore,
+  SHORTCUT_IDS,
+  suggestedShortcuts,
   TERMINAL_KEEPS,
+  terminalKeeps,
   type KeyLike,
 } from "./shortcuts";
+import { commandKey, detectMac, otherModifier } from "./platform";
 
 const key = (k: string, mods: Partial<KeyLike> = {}): KeyLike => ({
   key: k,
@@ -190,5 +198,95 @@ describe("keyboard defaults (T-INV-56)", () => {
   it("Ctrl+N is left to a focused terminal, Ctrl+P is not (DEC-000015 ctrl_pn)", () => {
     expect([...TERMINAL_KEEPS]).toEqual(["newDocument"]);
     expect(TERMINAL_KEEPS.has("quickOpen")).toBe(false);
+  });
+});
+
+describe("macOS (TASK-000122)", () => {
+  const cmd = (k: string, mods: Partial<KeyLike> = {}) => key(k, { metaKey: true, ...mods });
+
+  it("the platform is known at start: the page's mark or navigator.platform; the tests run as Linux", () => {
+    expect(detectMac("mac", "")).toBe(true);
+    expect(detectMac(undefined, "MacIntel")).toBe(true);
+    expect(detectMac(undefined, "Linux aarch64")).toBe(false);
+    expect(detectMac(undefined, undefined)).toBe(false);
+    expect(DEFAULT_SHORTCUTS).toBe(LINUX_SHORTCUTS);
+    expect(commandKey({ ctrlKey: true, metaKey: false }, false)).toBe(true);
+    expect(commandKey({ ctrlKey: true, metaKey: false }, true)).toBe(false);
+    expect(commandKey({ ctrlKey: false, metaKey: true }, true)).toBe(true);
+    expect(otherModifier({ ctrlKey: true, metaKey: false }, true)).toBe(true);
+  });
+
+  it("each table binds every action once, with keys a shortcut may have", () => {
+    for (const table of [LINUX_SHORTCUTS, MAC_SHORTCUTS]) {
+      expect(Object.keys(table)).toEqual(SHORTCUT_IDS);
+      const used = SHORTCUT_IDS.filter((id) => id !== "selectProject" && table[id] !== "").map(
+        (id) => table[id],
+      );
+      expect(new Set(used).size).toBe(used.length);
+      for (const keys of used) expect(shortcutProblem(keys), keys).toBeNull();
+    }
+    // The ones off by default are off on both.
+    for (const id of SHORTCUT_IDS)
+      expect(MAC_SHORTCUTS[id] === "", id).toBe(LINUX_SHORTCUTS[id] === "");
+  });
+
+  it("macOS's table uses Cmd where Linux uses Ctrl, and its own keys where macOS has its own", () => {
+    const b = MAC_SHORTCUTS;
+    expect(matchShortcut(cmd("n"), b, true)).toBe("newDocument");
+    expect(matchShortcut(cmd("p"), b, true)).toBe("quickOpen");
+    expect(matchShortcut(cmd("n", { shiftKey: true }), b, true)).toBe("openFolder");
+    expect(matchShortcut(cmd(","), b, true)).toBe("openSettings");
+    expect(matchShortcut(key("f", { metaKey: true, ctrlKey: true }), b, true)).toBe(
+      "toggleFullscreen",
+    );
+    expect(matchShortcut(cmd("f", { shiftKey: true }), b, true)).toBe("searchInFiles");
+    expect(matchShortcut(cmd("ArrowRight", { altKey: true }), b, true)).toBe("nextProject");
+    // Cmd++ (Shift for "+") is the terminal font's too, and Ctrl+Cmd+= the window's zoom.
+    expect(matchShortcut(cmd("+", { shiftKey: true }), b, true)).toBe("fontBigger");
+    expect(matchShortcut(key("=", { metaKey: true, ctrlKey: true }), b, true)).toBe("zoomIn");
+    // Ctrl alone is the terminal's on macOS.
+    expect(matchShortcut(key("n", { ctrlKey: true }), b, true)).toBeNull();
+    expect(matchDocumentShortcut(cmd("w"), b, true)).toBe("closeDocument");
+    expect(matchDocumentShortcut(cmd("ß", { altKey: true, code: "KeyS" }), b, true)).toBe(
+      "saveAllDocuments",
+    );
+    expect(matchDocumentShortcut(key("Tab", { ctrlKey: true }), b, true)).toBe("nextDocument");
+    expect(suggestedShortcuts(true).decisionInbox).toBe("Meta+Alt+I");
+    expect([...terminalKeeps(true)]).toEqual([]);
+  });
+
+  it("Cmd+1 … 9 select the project tabs; with Option the physical digit counts", () => {
+    expect(projectSlot(cmd("3"), MAC_SHORTCUTS, true)).toBe(2);
+    expect(projectSlot(key("3", { altKey: true }), MAC_SHORTCUTS, true)).toBeNull();
+    const option = { ...MAC_SHORTCUTS, selectProject: "Meta+Alt" };
+    expect(projectSlot(cmd("£", { altKey: true, code: "Digit3" }), option, true)).toBe(2);
+    // Not on Linux: there the typed character must be the digit (AltGr).
+    expect(
+      projectSlot(key("£", { altKey: true, code: "Digit3" }), LINUX_SHORTCUTS, false),
+    ).toBeNull();
+    const zoom = { ...MAC_SHORTCUTS, zoomIn: "Meta+Alt+=" };
+    expect(matchShortcut(cmd("≠", { altKey: true, code: "Equal" }), zoom, true)).toBe("zoomIn");
+  });
+
+  it("macOS shows the keys with its symbols, in its order; Linux as written", () => {
+    expect(displayKeys("Meta+Shift+N", true)).toBe("⇧⌘N");
+    expect(displayKeys("Ctrl+Meta+F", true)).toBe("⌃⌘F");
+    expect(displayKeys("Meta+Alt+ArrowLeft", true)).toBe("⌥⌘←");
+    expect(displayKeys("Meta++", true)).toBe("⌘+");
+    expect(displayKeys("Shift+F6", true)).toBe("⇧F6");
+    expect(displayKeys("", true)).toBe("");
+    expect(displayKeys("Ctrl+Shift+B", false)).toBe("Ctrl+Shift+B");
+    expect(shortcutLabel("selectProject", MAC_SHORTCUTS, true)).toBe("⌘1…9");
+    expect(projectSlotLabel(1, MAC_SHORTCUTS, true)).toBe("⌘2");
+    expect(shortcutLabel("openFolder", MAC_SHORTCUTS, true)).toBe("⇧⌘N");
+    expect(shortcutLabel("selectProject", LINUX_SHORTCUTS, false)).toBe("Alt+1…9");
+  });
+
+  it("records an Option combination by its physical key on macOS", () => {
+    expect(keysOf(cmd("ß", { altKey: true, code: "KeyS" }), true)).toBe("Alt+Meta+S");
+    expect(keysOf(cmd("Dead", { altKey: true, code: "KeyE" }), true)).toBe("Alt+Meta+E");
+    expect(keysOf(cmd("¡", { altKey: true, code: "Digit1" }), true)).toBe("Alt+Meta+1");
+    expect(keysOf(key("ß", { altKey: true, code: "KeyS" }), false)).toBe("Alt+ß");
+    expect(keysOf(key("Dead", { altKey: true, code: "KeyE" }), false)).toBeNull();
   });
 });

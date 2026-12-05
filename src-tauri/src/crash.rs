@@ -123,7 +123,7 @@ impl Marker {
     /// For this user (`$XDG_STATE_HOME/kodare`, else `$HOME/.local/state/kodare`); none without either.
     pub fn system(instance: &str) -> Option<Self> {
         Self::from_env(
-            std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
+            crate::xdg::base_var("XDG_STATE_HOME"),
             std::env::var_os("HOME").map(PathBuf::from),
             instance,
         )

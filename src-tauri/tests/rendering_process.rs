@@ -25,8 +25,14 @@ fn the_setting_sets_the_variable_for_kodare_and_not_for_its_children() {
     assert_eq!(rendering::enable(), &State::Safe(Asked::Setting));
     assert_eq!(std::env::var_os(DMABUF).as_deref(), Some(OsStr::new("1")));
     assert!(rendering::set_by_kodare());
-    assert!(rendering::report_line()
-        .starts_with("safe (WEBKIT_DISABLE_DMABUF_RENDERER=1, from the setting rendering.safe)"));
+    // macOS reports WKWebView, which reads none of WebKitGTK's switches (TASK-000122); the variable is still set.
+    if cfg!(target_os = "macos") {
+        assert!(rendering::report_line().starts_with("the system's WKWebView"));
+    } else {
+        assert!(rendering::report_line().starts_with(
+            "safe (WEBKIT_DISABLE_DMABUF_RENDERER=1, from the setting rendering.safe)"
+        ));
+    }
     // Decided once: a later change of the file does not matter until the next start.
     std::fs::write(config.path().join("kodare/settings.json"), "{}").unwrap();
     assert_eq!(rendering::enable(), &State::Safe(Asked::Setting));

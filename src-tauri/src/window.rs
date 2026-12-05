@@ -86,22 +86,57 @@ pub fn main_title(projects: &[crate::inbox::InboxProject], active: Option<&str>)
     }
 }
 
-/// The saved logical size, shrunk to fit `area` (a monitor's work area in physical pixels) at its scale: a size saved
-/// on a large external monitor is not applied as is on a smaller laptop screen (T-INV-57, UX-20). Never below
-/// [`WINDOW_MIN`]; without an area (the window system reports none) the saved size as it is.
-pub fn fitted_size(state: &WindowState, area: Option<&MonitorArea>) -> (f64, f64) {
+/// Room for what the window system adds around the page, in logical pixels: the title bar and frame, and a panel.
+/// GTK on Wayland cannot tell a monitor's work area (it reports the whole monitor), so the default size is checked
+/// with this room to spare (TASK-000126: KWin opened the default 1400×900 on a 1280×800 screen with its bottom under
+/// the panel).
+pub const FRAME_ALLOWANCE: (f64, f64) = (32.0, 96.0);
+
+/// The main window's first geometry: its normal (un-maximized) logical size and whether to maximize it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FirstGeometry {
+    pub width: f64,
+    pub height: f64,
+    pub maximize: bool,
+}
+
+/// The first geometry for the saved state on `area` (the monitor's work area in physical pixels, at its scale). A
+/// window that fits opens as saved (T-INV-57). One that does not — the default size on a small screen (checked with
+/// [`FRAME_ALLOWANCE`] to spare: the first start, or a size never changed), or a saved size larger than the monitor
+/// (saved on a large external one, UX-20) — opens maximized, so the window system gives it exactly the work area
+/// (TASK-000126); its normal size, for un-maximizing, is shrunk to fit with that room. Never below [`WINDOW_MIN`];
+/// without an area (the window system reports none), or with one smaller than [`WINDOW_MIN`] (not trusted), as saved.
+pub fn first_geometry(state: &WindowState, area: Option<&MonitorArea>) -> FirstGeometry {
+    let saved = FirstGeometry {
+        width: state.width,
+        height: state.height,
+        maximize: state.maximized,
+    };
     let Some(area) = area.filter(|a| a.scale.is_finite() && a.scale > 0.0) else {
-        return (state.width, state.height);
+        return saved;
     };
-    let fit = |saved: f64, physical: u32| {
-        let available = (f64::from(physical) / area.scale).floor();
-        if available >= WINDOW_MIN && saved > available {
-            available
-        } else {
-            saved
-        }
+    let available = (
+        (f64::from(area.width) / area.scale).floor(),
+        (f64::from(area.height) / area.scale).floor(),
+    );
+    if available.0 < WINDOW_MIN || available.1 < WINDOW_MIN {
+        return saved;
+    }
+    let default = WindowState::default();
+    let spare = if (state.width, state.height) == (default.width, default.height) {
+        FRAME_ALLOWANCE
+    } else {
+        (0.0, 0.0)
     };
-    (fit(state.width, area.width), fit(state.height, area.height))
+    if state.width + spare.0 <= available.0 && state.height + spare.1 <= available.1 {
+        return saved;
+    }
+    let fit = |size: f64, available: f64, room: f64| size.min((available - room).max(WINDOW_MIN));
+    FirstGeometry {
+        width: fit(state.width, available.0, FRAME_ALLOWANCE.0),
+        height: fit(state.height, available.1, FRAME_ALLOWANCE.1),
+        maximize: true,
+    }
 }
 
 /// Applies the saved geometry, then shows the window (also when applying failed, so the app is never invisible).
@@ -111,16 +146,40 @@ pub fn restore<R: Runtime>(window: &WebviewWindow<R>, state: &WindowState) {
             crate::diag_warn!("window", "kodare: could not restore window {what}: {e}");
         }
     };
-    // The monitor the window opens on (the window system's choice; the primary one when it names none).
+    // The monitor the window opens on: the window system's choice, else the primary one. A window not shown yet has no
+    // monitor on Wayland, and GTK names no primary one there: then the first monitor (TASK-000126).
     let area = window
         .current_monitor()
         .ok()
         .flatten()
         .or_else(|| window.primary_monitor().ok().flatten())
+        .or_else(|| {
+            window
+                .available_monitors()
+                .ok()
+                .and_then(|m| m.into_iter().next())
+        })
         .map(|m| MonitorArea::from_monitor(&m));
-    let (width, height) = fitted_size(state, area.as_ref());
-    report("size", window.set_size(LogicalSize::new(width, height)));
-    if state.maximized {
+    let first = first_geometry(state, area.as_ref());
+    if let (true, false, Some(a), Some(log)) = (
+        first.maximize,
+        state.maximized,
+        &area,
+        crate::diagnostics::log(),
+    ) {
+        let _ = log.append(
+            "window",
+            &format!(
+                "kodare: {}×{} does not fit the monitor's work area ({}×{} at scale {}): maximized, normal size {}×{}",
+                state.width, state.height, a.width, a.height, a.scale, first.width, first.height
+            ),
+        );
+    }
+    report(
+        "size",
+        window.set_size(LogicalSize::new(first.width, first.height)),
+    );
+    if first.maximize {
         report("maximized state", window.maximize());
     }
     if state.fullscreen {
@@ -522,6 +581,74 @@ pub fn session_end<R: Runtime>(app: &AppHandle<R>, why: &str) {
                 watchdog(app, Duration::ZERO);
             }
         }
+    }
+}
+
+/// How the app answers a request to quit it as a whole (macOS: Cmd+Q, the app menu's or the Dock's Quit, a logout;
+/// TASK-000122) — AppKit's `NSApplicationTerminateReply`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuitReply {
+    /// The close has run (or there is no window to close): quit now.
+    Now,
+    /// Not now: the main window's close was requested instead, so the close handshake runs (questions included) and
+    /// its end quits the app.
+    Cancel,
+    /// The session ends (logout, restart, shutdown): the session-end close runs and the app answers when it is done.
+    Later,
+}
+
+/// The answer to a quit request: [`QuitReply::Now`] once the close has finished, else the user's close
+/// ([`QuitReply::Cancel`]) or the session end's ([`QuitReply::Later`]).
+pub fn quit_reply(finished: bool, session_end: bool) -> QuitReply {
+    match (finished, session_end) {
+        (true, _) => QuitReply::Now,
+        (false, false) => QuitReply::Cancel,
+        (false, true) => QuitReply::Later,
+    }
+}
+
+/// A quit of the whole app (macOS; `platform::application`): routed through the main window's close handshake
+/// (`ends_session`: the session-end close, which asks nothing). Never blocks: the close starts from a thread of its
+/// own, after AppKit has had its answer.
+pub fn quit_requested<R: Runtime>(app: &AppHandle<R>, ends_session: bool) -> QuitReply {
+    let finished = app.state::<CloseCoordinator>().is_finished();
+    let reply = quit_reply(finished, ends_session);
+    match reply {
+        QuitReply::Now => {}
+        QuitReply::Cancel => {
+            let Some(main) = app.get_webview_window(MAIN_WINDOW) else {
+                return QuitReply::Now;
+            };
+            // The same request as the window's close button: `on_window_event` takes it from here.
+            std::thread::spawn(move || {
+                if let Err(e) = main.close() {
+                    crate::diag_warn!("window", "kodare: could not ask the window to close: {e}");
+                }
+            });
+        }
+        QuitReply::Later => {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                session_end(&app, "the session ends (logout, restart or shutdown)");
+            });
+        }
+    }
+    reply
+}
+
+/// At `RunEvent::Exit` (macOS, TASK-000122): when the app ends without the close having run (a quit path that
+/// bypassed it), `app.json` is still written. Nothing when the close ran.
+pub fn flush_at_exit<R: Runtime>(app: &AppHandle<R>) {
+    if app.state::<CloseCoordinator>().is_finished() {
+        return;
+    }
+    let saved =
+        crate::paths::ensure_config_dir().and_then(|dir| app.state::<AppStateStore>().save(&dir));
+    if let Err(e) = saved {
+        crate::diag_warn!(
+            "window",
+            "kodare: could not save the application state at exit: {e}"
+        );
     }
 }
 

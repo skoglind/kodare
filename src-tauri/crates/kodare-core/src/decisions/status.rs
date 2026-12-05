@@ -102,7 +102,12 @@ pub fn read_folder_within(root: &Path, dir: &Path, max_bytes: u64) -> io::Result
         dir.to_path_buf()
     };
     let root_fd = beneath::open_root(root)?;
-    let dir_fd = beneath::open_at(root_fd.as_fd(), &rel, libc::O_PATH | libc::O_DIRECTORY, 0)?;
+    let dir_fd = beneath::open_at(
+        root_fd.as_fd(),
+        &rel,
+        beneath::O_PATH | libc::O_DIRECTORY,
+        0,
+    )?;
     let mut listing = beneath::entries(dir_fd.as_fd(), usize::MAX, &|| false)?;
     listing.entries.sort_by(|a, b| a.name.cmp(&b.name));
     let mut left = max_bytes;

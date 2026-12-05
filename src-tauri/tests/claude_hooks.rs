@@ -14,7 +14,7 @@ use kodare_lib::claude_hooks::{
     EVENTS, SETTINGS, STATE, USAGE,
 };
 use kodare_lib::platform::process::{process_group, started_at_ms};
-use kodare_lib::pty::hooks::{hook_command, HookFiles};
+use kodare_lib::pty::hooks::{hook_command, hook_command_for, HookFiles};
 use kodare_lib::pty::manager::{PtyManager, Role};
 use kodare_lib::pty::session::SpawnSpec;
 
@@ -319,6 +319,12 @@ fn the_hook_command_prefers_the_small_binary_next_to_kodare() {
         hook_command(&deleted),
         format!("{quoted_dir}/kodare-statusline' hook")
     );
+    // From the Flatpak (T-PUB-07d): the helper in the app's sandbox, whatever is next to the binary.
+    assert_eq!(
+        hook_command_for(&exe, Some("app.kodare.Kodare")),
+        "flatpak run --command=kodare-statusline app.kodare.Kodare hook"
+    );
+    assert_eq!(hook_command_for(&exe, None), hook_command(&exe));
 }
 
 // ---- files -----------------------------------------------------------------------------------------------------

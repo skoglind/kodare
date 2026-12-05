@@ -68,7 +68,7 @@ fn missing_text(path: &Path) -> String {
 /// Opens `name` in the AI workspace at `aiws` (canonical) beneath it, as a folder.
 fn open(aiws: &Path, name: &OsStr, hold: Option<ExternalHold>) -> Result<Writable, Refusal> {
     let path = aiws.join(name);
-    let flags = libc::O_PATH | libc::O_DIRECTORY;
+    let flags = beneath::O_PATH | libc::O_DIRECTORY;
     let opened = beneath::open_root(aiws)
         .and_then(|root| beneath::open_at(root.as_fd(), Path::new(name), flags, 0));
     match opened {

@@ -326,7 +326,7 @@ pub fn import_protected(
         // The source's folder as dropped (outside the root, recorded by the backend); the target opened beneath the
         // root (J16).
         let source_dir = src.parent().unwrap_or(Path::new("/"));
-        let Ok(from) = beneath::open_path(source_dir, libc::O_PATH | libc::O_DIRECTORY) else {
+        let Ok(from) = beneath::open_path(source_dir, beneath::O_PATH | libc::O_DIRECTORY) else {
             failed.push(format!("{label}: no longer exists"));
             continue;
         };

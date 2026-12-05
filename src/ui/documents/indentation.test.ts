@@ -7,6 +7,8 @@ import {
   detectIndentation,
   indentationExtensions,
   indentationLabel,
+  indentSourceLabel,
+  withEditorConfig,
 } from "./indentation";
 
 const lines = (...l: string[]) => l.join("\n") + "\n";
@@ -100,5 +102,76 @@ describe("indentationExtensions and the label", () => {
   it("names the kind and width", () => {
     expect(indentationLabel({ kind: "spaces", width: 2, detected: true })).toBe("Spaces: 2");
     expect(indentationLabel({ kind: "tabs", width: 4, detected: false })).toBe("Tabs: 4");
+  });
+});
+
+// TASK-000103 (DEC-000049): .editorconfig > the file's own indentation > the setting (the project's, else the global
+// one) > the language's usual indentation.
+describe("the indentation setting", () => {
+  const project = (indentWith: "auto" | "tabs" | "spaces") => ({
+    indentWith,
+    from: "project" as const,
+  });
+
+  it("replaces the language's default where the file does not tell", () => {
+    expect(detectIndentation("", "a.ts", "typescript", 3, project("tabs"))).toEqual({
+      kind: "tabs",
+      width: 3,
+      detected: false,
+      setting: "project",
+    });
+    expect(
+      detectIndentation("x = 1\n", "a.py", "python", 2, { indentWith: "spaces", from: "global" }),
+    ).toEqual({ kind: "spaces", width: 2, detected: false, setting: "global" });
+    // Go's tabs are the language's default only.
+    expect(detectIndentation("", "main.go", "go", 4, project("spaces"))).toMatchObject({
+      kind: "spaces",
+      width: 4,
+    });
+  });
+
+  it("never overrides what the file already uses", () => {
+    const twoSpaces = lines("a {", "  b {", "    c", "  }", "}");
+    expect(detectIndentation(twoSpaces, "a.ts", "typescript", 8, project("tabs"))).toEqual({
+      kind: "spaces",
+      width: 2,
+      detected: true,
+    });
+    const tabs = lines("a {", "\tb", "\tc", "}");
+    expect(detectIndentation(tabs, "a.ts", "typescript", 3, project("spaces"))).toEqual({
+      kind: "tabs",
+      width: 3,
+      detected: true,
+    });
+  });
+
+  it("auto keeps the language's usual indentation; Makefiles keep tabs whatever it says", () => {
+    expect(detectIndentation("", "a.ts", "typescript", 8, project("auto"))).toEqual({
+      kind: "spaces",
+      width: 2,
+      detected: false,
+    });
+    expect(defaultIndentation("Makefile", null, 4, project("spaces"))).toMatchObject({
+      kind: "tabs",
+    });
+  });
+
+  it(".editorconfig wins over the setting, and the label says where it came from", () => {
+    const fromSetting = detectIndentation("", "a.ts", "typescript", 4, project("tabs"));
+    const config = withEditorConfig(fromSetting, {
+      indentStyle: "space",
+      indentSize: 2,
+      files: [],
+    });
+    expect(config).toMatchObject({ kind: "spaces", width: 2, editorConfig: true });
+    expect(indentSourceLabel(config)).toBe(" (.editorconfig)");
+    expect(indentSourceLabel(fromSetting)).toBe(" (project)");
+    expect(
+      indentSourceLabel(
+        detectIndentation("", "a.ts", "typescript", 4, { indentWith: "spaces", from: "global" }),
+      ),
+    ).toBe(" (global)");
+    expect(indentSourceLabel(detectIndentation("", "a.ts", "typescript"))).toBe("");
+    expect(indentSourceLabel({ kind: "spaces", width: 2, detected: true })).toBe("");
   });
 });

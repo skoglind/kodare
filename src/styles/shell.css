@@ -1044,6 +1044,32 @@ button.recent__folder:hover {
   opacity: 0.7;
 }
 
+/* An item's icon and its second line (TASK-000109): the label stays the first thing read. */
+.menu__label {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.menu__icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+}
+
+.menu__text {
+  display: flex;
+  flex-direction: column;
+}
+
+.menu__detail {
+  max-width: 280px;
+  font-size: 12px;
+  opacity: 0.7;
+  white-space: normal;
+}
+
 /* What the menu is for (a Jira issue's key and summary, T-INV-42): not an item. */
 .menu__heading {
   max-width: 360px;
@@ -1384,6 +1410,159 @@ button.recent__folder:hover {
   outline-offset: -1px;
   background: color-mix(in srgb, var(--accent) 12%, transparent);
 }
+
+/* ---- TASK-000102 begin: the search scope (the folder "Search in files" searches) ---- */
+/* Below the search field: "In [folder ▾] ✕"; the picker opens over the tree. */
+.search-scope {
+  flex: none;
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 0 6px 4px;
+  font-size: 12px;
+}
+
+.search-scope__label {
+  flex: none;
+  color: var(--muted);
+}
+
+.search-scope__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--control-border); /* TH-06 */
+  border-radius: 10px;
+  padding: 0 8px 0 4px;
+  height: 20px;
+  cursor: pointer;
+}
+
+.search-scope__chip:hover {
+  border-color: var(--accent);
+}
+
+.search-scope__path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.search-scope__caret {
+  flex: none;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.search-scope__reset {
+  flex: none;
+  font: inherit;
+  font-size: 11px;
+  color: var(--muted);
+  background: none;
+  border: none;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.search-scope__reset:hover,
+.search-scope__reset:focus-visible {
+  color: var(--text);
+}
+
+.search-scope__picker {
+  position: absolute;
+  z-index: 20;
+  top: 100%;
+  left: 6px;
+  right: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: min(340px, 60vh);
+  padding: 4px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 6px 24px var(--shadow);
+}
+
+.search-scope__picker .search-field__input {
+  padding-right: 6px;
+}
+
+.search-scope__list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 13px;
+}
+
+.search-scope__option {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 3px;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+
+.search-scope__option:hover {
+  background: var(--panel-2);
+}
+
+.search-scope__option--active,
+.search-scope__option--active:hover {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.search-scope__name {
+  flex: none;
+}
+
+.search-scope__dir {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-left: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* Grey text on the selected (22 % accent) option keeps 4.5:1 (DEC-000019 `muted_on_selection`). */
+.search-scope__option--active .search-scope__dir {
+  color: var(--muted-on-selection);
+}
+
+.search-scope__current {
+  flex: none;
+  margin-left: auto;
+  padding-left: 6px;
+  color: var(--text);
+}
+
+.search-scope__note {
+  margin: 0;
+  padding: 2px 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+/* ---- TASK-000102 end ---- */
 
 /* Documents (T-M3-07) */
 .documents {
@@ -4363,12 +4542,52 @@ button.recent__folder:hover {
   background: var(--paper-selection);
 }
 
-/* Left panel tabs: Files | Workspace (REQ-WS-01). */
+/* Left panel tabs: Files | Workspace and the optional ones (REQ-WS-01). One line (TASK-000109): what does not fit
+   is out of the flow (still measured) and listed in the ⌄ menu at the end. */
 .panel__tabs {
   display: flex;
   flex-wrap: wrap;
   gap: 2px;
   padding: 0 6px;
+}
+
+.panel__tabs--row {
+  position: relative;
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+.panel__tabs--row .panel__tab {
+  flex: none;
+  padding: 6px 8px;
+  white-space: nowrap;
+}
+
+.panel__tab--out {
+  position: absolute;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.panel__tabs-more {
+  flex: none;
+  margin-left: auto;
+  padding: 4px 8px;
+  border: none;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+.panel__tabs-more:hover,
+.panel__tabs-more[aria-expanded="true"] {
+  color: var(--text);
+}
+
+.panel__tabs-count {
+  margin-right: 3px;
+  font-size: 11px;
 }
 
 .panel__tab {
@@ -4475,6 +4694,29 @@ button.recent__folder:hover {
 
 .widgets__empty p {
   margin: 0 0 6px;
+}
+
+/* + Add widget at the end of the Workspace (TASK-000109): quiet until pointed at, the width of the widgets. */
+.widgets__add {
+  flex: none;
+  padding: 6px 10px;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.widgets__add:hover,
+.widgets__add[aria-expanded="true"] {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.widgets__empty .widgets__add {
+  width: 100%;
 }
 
 .widget {
@@ -4959,13 +5201,7 @@ button.recent__folder:hover {
 /* A coloured answer inside a settings row (Create, Move to config.json): the size of the other buttons there; the
    modal questions keep the card's larger buttons. */
 .settings
-  :is(
-    .settings__control,
-    .settings__actions,
-    .settings__integration,
-    .settings__layout-share,
-    .settings__widget-body
-  )
+  :is(.settings__control, .settings__actions, .settings__layout-share, .settings__widget-body)
   > .dialog-card__button {
   min-width: 0;
   min-height: 26px;
@@ -5099,21 +5335,6 @@ button.recent__folder:hover {
   border-left: 3px solid var(--warning);
   border-radius: 3px;
   background: color-mix(in srgb, var(--warning) 8%, transparent);
-}
-
-/* A list that is there to look up (where each shared setting comes from): folded. */
-.settings__details {
-  margin: 4px 0;
-}
-
-.settings__details > summary {
-  width: fit-content;
-  color: var(--accent-2);
-  cursor: pointer;
-}
-
-.settings__details[open] > summary {
-  margin-bottom: 4px;
 }
 
 .settings__saved {
@@ -5284,6 +5505,111 @@ button.recent__folder:hover {
   margin-bottom: 8px;
 }
 
+/* TASK-000111 begin: Kodare in this project — one card of numbered steps; a done step is one line. */
+.settings__steps {
+  display: flex;
+  flex-direction: column;
+}
+
+.settings__step {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings__step:last-child {
+  border-bottom: none;
+}
+
+.settings__step-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.settings__step-mark {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--accent);
+  border-radius: 50%;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.settings__step--done .settings__step-mark {
+  border-color: var(--success);
+  background: color-mix(in srgb, var(--success) 15%, transparent);
+  color: var(--success);
+}
+
+.settings__step-line {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  min-width: 0;
+}
+
+.settings__step-title {
+  margin: 0;
+  font-size: inherit;
+  font-weight: 600;
+}
+
+.settings__step-state {
+  min-width: 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+/* Details: a plain Settings button (no class of its own), kept at the line's end. */
+.settings__step-head > button {
+  flex: none;
+}
+
+.settings__step-body {
+  margin: 6px 0 0 30px;
+}
+
+.settings__step-body > .settings__section-state {
+  margin-bottom: 4px;
+}
+
+.settings__share-where {
+  margin-right: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.settings__share-where--git {
+  color: var(--accent);
+}
+
+.settings__dialog-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.settings__dialog-field input {
+  font: inherit;
+}
+
+.settings
+  :is(.settings__step-body, .settings__step-body .settings__section-state)
+  > .dialog-card__button {
+  min-width: 0;
+  min-height: 26px;
+  padding: 3px 12px;
+  font-weight: 500;
+}
+/* TASK-000111 end */
+
 .settings__note {
   margin: 4px 0;
   color: var(--muted);
@@ -5322,33 +5648,127 @@ button.recent__folder:hover {
   overflow-wrap: anywhere;
 }
 
-/* Settings files (SET-05): one file per line (not the name / value grid of .settings__values). */
-.settings__values.settings__files {
-  display: block;
-}
-
-.settings__file {
-  padding: 6px 0;
+/* TASK-000112 begin: Settings regrouped (DEC-000051). */
+/* The header: the tabs and, at the right, the setup guide as a link. */
+.settings__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 4px 12px;
+  margin: 8px 0 4px;
   border-bottom: 1px solid var(--border);
 }
 
-.settings__file:last-child {
+.settings__head .settings__tabs {
+  flex: 1 1 auto;
+  margin: 0;
   border-bottom: none;
 }
 
-.settings__file dd {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-  margin: 2px 0 0;
-  font-family: inherit;
+.settings__guide-link {
+  margin-left: auto;
+  padding: 4px 0 6px;
+  font: inherit;
+  color: var(--accent-2);
+  background: transparent;
+  border: none;
+  cursor: pointer;
 }
 
-.settings__file-path {
+.settings__guide-link:hover {
+  text-decoration: underline;
+}
+
+/* A part of a subgroup (Fonts in Appearance, Claude usage in Claude Code): a smaller heading, no card. */
+.settings__sub.settings__sub--nested {
+  margin: 6px 0 0;
+  padding: 8px 0 0;
+  border: none;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+}
+
+.settings__sub--nested .settings__subtitle {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* A font's size beside the font. */
+.settings__control .settings__size {
+  width: 70px;
+}
+
+/* Advanced: collapsed until opened. */
+.settings__advanced-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+}
+
+.settings__advanced-toggle::before {
+  content: "▸";
+  width: 1em;
+  color: var(--muted);
+}
+
+.settings__advanced-toggle[aria-expanded="true"]::before {
+  content: "▾";
+}
+
+.settings__advanced-attention {
+  padding-left: 8px;
+  border-left: 3px solid var(--warning);
+}
+
+/* A long path shortened in the middle, with Copy. */
+.settings__path {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+  max-width: 100%;
+}
+
+.settings__path-text {
   font-family: var(--font-mono);
   overflow-wrap: anywhere;
+  user-select: text;
 }
+
+.settings__path-copy {
+  padding: 0 8px;
+  font: inherit;
+  font-size: 11px;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid var(--control-border);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+/* The global exclude patterns, read-only beside the project's own. */
+.settings__patterns {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 240px;
+}
+
+.settings__patterns code {
+  padding: 1px 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  background: var(--sunken);
+  border-radius: 3px;
+}
+/* TASK-000112 end */
 
 .settings__preview pre {
   margin: 2px 0 8px;
@@ -6045,7 +6465,98 @@ button.recent__folder:hover {
   align-items: center;
   gap: 4px;
   min-width: auto;
+  white-space: nowrap; /* "To Do" on one line (TASK-000113) */
 }
+
+/* TASK-000113 begin: Jira's set-up in steps. Each step a numbered line; the current one opens below its title, a
+   done one keeps its summary and Change on that line, one not reached yet is dimmed. */
+.jira-steps {
+  display: grid;
+  gap: 6px;
+  margin: 4px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.jira-step {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.jira-step--current {
+  border-color: var(--accent);
+}
+
+.jira-step__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.jira-step__n {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 1.5em;
+  height: 1.5em;
+  border: 1px solid var(--control-border);
+  border-radius: 50%;
+  font-size: 0.85em;
+  color: var(--muted);
+}
+
+.jira-step--current .jira-step__n {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.jira-step--checked .jira-step__n {
+  border-color: var(--success);
+  color: var(--success);
+}
+
+.jira-step__title {
+  flex: none;
+  font-weight: 600;
+}
+
+.jira-step__summary {
+  flex: 1 1 10em;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jira-step--locked .jira-step__title {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.jira-step__change {
+  flex: none;
+  margin-left: auto;
+}
+
+.jira-step__body {
+  margin-top: 4px;
+}
+
+.jira-step__body > .settings__note:first-child {
+  margin-top: 0;
+}
+
+/* A placeholder is an example, not a value. */
+.jira-step ::placeholder {
+  color: color-mix(in srgb, var(--muted) 75%, transparent);
+  font-style: italic;
+  opacity: 1;
+}
+/* TASK-000113 end */
 
 /* A collapsed widget: its header alone, no line below it. */
 .widget__header:last-child {

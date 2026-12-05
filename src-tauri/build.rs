@@ -96,6 +96,7 @@ const COMMANDS: &[&str] = &[
     "fs_create_file",
     "fs_create_dir",
     "worklog_ensure",
+    "worklog_resume_line",
     "aiws_status",
     "managed_block_plan",
     "aiws_confirm",
@@ -183,6 +184,16 @@ const COMMANDS: &[&str] = &[
     "documents_window_returned",
     "documents_window_options_set",
     "documents_window_close",
+    "documents_window_terminal_set",
+    "documents_terminal_spawn",
+    "documents_terminal_write",
+    "documents_terminal_write_binary",
+    "documents_terminal_resize",
+    "documents_terminal_ack",
+    "documents_terminal_kill",
+    "documents_terminal_status",
+    "documents_terminal_cd",
+    "pty_documents_status",
 ];
 
 fn main() {

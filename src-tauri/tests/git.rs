@@ -197,18 +197,24 @@ fn the_path_list_is_bounded_and_odd_names_survive() {
     fs::write(root.join("with space.txt"), "x").unwrap();
     fs::write(root.join("new\nline.txt"), "x").unwrap();
     let raw = OsStr::from_bytes(b"bad\xffname.txt");
-    fs::write(root.join(raw), "x").unwrap();
+    // APFS (macOS) refuses a name that is not UTF-8 (TASK-000023): that part is checked where it can exist.
+    let non_utf8 = match fs::write(root.join(raw), "x") {
+        Err(e) if e.raw_os_error() == Some(libc::EILSEQ) => false,
+        r => r.map(|()| true).unwrap(),
+    };
     let s = status(&root);
     let names: Vec<&str> = s.paths.iter().map(|p| p.display.as_str()).collect();
     assert!(names.contains(&"with space.txt"), "{names:?}");
     assert!(names.contains(&"new\nline.txt"), "{names:?}");
     // A name that is not UTF-8 keeps its bytes in the wire path (D-026), so it opens.
-    let bad = s
-        .paths
-        .iter()
-        .find(|p| p.display.starts_with("bad"))
-        .unwrap();
-    assert_eq!(bad.path.as_deref(), Some("\u{0}626164ff6e616d652e747874"));
+    if non_utf8 {
+        let bad = s
+            .paths
+            .iter()
+            .find(|p| p.display.starts_with("bad"))
+            .unwrap();
+        assert_eq!(bad.path.as_deref(), Some("\u{0}626164ff6e616d652e747874"));
+    }
 }
 
 #[test]

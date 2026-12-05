@@ -291,9 +291,9 @@ function Body({ view, decisionId, initialize, retry, ...rest }: BodyProps) {
           <p>{unavailableText(view.unavailable)}</p>
           {view.unavailable.reason === "noFolder" &&
             (initialize ? (
-              <DialogButton onClick={initialize}>Initialize structure</DialogButton>
+              <DialogButton onClick={initialize}>Create folders</DialogButton>
             ) : (
-              <p>Initialize structure in Settings › Project › AI workspace creates it.</p>
+              <p>Create folders in Settings › Project › AI workspace creates it.</p>
             ))}
         </div>
       );

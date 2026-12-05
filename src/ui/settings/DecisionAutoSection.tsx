@@ -1,13 +1,14 @@
 // Settings › Project › Decisions: auto mode (T-M7-04; decision protocol §7.1, D-165, D-166). How far Claude Code may
-// answer the project's decisions itself — Off (the default), Normal (non-blocking decisions), All except locked — and
-// the countdown before Kodare saves its proposal (3–120 s, 10 by default). Kept in Kodare's own config, keyed by the
-// project's UUID and folder, so nothing in the project can raise it; changed only here.
+// answer the project's decisions itself — Off (the default), Normal (non-blocking decisions), All except locked. Kept in
+// Kodare's own config, keyed by the project's UUID and folder, so nothing in the project can raise it; changed only
+// here. The countdown before Kodare saves a proposal (3–120 s, 10 by default) is kept as it is: changed by hand in
+// `decisions-auto.json` (`countdownSeconds`, DEC-000051).
 import { useEffect, useId } from "react";
 import { useStore } from "zustand";
 import { toIpcError } from "../../ipc/errors";
 import type { DecisionAutoLevel } from "../../ipc/types";
 import type { DecisionAutoStore } from "../../state/decisionAuto";
-import { Field, Row } from "./GeneralSettings";
+import { Row } from "./GeneralSettings";
 import { useStatusNote } from "./statusNote";
 
 const LEVELS: { level: DecisionAutoLevel; label: string; hint: string }[] = [
@@ -24,9 +25,6 @@ const LEVELS: { level: DecisionAutoLevel; label: string; hint: string }[] = [
   },
 ];
 
-export const COUNTDOWN_MIN = 3;
-export const COUNTDOWN_MAX = 120;
-
 export function DecisionAutoSection({
   projectId,
   auto,
@@ -37,8 +35,9 @@ export function DecisionAutoSection({
   const entry = useStore(auto, (s) => s.byProject[projectId]);
   const [status, setStatus] = useStatusNote<{ error: boolean; text: string }>();
   const hintId = useId();
+  // Read again each time the section shows: the countdown may have been changed in the file by hand (DEC-000051).
   useEffect(() => {
-    if (!auto.getState().byProject[projectId]) auto.getState().reload(projectId);
+    auto.getState().reload(projectId);
   }, [auto, projectId]);
   if (!entry || entry.kind === "loading") return <p className="settings__note">…</p>;
   if (entry.kind === "error")
@@ -48,11 +47,12 @@ export function DecisionAutoSection({
       </p>
     );
   const { level, countdownSeconds } = entry.settings;
-  const put = (next: DecisionAutoLevel, seconds: number) => {
-    setStatus({ error: false, text: "Saving…" });
+  const put = (next: DecisionAutoLevel) => {
+    // DEC-000051: nothing while it saves; the toast says "Saved.", the line only a failure.
+    setStatus(null);
     auto
       .getState()
-      .set(projectId, next, seconds)
+      .set(projectId, next)
       .then(
         () => setStatus({ error: false, text: "Saved." }),
         (e: unknown) =>
@@ -66,16 +66,16 @@ export function DecisionAutoSection({
         label="Claude Code may answer"
         hint={current.hint}
         more={
-          "Auto mode: Claude Code may propose an answer to a decision, and Kodare saves it after a countdown " +
-          "unless you step in (click, type or Pause). Stored in Kodare's own settings on this machine — files in " +
-          "the project cannot change it."
+          `Auto mode: Claude Code may propose an answer to a decision, and Kodare saves it after a ${countdownSeconds} s ` +
+          "countdown unless you step in (click, type or Pause). Stored in Kodare's own settings on this machine " +
+          "(decisions-auto.json, where countdownSeconds is changed by hand) — files in the project cannot change it."
         }
       >
         <select
           aria-label="Claude Code may answer"
           aria-describedby={hintId}
           value={level}
-          onChange={(e) => put(e.target.value as DecisionAutoLevel, countdownSeconds)}
+          onChange={(e) => put(e.target.value as DecisionAutoLevel)}
         >
           {LEVELS.map((l) => (
             <option key={l.level} value={l.level}>
@@ -87,23 +87,6 @@ export function DecisionAutoSection({
           {current.hint}
         </span>
       </Row>
-      <Field
-        label="Countdown (seconds)"
-        hint={`${COUNTDOWN_MIN}–${COUNTDOWN_MAX}; how long you have to step in`}
-        kind="number"
-        min={COUNTDOWN_MIN}
-        max={COUNTDOWN_MAX}
-        value={String(countdownSeconds)}
-        onSave={(v) => {
-          const n = Number(v);
-          if (v.trim() === "" || !Number.isInteger(n) || n < COUNTDOWN_MIN || n > COUNTDOWN_MAX)
-            setStatus({
-              error: true,
-              text: `The countdown must be a whole number of seconds from ${COUNTDOWN_MIN} to ${COUNTDOWN_MAX}.`,
-            });
-          else put(level, n);
-        }}
-      />
       {status && (
         <p
           className={`settings__status${status.error ? " settings__status--error" : ""}`}

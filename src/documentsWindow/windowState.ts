@@ -6,16 +6,35 @@
 //   project's document tabs. With no project open it shows none.
 // - While the window asks about unsaved documents before it closes, it shows the project it asks about (`asking`).
 // - `panelTabs`: the panel's tab ids per project, so an open of a document that is open there goes there.
+// - `terminal`: its terminal pane (TASK-000100), shown or not and its share of the height; taken from the backend once
+//   (app.json), then this page's own: a change is saved at once, a drag of its edge after a pause.
 import { createStore, type StoreApi } from "zustand/vanilla";
 import { toIpcError } from "../ipc/errors";
-import type { DocumentsWindowEvent, InboxProject } from "../ipc/types";
+import type { DocumentsTerminalState, DocumentsWindowEvent, InboxProject } from "../ipc/types";
+import { createSaver } from "../state/persistence";
 
 export type WindowStateEvent = Extract<DocumentsWindowEvent, { kind: "state" }>;
 
 export interface DocumentsWindowServices {
   setOptions(alwaysOnTop: boolean, reopenAtStart: boolean): Promise<void>;
-  close(): Promise<void>;
+  /** `jobsConfirmed`: the user confirmed ending the commands running in its terminals (TASK-000117). */
+  close(jobsConfirmed: boolean): Promise<void>;
+  /** Keeps the terminal pane's state in app.json (TASK-000100). */
+  setTerminal?(terminal: DocumentsTerminalState): Promise<void>;
 }
+
+/** The terminal pane's share of the body's height: its bounds and default (as the backend's `DocumentsTerminal`). */
+export const TERMINAL_SPLIT_MIN = 0.1;
+export const TERMINAL_SPLIT_MAX = 0.9;
+export const TERMINAL_SPLIT_DEFAULT = 0.35;
+/** How long a drag of the pane's edge pauses before its height is saved. */
+export const TERMINAL_SAVE_MS = 400;
+
+/** A share within the bounds (not a number: the default). */
+export const clampSplit = (split: number): number =>
+  Number.isFinite(split)
+    ? Math.min(TERMINAL_SPLIT_MAX, Math.max(TERMINAL_SPLIT_MIN, split))
+    : TERMINAL_SPLIT_DEFAULT;
 
 export type DocumentsWindowLinkState =
   | { kind: "connecting" }
@@ -42,6 +61,8 @@ export interface DocumentsWindowState {
   optionsError: string | null;
   /** A line for the user (a failed move, a file that could not be checked). */
   notice: string | null;
+  /** Its terminal pane (TASK-000100). */
+  terminal: DocumentsTerminalState;
   linked(ok: boolean, message?: string): void;
   /** A state event from the backend. */
   apply(event: WindowStateEvent): void;
@@ -49,7 +70,10 @@ export interface DocumentsWindowState {
   ask(projectId: string | null): void;
   setOptions(change: { alwaysOnTop?: boolean; reopenAtStart?: boolean }): Promise<void>;
   notify(text: string | null): void;
-  close(): void;
+  /** Closes the window; `jobsConfirmed` as the service's. */
+  close(jobsConfirmed?: boolean): void;
+  /** Shows or hides the terminal pane, or sets its share of the height (saved once a drag pauses). */
+  setTerminal(change: Partial<DocumentsTerminalState>): void;
 }
 
 export type DocumentsWindowStore = StoreApi<DocumentsWindowState>;
@@ -62,6 +86,12 @@ const shown = (projects: readonly InboxProject[], active: string | null, asking:
 export function createDocumentsWindowState(
   services: DocumentsWindowServices,
 ): DocumentsWindowStore {
+  /** The terminal pane's state was taken from the backend (only the first state event brings it). */
+  let terminalTaken = false;
+  const terminalSaver = createSaver(
+    (t: DocumentsTerminalState) => services.setTerminal?.(t) ?? Promise.resolve(),
+    TERMINAL_SAVE_MS,
+  );
   return createStore<DocumentsWindowState>()((set, get) => ({
     link: { kind: "connecting" },
     projects: [],
@@ -74,6 +104,7 @@ export function createDocumentsWindowState(
     closeAsked: 0,
     optionsError: null,
     notice: null,
+    terminal: { visible: false, split: TERMINAL_SPLIT_DEFAULT },
     linked(ok, message) {
       set({ link: ok ? { kind: "live" } : { kind: "failed", message: message ?? "" } });
     },
@@ -90,6 +121,12 @@ export function createDocumentsWindowState(
         reopenAtStart: event.reopenAtStart,
         closeAsked: event.closeAsked,
       });
+      if (!terminalTaken && event.terminal) {
+        terminalTaken = true;
+        set({
+          terminal: { visible: event.terminal.visible, split: clampSplit(event.terminal.split) },
+        });
+      }
     },
     ask(projectId) {
       const s = get();
@@ -111,9 +148,22 @@ export function createDocumentsWindowState(
       }
     },
     notify: (text) => set({ notice: text }),
-    close() {
+    setTerminal(change) {
+      terminalTaken = true;
+      const before = get().terminal;
+      const terminal = {
+        visible: change.visible ?? before.visible,
+        split: clampSplit(change.split ?? before.split),
+      };
+      if (terminal.visible === before.visible && terminal.split === before.split) return;
+      set({ terminal });
+      terminalSaver.schedule(terminal);
+      // Shown or hidden: saved at once; a new height after the drag pauses.
+      if (terminal.visible !== before.visible) void terminalSaver.flush();
+    },
+    close(jobsConfirmed = false) {
       Promise.resolve()
-        .then(() => services.close())
+        .then(() => services.close(jobsConfirmed))
         .catch(() => undefined);
     },
   }));

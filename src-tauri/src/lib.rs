@@ -72,6 +72,8 @@ use tauri::Manager;
 
 /// Builds and runs the Tauri application.
 pub fn run() {
+    // The window's application id on the desktop (TASK-000043), before GTK starts (a hand-over's dialog, Tauri).
+    platform::app_id::set(identity::APP_ID);
     // Before any thread or child process: the Jira token from the environment is kept and removed (F-M11-S-01).
     secrets::capture_env_token();
     // The E2E build's fake Jira (D-264), read and removed as early.
@@ -84,6 +86,13 @@ pub fn run() {
     // The desktop's activation token: kept for the hand-over or the first window, and out of the children's
     // environment (TASK-000056).
     platform::activation::capture_env();
+    // In a Flatpak: the runtime folders shared with the host, which Flatpak creates 0755, are private again before the
+    // hooks, the usage snapshot and the backups check them (TASK-000045).
+    if xdg::flatpak() {
+        if let Some(runtime) = platform::runtime_dir() {
+            xdg::tighten_runtime_shares(&runtime);
+        }
+    }
     // A Kodare already runs: hand this start over with a time limit, or ask when it does not respond (STAB-22).
     // A release build hands over to a running Kodare of the old identity too (TASK-000043).
     let handed_over = handover::hand_over(&cli::dbus_id()) == handover::Outcome::HandedOver
@@ -113,6 +122,10 @@ pub fn run() {
             std::process::exit(1);
         }
     }
+    // macOS: the login shell's PATH and a UTF-8 LANG for an app started from the Finder (TASK-000023), before Tauri's
+    // threads; after the hand-over, which needs neither.
+    #[cfg(target_os = "macos")]
+    platform::login_env::adopt();
     // Panics go to the local diagnostics log too (REQ-DIAG-01).
     diagnostics::install_panic_hook(diagnostics::log());
     // The config folder and its files are private (SEC-09): what older versions left 755 / 644 is tightened once.
@@ -130,17 +143,29 @@ pub fn run() {
     // The theme (T-THEME-c): the setting, and the desktop's preference when it follows the system (asked before the
     // first window is built, so it starts in the right palette).
     let appearance = appearance::Appearance::start(paths::config_dir().as_deref());
-    let result = tauri::Builder::default()
-        // Must be the first plugin: a second instance hands its arguments over and exits before anything else runs.
-        .plugin(
-            tauri_plugin_single_instance::Builder::new()
-                .dbus_id(cli::dbus_id())
-                .callback(cli::on_second_instance)
-                .build(),
-        )
+    let builder = tauri::Builder::default();
+    // Must be the first plugin: a second instance hands its arguments over and exits before anything else runs. On
+    // macOS the hand-over is Kodare's own socket, one per build ([`platform::instance::listen`] in `setup`;
+    // TASK-000122): the plugin's would be one per bundle identifier.
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.plugin(
+        tauri_plugin_single_instance::Builder::new()
+            .dbus_id(cli::dbus_id())
+            .callback(cli::on_second_instance)
+            .build(),
+    );
+    // macOS (TASK-000122): Kodare's own menu bar (no Cmd+W "Close Window"), and the web content process's end, which
+    // WKWebView reports only to the navigation delegate (Tauri passes it on here).
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .menu(platform::application::menu)
+        .on_web_content_process_terminate(|webview| {
+            platform::webview::web_process_terminated(webview.label())
+        });
+    let result = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(nav_guard::init())
-        .manage(project::registry::Registry::new())
+        .manage(project::registry::Registry::new(paths::config_dir()))
         .manage(app_state::AppStateStore::default())
         .manage(window::CloseCoordinator::default())
         .manage(crash::RunState::default())
@@ -244,6 +269,17 @@ pub fn run() {
             documents_window::at_start(app.handle());
             // Logout, shutdown, SIGTERM: the close path with a deadline instead of an instant end (S-B5).
             session_end::start(app.handle());
+            // macOS (TASK-000122): Cmd+Q, the Dock's Quit and a logout through the close handshake; later starts of
+            // this build hand over through Kodare's own socket.
+            #[cfg(target_os = "macos")]
+            {
+                if let Err(e) = platform::application::watch_quit(app.handle()) {
+                    crate::diag_warn!("startup", "kodare: Quit (Cmd+Q) will not ask before closing: {e}");
+                }
+                if let Err(e) = platform::instance::listen(app.handle(), &cli::dbus_id()) {
+                    crate::diag_warn!("startup", "kodare: a second start cannot hand over to this Kodare: {e}");
+                }
+            }
             Ok(())
         })
         .on_window_event(window::on_window_event)
@@ -285,6 +321,8 @@ pub fn run() {
             }
             if webview.label() == documents_window::DOCUMENTS_WINDOW {
                 webview.state::<documents_window::DocumentsWindowHub>().page_loading();
+                // Its terminals ended with the old page (TASK-000100).
+                webview.state::<pty::manager::PtyManager>().kill_documents();
                 webview.state::<fs::watch::Watches>().side_gone();
             }
         })
@@ -386,6 +424,7 @@ pub fn run() {
             fs::commands::fs_create_file,
             fs::commands::fs_create_dir,
             worklog::worklog_ensure,
+            worklog::worklog_resume_line,
             aiws::aiws_status,
             managed::block::managed_block_plan,
             aiws::aiws_confirm,
@@ -471,12 +510,25 @@ pub fn run() {
             documents_window::documents_window_returned,
             documents_window::documents_window_options_set,
             documents_window::documents_window_close,
+            documents_window::documents_window_terminal_set,
+            pty::documents::documents_terminal_spawn,
+            pty::documents::documents_terminal_write,
+            pty::documents::documents_terminal_write_binary,
+            pty::documents::documents_terminal_resize,
+            pty::documents::documents_terminal_ack,
+            pty::documents::documents_terminal_kill,
+            pty::documents::documents_terminal_status,
+            pty::documents::documents_terminal_cd,
+            pty::documents::pty_documents_status,
         ]))
         .build(tauri::generate_context!())
         .map(|app| {
             app.run(|app, event| {
                 // `Drop` does not run when Tauri exits the process, so terminals are ended here (AC-M2-12).
                 if let tauri::RunEvent::Exit = event {
+                    // macOS: a quit that bypassed the close still writes app.json (TASK-000122).
+                    #[cfg(target_os = "macos")]
+                    window::flush_at_exit(app);
                     app.state::<pty::manager::PtyManager>().kill_all();
                     // A clean exit: the running marker goes (T-INV-16).
                     app.state::<crash::RunState>().at_exit();

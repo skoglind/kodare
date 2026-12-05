@@ -2,7 +2,7 @@
 //
 // - The run starts dark: wdio.conf.ts pins `appearance.theme: "dark"` (the default, `system`, would follow the
 //   machine's desktop). The tokens are checked against src/styles/theme.css, so a palette change needs no edit here.
-// - Settings › Global › General › Appearance › Theme = Light: written to the global settings.json at once; the main
+// - Settings › Global › Appearance › Theme = Light: written to the global settings.json at once; the main
 //   window switches live (`<html data-theme>`, the computed tokens, both terminals: the host's `data-theme` and the
 //   colour it paints), and Claude Code's own theme follows (`claude.followTheme`, in the temporary HOME, T-THEME-d).
 // - The Inbox window opens in the theme of the moment with no dark first, and both windows follow a switch written to
@@ -146,7 +146,7 @@ describe("T-THEME-e: the light and the dark theme", () => {
     await $(`.tab__label[title='${BETA}']`).click();
     await $(B).$("button=Workspace").click();
     await widget().waitForDisplayed({ timeout: 10_000 });
-    const init = widget().$("button=Initialize structure");
+    const init = widget().$("button=Create folders");
     if (await init.isExisting()) await init.click();
     await widget().$("button=Open Inbox window").waitForDisplayed({ timeout: 10_000 });
     handles.main = await browser.getWindowHandle();

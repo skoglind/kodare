@@ -114,10 +114,14 @@ fn a_message_names_its_path_first() {
             assert!(rest.starts_with(": ") || rest.starts_with(' '), "{message}");
         }
     }
+    // The system's own text for EXDEV: glibc "Invalid cross-device link", macOS "Cross-device link".
+    let exdev = Error::from_raw_os_error(libc::EXDEV);
     assert_eq!(
         trash::not_moved(rel(), Error::from_raw_os_error(libc::EXDEV)).to_string(),
-        "docs/sample.md: Invalid cross-device link (os error 18); nothing was deleted"
+        format!("docs/sample.md: {exdev}; nothing was deleted")
     );
+    #[cfg(target_os = "linux")]
+    assert_eq!(exdev.to_string(), "Invalid cross-device link (os error 18)");
     assert_eq!(
         write::backup_failed(rel(), &backup::source_error(Error::from_raw_os_error(libc::EIO)))
             .to_string(),

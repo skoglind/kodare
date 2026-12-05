@@ -3,7 +3,18 @@
 // stays mounted, so its expansion and listings survive) and the results take its place as the tree filtered to the
 // folders with hits, one row per hit. Esc or ✕ ends the search; files opened from hits are revealed in the tree.
 // Ctrl+F in the tree and the global `searchInFiles` shortcut (UX-14) focus the field (`data-search-in-files`).
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+// The search covers one folder of the project, the whole project by default (TASK-000102): the scope bar below the
+// field shows it while there is a query or a folder is chosen; "Search in folder…" on a folder in the tree sets it.
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type KeyboardEvent,
+} from "react";
 import { shownPath } from "../../state/wirePath";
 import { toIpcError } from "../../ipc/errors";
 import type { SearchDone, SearchHit } from "../../ipc/types";
@@ -25,9 +36,19 @@ import { insideBadges } from "../../state/worktrees";
 import { useWorktrees } from "./useWorktrees";
 import { WorktreesNode } from "./WorktreesNode";
 import { iconFor, useIconTheme } from "./icons";
+import {
+  inScope,
+  scopeAfterMove,
+  searchScope,
+  setSearchScope,
+  subscribeSearchScopes,
+} from "../../state/searchScope";
+import { SearchScopeBar } from "./SearchScope";
 
 interface Search {
   query: string;
+  /** The folder searched ("" = the whole project, TASK-000102). */
+  scope: string;
   hits: SearchHit[];
   done: SearchDone | null;
   error: string | null;
@@ -67,6 +88,38 @@ export function ExplorerPanel(props: ExplorerTreeProps) {
   // The newest search: older channels are ignored, and its id is cancelled when the search ends.
   const current = useRef<{ gen: number; id: string | null }>({ gen: 0, id: null });
   const active = runnable(query);
+  // The folder searched, kept per project for the session (TASK-000102).
+  const scope = useSyncExternalStore(subscribeSearchScopes, () => searchScope(projectId));
+  const setScope = useCallback((s: string) => setSearchScope(projectId, s), [projectId]);
+  const listFiles = useCallback(
+    () => services.ipc.fsListFiles(projectId, explorer.showExcluded),
+    [services, projectId, explorer.showExcluded],
+  );
+  // A folder renamed or moved in the tree takes the scope along (the tree tells documents the same way).
+  const treeServices = useMemo(
+    () => ({
+      ...services,
+      pathMoved: (...args: Parameters<ExplorerTreeProps["services"]["pathMoved"]>) => {
+        services.pathMoved(...args);
+        const [id, from, to, root] = args;
+        if ((root ?? "project") === "project")
+          setSearchScope(id, scopeAfterMove(searchScope(id), from, to));
+      },
+    }),
+    [services],
+  );
+  const searchInFolder = useCallback(
+    (path: string) => {
+      setScope(path);
+      // After the menu has closed: closing it gives the focus back to the tree in a timeout of its own (seen in
+      // WebKitGTK, where the clicked item held the focus), and this one runs after that.
+      setTimeout(() => {
+        field.current?.focus();
+        field.current?.select();
+      }, 0);
+    },
+    [setScope],
+  );
 
   const stop = () => {
     const id = current.current.id;
@@ -84,14 +137,23 @@ export function ExplorerPanel(props: ExplorerTreeProps) {
       stop();
       const gen = current.current.gen;
       const mine = () => current.current.gen === gen;
-      // Open documents with unsaved changes are searched in their text, as it is now (DOC-29).
-      const unsaved = searchUnsaved(query, services.unsavedTexts?.(projectId) ?? []);
-      setSearch({ query, hits: [], done: null, error: null, unsaved });
+      // Open documents with unsaved changes are searched in their text, as it is now (DOC-29); those in the scope.
+      const unsaved = searchUnsaved(
+        query,
+        (services.unsavedTexts?.(projectId) ?? []).filter((d) => inScope(d.path, scope)),
+      );
+      setSearch({ query, scope, hits: [], done: null, error: null, unsaved });
       services.ipc
-        .searchStart(projectId, query, explorer.showExcluded, {
-          onHits: (hits) => mine() && setSearch((s) => s && { ...s, hits: [...s.hits, ...hits] }),
-          onDone: (done) => mine() && setSearch((s) => s && { ...s, done }),
-        })
+        .searchStart(
+          projectId,
+          query,
+          explorer.showExcluded,
+          {
+            onHits: (hits) => mine() && setSearch((s) => s && { ...s, hits: [...s.hits, ...hits] }),
+            onDone: (done) => mine() && setSearch((s) => s && { ...s, done }),
+          },
+          scope,
+        )
         .then(
           (id) => {
             if (mine()) current.current.id = id;
@@ -102,7 +164,7 @@ export function ExplorerPanel(props: ExplorerTreeProps) {
     }, DEBOUNCE_MS);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, active, explorer.showExcluded, projectId, services]);
+  }, [query, active, scope, explorer.showExcluded, projectId, services]);
 
   // The active document's file: its row is selected when visible (D-038, F-M3-R-05).
   const [activePath, setActivePath] = useState<string | null>(null);
@@ -170,17 +232,27 @@ export function ExplorerPanel(props: ExplorerTreeProps) {
           </button>
         )}
       </div>
+      {(query !== "" || scope !== "") && (
+        <SearchScopeBar
+          projectId={projectId}
+          scope={scope}
+          onChange={setScope}
+          listFiles={listFiles}
+        />
+      )}
       <ExplorerTree
         {...props}
+        services={treeServices}
         revealRequest={revealRequest}
         activePath={activePath}
         badges={badges}
         onFind={() => field.current?.focus()}
+        onSearchInFolder={searchInFolder}
         replacement={
           search && (
-            // A new query starts with a fresh selection (F-T-M3-11-08).
+            // A new query or folder starts with a fresh selection (F-T-M3-11-08).
             <SearchResults
-              key={search.query}
+              key={`${search.scope}\0${search.query}`}
               projectId={projectId}
               search={search}
               onOpen={openHit}

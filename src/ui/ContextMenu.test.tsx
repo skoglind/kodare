@@ -53,4 +53,23 @@ describe("ContextMenu", () => {
     expect(onClose).toHaveBeenCalledTimes(2);
     expect(chosen).toEqual([]);
   });
+
+  it("an item may carry an icon (decorative) and a second line that is part of its name (TASK-000109)", () => {
+    render(
+      <ContextMenu
+        x={0}
+        y={0}
+        onClose={vi.fn()}
+        items={[
+          { label: "Remove from Workspace", icon: "remove", onSelect: vi.fn() },
+          { label: "Agents", detail: "Claude Code sessions", onSelect: vi.fn() },
+        ]}
+      />,
+    );
+    const remove = screen.getByRole("menuitem", { name: "Remove from Workspace" });
+    expect(remove.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+    expect(
+      screen.getByRole("menuitem", { name: "Agents, Claude Code sessions" }),
+    ).toBeInTheDocument();
+  });
 });

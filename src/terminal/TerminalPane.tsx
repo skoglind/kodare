@@ -38,6 +38,7 @@ import { fontFamilyOf, lookStore, themeStore } from "../ui/appearance";
 import { visible } from "../widgets/git/visible";
 import { attachLinks, type TerminalLinkTarget } from "./links";
 import { HIGHLIGHT_LIMIT, TerminalFind } from "./TerminalFind";
+import { isTrusted, NO_TRUST, type ProjectTrustStore } from "../state/projectTrust";
 
 export type TerminalIpc = Pick<
   Ipc,
@@ -51,6 +52,7 @@ export type TerminalIpc = Pick<
   | "ptyAck"
   | "clipboardRead"
   | "clipboardWrite"
+  | "worklogResumeLine"
 >;
 
 export interface TerminalPaneProps {
@@ -91,6 +93,11 @@ export interface TerminalPaneProps {
    * it links are not shown.
    */
   links?: TerminalLinks;
+  /**
+   * The project's trust as the frontend knows it (D-135): the withheld-resume bar follows it (TASK-000116). Without it
+   * the project counts as untrusted.
+   */
+  trust?: ProjectTrustStore;
 }
 
 /** What links in terminal output need from the app (T-INV-58). */
@@ -116,12 +123,29 @@ interface FindState {
   request: number;
 }
 
-/** The worklog resume line Claude Code of `sessionId` was not started with (untrusted project, T-INV-30). */
+/**
+ * The worklog resume line Claude Code of `sessionId` was not started with (untrusted project, T-INV-30). Its text is
+ * not kept: it named the AI workspace of the session's start, and "Resume anyway" asks for the line again, named from
+ * the AI workspace effective then (TASK-000106).
+ */
 interface Withheld {
   sessionId: string;
-  line: string;
+  /** Where the session started (as `ptySpawn` reported it): the typed line names the worklog from there. */
+  cwd: string;
   /** "Resume anyway" is typing it. */
   sending: boolean;
+}
+
+/**
+ * The resume bar's text. Trusting the project while the bar shows (TASK-000116) does not reach the Claude Code that
+ * already runs: it was started without the line, so the bar stays with "Resume anyway" and says that the next start
+ * asks by itself. (To remove the bar on trust instead, clear `withheld` when `trusted` turns true in TerminalPane.)
+ * Revoking trust again shows the first text: the next start would withhold the line again.
+ */
+export function resumeBarText(trusted: boolean): string {
+  return trusted
+    ? "Claude Code started before this project was trusted, so it was not asked to read its worklog. Its next start asks by itself."
+    : "This project is not trusted, so Claude Code was not asked to read its worklog.";
 }
 
 /**
@@ -129,12 +153,16 @@ interface Withheld {
  * DEC-000013 `resume_trusted`): "Resume anyway" types it into Claude Code under the safe-send rules. It floats over
  * the terminal, like the find bar, so it never resizes the PTY.
  */
-export function ResumeBar(props: { sending: boolean; onResume(): void; onDismiss(): void }) {
+export function ResumeBar(props: {
+  sending: boolean;
+  /** Whether the project is trusted now (it was not when this session started). */
+  trusted: boolean;
+  onResume(): void;
+  onDismiss(): void;
+}) {
   return (
     <div className="terminal-resume" role="group" aria-label="Worklog resume" data-keeps-focus="">
-      <span className="terminal-resume__text">
-        This project is not trusted, so Claude Code was not asked to read its worklog.
-      </span>
+      <span className="terminal-resume__text">{resumeBarText(props.trusted)}</span>
       <button type="button" disabled={props.sending} onClick={props.onResume}>
         {props.sending ? "Resuming…" : "Resume anyway"}
       </button>
@@ -263,23 +291,35 @@ export function canFit(width: number, height: number): boolean {
 /**
  * The folder the header shows: absolute, with the user's home folder (as the backend names it, T-INV-57) as `~`;
  * control characters as "?", direction overrides and invisible characters as U+FFFD (`visible()`, F-M13-S-09).
+ * `shell`, the shell's own folder from the status (absolute, anywhere, TASK-000131), wins over the recorded `cwd`.
  */
 export function headerDir(
   root: string | undefined,
   cwd: string | null,
   homes: readonly string[] = homeFolders(),
+  shell: string | null = null,
 ): string {
   const rel = cwd ?? ".";
-  const dir = !root ? rel : rel === "." ? root : `${root}/${rel}`;
+  const dir = shell ?? (!root ? rel : rel === "." ? root : `${root}/${rel}`);
   return visible(tildePath(dir, homes).replace(/[\x00-\x1f\x7f-\x9f]/g, "?"));
 }
 
-/** The pane's slim header: its name and the shell's folder (F14-09); also above the gate and the AI-tool pane. */
-export function TerminalHeader(props: { title: string; root?: string; cwd: string | null }) {
+/**
+ * The pane's slim header: its name and the shell's folder (F14-09); also above the gate and the AI-tool pane. `dir`:
+ * where the running shell is (also outside the project); without it the recorded folder.
+ */
+export function TerminalHeader(props: {
+  title: string;
+  root?: string;
+  cwd: string | null;
+  dir?: string | null;
+}) {
   return (
     <div className="terminal__header">
       <span className="terminal__name">{props.title}</span>
-      <span className="terminal__dir">{headerDir(props.root, props.cwd)}</span>
+      <span className="terminal__dir">
+        {headerDir(props.root, props.cwd, undefined, props.dir ?? null)}
+      </span>
     </div>
   );
 }
@@ -296,6 +336,10 @@ export function TerminalPane(props: TerminalPaneProps) {
   const [find, setFind] = useState<FindState | null>(null);
   /** The resume line the backend withheld in an untrusted project, for "Resume anyway" (T-INV-30). */
   const [withheld, setWithheld] = useState<Withheld | null>(null);
+  /** The running shell's folder from the status poller, anywhere (the header, TASK-000131); null: not known yet. */
+  const [shellDir, setShellDir] = useState<string | null>(null);
+  /** Whether the project is trusted now: the resume bar's text follows it (TASK-000116). */
+  const trusted = useStore(props.trust ?? NO_TRUST, (s) => isTrusted(s.byProject[props.projectId]));
   /** Whether the find bar is open: the matches it selects do not become the primary selection. */
   const finding = useRef(false);
   finding.current = find !== null;
@@ -484,9 +528,10 @@ export function TerminalPane(props: TerminalPaneProps) {
           if (r.notice) latest.current.notify(r.notice);
           // Not trusted: Claude Code started without the worklog resume line; the pane offers it (T-INV-30).
           if (role === "claude" && r.resumeWithheld)
-            setWithheld({ sessionId: r.sessionId, line: r.resumeWithheld, sending: false });
+            setWithheld({ sessionId: r.sessionId, cwd: r.cwd, sending: false });
           // Where the shell really started (the recorded directory may have been replaced by the root).
           lastCwd = r.cwd;
+          setShellDir(null);
           latest.current.onCwd?.(r.cwd);
           // Running-job marker (AC-M2-24) and directory changes (REQ-TERM-11), from the shared poller.
           const id = r.sessionId;
@@ -520,6 +565,8 @@ export function TerminalPane(props: TerminalPaneProps) {
                 lastCwd = s.cwd;
                 latest.current.onCwd?.(s.cwd);
               }
+              // The header follows the shell out of the project too; only folders inside it are recorded.
+              if (s.dir) setShellDir(s.dir);
             },
             { projectId, role },
           );
@@ -846,7 +893,7 @@ export function TerminalPane(props: TerminalPaneProps) {
   const a = actions.current;
   return (
     <>
-      <TerminalHeader title={props.title} root={props.root} cwd={props.cwd} />
+      <TerminalHeader title={props.title} root={props.root} cwd={props.cwd} dir={shellDir} />
       {/* The find bar floats over the terminal's top right corner: opening it never resizes the PTY. */}
       <div className="terminal__body">
         <div
@@ -860,22 +907,28 @@ export function TerminalPane(props: TerminalPaneProps) {
         {withheld && (
           <ResumeBar
             sending={withheld.sending}
+            trusted={trusted}
             onResume={() => {
               const w = withheld;
               const worklog = latest.current.worklog;
               if (!worklog || w.sending) return;
               setWithheld({ ...w, sending: true });
-              worklog.resume(w.sessionId, w.line).then(
-                () => setWithheld((cur) => (cur?.sessionId === w.sessionId ? null : cur)),
-                (e: unknown) => {
-                  setWithheld((cur) =>
-                    cur?.sessionId === w.sessionId ? { ...cur, sending: false } : cur,
-                  );
-                  latest.current.notify(
-                    `Could not resume from the worklog: ${e instanceof Error ? e.message : String(e)}`,
-                  );
-                },
-              );
+              const { ipc, projectId } = latest.current;
+              // The line as of now: the AI workspace may have been switched since the session started.
+              ipc
+                .worklogResumeLine(projectId, w.cwd)
+                .then((line) => worklog.resume(w.sessionId, line))
+                .then(
+                  () => setWithheld((cur) => (cur?.sessionId === w.sessionId ? null : cur)),
+                  (e: unknown) => {
+                    setWithheld((cur) =>
+                      cur?.sessionId === w.sessionId ? { ...cur, sending: false } : cur,
+                    );
+                    latest.current.notify(
+                      `Could not resume from the worklog: ${toIpcError(e).message}`,
+                    );
+                  },
+                );
             }}
             onDismiss={() => {
               setWithheld(null);

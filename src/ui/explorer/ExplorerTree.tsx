@@ -77,6 +77,7 @@ import {
   type FolderBadge,
 } from "../../state/folderBadges";
 import { ContextMenu } from "../ContextMenu";
+import { commandKey, otherModifier } from "../platform";
 import { focusAfterDialog } from "../Dialog";
 import { DialogButton, DialogCard } from "../common/DialogCard";
 import type { ExplorerServices } from "./ExplorerHost";
@@ -110,6 +111,8 @@ export interface ExplorerTreeProps {
   badges?: BadgeMap;
   /** Ctrl+F in the tree: go to the "Search in files" field (UX-14). */
   onFind?(): void;
+  /** "Search in folder…" on a folder: search only there (TASK-000102); without it the menu has no such entry. */
+  onSearchInFolder?(path: string): void;
 }
 
 export interface TreeScope {
@@ -180,6 +183,7 @@ export function ExplorerTree({
   scope: scopeProp,
   badges = NO_BADGES,
   onFind,
+  onSearchInFolder,
 }: ExplorerTreeProps) {
   const { ipc } = services;
   const scope = scopeProp ?? PROJECT_SCOPE(projectId);
@@ -368,7 +372,8 @@ export function ExplorerTree({
       setMenu({ x: r?.left ?? 0, y: r?.bottom ?? 0, target: target ?? { kind: "root" } });
       return;
     }
-    if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
+    // Cmd on macOS (TASK-000122).
+    if (commandKey(e) && !e.shiftKey && !e.altKey && !otherModifier(e)) {
       const k = e.key.toLowerCase();
       if ((k === "c" || k === "x") && target) {
         e.preventDefault();
@@ -760,6 +765,9 @@ export function ExplorerTree({
       case "showHistory":
         // The entry's own path (a file or a folder), the project folder for the root (T-INV-36).
         services.openHistory?.(projectId, rel);
+        return;
+      case "searchInFolder":
+        onSearchInFolder?.(rel);
         return;
       case "openInTerminal":
         ipc
@@ -1246,6 +1254,7 @@ export function ExplorerTree({
           items={menuActions(menu.target)
             .filter((action) => !scope.hide.includes(action))
             .filter((action) => action !== "showHistory" || services.openHistory !== undefined)
+            .filter((action) => action !== "searchInFolder" || onSearchInFolder !== undefined)
             .map((action) => ({
               label: menuLabel(action, menu.target),
               hint: MENU_HINTS[action],

@@ -37,6 +37,7 @@ import { sortEntries, visible, waitingAfter } from "../ui/documents/decision/ren
 import { ContextMenu } from "../ui/ContextMenu";
 import { AutoChip } from "../widgets/decisions/AutoChip";
 import { returnToWidget } from "../widgets/decisions/focusReturn";
+import { commandKey } from "../ui/platform";
 import { currentProject, type InboxStore } from "./inboxState";
 
 /** Below this width (CSS px) the window shows the list or one decision, not both. */
@@ -177,7 +178,8 @@ export function InboxApp({ inbox, decisions, answering, auto }: InboxAppProps) {
   // Ctrl+W closes the window wherever the focus is (also on the page itself, after a dialog went; F-M7-02).
   useEffect(() => {
     const on = (e: globalThis.KeyboardEvent) => {
-      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "w") {
+      // Cmd+W on macOS (TASK-000122).
+      if (commandKey(e) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "w") {
         e.preventDefault();
         inbox.getState().close();
       }

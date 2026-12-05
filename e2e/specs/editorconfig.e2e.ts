@@ -4,7 +4,7 @@
 //
 // Works in beta's `editorconfig-e2e/` folder, whose `.editorconfig` says `root = true` (beta has none of its own); the
 // folder and its tabs are gone again at the end.
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { doubleClick, openContextMenu, refreshFiles } from "../helpers";
 import { E2E_PROJECTS } from "../paths";
@@ -110,5 +110,90 @@ describe(".editorconfig: whitespace on save and Format (T-INV-77)", () => {
     await discard.click();
     await expect(tab(`${DIR}/format.txt`)).not.toExist({ wait: 5_000 });
     expect(disk("format.txt")).toBe("x  \ny\t");
+  });
+});
+
+// TASK-000103 (DEC-000049): the project's indentation, set in Settings › Project › Editor, is what Tab indents with in
+// a file that does not tell — outside any .editorconfig — shared through config.json; "Use the default" removes it and
+// the file is indented by the default again. Works in beta's `indent-e2e/` folder (no .editorconfig above it).
+describe("the project's indentation in Settings › Project › Editor (TASK-000103)", () => {
+  const FLAT = "indent-e2e";
+  const config = join(BETA, ".kodare/config.json");
+  let kept: string | null = null;
+  const shared = () =>
+    (JSON.parse(readFileSync(config, "utf8")) as { documents?: Record<string, unknown> })
+      .documents ?? {};
+  const settings = async () => {
+    await $(`${B} [role='tablist'][aria-label='Right panel']`).$("button=Settings").click();
+    const view = $(`${B} .settings`);
+    await view.waitForDisplayed({ timeout: 5_000 });
+    const editor = view.$("#settings-project-editor");
+    await editor.scrollIntoView();
+    return { view, editor };
+  };
+
+  before(async () => {
+    kept = existsSync(config) ? readFileSync(config, "utf8") : null;
+    mkdirSync(join(BETA, FLAT), { recursive: true });
+    writeFileSync(join(BETA, FLAT, "flat.txt"), "a\n");
+    await $(`.tab__label[title='${BETA}']`).click();
+    await refreshFiles(B);
+    await row(FLAT).waitForExist({ timeout: 10_000 });
+    await row(FLAT).click();
+    await row(`${FLAT}/flat.txt`).waitForExist({ timeout: 5_000 });
+  });
+
+  after(() => {
+    rmSync(join(BETA, FLAT), { recursive: true, force: true });
+    if (kept === null) rmSync(config, { force: true });
+    else writeFileSync(config, kept);
+  });
+
+  it("is written to config.json, shown in Edit as the project's, and Use the default brings the default back", async () => {
+    const { view } = await settings();
+    // Not set in the project: the global defaults, said as such.
+    await expect(view.$("span=Default: Automatic")).toBeExisting({ wait: 5_000 });
+    await view
+      .$("select[aria-label='Indent with in this project']")
+      .selectByAttribute("value", "tabs");
+    await browser.waitUntil(() => existsSync(config) && shared().indentWith === "tabs", {
+      timeout: 5_000,
+      timeoutMsg: "documents.indentWith was not written to config.json",
+    });
+    const width = view.$("input[aria-label='Tab width in this project']");
+    await width.click();
+    await browser.keys(["Control", "a"]);
+    await browser.keys(["3"]);
+    await view.$("#settings-project-editor").click(); // saved when the field is left
+    await browser.waitUntil(() => shared().tabWidth === 3, {
+      timeout: 5_000,
+      timeoutMsg: "documents.tabWidth was not written to config.json",
+    });
+    // A file with too few indented lines, outside any .editorconfig: the project's choice.
+    const path = `${FLAT}/flat.txt`;
+    await doubleClick(row(path));
+    await tab(path).waitForExist({ timeout: 5_000 });
+    await $(`${B} .documents__modes`).$("button=Edit").click();
+    await contents("flat.txt").waitForExist({ timeout: 5_000 });
+    await expect($(`${B} .documents__indent`)).toHaveText("Tabs: 3 (project)", { wait: 5_000 });
+    // Use the default, for both: the keys go.
+    await settings();
+    await view.$("button[aria-label='Indent with: use the default']").click();
+    await browser.waitUntil(() => shared().indentWith === undefined, {
+      timeout: 5_000,
+      timeoutMsg: "documents.indentWith was not removed from config.json",
+    });
+    await view.$("button[aria-label='Tab width: use the default']").click();
+    await browser.waitUntil(() => shared().tabWidth === undefined, {
+      timeout: 5_000,
+      timeoutMsg: "documents.tabWidth was not removed from config.json",
+    });
+    // Back to Documents (Settings shows in place of the document tabs): the file is indented by the default again.
+    await $(`${B} [role='tablist'][aria-label='Right panel']`).$("button=Documents").click();
+    await tab(path).click();
+    await expect($(`${B} .documents__indent`)).toHaveText("Spaces: 4", { wait: 5_000 });
+    await openContextMenu(tab(path));
+    await $("[role='menu']").$("[role='menuitem']=Close all").click();
+    await expect(tab(path)).not.toExist({ wait: 5_000 });
   });
 });

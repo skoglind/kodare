@@ -19,7 +19,7 @@ fn opening_creates_kodare_dir_with_self_ignoring_gitignore() {
     // AC-M1-13: a project in the layout before TASK-000078 (it has a `workspace/` folder) shares config.json (D-147).
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir(dir.path().join("workspace")).unwrap();
-    Registry::new().open(dir.path()).unwrap();
+    Registry::new(None).open(dir.path()).unwrap();
     assert_eq!(
         fs::read_to_string(dir.path().join(".kodare/.gitignore")).unwrap(),
         "*\n!config.json\n"
@@ -32,7 +32,7 @@ fn a_new_project_gets_the_kodare_layout() {
     // TASK-000078 (D-321): no `.kodare/` and no `workspace/` yet — `.kodare/` is the AI workspace, all of it out of
     // Git (config.json too) until the user shares something.
     let dir = tempfile::tempdir().unwrap();
-    Registry::new().open(dir.path()).unwrap();
+    Registry::new(None).open(dir.path()).unwrap();
     assert_eq!(
         fs::read_to_string(dir.path().join(".kodare/.gitignore")).unwrap(),
         "*\n"
@@ -43,11 +43,32 @@ fn a_new_project_gets_the_kodare_layout() {
     assert_eq!(settings["aiWorkspace"]["directory"], ".kodare");
     // Opened again: nothing changes.
     fs::write(dir.path().join(".kodare/settings.json"), "{}\n").unwrap();
-    Registry::new().open(dir.path()).unwrap();
+    Registry::new(None).open(dir.path()).unwrap();
     assert_eq!(
         fs::read_to_string(dir.path().join(".kodare/settings.json")).unwrap(),
         "{}\n"
     );
+}
+
+#[test]
+fn a_global_default_ai_workspace_in_the_given_config_folder_keeps_the_layout_from_before() {
+    // TASK-000115: the registry reads the global settings of the config folder it is given (the app's own; here a
+    // temporary one), never the user's real `~/.config/kodare`.
+    let config = tempfile::tempdir().unwrap();
+    fs::write(
+        config.path().join("settings.json"),
+        r#"{"aiWorkspace":{"defaultDirectory":"workspace"}}"#,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    Registry::new(Some(config.path().to_owned()))
+        .open(dir.path())
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.path().join(".kodare/.gitignore")).unwrap(),
+        "*\n!config.json\n"
+    );
+    assert!(!dir.path().join(".kodare/settings.json").exists());
 }
 
 #[test]
@@ -57,7 +78,7 @@ fn existing_kodare_gitignore_is_not_modified_and_root_gitignore_untouched() {
     fs::create_dir(dir.path().join(".kodare")).unwrap();
     fs::write(dir.path().join(".kodare/.gitignore"), "custom\n").unwrap();
     fs::write(dir.path().join(".gitignore"), "target/\n").unwrap();
-    Registry::new().open(dir.path()).unwrap();
+    Registry::new(None).open(dir.path()).unwrap();
     assert_eq!(
         fs::read_to_string(dir.path().join(".kodare/.gitignore")).unwrap(),
         "custom\n"
@@ -83,7 +104,7 @@ fn opening_a_git_repository_leaves_git_status_clean() {
     };
     git(&["init", "-q"]);
     // A new project (the Kodare layout, TASK-000078): Git sees nothing of `.kodare/`, config.json neither.
-    let reg = Registry::new();
+    let reg = Registry::new(None);
     let opened = reg.open(dir.path()).unwrap();
     reg.save(&opened.id, ProjectState::default()).unwrap();
     fs::write(dir.path().join(".kodare/config.json"), "{}\n").unwrap();
@@ -112,7 +133,7 @@ fn reopening_the_same_root_returns_the_existing_project() {
     let root = dir.path().join("proj");
     fs::create_dir(&root).unwrap();
     symlink(&root, dir.path().join("link")).unwrap();
-    let reg = Registry::new();
+    let reg = Registry::new(None);
     let first = reg.open(&root).unwrap();
     assert!(!first.already_open);
     for path in [root.clone(), dir.path().join("link"), root.join("../proj")] {
@@ -127,7 +148,7 @@ fn reopening_the_same_root_returns_the_existing_project() {
 fn only_existing_directories_can_be_opened_and_the_canonical_root_is_stored() {
     // AC-M1-23
     let dir = tempfile::tempdir().unwrap();
-    let reg = Registry::new();
+    let reg = Registry::new(None);
     assert!(matches!(
         reg.open(&dir.path().join("missing")),
         Err(AppError::NotFound(_))
@@ -152,7 +173,7 @@ fn only_existing_directories_can_be_opened_and_the_canonical_root_is_stored() {
 fn missing_project_file_yields_complete_defaults() {
     // AC-M1-15
     let dir = tempfile::tempdir().unwrap();
-    let opened = Registry::new().open(dir.path()).unwrap();
+    let opened = Registry::new(None).open(dir.path()).unwrap();
     assert_eq!(opened.state, Some(ProjectState::default()));
     assert!(opened.notices.is_empty());
 }
@@ -182,7 +203,7 @@ fn every_persisted_field_round_trips_and_unknown_fields_are_ignored() {
     });
     fs::write(dir.path().join(".kodare/project.json"), doc.to_string()).unwrap();
 
-    let reg = Registry::new();
+    let reg = Registry::new(None);
     let opened = reg.open(dir.path()).unwrap();
     let state = opened.state.clone().unwrap();
     assert_eq!(state.layout.explorer_width, 300.0);
@@ -228,7 +249,7 @@ fn corrupt_or_unsupported_project_file_is_preserved_and_defaults_used() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join(".kodare")).unwrap();
         fs::write(dir.path().join(".kodare/project.json"), content).unwrap();
-        let opened = Registry::new().open(dir.path()).unwrap();
+        let opened = Registry::new(None).open(dir.path()).unwrap();
         assert_eq!(opened.state, Some(ProjectState::default()));
         assert_eq!(opened.notices.len(), 1, "{content}");
         let kept: Vec<_> = fs::read_dir(dir.path().join(".kodare"))
@@ -273,7 +294,7 @@ fn read_only_project_still_opens_with_a_notice_and_saving_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("ro");
     fs::create_dir(&root).unwrap();
-    let reg = Registry::new();
+    let reg = Registry::new(None);
     let opened = {
         let _ro = Mode::set(&root, 0o555);
         reg.open(&root).unwrap()
@@ -301,7 +322,7 @@ fn existing_but_unwritable_kodare_dir_keeps_saved_state_and_degrades() {
     fs::write(kodare.join("project.json"), saved).unwrap();
     let _ro = Mode::set(&kodare, 0o555);
 
-    let reg = Registry::new();
+    let reg = Registry::new(None);
     let opened = reg.open(dir.path()).unwrap();
     assert!(!opened.persistent);
     assert_eq!(opened.notices.len(), 1, "{:?}", opened.notices);
@@ -336,7 +357,7 @@ fn unreadable_project_file_that_cannot_be_moved_aside_is_never_overwritten() {
     let _unreadable = Mode::set(&file, 0o000);
     let _ro = Mode::set(&kodare, 0o555);
 
-    let opened = Registry::new().open(dir.path()).unwrap();
+    let opened = Registry::new(None).open(dir.path()).unwrap();
     assert!(!opened.persistent);
     assert!(opened
         .notices
@@ -369,7 +390,7 @@ fn hostile_project_files_do_not_hang_or_exhaust_memory() {
             "dev-zero" => symlink("/dev/zero", &file).unwrap(),
             _ => symlink(&outside, &file).unwrap(),
         }
-        let opened = Registry::new().open(&root).unwrap();
+        let opened = Registry::new(None).open(&root).unwrap();
         assert_eq!(opened.state, Some(ProjectState::default()), "{kind}");
         assert_ne!(
             opened.project_id.to_string(),
@@ -393,7 +414,7 @@ fn symlinked_kodare_dir_is_not_written_through() {
     fs::create_dir_all(&outside).unwrap();
     fs::create_dir(&root).unwrap();
     symlink(&outside, root.join(".kodare")).unwrap();
-    let opened = Registry::new().open(&root).unwrap();
+    let opened = Registry::new(None).open(&root).unwrap();
     assert!(!opened.persistent);
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
 }
@@ -404,7 +425,7 @@ fn project_id_is_stable_across_saves_reopen_and_moving_the_directory() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("a");
     fs::create_dir(&root).unwrap();
-    let reg = Registry::new();
+    let reg = Registry::new(None);
     let opened = reg.open(&root).unwrap();
     let id = opened.project_id;
     assert_eq!(project_json(&root)["projectId"], id.to_string());
@@ -413,13 +434,13 @@ fn project_id_is_stable_across_saves_reopen_and_moving_the_directory() {
 
     let moved = dir.path().join("b");
     fs::rename(&root, &moved).unwrap();
-    assert_eq!(Registry::new().open(&moved).unwrap().project_id, id);
+    assert_eq!(Registry::new(None).open(&moved).unwrap().project_id, id);
 }
 
 #[test]
 fn closed_projects_are_unknown() {
     let dir = tempfile::tempdir().unwrap();
-    let reg = Registry::new();
+    let reg = Registry::new(None);
     let opened = reg.open(dir.path()).unwrap();
     reg.close(&opened.id).unwrap();
     assert!(matches!(
@@ -442,7 +463,7 @@ fn missing_fields_take_defaults_and_a_missing_project_id_is_generated_without_lo
         r#"{"version":1,"layout":{"explorerWidth":310},"explorer":{"expanded":["src"]}}"#,
     )
     .unwrap();
-    let opened = Registry::new().open(dir.path()).unwrap();
+    let opened = Registry::new(None).open(dir.path()).unwrap();
     assert!(opened.notices.is_empty(), "{:?}", opened.notices);
     let mut expected = ProjectState::default();
     expected.layout.explorer_width = 310.0;
@@ -454,7 +475,7 @@ fn missing_fields_take_defaults_and_a_missing_project_id_is_generated_without_lo
         opened.project_id.to_string()
     );
     assert_eq!(
-        Registry::new().open(dir.path()).unwrap().project_id,
+        Registry::new(None).open(dir.path()).unwrap().project_id,
         opened.project_id
     );
 }
@@ -476,7 +497,7 @@ fn project_id_is_salvaged_from_a_rejected_file() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join(".kodare")).unwrap();
         fs::write(dir.path().join(".kodare/project.json"), content).unwrap();
-        let opened = Registry::new().open(dir.path()).unwrap();
+        let opened = Registry::new(None).open(dir.path()).unwrap();
         assert_eq!(
             opened.project_id.to_string(),
             "6f9619ff-8b86-4d01-b42d-00cf4fc964ff",
@@ -495,7 +516,7 @@ fn save_refuses_a_kodare_dir_replaced_by_a_symlink_after_open() {
     let outside = dir.path().join("outside");
     fs::create_dir_all(&root).unwrap();
     fs::create_dir_all(&outside).unwrap();
-    let reg = Registry::new();
+    let reg = Registry::new(None);
     let opened = reg.open(&root).unwrap();
     fs::remove_dir_all(root.join(".kodare")).unwrap();
     symlink(&outside, root.join(".kodare")).unwrap();
@@ -510,7 +531,7 @@ fn save_refuses_a_kodare_dir_replaced_by_a_symlink_after_open() {
 fn save_recreates_a_deleted_kodare_dir_with_the_same_identity() {
     // Review F-T-M1-02-09
     let dir = tempfile::tempdir().unwrap();
-    let reg = Registry::new();
+    let reg = Registry::new(None);
     let opened = reg.open(dir.path()).unwrap();
     fs::remove_dir_all(dir.path().join(".kodare")).unwrap();
     reg.save(&opened.id, ProjectState::default()).unwrap();
@@ -528,7 +549,7 @@ fn save_recreates_a_deleted_kodare_dir_with_the_same_identity() {
 fn relative_paths_are_rejected() {
     // Review F-T-M1-02-10: relative paths are resolved by the caller (CLI), never against Kodare's cwd.
     assert!(matches!(
-        Registry::new().open(Path::new("some/dir")),
+        Registry::new(None).open(Path::new("some/dir")),
         Err(AppError::Invalid(_))
     ));
 }
@@ -541,7 +562,7 @@ fn a_file_without_recents_loads_with_none() {
     let doc =
         serde_json::json!({ "version": 1, "projectId": "6f9619ff-8b86-4d01-b42d-00cf4fc964ff" });
     fs::write(dir.path().join(".kodare/project.json"), doc.to_string()).unwrap();
-    let reg = Registry::new();
+    let reg = Registry::new(None);
     let state = reg.open(dir.path()).unwrap().state.unwrap();
     assert!(state.quick_open.recents.is_empty());
     assert_eq!(state.workspace.tab, "files");

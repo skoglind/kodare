@@ -18,7 +18,9 @@ export type MenuAction =
   | "reveal"
   | "openInTerminal"
   /** The Git history of the entry, or of the project folder (T-INV-36). */
-  | "showHistory";
+  | "showHistory"
+  /** "Search in files" limited to this folder (TASK-000102). */
+  | "searchInFolder";
 
 /** An entry the clipboard or a move carries. */
 export interface FileItem {
@@ -61,7 +63,11 @@ export function menuActions(target: MenuTarget): MenuAction[] {
     "showHistory",
   ];
   if (target.kind === "root") return [...common, ...tail];
-  return [...common, "rename", "duplicate", "trash", "cut", "copy", ...tail];
+  // A real folder can be searched on its own (TASK-000102); the search does not enter a link.
+  const e = target.entry;
+  const search: MenuAction[] =
+    e.kind === "dir" && isUsable(e) && !e.symlink ? ["searchInFolder"] : [];
+  return [...common, "rename", "duplicate", "trash", "cut", "copy", ...tail, ...search];
 }
 
 /** Labels shown in the menu. */
@@ -79,6 +85,7 @@ export const MENU_LABELS: Record<MenuAction, string> = {
   reveal: "Reveal in file manager",
   openInTerminal: "Open in terminal",
   showHistory: "Show Git history",
+  searchInFolder: "Search in folder…",
 };
 
 /** The keys shown beside menu entries (UX-14): those the tree answers to. */

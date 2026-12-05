@@ -225,6 +225,7 @@ fn claude_starts_in_the_project_with_its_arguments_and_leaving_it_keeps_the_logi
             &FAKE_CLAUDE.replace("fake-claude-in", "configured-claude-in"),
         );
         let prompt = "Kodare: read w/worklog/worklog.md (\"Current state\" first); it's $HOME `x` #1 %s ; done";
+        const ARG: &str = "be brief; it's $HOME `id` #2 %s * \"q\"";
         let settings_file = w.dir.path().join("run dir/pty/abc-1.settings.json");
         let hooks = Hooks {
             settings: &settings_file,
@@ -235,8 +236,11 @@ fn claude_starts_in_the_project_with_its_arguments_and_leaving_it_keeps_the_logi
             (None, "fake-claude-in"),
             (Some(configured.to_str().unwrap()), "configured-claude-in"),
         ] {
+            // TASK-000114: start arguments, each one argument between the hooks' file and the prompt.
+            let mut settings = claude_settings(claude_path);
+            settings.args = vec!["--append-system-prompt".into(), ARG.into()];
             let (mut spec, notice, hooked) = session_spec_with_hooks(
-                &claude_settings(claude_path),
+                &settings,
                 true,
                 shell.clone(),
                 project.clone(),
@@ -255,7 +259,7 @@ fn claude_starts_in_the_project_with_its_arguments_and_leaving_it_keeps_the_logi
             });
             term.wait("claude got its arguments", |t| {
                 t.contains(&format!(
-                    "fake-claude-args:3:[--settings][{}][{prompt}]",
+                    "fake-claude-args:5:[--settings][{}][--append-system-prompt][{ARG}][{prompt}]",
                     settings_file.display()
                 ))
             });
@@ -291,7 +295,7 @@ fn open_in_terminal_changes_the_login_shells_folder() {
             .unwrap_or_else(|e| panic!("{}: {e}", shell.display()));
         let pid = manager.pid(&term.id).unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
-        while std::fs::read_link(format!("/proc/{pid}/cwd")).ok() != Some(target.clone()) {
+        while kodare_lib::platform::process::cwd(pid) != Some(target.clone()) {
             assert!(
                 Instant::now() < deadline,
                 "{}: the shell did not change to {}; output: {:?}",

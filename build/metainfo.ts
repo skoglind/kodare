@@ -1,7 +1,12 @@
-// The AppStream MetaInfo of the RPM, the .deb and the AppImage (T-PUB-07g, PLAT-07): fills in the template
-// src-tauri/desktop/app.kodare.Kodare.metainfo.xml for one version.
+// The AppStream MetaInfo of the RPM, the .deb, the AppImage, the Flatpak and the snap (T-PUB-07g, PLAT-07): fills in
+// the template src-tauri/desktop/app.kodare.Kodare.metainfo.xml for one version.
 //
-//   node build/metainfo.ts [--version <v>] [--date <YYYY-MM-DD>] <out file>
+//   node build/metainfo.ts [--version <v>] [--date <YYYY-MM-DD>] [--desktop-id <file>.desktop] <out file>
+//
+// --desktop-id names the package's desktop entry as the launchable instead of the template's
+// (app.kodare.Kodare.desktop, which the RPM and the .deb install): the Flatpak's build runs this with its own entry
+// (flatpak/app.kodare.Kodare.yml, so `flatpak info` shows the version that was built; TASK-000127), the snap's with
+// kodare.desktop (snap/snapcraft.yaml, TASK-000130).
 //
 // <v> is the package version (26.4.373; default: build/version.sh). The screenshot is docs/images/overview.png at the
 // release's tag (https://raw.githubusercontent.com/skoglind/kodare/v<v>/docs/images/overview.png): the tag is made
@@ -181,17 +186,31 @@ export function releasesXml(releases: Release[], indent = "    "): string {
   return lines.map((l, i) => (i === 0 ? l : `${indent}${l}`)).join("\n");
 }
 
-/** The template filled in for <version>: the screenshot's tag and the releases. */
+const LAUNCHABLE = /<launchable type="desktop-id">[^<]*<\/launchable>/g;
+const DESKTOP_ID = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.desktop$/;
+
+/** The template filled in for <version>: the screenshot's tag and the releases; `desktopId` replaces the launchable. */
 export function renderMetainfo(
   template: string,
   changelog: string,
   version: string,
   date: string,
+  desktopId?: string,
 ): string {
   for (const placeholder of ["{{tag}}", "{{releases}}"])
     if (template.split(placeholder).length !== 2)
       throw new Error(`the template must hold ${placeholder} exactly once`);
-  return template
+  let out = template;
+  if (desktopId !== undefined) {
+    if (!DESKTOP_ID.test(desktopId))
+      throw new Error(
+        `'${desktopId}' is not a desktop entry's file name (app.kodare.Kodare.desktop)`,
+      );
+    if ((template.match(LAUNCHABLE) ?? []).length !== 1)
+      throw new Error("the template must hold one desktop-id launchable");
+    out = out.replace(LAUNCHABLE, `<launchable type="desktop-id">${desktopId}</launchable>`);
+  }
+  return out
     .replace("{{tag}}", `v${version}`)
     .replace("{{releases}}", releasesXml(releasesFor(changelog, version, date)));
 }
@@ -217,14 +236,17 @@ function commitDate(root: string): string {
 
 function main(argv: string[]): void {
   const root = join(import.meta.dirname, "..");
-  const usage = "usage: node build/metainfo.ts [--version <v>] [--date <YYYY-MM-DD>] <out file>";
+  const usage =
+    "usage: node build/metainfo.ts [--version <v>] [--date <YYYY-MM-DD>] [--desktop-id <file>.desktop] <out file>";
   let version: string | undefined;
   let date: string | undefined;
+  let desktopId: string | undefined;
   const rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i] ?? "";
     if (a === "--version") version = argv[++i];
     else if (a === "--date") date = argv[++i];
+    else if (a === "--desktop-id") desktopId = argv[++i] ?? "";
     else if (a.startsWith("-")) throw new Error(usage);
     else rest.push(a);
   }
@@ -237,6 +259,7 @@ function main(argv: string[]): void {
     readFileSync(join(root, "CHANGELOG.md"), "utf8"),
     version,
     date,
+    desktopId,
   );
   mkdirSync(dirname(out), { recursive: true });
   writeFileSync(out, xml);

@@ -23,6 +23,12 @@ export function updateHow(install: InstallKind): string {
       return "Install the new .deb from the release page with apt.";
     case "appImage":
       return "Download the new AppImage from the release page and use it in place of this one.";
+    case "flatpak":
+      return "Update it with flatpak update app.kodare.Kodare, or let your software centre update it from Kodare's Flatpak repository.";
+    case "macApp":
+      return "Download the new .dmg from the release page and drag Kodare into Applications again.";
+    case "homebrew":
+      return "Homebrew updates it (brew upgrade --cask kodare).";
     case "other":
       return "The packages are on the release page.";
   }

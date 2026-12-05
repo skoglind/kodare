@@ -1,11 +1,12 @@
-// Kodare's section of KODARE.md in Settings (TASK-000069, J8, AC-M8-03; DEC-000040): its state, Add / Update written at
-// once, and a section changed by hand replaced only after the preview is confirmed.
+// Kodare's section of KODARE.md, the step "KODARE.md" of Kodare in this project (TASK-000069, TASK-000111, J8,
+// AC-M8-03; DEC-000040): its state, Create / Add / Update written at once, and a section changed by hand replaced only
+// after the preview is confirmed.
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { BlockState, WriteOutcome } from "../../ipc/types";
 import { createKodareMdDrafts } from "../../state/kodareMdDrafts";
 import { fakePlan } from "../../state/kodareMdDrafts.testkit";
-import { KodareSection, sectionLabel } from "./KodareSection";
+import { KodareMdStep, sectionLabel } from "./KodareSection";
 import { KODARE_MD_VERSION } from "./kodareMd";
 
 const base = { mtimeNs: "1", size: 1, sha256: "a" };
@@ -21,7 +22,7 @@ function setup(text: string) {
     plan: fakePlan,
   });
   act(() => drafts.getState().load("p1"));
-  render(<KodareSection projectId="p1" drafts={drafts} />);
+  render(<KodareMdStep n={2} projectId="p1" drafts={drafts} />);
   const draft = () => {
     const s = drafts.getState().byProject.p1;
     return s?.kind === "loaded" ? s.draft : null;
@@ -36,7 +37,7 @@ function setup(text: string) {
 describe("Kodare's section of KODARE.md in Settings (TASK-000069)", () => {
   it("adds the section and writes the file at once, against the version read", async () => {
     const { draft, saved, write } = setup("Mine\n");
-    expect(await screen.findByRole("status")).toHaveTextContent("not in KODARE.md");
+    expect(await screen.findByRole("status")).toHaveTextContent("KODARE.md has no Kodare part");
     // Existing text: the change is shown first (AC-M8-06).
     fireEvent.click(screen.getByRole("button", { name: "Add Kodare's section…" }));
     const dialog = await screen.findByRole("dialog", {
@@ -50,7 +51,7 @@ describe("Kodare's section of KODARE.md in Settings (TASK-000069)", () => {
     expect(draft()).toBe("SECTION\n\nMine\n");
     expect(await screen.findByText(/is up to date/)).toBeInTheDocument();
     expect(screen.getByText("KODARE.md saved.")).toBeInTheDocument();
-    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("button", { name: /section/ })).toBeNull();
   });
 
   it("a refused write is said, and no unsaved text is left behind", async () => {
@@ -89,7 +90,7 @@ describe("Kodare's section of KODARE.md in Settings (TASK-000069)", () => {
     expect(
       await screen.findByText(/markers are broken \(line 1: x\); fix them by hand/),
     ).toBeInTheDocument();
-    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("button", { name: /section/ })).toBeNull();
   });
 
   it("names every state", () => {

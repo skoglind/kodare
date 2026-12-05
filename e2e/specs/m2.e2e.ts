@@ -133,6 +133,25 @@ describe("M2: live terminals", () => {
     );
   });
 
+  it("the header follows cd out of the project within a status tick; only folders inside are recorded (TASK-000131)", async () => {
+    const dir = () =>
+      $(`${B} [data-terminal-role='personal'] .terminal__dir`).getProperty("textContent");
+    await type("personal", "cd /tmp");
+    // One status tick (1 s) plus the IPC: at most ~1 s natively and in the Flatpak.
+    await browser.waitUntil(async () => String(await dir()) === "/tmp", {
+      timeout: 3_000,
+      interval: 100,
+      timeoutMsg: "the header did not follow cd /tmp",
+    });
+    expect(recordedCwd("personal")).toBe("sub");
+    await type("personal", "cd -");
+    await browser.waitUntil(async () => String(await dir()).endsWith("beta/sub"), {
+      timeout: 3_000,
+      interval: 100,
+      timeoutMsg: "the header did not follow cd back into the project",
+    });
+  });
+
   it("a background project keeps running; its tab shows a running job, then unseen output (AC-M2-23, AC-M2-24)", async () => {
     // Long enough to observe the busy marker, which is checked once a second.
     await type("claude", "sleep 6; echo background > bg.txt");

@@ -95,6 +95,7 @@ import type {
   CursorStyle,
   Look,
   TextMode,
+  IndentWith,
   ThemePreference,
   DecisionPausedProposal,
   DecisionAutoSettings,
@@ -136,6 +137,7 @@ const openResult = {
     terminals: { claude: { cwd: "" }, personal: { cwd: "" } },
     quickOpen: { recents: [""] },
     workspace: { tab: "", collapsed: [""], activityShown: "" },
+    settingsView: { advanced: [""] },
   },
   notices: [""],
 } satisfies OpenResult;
@@ -180,6 +182,7 @@ const appStateLoaded = {
       reopen: false,
       alwaysOnTop: false,
     },
+    documentsTerminal: { visible: false, split: 0 },
     guideSeen: false,
   },
   notices: [""],
@@ -234,6 +237,7 @@ const documentsWindowState = {
   alwaysOnTop: false,
   reopenAtStart: false,
   closeAsked: 0,
+  terminal: { visible: false, split: 0 },
 } satisfies DocumentsWindowEvent;
 const documentsWindowMessage = {
   kind: "message",
@@ -659,6 +663,8 @@ const settingsLoaded = {
       autoStart: true,
       autoInstall: true,
       path: "",
+      args: [""],
+      argsEditable: true,
       resumeFromWorklog: true,
       pollSeconds: 0,
       pollUnfocusedSeconds: 0,
@@ -686,8 +692,11 @@ const settingsLoaded = {
       fontFamily: "",
       fontSize: 0,
       defaultMode: "view",
+      indentWith: "auto",
       tabWidth: 0,
       inlineBlame: false,
+      scrollPastEnd: false,
+      minimap: false,
       openIn: "panel",
     },
     appearance: { theme: "dark", zoom: 0 },
@@ -704,6 +713,7 @@ const settingsLoaded = {
     sources: { "aiWorkspace.directory": "local", "jira.url": "shared" },
     movable: ["aiWorkspace.directory"],
     exclude: [""],
+    documents: { indentWith: "tabs", tabWidth: null },
     gitignore: { state: "offer", current: "", proposed: "" },
     layout: { items: [{ name: "", folder: true, shared: true }], current: "", problem: null },
   },
@@ -1100,6 +1110,7 @@ const settingsFiles = {
 } satisfies SettingsFiles;
 const settingsFileKinds: SettingsFileKind[] = ["global", "project", "shared"];
 const textModes: TextMode[] = ["view", "edit"];
+const indentWiths: IndentWith[] = ["auto", "tabs", "spaces"];
 const updateCheck = {
   current: "",
   latest: "",
@@ -1108,7 +1119,16 @@ const updateCheck = {
   url: "",
   install: "deb",
 } satisfies UpdateCheck;
-const installKinds: InstallKind[] = ["appImage", "dnfRepository", "rpm", "deb", "other"];
+const installKinds: InstallKind[] = [
+  "appImage",
+  "dnfRepository",
+  "rpm",
+  "deb",
+  "flatpak",
+  "macApp",
+  "homebrew",
+  "other",
+];
 const decisionPaused: DecisionPausedProposal = {
   decisionId: "",
   proposalSha256: "",
@@ -1119,6 +1139,7 @@ const sessionStatus = {
   sessionId: "",
   foreground: "claude",
   cwd: "",
+  dir: "",
   claude: {
     state: "busy",
     event: "",
@@ -1510,6 +1531,7 @@ describe("IPC contract", () => {
     expect(sample.cursorStyles).toEqual(cursorStyles);
     expect(sample.settingsFileKinds).toEqual(settingsFileKinds);
     expect(sample.textModes).toEqual(textModes);
+    expect(sample.indentWiths).toEqual(indentWiths);
     expect(sample.settingsLoaded.settings.appearance.theme).toBe("light");
   });
 

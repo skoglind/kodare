@@ -253,15 +253,17 @@ in_container() { # <kind> <package file, under /pkgs> <version from the file nam
     [ -n "$desktop" ] || fail "no desktop file at the AppImage's root"
     grep -qx 'Exec=kodare %F' "$desktop" || fail "$desktop: Exec is not 'kodare %F'"
     grep -qx 'Icon=kodare' "$desktop" || fail "$desktop: Icon is not kodare"
-    grep -qx 'StartupWMClass=kodare' "$desktop" || fail "$desktop: StartupWMClass is not kodare (the windows' app id)"
+    grep -qx 'StartupWMClass=app.kodare.Kodare' "$desktop" || fail "$desktop: StartupWMClass is not the app id"
     [ -s "$root/kodare.png" ] && [ -e "$root/.DirIcon" ] || fail "no kodare.png / .DirIcon at the AppImage's root"
     [ -s "$root/usr/share/icons/hicolor/128x128/apps/kodare.png" ] || fail "no hicolor 128x128 icon in the AppImage"
   else
-    local desktop=/usr/share/applications/Kodare.desktop size
+    # Named after the app id (TASK-000125: build/release.sh renames the bundler's Kodare.desktop), and only that one.
+    local desktop=/usr/share/applications/app.kodare.Kodare.desktop size
+    [ ! -e /usr/share/applications/Kodare.desktop ] || fail "the bundler's Kodare.desktop is installed too"
     [ -f "$desktop" ] || fail "no $desktop"
     grep -qx 'Exec=kodare %F' "$desktop" || fail "$desktop: Exec is not 'kodare %F'"
     grep -qx 'Icon=kodare' "$desktop" || fail "$desktop: Icon is not kodare"
-    grep -qx 'StartupWMClass=kodare' "$desktop" || fail "$desktop: StartupWMClass is not kodare (the windows' app id)"
+    grep -qx 'StartupWMClass=app.kodare.Kodare' "$desktop" || fail "$desktop: StartupWMClass is not the app id"
     grep -qx 'Exec=kodare --decisions' "$desktop" || fail "$desktop: no Decision Inbox action"
     grep -qx 'Exec=kodare --tasks' "$desktop" || fail "$desktop: no Tasks action"
     for size in 32x32 64x64 128x128 256x256@2 512x512; do
@@ -351,7 +353,7 @@ in_container() { # <kind> <package file, under /pkgs> <version from the file nam
     else
       zypper --non-interactive --quiet remove kodare
     fi
-    for f in "${bins[@]/#//usr/bin/}" /usr/share/applications/Kodare.desktop \
+    for f in "${bins[@]/#//usr/bin/}" /usr/share/applications/app.kodare.Kodare.desktop \
       /usr/share/icons/hicolor/128x128/apps/kodare.png /usr/share/metainfo/app.kodare.Kodare.metainfo.xml; do
       [ ! -e "$f" ] || fail "$f is still there after the package was removed"
     done

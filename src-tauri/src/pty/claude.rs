@@ -25,9 +25,20 @@ pub const INSTALL_URL: &str = "https://claude.ai/install.sh";
 /// REQ-SEC-04). Claude Code inherits that `PATH`. Downloads are HTTPS only, also after redirects (F-M2-S-03). Arguments: `$1` = `1` to install when missing, `$2` = the
 /// configured `claude.path` (already checked to be executable) or empty, `$3` = the first prompt for Claude Code (the
 /// worklog resume line, REQ-WLOG-03) or empty, `$4` = Kodare's runtime settings file with its hooks (`--settings`,
-/// T-HOOK-02) or empty. Contains neither `'` nor `\`, so it can be
-/// single-quoted for every supported shell (fish treats `\` specially inside single quotes).
-pub const LAUNCHER: &str = r#"set -f
+/// T-HOOK-02) or empty, and the rest = `claude.args` (TASK-000114), each given to Claude Code as one argument after
+/// `--settings <file>` and before the prompt (`"$@"`: never split or expanded again). Contains neither `'` nor `\`, so
+/// it can be single-quoted for every supported shell (fish treats `\` specially inside single quotes).
+///
+/// The install lock: `flock(1)` where it exists (util-linux; Linux), else a lock folder made with `mkdir` (atomic on
+/// every POSIX system; macOS has no `flock(1)` by default, TASK-000023) holding the owner's pid, so a lock left by a
+/// terminal that was closed mid-install is taken over once its owner is gone (best effort: two terminals that both
+/// find the same dead owner at the same instant may both install, which the installer survives).
+pub const LAUNCHER: &str = r#"install=$1
+configured=$2
+prompt=$3
+hooks=$4
+shift 4
+set -f
 newpath=
 oldifs=$IFS
 IFS=:
@@ -41,20 +52,18 @@ PATH=$newpath
 export PATH
 set +f
 installed="$HOME/.local/bin/claude"
-if [ -n "$2" ]; then exec "$2" ${4:+--settings "$4"} ${3:+"$3"}; fi
+if [ -n "$configured" ]; then exec "$configured" ${hooks:+--settings "$hooks"} "$@" ${prompt:+"$prompt"}; fi
 c=$(command -v claude 2>/dev/null)
-if [ -n "$c" ]; then exec "$c" ${4:+--settings "$4"} ${3:+"$3"}; fi
-if [ -x "$installed" ]; then exec "$installed" ${4:+--settings "$4"} ${3:+"$3"}; fi
-if [ "$1" != 1 ]; then
+if [ -n "$c" ]; then exec "$c" ${hooks:+--settings "$hooks"} "$@" ${prompt:+"$prompt"}; fi
+if [ -x "$installed" ]; then exec "$installed" ${hooks:+--settings "$hooks"} "$@" ${prompt:+"$prompt"}; fi
+if [ "$install" != 1 ]; then
   echo "Claude Code is not installed. To install it, run: curl -fsSL https://claude.ai/install.sh | bash"
   exit 0
 fi
-if ! command -v flock >/dev/null 2>&1; then
-  echo "Claude Code is not installed, and automatic installation needs flock (util-linux). To install it yourself, run: curl -fsSL https://claude.ai/install.sh | bash"
-  exit 0
-fi
 f=
-cleanup() { if [ -n "$f" ]; then rm -f "$f"; fi; }
+lock=
+release() { if [ -n "$lock" ]; then rm -rf "$lock"; lock=; fi; }
+cleanup() { if [ -n "$f" ]; then rm -f "$f"; fi; release; }
 trap "cleanup; echo; echo Claude Code installation cancelled.; exit 130" INT
 dir=${XDG_CACHE_HOME:-}
 case "$dir" in
@@ -63,10 +72,23 @@ case "$dir" in
 esac
 dir="$dir/kodare"
 mkdir -p "$dir" || exit 1
-exec 9>>"$dir/claude-install.lock"
-if ! flock -n 9; then
-  echo "Waiting for the Claude Code installation in another terminal..."
-  flock 9
+if command -v flock >/dev/null 2>&1; then
+  exec 9>>"$dir/claude-install.lock"
+  if ! flock -n 9; then
+    echo "Waiting for the Claude Code installation in another terminal..."
+    flock 9
+  fi
+else
+  l="$dir/claude-install.lock.d"
+  waited=
+  until mkdir "$l" 2>/dev/null; do
+    owner=$(cat "$l/pid" 2>/dev/null)
+    if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then rm -rf "$l"; continue; fi
+    if [ -z "$waited" ]; then echo "Waiting for the Claude Code installation in another terminal..."; waited=1; fi
+    sleep 1
+  done
+  lock=$l
+  echo $$ >"$l/pid"
 fi
 if [ ! -x "$installed" ]; then
   echo "Claude Code is not installed; installing it with the official installer (https://claude.ai/install.sh)..."
@@ -79,7 +101,8 @@ if [ ! -x "$installed" ]; then
   fi
 fi
 exec 9>&-
-if [ -x "$installed" ]; then exec "$installed" ${4:+--settings "$4"} ${3:+"$3"}; fi
+release
+if [ -x "$installed" ]; then exec "$installed" ${hooks:+--settings "$hooks"} "$@" ${prompt:+"$prompt"}; fi
 echo "Claude Code was installed, but $installed was not found."
 exit 1
 "#;
@@ -123,7 +146,8 @@ pub fn launch_with_prompt(settings: &ClaudeSettings, shell: &Path, prompt: Optio
 }
 
 /// [`launch_with_prompt`], with Kodare's runtime settings file for Claude Code's hooks (T-HOOK-02): Claude Code
-/// starts with `--settings <file>`. A file path with a backslash is not passed (fish reads it specially).
+/// starts with `--settings <file>`. A file path with a backslash is not passed (fish reads it specially). The
+/// `claude.args` follow, each one argument (TASK-000114); the personal terminal never gets them (it starts no Claude Code).
 pub fn launch_with_hooks(
     settings: &ClaudeSettings,
     shell: &Path,
@@ -152,8 +176,19 @@ pub fn launch_with_hooks(
                 .into(),
         );
     }
+    // Checked when read; again here, as for the prompt (TASK-000114): what cannot be passed on unchanged is not passed.
+    if let Some(problem) = crate::settings::claude_args_problem(&settings.args) {
+        return Launch::ShellWithNotice(format!(
+            "claude.args {problem}; Claude Code was not started."
+        ));
+    }
+    let args: String = settings
+        .args
+        .iter()
+        .map(|a| format!(" {}", quote(a)))
+        .collect();
     Launch::Command(format!(
-        "/bin/sh -c {} kodare-claude {} {} {} {}",
+        "/bin/sh -c {} kodare-claude {} {} {} {}{args}",
         quote(LAUNCHER),
         if settings.auto_install { "1" } else { "0" },
         quote(configured),

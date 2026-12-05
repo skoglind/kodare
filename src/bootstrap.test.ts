@@ -5,7 +5,14 @@ import { bootstrap } from "./bootstrap";
 import { REFRESH_HINT } from "./session/watching";
 import * as D from "./state/documents";
 import type { Ipc } from "./ipc/commands";
-import type { AppState, EffectiveSettings, InboxMainEvent, ProjectState } from "./ipc/types";
+import type {
+  AppState,
+  EffectiveSettings,
+  InboxMainEvent,
+  ProjectState,
+  SharedConfig,
+} from "./ipc/types";
+import { editorPrefsStore } from "./ui/documents/editorPrefs";
 import { opened, projectState } from "./test/fixtures";
 import { INBOX_WINDOW_DEFAULT } from "./test/inboxFixtures";
 
@@ -27,6 +34,8 @@ const SETTINGS: EffectiveSettings = {
     autoStart: true,
     autoInstall: true,
     path: null,
+    args: [],
+    argsEditable: true,
     resumeFromWorklog: true,
     pollSeconds: 15,
     pollUnfocusedSeconds: 60,
@@ -114,6 +123,7 @@ function fakeIpc() {
     ptyBusy: vi.fn(),
     ptyCwd: vi.fn(),
     ptyStatus: vi.fn(async () => []),
+    ptyDocumentsStatus: vi.fn(async () => []),
     worklogEnsure: vi.fn(async () => ({ dir: "workspace/worklog", created: [] })),
     projectTrustStatus: vi.fn(async () => ({ trusted: false, root: "/p" })),
     projectTrustSet: vi.fn(async (_id: string, trusted: boolean) => ({ trusted, root: "/p" })),
@@ -623,6 +633,28 @@ describe("bootstrap restores documents and recents (AC-M3-27)", () => {
     expect(saved().documents.tabs.map((t) => t.path)).toEqual(["a.md", "b.ts"]);
   });
 
+  it("closing a project asks about a command running in its Documents-window terminal (TASK-000117)", async () => {
+    const { app, ipc } = await setup({});
+    vi.mocked(ipc.ptyDocumentsStatus).mockResolvedValue([
+      { projectId: "p1", sessionId: "d1", foreground: "other", cwd: "src", claude: null },
+    ] as never);
+    const closing = app.services.confirmCloseProject!("p1");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ipc.ptyDocumentsStatus).toHaveBeenCalledWith(["p1"]);
+    expect(app.closeFlow.store.getState().question).toMatchObject({
+      kind: "jobs",
+      window: false,
+      items: [{ projectId: "p1", role: "documents", claude: false }],
+    });
+    app.closeFlow.store.getState().answer("cancel");
+    expect(await closing).toBe(false);
+    // Idle there: nothing to ask.
+    vi.mocked(ipc.ptyDocumentsStatus).mockResolvedValue([
+      { projectId: "p1", sessionId: "d1", foreground: "shell", cwd: "src", claude: null },
+    ] as never);
+    expect(await app.services.confirmCloseProject!("p1")).toBe(true);
+  });
+
   it("saves file tabs as they change, never untitled documents", async () => {
     const { app, saved } = await setup({});
     const docs = app.documents.storeFor("p1");
@@ -907,7 +939,12 @@ describe("bootstrap watching review fixes (F-T-M4-03-02, -03)", () => {
 });
 
 describe("settings live reload (T-M4-05, AC-M4-08)", () => {
-  type Loaded = { settings: EffectiveSettings; notices: string[]; projectVersion?: string };
+  type Loaded = {
+    settings: EffectiveSettings;
+    notices: string[];
+    projectVersion?: string;
+    shared?: SharedConfig | null;
+  };
   const loaded = (
     terminal: Partial<EffectiveSettings["terminal"]> = {},
     exclude: string[] = [],
@@ -1034,6 +1071,47 @@ describe("settings live reload (T-M4-05, AC-M4-08)", () => {
     await t.app.store.getState().close("p1");
     await vi.advanceTimersByTimeAsync(0);
     expect(t.app.projectSettings.getState().byProject.p1).toBeUndefined();
+  });
+
+  it("the editors follow the global indentation and each open project's own over it (TASK-000103)", async () => {
+    const withIndent = (
+      documents: { indentWith: "tabs" | null; tabWidth: number | null } | null,
+    ): Loaded => ({
+      ...loaded(),
+      settings: {
+        ...loaded().settings,
+        documents: { ...SETTINGS.documents, indentWith: "spaces", tabWidth: 8 },
+      },
+      shared:
+        documents === null
+          ? null
+          : {
+              sources: {},
+              movable: [],
+              exclude: [],
+              documents,
+              gitignore: { state: "shared" },
+              layout: null,
+            },
+    });
+    const t = await setup(withIndent({ indentWith: "tabs", tabWidth: 3 }));
+    try {
+      t.setGlobal(withIndent(null));
+      await t.deliver({ globalSettings: true });
+      expect(editorPrefsStore.getState()).toMatchObject({ indentWith: "spaces", tabWidth: 8 });
+      expect(editorPrefsStore.getState().projects.p1).toEqual({ indentWith: "tabs", tabWidth: 3 });
+      t.setProject(withIndent({ indentWith: null, tabWidth: null }));
+      await t.deliver(projectChanged);
+      expect(editorPrefsStore.getState().projects.p1).toEqual({
+        indentWith: null,
+        tabWidth: null,
+      });
+      await t.app.store.getState().close("p1");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(editorPrefsStore.getState().projects.p1).toBeUndefined();
+    } finally {
+      editorPrefsStore.setState({ indentWith: "auto", tabWidth: 4, projects: {} });
+    }
   });
 
   it("a project's notices show when it opens; a changed file re-lists it when its excludes changed (F-T-M4-05-03)", async () => {

@@ -82,7 +82,7 @@ pub fn list_dir(
     let dir_fd = beneath::open_at(
         root_fd.as_fd(),
         dir_rel,
-        libc::O_PATH | libc::O_DIRECTORY,
+        beneath::O_PATH | libc::O_DIRECTORY,
         0,
     )
     .map_err(|e| match e.raw_os_error() {
@@ -171,7 +171,7 @@ pub(crate) fn link_target(
     match resolve_in_root(place.root, entry_rel) {
         Ok(target) => {
             let rel = target.strip_prefix(place.root).unwrap_or(Path::new(""));
-            match beneath::open_at(place.root_fd, rel, libc::O_PATH, 0)
+            match beneath::open_at(place.root_fd, rel, beneath::O_PATH, 0)
                 .and_then(|fd| beneath::fstat(fd.as_fd()))
             {
                 Ok(st) => (kind_of_mode(st.st_mode & libc::S_IFMT), false, false),

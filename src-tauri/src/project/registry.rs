@@ -38,14 +38,19 @@ pub struct OpenResult {
     pub notices: Vec<String>,
 }
 
-#[derive(Default)]
 pub struct Registry {
     projects: Mutex<HashMap<String, Project>>,
+    /// Kodare's config folder, whose global settings decide whether a new folder gets the Kodare layout. The app
+    /// passes `paths::config_dir()`; tests pass a folder of their own (or none), never the user's (TASK-000115).
+    config_dir: Option<PathBuf>,
 }
 
 impl Registry {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(config_dir: Option<PathBuf>) -> Self {
+        Self {
+            projects: Mutex::default(),
+            config_dir,
+        }
     }
 
     /// Opens (or finds) the project whose canonical root is `path`. `path` must be absolute (relative paths are
@@ -69,7 +74,7 @@ impl Registry {
         if let Some(found) = self.find_open(&root, &root_str, &name) {
             return Ok(found);
         }
-        let (file, persistent, notices) = load_project(&root);
+        let (file, persistent, notices) = load_project(&root, self.config_dir.as_deref());
 
         let mut projects = self
             .projects
@@ -192,12 +197,12 @@ fn find_in(
 
 /// Loads `.kodare/project.json` and decides whether state can be persisted (AC-M1-15..17, AC-M1-25).
 /// Existing state is read even when `.kodare/` is not writable, unless `.kodare` is not a real directory.
-fn load_project(root: &Path) -> (ProjectFile, bool, Vec<String>) {
+fn load_project(root: &Path, config_dir: Option<&Path>) -> (ProjectFile, bool, Vec<String>) {
     let mut notices = Vec::new();
     let dir = root.join(KODARE_DIR);
     // A folder opened for the first time gets the Kodare layout (TASK-000078, D-321): `.kodare/` is its AI
     // workspace, and nothing of Kodare's is in Git until the user shares it. Existing projects keep theirs.
-    let global_default = kodare_core::settings::load(crate::paths::config_dir().as_deref(), None)
+    let global_default = kodare_core::settings::load(config_dir, None)
         .settings
         .ai_workspace
         .default_from_global;
@@ -267,7 +272,7 @@ mod poison_tests {
     #[test]
     fn a_panic_while_the_registry_is_locked_leaves_it_working() {
         // STAB-14: a command that panics holding the lock must not take every later command down with it.
-        let registry = std::sync::Arc::new(Registry::new());
+        let registry = std::sync::Arc::new(Registry::new(None));
         let held = registry.clone();
         let _ = std::thread::spawn(move || {
             let _guard = held.projects.lock().unwrap();

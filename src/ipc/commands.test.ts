@@ -463,6 +463,7 @@ describe("tauriIpc", () => {
       id: "p1",
       query: "to*do",
       showExcluded: true,
+      scope: "",
       onHits: undefined,
     });
     const channel = args.onHits as FakeChannel;
@@ -481,6 +482,9 @@ describe("tauriIpc", () => {
     expect(done).toEqual([{ limited: false, cancelled: false, filesSearched: 1 }]);
     await tauriIpc.searchCancel("search-1");
     expect(invoke.mock.calls[2]).toEqual(["search_cancel", { searchId: "search-1" }]);
+    // A folder scope (TASK-000102) is sent as its wire path.
+    await tauriIpc.searchStart("p1", "x1", false, { onHits: () => {}, onDone: () => {} }, "src/ui");
+    expect(invoke.mock.calls[3]?.[1]).toMatchObject({ scope: "src/ui", query: "x1" });
   });
 
   it("turns an OutsideRoot rejection into an IpcError of that kind", async () => {

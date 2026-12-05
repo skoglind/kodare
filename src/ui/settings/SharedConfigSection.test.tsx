@@ -1,13 +1,14 @@
-// T-P10-06 — Settings › This project › Shared with the project (Q2, D-147; AC-M1-13): where each shareable value comes
-// from, the move of local values into config.json, and the .gitignore exception offered with a preview and written
-// only on the user's click.
+// T-P10-06, TASK-000111 — Settings › This project › Shared with the project (Q2, D-147; AC-M1-13): where each shareable
+// value comes from and the move of local values into config.json; and the step "Share in Git" of Kodare in this
+// project: the .gitignore exception offered with a preview and written only on the user's click (older layout), or
+// each item of .kodare/ saying whether it goes to Git, the button naming how many (Kodare's layout).
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SharedConfig } from "../../ipc/types";
 import { IpcError } from "../../ipc/types";
 import { createProjectSettingsStore, setProjectSettings } from "../../state/projectSettingsStore";
 import type { ProjectSettingsServices } from "./ProjectSettings";
-import { SharedConfigSection } from "./SharedConfigSection";
+import { SharedConfigSection, ShareStep } from "./SharedConfigSection";
 
 afterEach(cleanup);
 
@@ -35,9 +36,18 @@ function setup(initial: SharedConfig) {
     gitignoreShare: vi.fn(async () => undefined),
     layoutShare: vi.fn(async () => undefined),
   };
-  render(<SharedConfigSection projectId="p1" services={services} />);
+  // As on the page: the card's step "Share in Git" and the section.
+  render(
+    <>
+      <ShareStep n={5} projectId="p1" services={services} />
+      <SharedConfigSection projectId="p1" services={services} />
+    </>,
+  );
   return { store, services };
 }
+
+const step = () => screen.getByRole("region", { name: "Share in Git" });
+const line = () => step().querySelector("[role='status']");
 
 describe("SharedConfigSection", () => {
   it("shows where each shareable value comes from", () => {
@@ -50,12 +60,16 @@ describe("SharedConfigSection", () => {
     };
     expect(text("Jira site")).toBe("Shared: .kodare/config.json");
     expect(text("Jira project keys")).toBe("This machine: .kodare/settings.json");
-    expect(text("Widgets and their order")).toBe(
-      "Not set in the project: the global setting or the default",
-    );
-    // Nothing to offer: no row asking for something.
+    // DEC-000051: no Global control sets the widgets, so not "the global setting".
+    expect(text("Widgets and their order")).toBe("Not set in the project: the default");
+    // TASK-000103: the indentation is shareable; a Global control sets its default.
+    expect(text("Indent with (tabs or spaces)")).toBe("Not set in the project: the global setting");
+    expect(text("Tab width")).toBe("Not set in the project: the global setting");
+    // Nothing to offer: no row asking for something; Git sees config.json: the step is done, one line.
     expect(screen.queryByRole("group", { name: "Share these settings" })).toBeNull();
     expect(screen.queryByRole("group", { name: "Git and config.json" })).toBeNull();
+    expect(line()).toHaveTextContent("Git sees .kodare/config.json");
+    expect(within(step()).queryByRole("button")).toBeNull();
   });
 
   it("offers to move local shareable values into config.json, never on its own", async () => {
@@ -69,7 +83,7 @@ describe("SharedConfigSection", () => {
       fireEvent.click(within(card).getByRole("button", { name: "Move to config.json" }));
     });
     expect(services.share).toHaveBeenCalledWith("p1", ["jira.projects", "workspace.widgets"], "v1");
-    expect(screen.getByRole("status").textContent).toBe("Moved to .kodare/config.json.");
+    expect(screen.getByText("Moved to .kodare/config.json.")).toHaveAttribute("role", "status");
   });
 
   it("shows the .gitignore change as a preview and writes it only on Change .gitignore", async () => {
@@ -77,7 +91,9 @@ describe("SharedConfigSection", () => {
       shared({ gitignore: { state: "offer", current: "*\n", proposed: "*\n!config.json\n" } }),
     );
     // The standing state is a row; its button asks the question, modal (TASK-000089, DEC-000038).
-    const row = screen.getByRole("group", { name: "Git and config.json" });
+    expect(line()).toHaveTextContent("Git does not see .kodare/config.json");
+    const row = within(step()).getByRole("group", { name: "Git and config.json" });
+    expect(row).toHaveTextContent("config.json stays here");
     expect(screen.queryByRole("alertdialog")).toBeNull();
     fireEvent.click(within(row).getByRole("button", { name: "Let Git see it…" }));
     const card = screen.getByRole("alertdialog", { name: "Let Git see .kodare/config.json?" });
@@ -141,19 +157,32 @@ describe("SharedConfigSection", () => {
       }),
     );
     expect(screen.queryByRole("group", { name: "Git and config.json" })).toBeNull();
-    const group = screen.getByRole("group", { name: "Share in Git" });
-    const button = within(group).getByRole("button", { name: "Share in Git" });
+    // A choice, not a task: one line saying what goes, the list behind Details.
+    expect(line()).toHaveTextContent("1 of 3 go to Git: config.json");
+    expect(within(step()).queryByRole("group", { name: "Share in Git" })).toBeNull();
+    fireEvent.click(within(step()).getByRole("button", { name: "Details" }));
+    const group = within(step()).getByRole("group", { name: "Share in Git" });
+    const button = within(group).getByRole("button", { name: "Share 1 in Git" });
     expect((button as HTMLButtonElement).disabled).toBe(true);
-    expect(
-      (within(group).getByLabelText("Share config.json in Git") as HTMLInputElement).checked,
-    ).toBe(true);
-    fireEvent.click(within(group).getByLabelText("Share tasks in Git"));
-    fireEvent.click(within(group).getByLabelText("Share config.json in Git"));
+    const row = (name: string) => within(group).getByLabelText(`Share ${name} in Git`);
+    expect((row("config.json") as HTMLInputElement).checked).toBe(true);
+    // Each item says where it goes.
+    expect(row("config.json").closest("label")).toHaveTextContent("goes to Git");
+    expect(row("tasks").closest("label")).toHaveTextContent("stays here");
+    fireEvent.click(row("tasks"));
+    expect(row("tasks").closest("label")).toHaveTextContent("goes to Git");
+    expect(button).toHaveTextContent("Share 2 in Git");
+    expect((button as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(row("config.json"));
+    expect(button).toHaveTextContent("Share 1 in Git");
     await act(async () => {
       fireEvent.click(button);
     });
     expect(services.layoutShare).toHaveBeenCalledWith("p1", ["tasks"], layout.current);
-    expect(screen.getByRole("status").textContent).toBe("Git now sees tasks in .kodare/.");
+    expect(screen.getByText("Git now sees tasks in .kodare/.")).toHaveAttribute("role", "status");
+    // Nothing ticked: the button says so.
+    fireEvent.click(row("tasks"));
+    expect(button).toHaveTextContent("Share nothing in Git");
   });
 
   it("says why the Kodare layout's .gitignore cannot be changed", () => {
@@ -166,11 +195,15 @@ describe("SharedConfigSection", () => {
         },
       }),
     );
-    const group = screen.getByRole("group", { name: "Share in Git" });
+    // Not folded: the step says why at once.
+    expect(line()).toHaveTextContent("What goes to Git cannot be changed here");
+    const group = within(step()).getByRole("group", { name: "Share in Git" });
     expect(within(group).getByText(/Kodare cannot change/).textContent).toContain(
       "rules Kodare did not write",
     );
-    expect(within(group).queryByRole("button", { name: "Share in Git" })).toBeNull();
+    expect(
+      within(group).queryByRole("button", { name: /^Share (\d+|nothing) in Git$/ }),
+    ).toBeNull();
   });
 
   it("renders nothing before the project's settings are read", () => {

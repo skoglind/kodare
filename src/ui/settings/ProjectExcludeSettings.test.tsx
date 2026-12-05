@@ -48,14 +48,16 @@ function setup(shared: Partial<SharedConfig> | null, global: string[] = ["target
 }
 
 describe("ProjectExcludeSettings", () => {
-  it("shows the project's own patterns, where they come from, and the global ones", () => {
+  it("shows the project's own patterns; the hint points to the global ones shown above them", () => {
     const { field } = setup({
       exclude: ["dist", "coverage"],
       sources: { "explorer.exclude": "shared" },
     });
     expect(field().value).toBe("dist\ncoverage");
-    expect(screen.getByText(/Now: Shared: \.kodare\/config\.json/)).toBeInTheDocument();
-    expect(screen.getByText("target")).toBeInTheDocument();
+    // TASK-000112: the global patterns are a read-only row of their own above (SettingsView).
+    expect(screen.getByText("One glob per line, added to the ones above")).toBeInTheDocument();
+    // DEC-000051: no "Now: …" sentence (Advanced › Where each value comes from says it).
+    expect(screen.queryByText(/Now:/)).toBeNull();
   });
 
   it("writes one pattern per line against the files as read; an emptied field removes the key", async () => {

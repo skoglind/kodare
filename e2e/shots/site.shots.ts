@@ -123,9 +123,13 @@ describe("site screenshots of the released Kodare", () => {
     await $(`.tab__label[title='${AURORA}']`).click();
     await $(`${A}:not([hidden])`).waitForExist({ timeout: 10_000 });
     await row("README.md").waitForExist({ timeout: 10_000 });
-    // Kodare's own trust card would cover the top of Documents: the demo project needs no trust.
-    const notNow = $(A).$("button=Not now");
-    if (await notNow.isExisting()) await notNow.click();
+    // Kodare's own trust question would cover the top of the window: the demo project needs no trust. Since 26.4.0881
+    // it is in the notice strip above the projects (before: a card in the project), so it is looked for anywhere.
+    const notNow = $("button=Not now");
+    if (await notNow.isExisting()) {
+      await notNow.click();
+      await notNow.waitForExist({ reverse: true, timeout: 5_000 });
+    }
   });
 
   it("overview: Claude Code has summarized the project; the Personal terminal; the README", async () => {
@@ -156,6 +160,10 @@ describe("site screenshots of the released Kodare", () => {
     // `clear` first: the terminal's "[New session in /home/<user>/…]" line would show the user name.
     await typeIn("personal", "clear");
     await typeIn("personal", "git log --oneline -3; git status --short");
+    // Claude Code's usage note ("You've used N% of your weekly limit · resets <date> (<time zone>)") is account
+    // detail beyond the model and plan. It goes after a while (gone by the next shot in 26.4.0881's run); the
+    // terminal draws with WebGL, so its text cannot be read here: wait, and look at the picture (as for every one).
+    await browser.pause(20_000);
     await shot("overview");
   });
 
@@ -178,7 +186,7 @@ describe("site screenshots of the released Kodare", () => {
       timeout: 10_000,
     });
     const init = $(`${A} section.widget[aria-labelledby$='-decisions-title']`).$(
-      "button=Initialize structure",
+      "button=Create folders",
     );
     if (await init.isExisting()) {
       await init.click();
@@ -219,6 +227,8 @@ describe("site screenshots of the released Kodare", () => {
     // watch switches the window).
     await leftTab("Files").click();
     await row("README.md").waitForDisplayed({ timeout: 10_000 });
+    // The README may have been a preview tab that a later file replaced (26.4.0881): opened again then.
+    if (!(await docTab("README.md").isExisting())) await openFile("README.md");
     await docTab("README.md").click();
     const file = join(E2E_TMP, "config/kodare/settings.json");
     const settings = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;

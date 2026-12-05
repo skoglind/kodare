@@ -1,8 +1,8 @@
 // The setup guide (TASK-000087, DEC-000041): a modal that walks through the global settings and the widgets, step by
-// step — Welcome, Claude Code, Appearance, Terminals, AI workspace, Widgets, GitHub and Jira (optional), Updates, Done.
-// Offered by itself at a first start (no app.json and no settings.json; the backend says so); run again from
-// Settings › Global and the start screen. Each step shows the very controls of Settings (GeneralSettings' parts, the
-// Claude Code sections), so a choice is saved at once, as there; skipping keeps what was chosen. Closing it any way —
+// step — Welcome, Claude Code, Appearance, Terminals, Decisions and tasks, Widgets, GitHub and Jira (optional), Updates,
+// Done. Offered by itself at a first start (no app.json and no settings.json; the backend says so); run again from
+// Settings' header (Setup guide…) and the start screen. Each step shows the very controls of Settings (GeneralSettings'
+// parts, the Claude Code sections), so a choice is saved at once, as there; skipping keeps what was chosen. Closing it any way —
 // Finish, Skip the guide, Escape — records it as seen.
 import { useCallback, useId, useMemo, useState, type ReactNode } from "react";
 import { useStore } from "zustand";
@@ -70,7 +70,7 @@ const TITLES: Record<GuideStep, string> = {
   claude: "Claude Code",
   appearance: "Appearance",
   terminals: "Terminals",
-  aiWorkspace: "AI workspace",
+  aiWorkspace: "Decisions and tasks",
   widgets: "Widgets",
   connections: "GitHub and Jira",
   updates: "Updates",
@@ -107,7 +107,8 @@ function WidgetsStep({
   return (
     <>
       <p className="guide__lead">
-        The widgets new projects start with. Each project can change its own in Settings › Project.
+        The widgets new projects start with. Each project changes its own in its Workspace: + Add
+        widget, and ⋯ › Remove from Workspace.
       </p>
       <ul className="guide__widgets" aria-label="Widgets">
         {list.map((w) => (
@@ -267,7 +268,7 @@ export function SetupGuide({
         <p>
           This guide sets what is the same for every project. Each choice is saved at once; skip any
           step, or the whole guide, and change everything later in Settings (Ctrl+,). You can run
-          the guide again from Settings › Global or the start screen.
+          the guide again from Settings (Setup guide…) or the start screen.
         </p>
       </>
     ),
@@ -280,7 +281,7 @@ export function SetupGuide({
     ),
     appearance: () => general("appearance"),
     terminals: () => general("terminal"),
-    aiWorkspace: () => general("aiWorkspace"),
+    aiWorkspace: () => general("decisions"),
     widgets: () => <WidgetsStep services={s} save={save} onState={onState} />,
     connections: () => (
       <ConnectionsStep
@@ -295,8 +296,8 @@ export function SetupGuide({
       <>
         <p className="guide__lead">Kodare is set up.</p>
         <p>
-          Open a folder to start working in it. Everything here is in Settings (Ctrl+,), where each
-          project can also choose its own widgets.
+          Open a folder to start working in it. Everything here is in Settings (Ctrl+,); each
+          project arranges its own widgets in its Workspace.
         </p>
       </>
     ),

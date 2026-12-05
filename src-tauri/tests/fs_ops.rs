@@ -11,7 +11,9 @@ use kodare_lib::fs::ops::{
 };
 use kodare_lib::fs::read::{read_file, FileContent};
 use kodare_lib::fs::write::{write_file, ExpectedBaseline, WriteOutcome};
-use kodare_lib::platform::trash::{topdir_trash, trash, trash_info, trash_to, Target};
+use kodare_lib::platform::trash::trash;
+#[cfg(target_os = "linux")]
+use kodare_lib::platform::trash::{topdir_trash, trash_info, trash_to, Target};
 
 struct Tree {
     _tmp: tempfile::TempDir,
@@ -318,6 +320,7 @@ fn copies_keep_links_and_modes() {
 }
 
 // AC-M3-05 / D-029: trashed into an isolated XDG_DATA_HOME, restorable, never deleted.
+#[cfg(target_os = "linux")] // the freedesktop trash (macOS: the system's Trash, never touched by tests)
 #[test]
 fn trash_moves_to_the_desktop_trash() {
     let t = tree();
@@ -365,6 +368,7 @@ fn trash_moves_to_the_desktop_trash() {
     assert!(t.root.is_dir());
 }
 
+#[cfg(target_os = "linux")] // the freedesktop trash
 #[test]
 fn trash_info_encodes_the_path() {
     let info = trash_info(Path::new("/home/u/my dir/å%.txt"), "2026-11-25T20:00:00");
@@ -623,6 +627,7 @@ fn recreating_through_a_dangling_link_keeps_the_link() {
 }
 
 // F-T-M3-02-09: long names can be saved (the temp name is short) and trashed (the trash name is shortened).
+#[cfg(target_os = "linux")] // it trashes (macOS: into the user's own Trash)
 #[test]
 fn long_names() {
     let t = tree();
@@ -712,6 +717,7 @@ fn copy_edge_cases() {
 
 // F-T-M3-02-01/-02: the trash of another file system (project at a drive's top): relative `Path=`, and a hostile
 // `.Trash-$uid` committed in a repository is never followed.
+#[cfg(target_os = "linux")] // the freedesktop trash
 #[test]
 fn file_system_trash() {
     let t = tree();
@@ -997,6 +1003,7 @@ fn a_save_backs_up_what_it_replaces_and_stops_without_a_backup() {
     assert!(matches!(stale, Ok(WriteOutcome::Conflict { .. })));
 }
 
+#[cfg(target_os = "linux")] // the freedesktop trash
 #[test]
 fn a_trash_on_another_file_system_says_why_and_deletes_nothing() {
     // BL-07 / PR-A-03: the rename into the trash fails with EXDEV (a real one: the project on /dev/shm, a tmpfs, the
@@ -1037,6 +1044,7 @@ fn a_trash_on_another_file_system_says_why_and_deletes_nothing() {
     }
 }
 
+#[cfg(target_os = "linux")] // Linux's statfs numbers (macOS: platform/macos/filesystem.rs)
 #[test]
 fn network_file_systems_are_recognised_by_their_type() {
     // BL-12 (gap M4-09): the notice on opening a project there; a local file system has none.

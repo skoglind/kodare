@@ -14,7 +14,12 @@ import type {
 import { SAVE_MAX_MS } from "../terminal/claudeWorklog";
 import { DialogButton, DialogCard } from "./common/DialogCard";
 
-const TERMINAL_NAMES = { claude: "Claude Code terminal", personal: "Personal terminal" } as const;
+const TERMINAL_NAMES = {
+  claude: "Claude Code terminal",
+  personal: "Personal terminal",
+  // TASK-000117: the shell at the bottom of the Documents window.
+  documents: "Documents window terminal",
+} as const;
 
 /** What runs in a listed terminal; an idle Claude Code is listed for its unsent prompt text (PR-B-13). */
 const jobText = (item: JobItem): string =>
@@ -180,9 +185,9 @@ export function CloseDialog({ flow }: { flow: CloseFlowStoreApi }) {
       </DialogCard>
     );
   }
-  const title = question.window
-    ? "Close Kodare and end running jobs?"
-    : `Close ${project} and end running jobs?`;
+  // What closes: Kodare, a project, or what the question names (the Documents window, TASK-000117).
+  const subject = question.subject ?? (question.window ? "Kodare" : project);
+  const title = `Close ${subject} and end running jobs?`;
   return (
     <DialogCard
       modal
@@ -190,9 +195,7 @@ export function CloseDialog({ flow }: { flow: CloseFlowStoreApi }) {
       titleId={titleId}
       title={
         question.unknown !== undefined
-          ? question.window
-            ? "Close Kodare without checking for running jobs?"
-            : "Close the project without checking for running jobs?"
+          ? `Close ${question.subject ?? (question.window ? "Kodare" : "the project")} without checking for running jobs?`
           : title
       }
       onEscape={cancel}

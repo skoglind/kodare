@@ -178,4 +178,23 @@ describe("left panel tab and collapsed widgets (T-M9-02, AC-M9-04, REQ-WS-02)", 
     expect(P.setActivityShown(all, "p1", null)).toBe(all);
     expect(P.setActivityShown(all, "nope", "git")).toBe(all);
   });
+
+  it("keeps the open Advanced groups of Settings; none open leaves the key out (TASK-000112)", () => {
+    const m = P.setSettingsAdvanced(one(), "p1", "global", true);
+    expect(m.projects[0]!.state.settingsView).toEqual({ advanced: ["global"] });
+    expect(P.setSettingsAdvanced(m, "p1", "global", true)).toBe(m);
+    const both = P.setSettingsAdvanced(m, "p1", "project", true);
+    expect(P.settingsAdvancedOf(both.projects[0]!.state)).toEqual(["global", "project"]);
+    const none = P.setSettingsAdvanced(
+      P.setSettingsAdvanced(both, "p1", "global", false),
+      "p1",
+      "project",
+      false,
+    );
+    expect(none.projects[0]!.state).not.toHaveProperty("settingsView");
+    expect(P.setSettingsAdvanced(none, "nope", "global", true)).toBe(none);
+    // An edited project.json: unknown ids are ignored.
+    const edited = { ...one().projects[0]!.state, settingsView: { advanced: ["x", "project"] } };
+    expect(P.settingsAdvancedOf(edited)).toEqual(["project"]);
+  });
 });

@@ -3,13 +3,30 @@
 //! (this one's age, a terminal's Claude Code's start) and the resident memory of Kodare's processes; and the
 //! parent-death signal for a child.
 //!
-//! Only std and libc: the `kodare-statusline` binary includes this file (`die_with_parent`). Under Flatpak
-//! (T-PUB-07b) host processes are not in the sandbox's `/proc`, and a macOS port would read the same facts through
-//! `proc_pidinfo` / `sysctl`: both replace this module, not its callers.
+//! Two kinds of process (T-PUB-07b, TASK-000042): **the user's** — a terminal's shell and what runs in it, Claude Code
+//! and the pid its hooks report — and **Kodare's own** (this process, its WebKit children, another Kodare). In a
+//! Flatpak sandbox the user's run on the host (`platform::host`), in another PID namespace whose processes the
+//! sandbox's `/proc` does not show: [`session_tty`], [`process_group`], [`foreground_group`], [`cwd`], [`cmdline`],
+//! [`started_at_ms`], [`members`] and [`signal`] then ask the host (`host::query`), with the same answers. The rest
+//! ([`exe`], [`own_age_ms`], [`resident_kib`], [`table`], [`pids`]) is about Kodare's own processes and always reads
+//! here. A macOS port would read the same facts through `proc_pidinfo` / `sysctl`: it replaces this module, not its
+//! callers.
+//!
+//! Only std and libc: the `kodare-statusline` binary includes this file (`die_with_parent`).
 
 use std::path::PathBuf;
 
-/// The ids of every process (the numeric entries of `/proc`).
+use crate::platform::host::{self, query, Place};
+
+/// The `/proc/<pid>/stat` line of one of the user's processes, where they run.
+fn user_stat(pid: i32) -> Option<String> {
+    match host::place() {
+        Place::Here => std::fs::read_to_string(format!("/proc/{pid}/stat")).ok(),
+        Place::Host => query::stat(pid),
+    }
+}
+
+/// The ids of every process here (the numeric entries of `/proc`).
 pub fn pids() -> impl Iterator<Item = i32> {
     std::fs::read_dir("/proc")
         .into_iter()
@@ -24,10 +41,14 @@ pub struct SessionTty {
     pub zombie: bool,
 }
 
-/// Fields 6 (session) and 7 (tty_nr) of `/proc/<pid>/stat`. The command name in field 2 may contain spaces and
-/// parentheses, so parsing starts after the last `)`.
+/// Fields 6 (session) and 7 (tty_nr) of one of the user's processes' `/proc/<pid>/stat`.
 pub fn session_tty(pid: i32) -> Option<SessionTty> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    session_tty_of(&user_stat(pid)?)
+}
+
+/// [`session_tty`] of a `/proc/<pid>/stat` text. The command name in field 2 may contain spaces and parentheses, so
+/// parsing starts after the last `)`.
+pub fn session_tty_of(stat: &str) -> Option<SessionTty> {
     let mut rest = stat[stat.rfind(')')? + 1..].split_whitespace();
     // rest: state ppid pgrp session tty_nr ...
     let zombie = rest.next()? == "Z";
@@ -40,22 +61,71 @@ pub fn session_tty(pid: i32) -> Option<SessionTty> {
     })
 }
 
-/// The process group of process `pid` (`/proc/<pid>/stat`); None when it is gone or unreadable.
+/// The process group of the user's process `pid` (`/proc/<pid>/stat`); None when it is gone or unreadable.
 pub fn process_group(pid: u32) -> Option<i32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // `pid (comm) state ppid pgrp …`: the command name may hold spaces and parentheses, so after the last ')'.
-    let rest = &stat[stat.rfind(')')? + 1..];
-    rest.split_whitespace().nth(2)?.parse().ok()
+    stat_field(&user_stat(i32::try_from(pid).ok()?)?, 2)
 }
 
-/// The current working directory of process `pid` (`/proc/<pid>/cwd`); None when it cannot be read.
+/// The foreground process group of the controlling terminal of the user's process `pid` (`tpgid`, field 8 of
+/// `/proc/<pid>/stat`): a terminal's foreground read through its shell, where the master's `tcgetpgrp` cannot see it
+/// (a group in the host's PID namespace reads as 0 in the sandbox). None when it has no terminal or is gone.
+pub fn foreground_group(pid: i32) -> Option<i32> {
+    stat_field(&user_stat(pid)?, 5).filter(|g| *g > 0)
+}
+
+/// Field `n` after the command name of a `/proc/<pid>/stat` text (0: state; `pid (comm) state ppid pgrp session tty_nr
+/// tpgid …`). The command name may hold spaces and parentheses, so the fields are counted after the last ')'.
+fn stat_field(stat: &str, n: usize) -> Option<i32> {
+    stat.get(stat.rfind(')')? + 1..)?
+        .split_whitespace()
+        .nth(n)?
+        .parse()
+        .ok()
+}
+
+/// The current working directory of the user's process `pid` (`/proc/<pid>/cwd`); None when it cannot be read.
 pub fn cwd(pid: i32) -> Option<PathBuf> {
-    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    match host::place() {
+        Place::Here => std::fs::read_link(format!("/proc/{pid}/cwd")).ok(),
+        Place::Host => query::cwd(pid),
+    }
 }
 
-/// The command line of process `pid`: its arguments, each ended by a NUL (`/proc/<pid>/cmdline`).
+/// The command line of the user's process `pid`: its arguments, each ended by a NUL (`/proc/<pid>/cmdline`).
 pub fn cmdline(pid: i32) -> Option<Vec<u8>> {
-    std::fs::read(format!("/proc/{pid}/cmdline")).ok()
+    match host::place() {
+        Place::Here => std::fs::read(format!("/proc/{pid}/cmdline")).ok(),
+        Place::Host => query::cmdline(pid),
+    }
+}
+
+/// The user's processes with session id `sid` and, when `tty` is given, that controlling terminal: one scan, here or
+/// on the host.
+pub fn members(sid: i32, tty: Option<i32>) -> Vec<i32> {
+    let wanted = |stat: &str| {
+        let f = session_tty_of(stat)?;
+        let pid = i32::try_from(stat_fields(stat)?.0).ok()?;
+        (f.session == sid && tty.is_none_or(|t| t == f.tty)).then_some(pid)
+    };
+    match host::place() {
+        Place::Here => pids()
+            .filter_map(|pid| wanted(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?))
+            .collect(),
+        Place::Host => query::stats().iter().filter_map(|s| wanted(s)).collect(),
+    }
+}
+
+/// Sends signal `sig` to the user's process `pid` (a plain `kill(2)`; a pid that is gone only yields ESRCH).
+pub fn signal(pid: i32, sig: i32) {
+    match host::place() {
+        // SAFETY: plain kill(2).
+        Place::Here => unsafe {
+            libc::kill(pid, sig);
+        },
+        Place::Host => {
+            query::kill(pid, sig);
+        }
+    }
 }
 
 /// The executable process `pid` runs (`/proc/<pid>/exe`); None when it is gone or not ours.
@@ -116,11 +186,15 @@ pub fn started_at_ms_from(stat: &str, boot_s: i64, ticks: u64) -> Option<i64> {
         .checked_add(i64::try_from(after_boot_ms).ok()?)
 }
 
-/// When process `pid` started, in milliseconds since the epoch (`/proc/<pid>/stat` field 22, `/proc/stat` `btime`,
-/// `sysconf(_SC_CLK_TCK)`); None when it is gone or unreadable. T-INV-31b: the start of a terminal's Claude Code.
+/// When the user's process `pid` started, in milliseconds since the epoch (`/proc/<pid>/stat` field 22, `/proc/stat`
+/// `btime`, `sysconf(_SC_CLK_TCK)` — the kernel's, the same on the host); None when it is gone or unreadable.
+/// T-INV-31b: the start of a terminal's Claude Code.
 pub fn started_at_ms(pid: u32) -> Option<i64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let boot = boot_time_s(&std::fs::read_to_string("/proc/stat").ok()?)?;
+    let stat = user_stat(i32::try_from(pid).ok()?)?;
+    let boot = match host::place() {
+        Place::Here => boot_time_s(&std::fs::read_to_string("/proc/stat").ok()?)?,
+        Place::Host => query::boot_time_s()?,
+    };
     started_at_ms_from(&stat, boot, clock_ticks()?)
 }
 
@@ -143,7 +217,7 @@ pub fn rss_kib(status: &str) -> Option<u64> {
         .ok()
 }
 
-/// Pid, parent pid and command name of every process that can be read.
+/// Pid, parent pid and command name of every process here that can be read.
 pub fn table() -> Vec<(u32, u32, String)> {
     std::fs::read_dir("/proc")
         .into_iter()
@@ -222,6 +296,36 @@ mod tests {
         assert!(now - started < 24 * 3_600_000, "{started} vs {now}");
         assert_eq!(started_at_ms(me), Some(started));
         assert_eq!(started_at_ms(u32::MAX - 7), None);
+    }
+
+    #[test]
+    fn stat_fields_after_the_command_name() {
+        // pid (comm) state ppid pgrp session tty_nr tpgid
+        let stat = "4242 (a (b) c) S 1 4243 4244 34817 4245 4194560";
+        assert_eq!(stat_field(stat, 1), Some(1));
+        assert_eq!(stat_field(stat, 2), Some(4243));
+        assert_eq!(stat_field(stat, 5), Some(4245));
+        assert_eq!(stat_field(stat, 40), None);
+        assert_eq!(stat_field("garbage", 1), None);
+        let f = session_tty_of(stat).unwrap();
+        assert_eq!((f.session, f.tty, f.zombie), (4244, 34817, false));
+    }
+
+    #[test]
+    fn the_users_processes_are_read_here_natively() {
+        let me = std::process::id() as i32;
+        let st = session_tty(me).expect("this process's session");
+        assert!(members(st.session, None).contains(&me));
+        assert!(members(st.session, Some(st.tty)).contains(&me));
+        assert!(!members(st.session, Some(st.tty ^ 1)).contains(&me));
+        assert!(members(-5, None).is_empty());
+        // SAFETY: getpgrp has no preconditions.
+        assert_eq!(process_group(me as u32), Some(unsafe { libc::getpgrp() }));
+        // A test run may have no terminal (tpgid -1): None then, never a negative group.
+        assert!(foreground_group(me).is_none_or(|g| g > 0));
+        assert_eq!(foreground_group(i32::MAX - 7), None);
+        // Signal 0 only checks.
+        signal(me, 0);
     }
 
     #[test]

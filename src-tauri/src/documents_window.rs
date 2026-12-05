@@ -22,13 +22,17 @@
 //! - **Watching:** the main window keeps owning the watch sets: it adds the window's open files (from its tabs report)
 //!   to each project's set; the change batches reach the window over the watcher's second channel
 //!   ([`crate::fs::watch::Watches::listen_side`]).
-//! - **Closing it** with unsaved documents asks first: its page is told ([`DocumentsWindowEvent::State`]'s
+//! - **Closing it** with unsaved documents or a command running in its terminal (TASK-000117) asks first: its page is told ([`DocumentsWindowEvent::State`]'s
 //!   `closeAsked`) and closes it again once they are saved or discarded. Closing a project or Kodare first takes the
 //!   window's unsaved documents of those projects back into the panel ([`documents_window_return`]), where the main
 //!   window's close questions ask about them.
 //! - **Opened** from the main window (the Documents panel's button, a shortcut), by `kodare --documents` (the
 //!   single-instance hand-over forwards it, [`crate::cli`]), when a document is sent to it, and at start when it was
 //!   open last time and its "Open at start" option is on. At most one: a second open focuses it.
+//! - **Its terminal** (TASK-000100, DEC-000049): a bottom pane with a shell per project that follows the open
+//!   document's folder ([`crate::pty::documents`], its own `documents_terminal_*` commands). Whether the pane shows
+//!   and its height are kept in `app.json` (`documentsTerminal`) and come with [`DocumentsWindowEvent::State`];
+//!   closing the window or reloading its page ends its shells.
 //! - **Geometry** as the Inbox window's (D-164; [`crate::inbox::place_and_show`], [`crate::inbox::measure`]): saved in
 //!   `app.json` (`documentsWindow`).
 
@@ -40,7 +44,7 @@ use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, Runtime, WebviewUrl, WebviewWindowBuilder, Window, WindowEvent};
 
-use crate::app_state::AppStateStore;
+use crate::app_state::{AppStateStore, DocumentsTerminal};
 use crate::error::{AppError, AppResult};
 use crate::fs::guard::RootKind;
 use crate::inbox::{InboxProject, OpenNow};
@@ -97,6 +101,8 @@ pub enum DocumentsWindowEvent {
         reopen_at_start: bool,
         /// Grows each time the user asks to close the window while it holds unsaved documents.
         close_asked: u64,
+        /// Its terminal pane, as last set (TASK-000100).
+        terminal: DocumentsTerminal,
     },
     /// A message from the main window.
     #[serde(rename_all = "camelCase")]
@@ -137,6 +143,7 @@ struct HubInner {
     always_on_top: bool,
     reopen_at_start: bool,
     close_asked: u64,
+    terminal: DocumentsTerminal,
     listener: Option<Channel<DocumentsWindowEvent>>,
     main: Option<Channel<DocumentsMainEvent>>,
     queued: Vec<(String, Message)>,
@@ -144,6 +151,9 @@ struct HubInner {
     return_seq: u64,
     started: bool,
     open_at_start: bool,
+    /// The page's user confirmed ending the commands running in its terminals (TASK-000117): the next close request
+    /// does not ask about them again (its shells end with the window).
+    jobs_confirmed: bool,
 }
 
 impl HubInner {
@@ -155,6 +165,7 @@ impl HubInner {
             always_on_top: self.always_on_top,
             reopen_at_start: self.reopen_at_start,
             close_asked: self.close_asked,
+            terminal: self.terminal,
         }
     }
 
@@ -231,6 +242,15 @@ impl DocumentsWindowHub {
         }
     }
 
+    /// Its terminal pane as loaded (sent with the state) or as its page set it (TASK-000100).
+    pub fn set_terminal(&self, terminal: DocumentsTerminal, send: bool) {
+        let mut inner = self.lock();
+        inner.terminal = terminal.normalized();
+        if send {
+            inner.send_state();
+        }
+    }
+
     /// The window's two options as loaded or set.
     pub fn set_options(&self, always_on_top: bool, reopen_at_start: bool) {
         let mut inner = self.lock();
@@ -275,6 +295,7 @@ impl DocumentsWindowHub {
         inner.listener = None;
         inner.drop_window_tabs();
         inner.returns.clear();
+        inner.jobs_confirmed = false;
     }
 
     /// A message from the main window for the window's page: sent now, or kept until it listens (at most
@@ -381,18 +402,28 @@ impl DocumentsWindowHub {
         inner.send_state();
     }
 
-    /// The user asks to close the window: true when it may close now; false when it holds unsaved documents and its
-    /// page was asked to confirm (it closes again with `documents_window_close` once they are saved or discarded). A
-    /// page that does not listen cannot ask: the window closes.
-    pub fn close_requested(&self) -> bool {
+    /// The user asks to close the window: true when it may close now; false when it holds unsaved documents or a
+    /// command runs in one of its terminals (`busy`, TASK-000117) and its page was asked to confirm (it closes again
+    /// with `documents_window_close` once the documents are saved or discarded and the commands ended or their end
+    /// confirmed). A page that does not listen cannot ask: the window closes.
+    pub fn close_requested(&self, busy: bool) -> bool {
         let mut inner = self.lock();
+        // Confirmed once, for this close only (taken also when nothing runs any more).
+        let confirmed = std::mem::take(&mut inner.jobs_confirmed);
+        let busy = busy && !confirmed;
         let unsaved = inner.window_tabs.values().flatten().any(|t| t.unsaved);
-        if !unsaved || inner.listener.is_none() {
+        if !(unsaved || busy) || inner.listener.is_none() {
             return true;
         }
         inner.close_asked += 1;
         inner.send_state();
         false
+    }
+
+    /// The page's user confirmed ending the commands running in the window's terminals (Close anyway, TASK-000117):
+    /// the next close request closes without asking about them.
+    pub fn confirm_jobs(&self) {
+        self.lock().jobs_confirmed = true;
     }
 
     /// Asks the window to hand back its unsaved documents of `project_ids`: None when it holds none (or does not
@@ -523,9 +554,13 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
         | WindowEvent::Resized(_)
         | WindowEvent::ScaleFactorChanged { .. } => track(window),
         // The user closed it (Kodare's own exit destroys it without this event): not open at the next start.
-        // Unsaved documents: its page asks first and closes it again once they are saved or discarded.
+        // Unsaved documents or a command running in its terminal (TASK-000117): its page asks first and closes it
+        // again once they are saved or discarded and the commands ended or their end was confirmed.
         WindowEvent::CloseRequested { api, .. } => {
-            if !window.state::<DocumentsWindowHub>().close_requested() {
+            let busy = window
+                .state::<crate::pty::manager::PtyManager>()
+                .documents_busy();
+            if !window.state::<DocumentsWindowHub>().close_requested(busy) {
                 api.prevent_close();
                 report("focus", window.set_focus());
                 return;
@@ -537,6 +572,10 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
             save(window.app_handle());
         }
         WindowEvent::Destroyed => {
+            // Its terminals end with it (TASK-000100): nothing keeps running out of reach.
+            window
+                .state::<crate::pty::manager::PtyManager>()
+                .kill_documents();
             window.state::<DocumentsWindowHub>().page_loading();
             window.state::<crate::fs::watch::Watches>().side_gone();
             window
@@ -563,6 +602,11 @@ pub fn at_start<R: Runtime>(app: &AppHandle<R>) {
         .documents_window()
         .unwrap_or_default();
     hub.set_options(saved.always_on_top, saved.reopen);
+    let terminal = app
+        .state::<AppStateStore>()
+        .documents_terminal()
+        .unwrap_or_default();
+    hub.set_terminal(terminal, true);
     let requested = hub.start();
     if requested || (saved.open && saved.reopen) {
         if let Err(e) = open(app, requested) {
@@ -712,9 +756,30 @@ pub fn documents_window_options_set<R: Runtime>(
     Ok(())
 }
 
-/// Documents window: closes it (Kodare goes on); with unsaved documents its page asked first.
+/// Documents window: its terminal pane shown or not, and its share of the window's height (TASK-000100); kept in
+/// `app.json`.
 #[tauri::command(async)]
-pub fn documents_window_close<R: Runtime>(app: AppHandle<R>) {
+pub fn documents_window_terminal_set<R: Runtime>(
+    app: AppHandle<R>,
+    visible: bool,
+    split: f64,
+) -> AppResult<()> {
+    let terminal = DocumentsTerminal { visible, split }.normalized();
+    app.state::<DocumentsWindowHub>()
+        .set_terminal(terminal, false);
+    app.state::<AppStateStore>()
+        .set_documents_terminal(terminal);
+    save(&app);
+    Ok(())
+}
+
+/// Documents window: closes it (Kodare goes on); with unsaved documents its page asked first. `jobs_confirmed`: the
+/// user confirmed ending the commands running in its terminals (TASK-000117): its shells end with it.
+#[tauri::command(async)]
+pub fn documents_window_close<R: Runtime>(app: AppHandle<R>, jobs_confirmed: bool) {
+    if jobs_confirmed {
+        app.state::<DocumentsWindowHub>().confirm_jobs();
+    }
     if let Some(window) = app.get_webview_window(DOCUMENTS_WINDOW) {
         report("close", window.close());
     }

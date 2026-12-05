@@ -14,7 +14,8 @@ import { PdfView } from "./PdfView";
 import { useFormatted } from "./format/useFormatted";
 import { tabView, VIEW_VARIANTS, variantKey, type ViewVariant } from "./viewState";
 import { HtmlView } from "./HtmlView";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { adviceText, LargeFileActions, toolFor } from "./LargeFileAdvice";
+import { useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { toIpcError } from "../../ipc/errors";
 import type { RootKind, TextEncoding } from "../../ipc/types";
@@ -23,8 +24,20 @@ import type { DocumentsStoreApi } from "../../state/documentsStore";
 import { DialogButton, DialogCard } from "../common/DialogCard";
 import { isLog, stripAnsi, viewColumn } from "./ansi";
 import { CodeView, type EditorCache, type EditorCommands } from "./CodeView";
-import { editorPrefsStore, wrapsByDefault } from "./editorPrefs";
-import { detectIndentation, indentationLabel, withEditorConfig } from "./indentation";
+import {
+  DocumentsPlace,
+  editorPrefsStore,
+  indentChoiceOf,
+  tabWidthOf,
+  wrapsByDefault,
+} from "./editorPrefs";
+import {
+  detectIndentation,
+  indentationLabel,
+  indentSourceLabel,
+  withEditorConfig,
+  type IndentSetting,
+} from "./indentation";
 import { useEditorConfig } from "./useEditorConfig";
 import {
   applyEditorConfig,
@@ -440,13 +453,24 @@ function DocumentContent({
           <p className="documents__note">
             {content.kind === "binary"
               ? `${doc.title} looks like a binary file (${size(content.size)}) and is not shown.`
-              : `${doc.title} is too large to show (${size(content.size)}).`}
+              : // Kodare opens nothing larger; it names a better tool (TASK-000098, DEC-000049).
+                `${doc.title} is too large to show (${size(content.size)}). ${adviceText(toolFor(doc.title), doc.title, false)}`}
           </p>
           {path !== null && (
             <p className="documents__note-actions">
-              <button type="button" className="documents__notice-action" onClick={reveal}>
-                Show in file manager
-              </button>
+              {content.kind === "tooLarge" ? (
+                <LargeFileActions
+                  projectId={projectId}
+                  doc={doc}
+                  tool={toolFor(doc.title)}
+                  services={services}
+                  reveal
+                />
+              ) : (
+                <button type="button" className="documents__notice-action" onClick={reveal}>
+                  Show in file manager
+                </button>
+              )}
             </p>
           )}
         </div>
@@ -689,9 +713,6 @@ function TextView({
   const treeFailed = chosen === "tree" && (parsed === null || !parsed.ok);
   const mode = treeFailed ? "view" : chosen;
   const editing = mode === "edit" && editable;
-  // Line numbers in Edit only: View is for reading (user, 2026-11-26, D-060; was View too, AC-M3-44). A file the tree
-  // cannot show keeps them, so the line its notice names can be found.
-  const numbered = mode === "edit" || treeFailed;
   const logView = isLog(doc.title) && mode === "view" && disk === null;
   const shown = useMemo(
     () => (disk !== null ? disk : logView ? stripAnsi(text) : text),
@@ -724,14 +745,20 @@ function TextView({
   const variant: ViewVariant =
     disk !== null ? "disk" : logView ? "log" : showFormatted ? "formatted" : "text";
   const own = VIEW_VARIANTS[variant].own;
-  // Inline blame on the caret's line where the editor shows the file's own lines (Edit; D-097).
+  // Line numbers, with the fold markers, in Edit and in View: every file whose text is shown as text (the user,
+  // 2026-12-02, TASK-000101; reverses D-060's "Edit only"). Rendered views (preview, image, tree, table, page) have
+  // none. The formatted JavaScript View has none either: its lines are not the file's (D-059).
+  const numbered = (mode === "edit" || mode === "view") && variant !== "formatted";
+  // Inline blame on the caret's line where the editor shows the file's own lines (Edit; D-097). It stays out of View,
+  // which got its line numbers back (TASK-000101): View is for reading. A file the tree cannot show keeps it.
   // `documents.inlineBlame` off: no blame is read (T-INV-35, WA-08).
+  const blamed = mode === "edit" || treeFailed;
   const blameOn = useStore(editorPrefsStore, (s) => s.inlineBlame);
   const blame = useBlame({
     projectId,
     // Git covers the project only: no blame for a file of the AI workspace outside it (T-M5-02).
     path: doc.root === "project" ? doc.path : null,
-    enabled: blameOn && numbered && variant === "text" && doc.load.status === "loaded",
+    enabled: blameOn && blamed && variant === "text" && doc.load.status === "loaded",
     version:
       doc.load.status === "loaded" && doc.load.content.kind === "text"
         ? `${doc.load.content.baseline.mtimeNs}:${doc.load.content.baseline.size}`
@@ -764,8 +791,16 @@ function TextView({
     tabView(projectId, tabKey).wrap = on;
     setWrapChoice(on);
   };
-  // How Tab and Enter indent (DOC-02): what the start of the file uses, else the language's usual indentation.
-  const tabWidth = useStore(editorPrefsStore, (s) => s.tabWidth);
+  // How Tab and Enter indent (DOC-02; TASK-000103, DEC-000049): .editorconfig, else what the start of the file uses,
+  // else the indentation setting (the project's own, else the global one), else the language's usual indentation.
+  const tabWidth = useStore(editorPrefsStore, (s) => tabWidthOf(s, projectId));
+  const indentChoice = useStore(editorPrefsStore, (s) => indentChoiceOf(s, projectId));
+  // Scrolling past the last line in View and Edit (TASK-000097, `documents.scrollPastEnd`).
+  const pastEnd = useStore(editorPrefsStore, (s) => s.scrollPastEnd);
+  // The minimap in the Documents window's View and Edit (TASK-000096, `documents.minimap`); not in the main window's
+  // panel.
+  const minimapOn = useStore(editorPrefsStore, (s) => s.minimap);
+  const inWindow = useContext(DocumentsPlace) === "window";
   const sample = text.length > INDENT_SAMPLE ? text.slice(0, INDENT_SAMPLE) : text;
   // The project's .editorconfig (T-INV-77): its indentation wins in Edit; Format applies its whitespace rules.
   const editorConfig = useEditorConfig(
@@ -776,15 +811,20 @@ function TextView({
     doc.baseline ? `${doc.baseline.mtimeNs}:${doc.baseline.size}` : "",
   );
   const shownTabWidth = editorConfig?.tabWidth ?? tabWidth;
-  const indentation = useMemo(
-    () =>
-      withEditorConfig(
-        detectIndentation(sample, doc.title, languageOf(doc.title, sample), shownTabWidth),
-        editorConfig,
-        shownTabWidth,
-      ),
-    [sample, doc.title, shownTabWidth, editorConfig],
-  );
+  const indentation = useMemo(() => {
+    const [from, indentWith] = indentChoice.split(":") as [
+      IndentSetting["from"],
+      IndentSetting["indentWith"],
+    ];
+    return withEditorConfig(
+      detectIndentation(sample, doc.title, languageOf(doc.title, sample), shownTabWidth, {
+        indentWith,
+        from,
+      }),
+      editorConfig,
+      shownTabWidth,
+    );
+  }, [sample, doc.title, shownTabWidth, editorConfig, indentChoice]);
   const rules = editing && variant === "text" ? whitespaceRules(editorConfig) : null;
   const charset = editing ? charsetNote(editorConfig, text) : null;
   const editorCommands = useRef<EditorCommands | null>(null);
@@ -868,11 +908,15 @@ function TextView({
                     ? `Indentation from ${editorConfig?.files.at(-1) ?? ".editorconfig"}: Tab and Enter indent with it`
                     : indentation.detected
                       ? "Indentation found in the file: Tab and Enter indent with it"
-                      : "The usual indentation for this file type: Tab and Enter indent with it"
+                      : indentation.setting === "project"
+                        ? "The project's indentation (Settings › Project › Editor): Tab and Enter indent with it"
+                        : indentation.setting === "global"
+                          ? "The indentation setting (Settings › Global › Editor and documents): Tab and Enter indent with it"
+                          : "The usual indentation for this file type: Tab and Enter indent with it"
                 }
               >
                 {indentationLabel(indentation)}
-                {indentation.editorConfig ? " (.editorconfig)" : ""}
+                {indentSourceLabel(indentation)}
               </span>
             )}
             {rules !== null && (
@@ -921,8 +965,15 @@ function TextView({
       )}
       {truncated !== undefined && (
         <p className="documents__notice" role="note">
-          {doc.title} is {size(truncated)}: only its first 5 MB are shown (whole lines), read-only.
-          Open it in another program to see the rest.
+          {doc.title} is {size(truncated)}: only its first 5 MB are shown (whole lines), read-only.{" "}
+          {adviceText("pager", doc.title, true)}
+          <LargeFileActions
+            projectId={projectId}
+            doc={doc}
+            tool="pager"
+            services={services}
+            reveal
+          />
         </p>
       )}
       {charset !== null && (
@@ -1123,6 +1174,8 @@ function TextView({
           wrap={wrap}
           indentation={indentation}
           tabWidth={shownTabWidth}
+          scrollPastEnd={pastEnd}
+          minimap={minimapOn && inWindow && (mode === "edit" || mode === "view")}
           onEditor={
             variant === "text" ? (commands) => (editorCommands.current = commands) : undefined
           }

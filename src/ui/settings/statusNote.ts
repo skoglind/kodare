@@ -1,8 +1,8 @@
 // Where a Settings section says how an action went (TASK-000085): what succeeded ("Saved.", "Site confirmed.") is a
 // green notice in the toast at the bottom right that counts down and goes, not small text in the section; what failed
-// stays the section's line beside the control (role alert), and so does a step still running ("Saving…", a text
-// ending in "…": it is replaced by the outcome). Outside the app (a component test without the toast)
-// both stay the line, as before.
+// stays the section's line beside the control (role alert), and so does a slow step still running (a text ending in
+// "…", such as "Testing the connection…": it is replaced by the outcome). A save shows nothing while it runs
+// (DEC-000051: no "Saving…"). Outside the app (a component test without the toast) a success stays the line.
 import { createContext, useCallback, useContext, useState } from "react";
 
 /** Shows a success notice in the toast (the app's `notify(text, "success")`). */

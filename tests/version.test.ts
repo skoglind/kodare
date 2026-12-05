@@ -98,6 +98,10 @@ describe("build/version.sh (T-UI-03)", () => {
     expect(version(d, "display")).toBe("26.4.0307");
     writeFileSync(join(d, "build", "version-pin"), "nonsense\n");
     expect(() => version(d)).toThrow();
+    // An empty pin (what `build/version.sh >build/version-pin` leaves: the redirection comes first) is refused with
+    // a message, not a silent exit (TASK-000047: the rehearsal's Flatpak job).
+    writeFileSync(join(d, "build", "version-pin"), "");
+    expect(() => version(d)).toThrow(/does not hold a version/);
   });
 
   it("refuses a shallow clone (the count would be wrong)", () => {

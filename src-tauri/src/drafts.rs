@@ -123,7 +123,7 @@ impl Store {
     /// `$XDG_STATE_HOME/kodare/drafts` (absolute only), else `$HOME/.local/state/kodare/drafts`; none without either.
     pub fn system() -> Option<Self> {
         Self::from_env(
-            std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
+            crate::xdg::base_var("XDG_STATE_HOME"),
             std::env::var_os("HOME").map(PathBuf::from),
         )
     }

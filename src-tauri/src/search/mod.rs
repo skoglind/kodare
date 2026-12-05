@@ -5,13 +5,14 @@
 //! Explorer filter and Git's ignore rules ([`crate::fs::walk::Filter`]); binary files (as Documents judges them,
 //! [`crate::fs::read::bounded_text`]) and files over 5 MiB are skipped; text in another encoding is searched as
 //! Documents shows it, decoded (T-INV-63). One hit per matching line, at most [`MAX_HITS`]. Results are handed out in batches; a search stops when its cancel flag is
-//! set (a new search in the same project, or `search_cancel`).
+//! set (a new search in the same project, or `search_cancel`). A search may be limited to one folder of the project,
+//! its scope ([`scope_in`], [`run_within`]; TASK-000102).
 
 pub mod commands;
 
 use std::ffi::OsStr;
 use std::os::fd::BorrowedFd;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -20,8 +21,8 @@ use serde::Serialize;
 
 use crate::error::{AppError, AppResult};
 use crate::fs::read::{bounded_text, Bounded};
-use crate::fs::relpath;
-use crate::fs::walk::{walk, Filter, Visit, MAX_FILES};
+use crate::fs::walk::{walk_within, Filter, Visit, MAX_FILES};
+use crate::fs::{guard, relpath};
 
 /// At most this many hits per search.
 pub const MAX_HITS: usize = 1_000;
@@ -112,9 +113,51 @@ pub fn compile(query: &str) -> AppResult<Regex> {
 /// and between hits (F-T-M3-04-01).
 const CHUNK_BYTES: usize = 256 * 1024;
 
+/// The search scope (TASK-000102): the folder wire path `wire` names (empty = the whole root), as a relative path of
+/// plain names. The guard checks it: no `..` or absolute path, and an existing folder inside `root` (canonical)
+/// reached through real folders only, as the walk enters no link (so a scope is always inside the project).
+pub fn scope_in(root: &Path, wire: &str) -> AppResult<PathBuf> {
+    let rel = relpath::decode(wire)?;
+    let mut scope = PathBuf::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(name) => scope.push(name),
+            Component::CurDir => {}
+            _ => return Err(AppError::OutsideRoot(guard::shown(&rel))),
+        }
+    }
+    if scope.as_os_str().is_empty() {
+        return Ok(scope);
+    }
+    let canonical = guard::resolve_in_root(root, &scope)?;
+    if !canonical.is_dir() {
+        return Err(AppError::NotADirectory(guard::shown(&scope)));
+    }
+    if canonical != root.join(&scope) {
+        return Err(AppError::Invalid(format!(
+            "{} is a link: search in the folder it leads to instead",
+            guard::shown(&scope)
+        )));
+    }
+    Ok(scope)
+}
+
 /// Runs a search over `root` (canonical) and sends batches to `send`; returns when done or cancelled.
 pub fn run(
     root: &Path,
+    re: &Regex,
+    filter: Filter<'_>,
+    cancel: &AtomicBool,
+    send: &mut dyn FnMut(SearchMessage),
+) {
+    run_within(root, Path::new(""), re, filter, cancel, send);
+}
+
+/// [`run`] over the files under `scope` only (from [`scope_in`]; empty = the whole root): hits, the hit cap and
+/// `files_searched` count that folder's files, chosen as a search of the whole root would (TASK-000102).
+pub fn run_within(
+    root: &Path,
+    scope: &Path,
     re: &Regex,
     filter: Filter<'_>,
     cancel: &AtomicBool,
@@ -134,7 +177,7 @@ pub fn run(
             send(SearchMessage::Hits(std::mem::take(batch)));
         }
     };
-    let walk_limited = walk(root, filter, MAX_FILES, &stop, &mut |found| {
+    let walk_limited = walk_within(root, scope, filter, MAX_FILES, &stop, &mut |found| {
         flush(&mut batch, batch_started, false);
         // Links are listed for Ctrl+P but not searched: their targets inside the root are searched themselves.
         if found.link {

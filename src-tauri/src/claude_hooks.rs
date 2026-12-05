@@ -1,5 +1,5 @@
 //! Claude Code's hooks for Kodare's Claude terminals (T-HOOK-02; J3, J5, H7; ADR-0014 addendum; runtime findings in
-//! `workspace/quality/hooks-runtime-tests-2026-11-28.md`).
+//! `.kodare/workspace/quality/hooks-runtime-tests-2026-11-28.md`).
 //!
 //! When Kodare starts Claude Code in a project's Claude terminal it writes a runtime settings file
 //! `$XDG_RUNTIME_DIR/kodare/pty/<id>.settings.json` (0600) that registers [`EVENTS`] as command hooks, and starts

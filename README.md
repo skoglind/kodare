@@ -45,7 +45,7 @@ The RPM and the .deb install `/usr/bin/kodare`, the statusline helper `/usr/bin/
 `/usr/bin/kodare-decision`, the task CLI `/usr/bin/kodare-task`, a menu entry and the icons.
 
 Before you remove Kodare, or move or rename its AppImage, remove the usage hook if you installed it (Settings ›
-Claude usage › Remove): Claude Code's statusline otherwise keeps naming a Kodare that is gone. Kodare warns at start
+Global › Claude Code › Claude usage › Remove): Claude Code's statusline otherwise keeps naming a Kodare that is gone. Kodare warns at start
 when the hook names one that is no longer there; Install repairs it.
 
 ### Fedora and RHEL 10-like: the dnf repository
@@ -107,8 +107,8 @@ icon, let [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever) (a Flatpak
 distributions [AppImageLauncher](https://github.com/TheAssassin/AppImageLauncher) does the same. The AppImage
 carries update information (from the release after 26.4.0373): a tool that reads it, such as
 [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate), updates it to the newest release and
-downloads only the parts that changed. **Settings › General › Updates** tells you when a new release is out. If you
-move or rename the AppImage after setting up Claude usage (Settings › Claude usage), set it up again there, because
+downloads only the parts that changed. **Settings › Global › Updates** tells you when a new release is out. If you
+move or rename the AppImage after setting up Claude usage (Settings › Global › Claude Code › Claude usage), set it up again there, because
 the hook names the AppImage file.
 
 **The RPM, layered with rpm-ostree**, updates with the system (`rpm-ostree upgrade` and the automatic updates):
@@ -123,12 +123,65 @@ rpm-ostree takes the key from the repository file without asking, which is why t
 first. To remove Kodare: `rpm-ostree uninstall kodare` and delete `/etc/yum.repos.d/kodare.repo`. Bazzite's
 documentation treats layered packages as a last resort; prefer the AppImage there.
 
+### Flatpak
+
+A Flatpak of Kodare (`app.kodare.Kodare`, on the GNOME runtime) is being prepared for Kodare's own Flatpak repository
+on kodare.app (x86_64 and aarch64; not Flathub). It is **not published yet**: the commands below work once it is.
+
+```bash
+flatpak install --user https://kodare.app/flatpak/kodare.flatpakref
+```
+
+The `.flatpakref` adds the repository as the remote `kodare` and takes the GNOME runtime from Flathub. Or add the
+remote yourself (Flathub must be a remote too, for the runtime):
+
+```bash
+flatpak remote-add --user --if-not-exists kodare https://kodare.app/flatpak/kodare.flatpakrepo
+flatpak install --user kodare app.kodare.Kodare
+```
+
+The repository is signed with the release key above; both files carry its public part, and
+`wget -qO- https://kodare.app/flatpak/kodare.flatpakrepo | sed -n 's/^GPGKey=//p' | base64 -d | gpg --show-keys` must
+show the fingerprint above. The repository holds the newest release only. To remove Kodare:
+`flatpak uninstall app.kodare.Kodare` (and `flatpak remote-delete kodare`). What differs from the other packages:
+
+- **No sandbox for your work.** The terminals run your shell, Claude Code, `git` and `gh` on the host (through
+  `flatpak-spawn --host`), with your rights, as the RPM does. Claude Code must be installed on the host.
+- **Terminals on the host's terminal device.** Kodare opens each terminal's PTY on the host with the host's
+  `/usr/bin/python3`, so `tty`, `GPG_TTY` and `ps` see a named terminal (`/dev/pts/N`). Without Python 3 on the host
+  the terminal's PTY is the sandbox's, which the host cannot name: `tty` says "not a tty" or "ttyname error",
+  `GPG_TTY` stays empty (gpg's pinentry in the terminal cannot find it), and `ps` shows `?`. Everything else works.
+- **Projects inside your home folder only.** Folders elsewhere (`/mnt`, `/srv`, `/media`) are not visible unless you
+  grant them, for example `flatpak override --user --filesystem=/mnt/data app.kodare.Kodare`.
+- **The same settings as a native install.** The Flatpak uses `~/.config/kodare` and `~/.local/state/kodare` (not
+  `~/.var/app`), so the paths in this README hold, and switching between the Flatpak and the RPM, the .deb or the
+  AppImage keeps your settings, projects and decisions. Run one of them at a time. Only the window's web storage is
+  the Flatpak's own (`~/.var/app/app.kodare.Kodare`).
+- **Updates** come from `flatpak update` or your software centre, never from Kodare; About › Check for updates says
+  so.
+- **Logout:** Kodare saves its state when the desktop portal reports that the session ends (the Inhibit portal's
+  session monitor, which GNOME's and KDE's portals provide); a shutdown outside the session reaches it as SIGTERM,
+  as natively.
+- **Diagnostics** (About › Copy diagnostics) say `Installed as: Flatpak` with the runtime, and name the host's
+  distribution.
+
+### macOS (not released yet)
+
+Kodare is being ported to macOS 13 and newer (Apple silicon and Intel). It is **not released**: there is no download
+yet, and nothing below has been tried on a Mac. When it is, each release will add a signed and notarized
+`kodare-macos-arm64.dmg` / `kodare-macos-x86_64.dmg` and a Homebrew cask (`brew trust --cask skoglind/kodare/kodare` once — Homebrew 6
+and newer load casks from other taps only when trusted — then `brew install --cask skoglind/kodare/kodare`,
+updated with `brew upgrade --cask kodare`), listed in their own `SHA256SUMS-macos` with its signature
+`SHA256SUMS-macos.asc` by the same release key (checked as `SHA256SUMS` below). Until then a Mac build can only be
+made from source: see `build/release-macos.sh` (unsigned; macOS then opens it only through System Settings › Privacy
+& Security › "Open Anyway").
+
 ### Updates
 
 The dnf and apt repositories update Kodare with the rest of the system; a .deb
 installed by hand is not updated by anything, and the AppImage only by a tool that reads its update information
 (AppImageUpdate, above).
-**About › Check for updates** asks once. **Settings › General › Updates** (`"updates": { "check": true }` in
+**About › Check for updates** asks once. **Settings › Global › Updates** (`"updates": { "check": true }` in
 `~/.config/kodare/settings.json`; **off by default**) lets Kodare ask by itself, at most once a day, and show a notice
 with the release page when a newer release exists. Each check is one `GET https://kodare.app/latest.json` with only
 the headers `Host`, `User-Agent: Kodare` (no version) and `Accept: */*`: no query, no cookies, nothing about you, your
@@ -193,7 +246,8 @@ terminals ask first: **Trust and start** trusts the project, **Not now** leaves 
 
 Claude Code starts with a line asking it to read the project's worklog, report and wait for you, only in a project
 you trust (Settings › Project): a cloned repository's worklog is its authors' text. In other projects the Claude
-Code terminal offers **Resume anyway**, which types the same line once Claude Code is ready.
+Code terminal offers **Resume anyway**, which types that line once Claude Code is ready, naming the AI workspace in
+effect when you click it.
 
 ## Projects and the window
 
@@ -210,7 +264,7 @@ Code terminal offers **Resume anyway**, which types the same line once Claude Co
 
 ## Appearance
 
-Settings › Global › General › Appearance › **Theme**: _Same as the system_ (the default), _Dark_ or _Light_. Same as
+Settings › Global › Appearance › **Theme**: _Same as the system_ (the default), _Dark_ or _Light_. Same as
 the system follows the desktop's light or dark preference through the XDG desktop portal, live; when the desktop
 states no preference (GNOME's _Default_ style) Kodare is light, as GNOME's own apps are; without a portal it is dark.
 KDE Plasma states light or dark from its colour scheme.
@@ -226,37 +280,58 @@ contrast) for programs that assume a dark background.
 
 **Zoom and fonts.** Every setting below applies at once, in every Kodare window, without a restart:
 
-| Setting (Settings › General)   | In `~/.config/kodare/settings.json`                   | Default | Values                                    |
-| ------------------------------ | ----------------------------------------------------- | ------- | ----------------------------------------- |
-| Appearance › Zoom              | `"appearance": { "zoom": 125 }`                       | 100     | 50–300 (percent); Ctrl+Alt+= / - / 0      |
-| Terminals › Font               | `"terminal": { "fontFamily": "\"Fira Code\"" }`       | empty   | CSS font names; empty: the monospace font |
-| Terminals › Font size          | `"terminal": { "fontSize": 14 }`                      | 13      | 6–72; Ctrl+= / Ctrl+- / Ctrl+0            |
-| Terminals › Cursor             | `"terminal": { "cursorStyle": "bar" }`                | block   | `block`, `bar`, `underline`               |
-| Terminals › Blinking cursor    | `"terminal": { "cursorBlink": false }`                | true    | true or false                             |
-| Documents › Editor font        | `"documents": { "fontFamily": "\"JetBrains Mono\"" }` | empty   | CSS font names; empty: the monospace font |
-| Documents › Editor font size   | `"documents": { "fontSize": 14 }`                     | 13      | 6–72 (pixels)                             |
-| Documents › Open text files in | `"documents": { "defaultMode": "edit" }`              | view    | `view` (read-only), `edit`                |
-| Documents › Tab width          | `"documents": { "tabWidth": 8 }`                      | 4       | 1–16 (columns per tab in the editor)      |
-| Documents › Git blame          | `"documents": { "inlineBlame": false }`               | true    | true or false                             |
-| Documents › Open documents in  | `"documents": { "openIn": "window" }`                 | panel   | panel or window (the Documents window)    |
+| Setting (Settings › Global)                | In `~/.config/kodare/settings.json`                   | Default | Values                                    |
+| ------------------------------------------ | ----------------------------------------------------- | ------- | ----------------------------------------- |
+| Appearance › Zoom                          | `"appearance": { "zoom": 125 }`                       | 100     | 50–300 (percent); Ctrl+Alt+= / - / 0      |
+| Appearance › Fonts › Terminal font         | `"terminal": { "fontFamily": "\"Fira Code\"" }`       | empty   | CSS font names; empty: the monospace font |
+| Appearance › Fonts › Terminal font size    | `"terminal": { "fontSize": 14 }`                      | 13      | 6–72; Ctrl+= / Ctrl+- / Ctrl+0            |
+| Appearance › Fonts › Editor font           | `"documents": { "fontFamily": "\"JetBrains Mono\"" }` | empty   | CSS font names; empty: the monospace font |
+| Appearance › Fonts › Editor font size      | `"documents": { "fontSize": 14 }`                     | 13      | 6–72 (pixels)                             |
+| Terminal › Cursor                          | `"terminal": { "cursorStyle": "bar" }`                | block   | `block`, `bar`, `underline`               |
+| Terminal › Blinking cursor                 | `"terminal": { "cursorBlink": false }`                | true    | true or false                             |
+| Editor and documents › Open text files in  | `"documents": { "defaultMode": "edit" }`              | view    | `view` (read-only), `edit`                |
+| Editor and documents › Open documents in   | `"documents": { "openIn": "window" }`                 | panel   | panel or window (the Documents window)    |
+| Editor and documents › Indent with         | `"documents": { "indentWith": "spaces" }`             | auto    | `auto`, `tabs`, `spaces` (see below)      |
+| Editor and documents › Tab width           | `"documents": { "tabWidth": 8 }`                      | 4       | 1–16 (columns per tab; spaces per level)  |
+| Editor and documents › Git blame           | `"documents": { "inlineBlame": false }`               | true    | true or false                             |
+| Editor and documents › Scroll past the end | `"documents": { "scrollPastEnd": false }`             | true    | true or false (View and Edit)             |
+| Editor and documents › Minimap             | `"documents": { "minimap": false }`                   | true    | true or false (the Documents window)      |
 
 The zoom scales everything in the window (the terminals refit, so the programs in them see the new size); the
 terminal font keys change the terminals only. _Open text files in_ applies to new tabs of plain text and code;
 Markdown, HTML, CSV, settings files (`.env`, `.ini`, `.conf`, `.properties`, `.editorconfig`), images and the tree
 formats open in their own view.
 
-**Settings files.** Settings saves a change as you make it and says next to the setting whether it was saved. Settings
-› General › _Settings files_ shows where the global file is (Copy path, Show in file manager); a project's _This
-project › Settings files_ shows its `.kodare/settings.json` (this machine) and `.kodare/config.json` (shared with the
-project), which Open shows in Documents. _This project › Files and search_ adds the project's own exclude patterns to
-the global ones; they are kept in `.kodare/config.json`, shared with the project, unless this machine's
-`.kodare/settings.json` sets them. With no folder open, Ctrl+, or **Settings** on the start screen shows the global
-settings. The keys that run programs (`terminal.shell`, `claude.path`,
-`claude.autoInstall`) are changed only in the file, and so are `terminal.prompt` (a prompt for new shells; one your
-shell's own configuration sets wins) and `claude.pollUnfocusedSeconds` (how often the Agents widget refreshes while
-Kodare is not focused). A key Kodare does not know inside one of its sections (a typing
-mistake such as `"terminal": { "fontSzie": 14 }`) is reported with the key it probably meant; other unknown keys are
-ignored.
+**Settings files.** Settings saves a change as you make it (a text field when you leave it or press Enter; the Jira
+connection with its own Save button): a short "Saved." notice confirms it, and a change that could not be saved is
+said next to the setting. What one seldom needs is in each tab's **Advanced** group at the bottom, closed until you
+open it (Kodare remembers it per project). Settings › Global › Advanced › _Settings file_ shows where the global file
+is (Copy, Show in file manager); Settings › Project › Advanced shows where each shareable value comes from and the
+project's `.kodare/settings.json` (this machine) and `.kodare/config.json` (shared with the project), which Open shows
+in Documents. Settings › Project › _Files and search_ shows the global exclude patterns and adds the project's own; they are kept in `.kodare/config.json`, shared with the
+project, unless this machine's `.kodare/settings.json` sets them. With no folder open, Ctrl+, or **Settings** on the
+start screen shows the global settings. A key Kodare does not know inside one of its sections (a typing mistake such
+as `"terminal": { "fontSzie": 14 }`) is reported with the key it probably meant; other unknown keys are ignored.
+
+These keys have no control in Settings; change them in the file:
+
+| Key in `~/.config/kodare/settings.json` | Default | What it does                                                                                                        |
+| --------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------- |
+| `terminal.shell`, `claude.path`         | unset   | The shell and the `claude` program; keys that run programs are never written by Kodare                              |
+| `claude.autoInstall`                    | true    | Offer to install Claude Code when it is missing (the installer runs only on a click)                                |
+| `claude.args`                           | `[]`    | Claude Code's start arguments other than the few Settings writes (see _Start arguments_ below)                      |
+| `terminal.prompt`                       | unset   | A prompt for new shells; one your shell's own configuration sets wins                                               |
+| `terminal.focusReturn`                  | true    | A click on a widget, a button, a tab or the statusbar gives the typing focus back to the terminal                   |
+| `claude.pollSeconds`                    | 15      | How often the Agents widget refreshes while Kodare is focused (5–3600 s)                                            |
+| `claude.pollUnfocusedSeconds`           | 60      | The same while Kodare is not focused                                                                                |
+| `workspace.agents.max`                  | 10      | Agents shown at most (1–100); a project's `.kodare/settings.json` may set its own                                   |
+| `jira.refreshMinutes`                   | 5       | How often the Jira widget refreshes (1–1440 min); per project too                                                   |
+| `aiWorkspace.defaultDirectory`          | unset   | Unset: a folder opened for the first time gets Kodare's layout (`.kodare/`); set (even to `workspace`): that folder |
+| `integration.autoInstall`               | false   | Create `KODARE.md` and Kodare's block in `CLAUDE.md` when a project opens, only where they do not exist             |
+
+The auto-mode countdown of decisions (10 s, 3–120) is `countdownSeconds` in the project's entry of
+`~/.config/kodare/decisions-auto.json` (the entry is written when you choose a level in Settings › Project ›
+Decisions); Kodare reads it again when that setting is shown and when the level changes.
 
 **The AppImage** brings its own GTK, and its start script fixes the GTK look (Adwaita, light or dark) from the
 desktop's style at the moment Kodare starts (`GTK_THEME`; light when the desktop states no preference). Kodare's own
@@ -269,7 +344,7 @@ before the AppImage chooses it yourself. The RPM and .deb use the system's GTK, 
 Kodare takes only these keys for itself, also while a terminal has the focus (except Ctrl+N, which a focused terminal
 keeps: it is the shell's next history line); every other key — Ctrl+C (without a selection), Ctrl+Z/D/R/L/N, Alt+key
 (except Alt+1…9), arrows, Home/End, PgUp/PgDn, F1–F12 except F6 and F11 — goes to the program in the terminal. The
-shortcuts in the first table can be changed or turned off in Settings › General › Keyboard shortcuts
+shortcuts in the first table can be changed or turned off in Settings › Global › Keyboard shortcuts
 (`keyboard.shortcuts`). A shortcut needs Ctrl, Alt or Meta; only F1–F24 may be used alone, so a shortcut never takes a
 plain key from the terminals.
 
@@ -336,6 +411,16 @@ these keys; they can be changed in Settings › Keyboard shortcuts too):
 | Ctrl+Shift+E                    | Switch between Edit and the document's view (Preview, View, Table, Tree …)      |
 | Ctrl+Shift+Left / Right (a tab) | Move the focused tab left / right                                               |
 
+The Documents window has a terminal below its editor: its **Terminal** button or Ctrl+J (changeable as above; it acts
+in that window only, also from its terminal or editor) shows or hides it. It runs a shell per project that starts in
+the folder of the active document and follows the next document's folder with a `cd` while its prompt is idle. While a
+command runs, or the command line holds something you typed and have not sent, it stays where it is and offers the
+folder instead (**Go there** types the `cd`). Its height (drag its top edge) and whether it is shown are kept; closing
+the window ends its shells — while a command runs in one, closing the window, its project or Kodare asks first, as
+for the main terminals. Ctrl+click opens web addresses and project files in its output, as in the main terminals. In
+a folder Kodare has not opened before, the shell waits like the main terminals: **Show in Kodare** brings the main
+window forward, where you start the terminals or trust the project, then **Try again**.
+
 Tabs can also be dragged to another place; a middle click closes one; **▾** at the end of the tab row lists the open
 tabs and reopens the last closed one. Tabs of files with the same name show the folder that tells them apart
 (`mod.rs — fs`, `mod.rs — search`). Pull-request tabs come back after a restart, like Jira issues, and wait for
@@ -364,12 +449,18 @@ the focus):
 | Ctrl+Shift+\                       | Go to the matching bracket                                               |
 
 Tab indents with what the file already uses — tabs, or the number of spaces its first indented lines step by — and
-with the language's usual indentation in a new or flat file; the editor shows it beside the mode buttons in Edit
-("Spaces: 2", "Tabs: 4"), and Enter and a typed closing bracket indent the same way. Because Tab indents, keyboard
+in a new or flat file with the indentation setting, or with the language's usual indentation while it is _Automatic_;
+the editor shows it beside the mode buttons in Edit ("Spaces: 2", "Tabs: 4"), and Enter and a typed closing bracket
+indent the same way. The order is: the project's `.editorconfig`, then the file itself, then the setting — the
+project's own (Settings › Project › _Editor_: _Indent with_ and _Tab width_, each with "Default: …" and _Use the
+default_), else the global one (Settings › Global › _Editor and documents_) — then the language (Makefiles always get
+tabs). A project's choice is kept in `.kodare/config.json`, shared with the project, unless this machine's
+`.kodare/settings.json` sets it; the label says where it came from ("Tabs: 4 (project)", "Spaces: 4 (global)"). Because Tab indents, keyboard
 users leave the editor with Escape and then Tab (or Shift+Tab). **Wrap** beside the mode buttons wraps long lines at
-the panel's edge; it is on for Markdown, plain text and logs and off for code, and each tab remembers its choice. The
-bracket that matches the one at the caret is highlighted, and the markers beside the line numbers (Edit) fold a
-block. Invisible and direction-changing characters (zero-width spaces, right-to-left overrides and the like, used to
+the panel's edge; it is on for Markdown, plain text and logs and off for code, and each tab remembers its choice. Edit
+and View show line numbers (not rendered views such as the Markdown preview, images, trees or tables, nor the
+formatted View of JavaScript, whose lines are not the file's). The bracket that matches the one at the caret is
+highlighted, and the markers beside the line numbers fold a block. Invisible and direction-changing characters (zero-width spaces, right-to-left overrides and the like, used to
 make code read differently than it runs) show as a red dot in the editor, with their name as tooltip, and as a red
 `U+202E`-style badge in rendered Markdown, pull requests, Jira issues and decisions.
 
@@ -427,8 +518,25 @@ In the Explorer's file tree (while it has the focus):
 
 Dragging one of several selected rows onto a folder moves all of them.
 
+Search in files searches the whole project. The line below the search field shows the folder searched: click it to
+pick another (type to filter the list, Enter chooses), or use **Search in folder…** in a folder's context menu; ✕ goes
+back to the whole project. Hits and their count are then that folder's, with the same exclude patterns and
+`.gitignore` rules. Each project keeps its folder until Kodare closes.
+
 The upper terminal starts Claude Code (`claude`); turn this off with `"claude": { "autoStart": false }` in
 `~/.config/kodare/settings.json`.
+
+**Start arguments.** Settings › Global › Claude Code › Start › _Start arguments_ gives Claude Code arguments each time
+Kodare starts it in the upper terminal (also when you restart it), for example `--model opus --permission-mode plan`.
+Spaces separate arguments; put one that holds spaces in `'…'` or `"…"` (nothing else is special: no `$`, no
+backslash escapes); a quote that is not closed is said next to the field and nothing is saved. Kodare gives each
+argument to Claude Code on its own — never through a shell — after its own `--settings` file and before the worklog
+line, and only in the upper terminal, never in yours. They apply the next time Claude Code starts. Settings writes
+only `--model <name>`, `--effort <level>`, `--permission-mode default` or `plan`, and `--verbose`; any other argument
+(such as `--mcp-config`, `--settings` or `--permission-mode acceptEdits`, which can make Claude Code run programs or
+skip its questions) goes into the file by hand, as `"claude": { "args": ["--mcp-config", "/path/mcp.json"] }`, and
+the field then shows the arguments read-only. The key is global only: a project's settings file cannot set it. At most
+32 arguments of up to 1024 characters each, none empty and none with a backslash or a control character.
 
 ## Statusbar
 
@@ -450,7 +558,8 @@ Claude terminal" and shows the state Kodare's hooks report at once (busy, asking
 state chip beside its name (amber asking, blue waiting); sessions that need you come first, then busy ones, then the
 rest and finished ones. A row's ⋯ button, a right click, the Menu key or Shift+F10 copies its session ID, the
 `claude --resume <id>` command or a background job's ID to the clipboard (nothing is typed anywhere). Settings ›
-Project › Widgets sets how many are shown and whether finished sessions are listed.
+Project › Widgets › Agents sets whether finished sessions are listed; how many are shown (`workspace.agents.max`) and
+how often it refreshes (`claude.pollSeconds`) are changed in the settings file (see Settings files above).
 
 ## Activity widget
 
@@ -481,7 +590,8 @@ or opens the commit on GitHub. When Git fails, the list read before stays, marke
 
 ## Jira widget and issues
 
-The Jira widget (Settings › Project › Jira for the site, your e-mail and an API token) lists the Jira Cloud issues
+The Jira widget (set up in Settings › Project › Jira in four steps: the site and your e-mail, an API token made at
+id.atlassian.com, a connection test, and what to show) lists the Jira Cloud issues
 assigned to you — or, per project, what its own search (JQL, e.g. the current sprint or a saved filter) finds:
 summary, key, type, priority, how long ago each changed, and the status as a pill that changes it.
 A right click, the Menu key or Shift+F10 on a row offers **Open in browser**, **Copy key**, **Copy link**, **Copy
@@ -506,7 +616,7 @@ The row's menu (right click, the Menu key or Shift+F10) has Show changes, Open f
 Copy path and Copy relative path. The rows are one tab stop: the arrow keys, Home and End move between them.
 
 **Inline blame**: in Edit and Raw the caret's line ends with who last changed it, when and why; a click on it (or
-Ctrl+Alt+B) opens that commit. Settings › Documents › _Show Git blame on the caret's line_ turns it off.
+Ctrl+Alt+B) opens that commit. Settings › Global › Editor and documents › _Show Git blame on the caret's line_ turns it off.
 
 Besides the widget's status:
 
@@ -552,21 +662,26 @@ memory, condensed documentation, the worklog and the changelog.
   `.kodare/` folder — `workspace/`, `decisions/`, `tasks/`, `memory/`, `documentation/`, `worklog/`, `changelog/`, and
   `worktrees/` and `build/` for parallel agents — each folder with a short `INDEX.md`. Kodare asks whether to set the
   project up (**Set up** / **Later**) and changes nothing else in it. Nothing of `.kodare/` goes to Git until you
-  share it: Settings › Project › This project › Shared with the project › **Share in Git** lists what can be shared
-  and writes `.kodare/.gitignore` (the project's own `.gitignore` is never touched); memory, worktrees, builds and
-  this machine's settings are never shared. The Explorer hides `.kodare/` unless Settings › Global › General ›
-  Explorer › _Show the .kodare folder_ is on.
+  share it: the step **Share in Git** of Settings › Project › Kodare in this project says per item
+  whether it goes to Git or stays here and writes `.kodare/.gitignore` (the project's own `.gitignore` is never
+  touched); memory, worktrees, builds and this machine's settings are never shared. The Explorer hides `.kodare/` unless Settings › Global ›
+  Files › _Show the .kodare folder_ is on.
 - **`KODARE.md`** holds the instructions for agents working in the project: Kodare's section describes the IDE, the
   AI workspace, decisions, tasks, the worklog and a working method; the rest is yours. A few lines in `CLAUDE.md`
   point Claude Code to it (in the Kodare layout `.kodare/KODARE.md`, imported from `.claude/CLAUDE.md`, so the
   project's own `CLAUDE.md` is left alone). A change to an existing file is shown as a diff first.
-- **Initialization:** Settings › Project › This project › Integration › _Initialize…_ shows the prompt that lets Claude
-  Code fill the AI workspace from the project, and sends it only when you say so; the project's setup questions come
-  as a decision.
+- **Kodare in this project** (Settings › Project, first) takes these parts in order, each with its state and
+  only its next action, a done one folded to one line: 1 the AI workspace (_Create folder_, _Create folders_ for the
+  standard folders, _Change folder…_), 2 `KODARE.md`, 3 Kodare's block in `CLAUDE.md`, 4 the initialization, 5 Share
+  in Git; _Check again_ reads them all again.
+- **Initialization:** _Initialize…_ shows the prompt that lets Claude Code fill the AI workspace from the project, and
+  sends it only when you say so; the project's setup questions come as a decision.
+- **Change folder…** says what switching does — decisions, tasks and the worklog are read from the new folder, and
+  nothing is moved (the old folder is shown as the previous location until you dismiss it) — and then switches.
 - **The older layout:** projects opened before keep their AI workspace (`workspace/` in the project, or another
-  folder inside or outside it, set under Settings › Project › This project › AI workspace). _Rebuild into Kodare's
-  layout…_ (Integration) asks Claude Code to move it into `.kodare/`; it proposes the moves as a decision, and nothing
-  moves before you approve.
+  folder inside or outside it). _Rebuild into Kodare's layout…_ (in the initialization step, and in _Change folder…_
+  when you switch to `.kodare`) asks Claude Code to move it into `.kodare/`; it proposes the moves as a decision, and
+  nothing moves before you approve.
 
 ## Decisions
 
@@ -601,14 +716,14 @@ When Claude Code needs you to decide something, it writes a decision into the pr
 - **The archive:** a decision that is settled leaves the list Kodare re-reads. When Claude Code has acted on the
   answer it marks it used (`kodare-decision used`), and Kodare moves the decision — every file, unchanged — into
   `decisions/archive/<year>/DEC-NNNNNN/`; a decision Claude never marks (and a withdrawn or superseded one) moves
-  after the number of days in Settings › General › AI workspace › Decision archive (30 by default, 0 never). History
+  after the number of days in Settings › Global › Decisions and tasks › Archive decisions after (30 by default, 0 never). History
   lists the archived decisions under **Archived**; they open read-only, keep their answer versions and "Answered in
   Kodare" marks, and their IDs are never reused.
 - **Telling Claude Code:** after you answer or correct a decision (or Claude's proposal is accepted), Kodare types one
   line into the project's Claude Code terminal — "Kodare: DEC-000012 answered — read it with
   `kodare-decision show DEC-000012`." — once Claude Code is idle with nothing typed in its prompt; never while it
   works, over one of its questions or over your own unsent text, and several answers share one line. Turn it off in
-  Settings › General › AI workspace › Telling Claude Code. Claude Code can also wait on purpose:
+  Settings › Global › Claude Code › _Tell Claude Code when you answer a decision_. Claude Code can also wait on purpose:
   `kodare-decision wait DEC-000012` returns as soon as you have answered.
 - **Two machines:** decisions and answers travel with Git, the "answered in Kodare" record does not. Pull before you
   answer and push after: the same decision answered on both machines makes the merge conflict. Kodare then shows the
@@ -619,9 +734,10 @@ When Claude Code needs you to decide something, it writes a decision into the pr
   the tab unless you choose another project in its header). Below 760 px wide it shows the list, then one decision.
   An answer you have started and not saved is named when you close the window or Kodare.
 - **Auto mode** (Settings › Project › Decisions, off by default): Claude Code may propose an answer; Kodare saves it
-  after a countdown (3–120 s) unless you step in — Pause, or click, type or focus anything in that decision. A
-  paused proposal is never saved by itself; it stays a suggestion in the form. Blocking decisions need the level
-  "All except locked"; decisions marked `requires_human` are never answered automatically.
+  after a countdown (10 s; `countdownSeconds` in `~/.config/kodare/decisions-auto.json`, 3–120) unless you step
+  in — Pause, or click, type or focus anything in that decision. A paused proposal is never saved by itself; it stays
+  a suggestion in the form. Blocking decisions need the level "All except locked"; decisions marked `requires_human`
+  are never answered automatically.
 
 Decision keys (in the widget, a decision and the Inbox window; every action works without a mouse):
 
@@ -652,7 +768,7 @@ committed with the project:
   change adds a dated line saying who made it).
 - `tasks/backlog.yaml` — only the backlog's order, top first. The top Todo task is the next one; reordering
   never rewrites a task file. Done tasks leave the order.
-- `tasks/README.md` — the rules for Claude Code, written by Kodare (Initialize structure, and wherever
+- `tasks/README.md` — the rules for Claude Code, written by Kodare (Create folders, and wherever
   `tasks/` exists without it): keep the work as tasks, take the top one, one task in progress at a time, the task ID
   in commits and the worklog, a summary on review and done, a reason on block, never reorder the backlog, never
   delete a task.
@@ -693,7 +809,7 @@ In Kodare:
   key or Shift+F10) moves a task and changes its status — Blocked asks for the reason. **Archived** (folded, at the
   bottom) lists the archived tasks; they open read-only.
 - **Archive and delete:** a Done task moves to `tasks/archive/<year>/` by itself once it has been done for the days
-  in Settings › General › Decisions and tasks › Archive done tasks after (days) (30 by default, 0 never), or at once with **Archive** in its
+  in Settings › Global › Decisions and tasks › Archive done tasks after (days) (30 by default, 0 never), or at once with **Archive** in its
   menu or its document. **Delete…** (the Tasks tab's and the widget's row menu, and the task's document) asks first,
   then removes the task's file and takes it out of the backlog; its ID is never used again. Claude Code archives
   with `kodare-task archive` but does not delete tasks.
@@ -819,7 +935,7 @@ checks it); every push and pull request runs the quality gate in `.github/workfl
 ## Troubleshooting
 
 - **Blank, black or garbled window on some GPUs/drivers** (older NVIDIA drivers, some virtual machines): quit Kodare
-  and start it with `kodare --safe-rendering`. If that helps, turn on Settings › Global › General › System ›
+  and start it with `kodare --safe-rendering`. If that helps, turn on Settings › Global › Advanced ›
   **Safe rendering** (`"rendering": { "safe": true }` in `~/.config/kodare/settings.json`), so every start uses it;
   a change applies at the next start. Both start Kodare with `WEBKIT_DISABLE_DMABUF_RENDERER=1`: WebKit hands the
   pages to the window in shared memory instead of GPU buffers, a little slower. Only Kodare's own window gets it, not

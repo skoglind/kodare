@@ -1,7 +1,8 @@
 // T-M3-05 — Explorer tree component (AC-M3-10..14, -34) against a fake backend.
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { resetSearchScopes, searchScope, setSearchScope } from "../../state/searchScope";
 import {
   IpcError,
   type DirEntry,
@@ -102,19 +103,39 @@ function backend(dirs: Record<string, DirEntry[]>) {
   const terminalCd = vi.fn(async () => undefined);
   const clipboardWrite = vi.fn(async () => undefined);
   // Content search: each started search keeps its handlers so a test can stream hits and end it.
-  const searches: { query: string; showExcluded: boolean; handlers: SearchHandlers }[] = [];
+  const searches: {
+    query: string;
+    showExcluded: boolean;
+    handlers: SearchHandlers;
+    scope: string;
+  }[] = [];
   const searchStart = vi.fn(
-    async (_id: string, query: string, showExcluded: boolean, handlers: SearchHandlers) => {
-      searches.push({ query, showExcluded, handlers });
+    async (
+      _id: string,
+      query: string,
+      showExcluded: boolean,
+      handlers: SearchHandlers,
+      scope = "",
+    ) => {
+      searches.push({ query, showExcluded, handlers, scope });
       return `s${searches.length}`;
     },
   );
   const searchCancel = vi.fn(async () => undefined);
+  // Every file under the listed folders (Ctrl+P's list; the search scope picker's folders, TASK-000102).
+  const fsListFiles = vi.fn(async () => ({
+    files: Object.values(dirs)
+      .flat()
+      .filter((e) => e.kind === "file")
+      .map((e) => e.path),
+    limited: false,
+  }));
   return {
     dirs,
     searches,
     searchStart,
     searchCancel,
+    fsListFiles,
     fsListDir,
     fsRename,
     fsImportDrop,
@@ -1365,5 +1386,126 @@ describe("search in files (T-M3-11, AC-M3-38, -39)", () => {
     act(() => ipc.searches[0]!.handlers.onHits([hit("a.md", 1)]));
     fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
     expect(results()).toBeNull();
+  });
+});
+
+describe("search scope (TASK-000102)", () => {
+  afterEach(resetSearchScopes);
+  const field = () => screen.getByRole("searchbox", { name: "Search in files" });
+  const chip = () => screen.getByRole("button", { name: /^Folder searched: / });
+  const options = () =>
+    within(screen.getByRole("listbox", { name: "Folders" }))
+      .queryAllByRole("option")
+      .map((o) => o.getAttribute("aria-label"));
+
+  it("the scope bar shows the whole project while there is a query; none without one", async () => {
+    const { ipc } = setup({}, TREE, true, true);
+    expect(screen.queryByRole("button", { name: /^Folder searched: / })).toBeNull();
+    fireEvent.change(field(), { target: { value: "needle" } });
+    expect(chip()).toHaveAccessibleName("Folder searched: Whole project. Choose another folder");
+    expect(screen.queryByRole("button", { name: "Search the whole project" })).toBeNull();
+    await waitFor(() => expect(ipc.searches).toHaveLength(1));
+    expect(ipc.searches[0]!.scope).toBe("");
+  });
+
+  it("Search in folder… on a folder searches there; ✕ goes back to the whole project", async () => {
+    const { ipc } = setup({}, TREE, true, true);
+    await waitFor(() => expect(names()).toContain("README.md"));
+    fireEvent.contextMenu(row("README.md"));
+    expect(screen.queryByRole("menuitem", { name: "Search in folder…" })).toBeNull();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    fireEvent.contextMenu(row("src"));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Search in folder…" }));
+    await waitFor(() => expect(field()).toHaveFocus());
+    expect(chip()).toHaveAccessibleName("Folder searched: src. Choose another folder");
+    fireEvent.change(field(), { target: { value: "needle" } });
+    await waitFor(() => expect(ipc.searches).toHaveLength(1));
+    expect(ipc.searches[0]!.scope).toBe("src");
+    // The whole project again: a new search, the focus on the chip (the ✕ is gone).
+    fireEvent.click(screen.getByRole("button", { name: "Search the whole project" }));
+    await waitFor(() => expect(ipc.searches).toHaveLength(2));
+    expect(ipc.searches[1]!.scope).toBe("");
+    expect(chip()).toHaveFocus();
+    expect(chip()).toHaveAccessibleName("Folder searched: Whole project. Choose another folder");
+  });
+
+  it("the picker lists the folders holding files; typing filters, Enter chooses, Esc closes", async () => {
+    const { ipc } = setup({}, TREE, true, true);
+    fireEvent.change(field(), { target: { value: "needle" } });
+    await waitFor(() => expect(ipc.searches).toHaveLength(1));
+    fireEvent.click(chip());
+    const filter = screen.getByRole("combobox", { name: "Filter folders" });
+    expect(filter).toHaveFocus();
+    expect(chip()).toHaveAttribute("aria-expanded", "true");
+    await waitFor(() =>
+      expect(options()).toEqual(["Whole project, searched now", "link", "src", "src/lib"]),
+    );
+    expect(ipc.fsListFiles).toHaveBeenCalledWith("p1", false);
+    // The keyboard starts on the current scope.
+    expect(filter).toHaveAttribute("aria-activedescendant", screen.getAllByRole("option")[0]!.id);
+    fireEvent.change(filter, { target: { value: "LIB" } });
+    expect(options()).toEqual(["src/lib"]);
+    fireEvent.keyDown(filter, { key: "Enter" });
+    expect(screen.queryByRole("listbox", { name: "Folders" })).toBeNull();
+    expect(chip()).toHaveFocus();
+    expect(chip()).toHaveAccessibleName("Folder searched: src/lib. Choose another folder");
+    await waitFor(() => expect(ipc.searches).toHaveLength(2));
+    expect(ipc.searches[1]!.scope).toBe("src/lib");
+    // Again: ↓ moves, Esc closes without a change.
+    fireEvent.click(chip());
+    const again = screen.getByRole("combobox", { name: "Filter folders" });
+    await waitFor(() => expect(options()).toContain("src/lib, searched now"));
+    fireEvent.change(again, { target: { value: "zzz" } });
+    expect(screen.getByText("No folder matches.")).toBeInTheDocument();
+    fireEvent.keyDown(again, { key: "Escape" });
+    expect(screen.queryByRole("listbox", { name: "Folders" })).toBeNull();
+    expect(chip()).toHaveFocus();
+    expect(searchScope("p1")).toBe("src/lib");
+    // A click on an option chooses it.
+    fireEvent.click(chip());
+    await waitFor(() => expect(options()).toContain("src"));
+    fireEvent.click(screen.getByRole("option", { name: "src" }));
+    expect(searchScope("p1")).toBe("src");
+  });
+
+  it("is kept for the project: shown without a query, and unsaved documents outside it are not searched", async () => {
+    setSearchScope("p1", "src");
+    const { ipc, services } = setup({}, TREE, true, true);
+    expect(chip()).toHaveAccessibleName("Folder searched: src. Choose another folder");
+    services.unsavedTexts = vi.fn(() => [
+      { path: "src/main.rs", text: "a needle" },
+      { path: "README.md", text: "a needle" },
+    ]);
+    fireEvent.change(field(), { target: { value: "needle" } });
+    await waitFor(() => expect(ipc.searches).toHaveLength(1));
+    expect(ipc.searches[0]!.scope).toBe("src");
+    act(() =>
+      ipc.searches[0]!.handlers.onDone({ limited: false, cancelled: false, filesSearched: 2 }),
+    );
+    const results = screen.getByRole("tree", { name: "Search results" });
+    expect(
+      within(results)
+        .getAllByRole("treeitem")
+        .map((r) => r.getAttribute("data-path")),
+    ).toEqual([null, "src/main.rs"]);
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "1 hit. 1 open document was searched with its unsaved changes.",
+    );
+  });
+
+  it("a folder renamed in the tree takes the scope along", async () => {
+    setSearchScope("p1", "src/lib");
+    const { services } = setup({}, TREE, true, true);
+    await waitFor(() => expect(names()).toContain("src"));
+    fireEvent.click(row("src"));
+    fireEvent.keyDown(screen.getByRole("tree", { name: "Files" }), { key: "F2" });
+    const input = screen.getByRole("textbox", { name: "New name for src" });
+    fireEvent.change(input, { target: { value: "lib2" } });
+    await act(async () => {
+      fireEvent.keyDown(input, { key: "Enter" });
+    });
+    expect(services.pathMoved).toHaveBeenCalledWith("p1", "src", "lib2");
+    expect(searchScope("p1")).toBe("lib2/lib");
+    expect(chip()).toHaveAccessibleName("Folder searched: lib2/lib. Choose another folder");
   });
 });

@@ -2,7 +2,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { WidgetSetting } from "../ipc/types";
 import { settingsTabRequest } from "../ui/settings/fieldDrafts";
-import { hideWidget, swapWidgets, widgetMenuActions } from "./headerMenu";
+import { hideWidget, setTabShown, showWidget, swapWidgets, widgetMenuActions } from "./headerMenu";
 
 const LIST: WidgetSetting[] = [
   { id: "git", visible: true },
@@ -70,5 +70,35 @@ describe("widget header menu", () => {
       id: "settings-widget-jira",
       focus: true,
     });
+  });
+
+  it("showWidget puts the widget last, shown; setTabShown changes a tab in place (TASK-000109)", () => {
+    const list: WidgetSetting[] = [
+      { id: "git", visible: true },
+      { id: "agents", visible: false },
+      { id: "jira", visible: false },
+    ];
+    expect(showWidget(list, "agents")).toEqual([
+      { id: "git", visible: true },
+      { id: "jira", visible: false },
+      { id: "agents", visible: true },
+    ]);
+    // A list written before it had the entry.
+    expect(showWidget(list, "claude").at(-1)).toEqual({ id: "claude", visible: true });
+    expect(setTabShown(list, "jira", true)).toEqual([
+      { id: "git", visible: true },
+      { id: "agents", visible: false },
+      { id: "jira", visible: true },
+    ]);
+    expect(setTabShown(list, "tasksTab", false).at(-1)).toEqual({ id: "tasksTab", visible: false });
+  });
+
+  it("offers Settings for this widget only to a widget with settings of its own (TASK-000109)", () => {
+    const actions = (id: "git" | "github" | "decisions", settingId?: "decisionsTab") =>
+      widgetMenuActions({ projectId: "p1", id, settingId, configured: [], openView: vi.fn() });
+    expect(actions("git").openSettings).toBeUndefined();
+    expect(actions("github").openSettings).toBeDefined();
+    // The Decisions tab stands for its widget.
+    expect(actions("decisions", "decisionsTab").openSettings).toBeDefined();
   });
 });

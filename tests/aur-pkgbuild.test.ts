@@ -72,7 +72,8 @@ const sourced = (pkgbuild: string) => {
   return r.stdout.trim().split("\n");
 };
 
-describe("build/aur-pkgbuild.sh", () => {
+// The script runs on the release workflow's Linux runner (GNU tools); a macOS runner skips it (TASK-000023).
+describe.skipIf(process.platform !== "linux")("build/aur-pkgbuild.sh", () => {
   it("writes the version and both architectures' sources and SHA-256 from SHA256SUMS", () => {
     const r = generate(sample("26.4.380"), "26.4.380");
     expect(r.status, r.err).toBe(0);

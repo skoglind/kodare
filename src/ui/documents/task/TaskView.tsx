@@ -26,6 +26,7 @@ import { visible } from "../../../widgets/git/visible";
 import { DialogButton, DialogCard } from "../../common/DialogCard";
 import { DeleteTaskDialog } from "../../../widgets/tasks/DeleteTaskDialog";
 import { DecisionMarkdown } from "../decision/DecisionMarkdown";
+import { commandKey } from "../../platform";
 import {
   changedFields,
   shownForm,
@@ -337,7 +338,8 @@ function Ready({
   };
 
   const onFormKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {
+    // Cmd+S on macOS (TASK-000122).
+    if (commandKey(e) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "s") {
       e.preventDefault();
       e.stopPropagation();
       save();
@@ -607,7 +609,7 @@ function Ready({
             </DialogButton>
             <span className="task-doc__hint">
               {detail.status === "done"
-                ? "Archive moves it to tasks/archive/ (read-only); Kodare also does that by itself after the days set in Settings › General."
+                ? "Archive moves it to tasks/archive/ (read-only); Kodare also does that by itself after the days set in Settings › Global › Decisions and tasks."
                 : "A done task can be archived."}
             </span>
           </div>
@@ -825,7 +827,7 @@ function Comment({
           setError(null);
         }}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && e.ctrlKey) {
+          if (e.key === "Enter" && commandKey(e)) {
             e.preventDefault();
             submit();
           }

@@ -24,9 +24,16 @@ import { TasksBadge } from "../widgets/tasks/TasksBadge";
 import { NO_TASKS, tasksAvailable } from "../state/tasks";
 import { decisionsAvailable } from "../state/decisions";
 import { WidgetFrame } from "../widgets/WidgetFrame";
-import { widgetMenuActions } from "../widgets/headerMenu";
+import { setTabShown, widgetMenuActions } from "../widgets/headerMenu";
+import { LeftTabRow, type TabChoice } from "./LeftTabRow";
 import type { WidgetId, WidgetSetting } from "../ipc/types";
-import { shownWidgets, TAB_WIDGETS, tabShown, type WidgetDefinition } from "../widgets/registry";
+import {
+  OPTIONAL_TABS,
+  shownWidgets,
+  TAB_WIDGETS,
+  tabShown,
+  type WidgetDefinition,
+} from "../widgets/registry";
 import { DEFAULT_WIDGETS } from "../state/settingsStore";
 import { DocumentsHost } from "./documents/DocumentsHost";
 import { ExplorerHost } from "./explorer/ExplorerHost";
@@ -101,41 +108,47 @@ function useWidgetSettings(
   return own ?? global;
 }
 
-/** Whether the project shows the Tasks tab: the tab is on in the settings (its own choice since TASK-000051, not
- * the widget's) and the AI workspace has a `tasks/` folder (T-TASK-d; D-200: "default on when `tasks/` exists"). */
+/** The Tasks or Decisions tab: whether Kodare has it at all (`exists`), whether it is on in the settings (its own
+ * choice since TASK-000051, not the widget's) and whether the AI workspace has its folder (T-TASK-d, TASK-000052;
+ * D-200: "default on when `tasks/` exists"). It shows when all three hold; the tab row's ⌄ turns it on and off. */
+interface OwnTabState {
+  exists: boolean;
+  on: boolean;
+  available: boolean;
+}
+
 function useTasksTab(
   services: WorkspaceServices | null,
   projectId: string,
   settings: readonly WidgetSetting[],
-): boolean {
+): OwnTabState {
   const available = useSyncExternalStore((services?.tasks?.store ?? NO_TASKS).subscribe, () =>
     services?.tasks ? tasksAvailable(services.tasks.store.getState(), projectId) : false,
   );
-  return (
-    available &&
-    services !== null &&
-    services.widgets.some((w) => w.id === "tasks") &&
-    tabShown(settings, "tasksTab")
-  );
+  return {
+    exists: services?.tasks !== undefined && !!services?.widgets.some((w) => w.id === "tasks"),
+    on: tabShown(settings, "tasksTab"),
+    available,
+  };
 }
 
-/** Whether the project shows the Decisions tab (TASK-000052): the tab is on in the settings (TASK-000051) and the AI
- * workspace has a `decisions/` folder, as for the Tasks tab. */
 function useDecisionsTab(
   services: WorkspaceServices | null,
   projectId: string,
   settings: readonly WidgetSetting[],
-): boolean {
+): OwnTabState {
   const available = useSyncExternalStore(services?.decisions?.subscribe ?? NO_SUBSCRIBE, () =>
     services?.decisions ? decisionsAvailable(services.decisions.getState(), projectId) : false,
   );
-  return (
-    available &&
-    services?.decisionsTab !== undefined &&
-    services.widgets.some((w) => w.id === "decisions") &&
-    tabShown(settings, "decisionsTab")
-  );
+  return {
+    exists:
+      services?.decisionsTab !== undefined && !!services?.widgets.some((w) => w.id === "decisions"),
+    on: tabShown(settings, "decisionsTab"),
+    available,
+  };
 }
+
+const showsTab = (t: OwnTabState) => t.exists && t.on && t.available;
 
 export const ProjectView = memo(function ProjectView({
   project,
@@ -156,9 +169,52 @@ export const ProjectView = memo(function ProjectView({
       )
     : [];
   // Tasks in a tab of its own right after Workspace (T-TASK-d), beside its widget in the Workspace tab.
-  const tasksTab = useTasksTab(workspaceServices, project.id, widgetSettings);
+  const tasksTabState = useTasksTab(workspaceServices, project.id, widgetSettings);
+  const tasksTab = showsTab(tasksTabState);
   // Decisions in a tab of its own after Tasks (TASK-000052), beside its widget in the Workspace tab.
-  const decisionsTab = useDecisionsTab(workspaceServices, project.id, widgetSettings);
+  const decisionsTabState = useDecisionsTab(workspaceServices, project.id, widgetSettings);
+  const decisionsTab = showsTab(decisionsTabState);
+  // The tab row's ⌄ (TASK-000109): the optional tabs Kodare has, on or off, and why one that is on does not show yet.
+  const tabChoices: TabChoice[] = workspaceServices
+    ? OPTIONAL_TABS.flatMap(({ id, label }): TabChoice[] => {
+        if (id === "tasksTab" || id === "decisionsTab") {
+          const t = id === "tasksTab" ? tasksTabState : decisionsTabState;
+          const folder = id === "tasksTab" ? "tasks/" : "decisions/";
+          return t.exists
+            ? [
+                {
+                  id,
+                  label,
+                  shown: t.on,
+                  waiting: t.available ? null : `Shown once the AI workspace has ${folder}`,
+                },
+              ]
+            : [];
+        }
+        return workspaceServices.widgets.some((w) => w.id === id)
+          ? [
+              {
+                id,
+                label,
+                shown: widgetSettings.find((w) => w.id === id)?.visible ?? false,
+                waiting: null,
+              },
+            ]
+          : [];
+      })
+    : [];
+  // A tab turned on is also selected (TASK-000109): it is what one wants to see, and the selected tab always keeps its
+  // place in the row. One that waits for its folder is only turned on.
+  const chooseTab = workspaceServices?.writeWidgets
+    ? (id: WidgetId, shown: boolean) => {
+        void workspaceServices.writeWidgets!(project.id, setTabShown(widgetSettings, id, shown));
+        const tab = (
+          id === "tasksTab" ? "tasks" : id === "decisionsTab" ? "decisions" : id
+        ) as LeftTab;
+        const waiting = tabChoices.find((c) => c.id === id)?.waiting ?? null;
+        if (shown && waiting === null) setLeftTab?.(project.id, tab);
+      }
+    : undefined;
   const tabs: [LeftTab, string][] = [
     ["files", "Files"],
     ["workspace", "Workspace"],
@@ -328,28 +384,16 @@ export const ProjectView = memo(function ProjectView({
       {layout.explorerVisible && (
         <aside className="panel panel--explorer" style={{ width: widths.explorer }}>
           {/* Files | Workspace (REQ-WS-01): both stay mounted, so each keeps its state (AC-M9-04). */}
-          <header className="panel__header panel__tabs" role="tablist" aria-label="Explorer">
-            {tabs.map(([tab, label], index) => (
-              <button
-                key={tab}
-                type="button"
-                role="tab"
-                id={`left-tab-${project.id}-${tab}`}
-                className="panel__tab"
-                aria-selected={leftTab === tab}
-                aria-controls={`left-panel-${project.id}-${tab}`}
-                tabIndex={leftTab === tab ? 0 : -1}
-                onClick={() => setLeftTab?.(project.id, tab)}
-                onKeyDown={(e) => {
-                  if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
-                    const by = e.key === "ArrowRight" ? 1 : -1;
-                    const next = tabs[(index + by + tabs.length) % tabs.length]![0];
-                    setLeftTab?.(project.id, next);
-                    document.getElementById(`left-tab-${project.id}-${next}`)?.focus();
-                  }
-                }}
-              >
-                {label}
+          <LeftTabRow
+            projectId={project.id}
+            tabs={tabs}
+            selected={leftTab}
+            onSelect={(tab) => setLeftTab?.(project.id, tab)}
+            active={active}
+            choices={tabChoices}
+            onChoose={chooseTab}
+            badge={(tab) => (
+              <>
                 {(tab === "workspace" || tab === "decisions") && workspaceServices?.decisions && (
                   <DecisionBadge
                     decisions={workspaceServices.decisions}
@@ -364,9 +408,9 @@ export const ProjectView = memo(function ProjectView({
                     className="panel__tab-badge"
                   />
                 )}
-              </button>
-            ))}
-          </header>
+              </>
+            )}
+          />
           {/* The tab panels share one box: a hidden one is laid out in it under the shown one, so its scroll
               positions are kept exactly (AC-M9-04, F-M9-R-06). */}
           <div className="panel__tabpanels">

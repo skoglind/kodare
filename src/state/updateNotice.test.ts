@@ -27,6 +27,11 @@ describe("updateNotice", () => {
     expect(updateHow("appImage")).toContain("AppImage");
     expect(updateHow("rpm")).toContain("dnf repository");
     expect(updateHow("other")).toContain("release page");
+    // A Flatpak is never updated by Kodare or from the release page (TASK-000045).
+    expect(updateHow("flatpak")).toContain("flatpak update app.kodare.Kodare");
+    expect(updateHow("flatpak")).not.toContain("release page");
+    expect(updateHow("macApp")).toContain(".dmg");
+    expect(updateHow("homebrew")).toContain("brew upgrade --cask kodare");
   });
 
   it("shows a newer release once; nothing when the backend did not ask or the version is current", async () => {

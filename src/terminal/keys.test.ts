@@ -22,6 +22,19 @@ const key = (
 });
 
 describe("terminalKeyAction", () => {
+  it("macOS (TASK-000122): Ctrl reaches the program, Cmd+C / Cmd+V are the Edit menu's, Cmd+F finds", () => {
+    expect(terminalKeyAction(key("c", { ctrl: true }), true, true)).toBeNull();
+    expect(terminalKeyAction(key("v", { ctrl: true }), false, true)).toBeNull();
+    expect(terminalKeyAction(key("c", { ctrl: true, shift: true }), true, true)).toBeNull();
+    expect(terminalKeyAction(key("c", { meta: true }), true, true)).toBeNull();
+    expect(terminalKeyAction(key("v", { meta: true }), false, true)).toBeNull();
+    expect(terminalKeyAction(key("f", { meta: true }), false, true)).toBe("find");
+    expect(terminalKeyAction({ ...key("а", { meta: true }), code: "KeyF" }, false, true)).toBe(
+      "find",
+    );
+    expect(terminalKeyAction(key("f", { ctrl: true, shift: true }), false, true)).toBeNull();
+  });
+
   it("works on non-Latin layouts through the physical key (F-T-M2-05-06)", () => {
     const cyrillic = (k: string, code: string) => ({
       ...key(k, { ctrl: true, shift: true }),

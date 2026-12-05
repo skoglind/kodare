@@ -4,10 +4,14 @@
 //! - the Tauri identifier (`tauri.conf.json`), which names the WebKit data folder (`$XDG_DATA_HOME/<id>`: its caches,
 //!   cookies, HSTS list and web storage; Kodare's own config and state stay in `~/.config/kodare` and
 //!   `~/.local/state/kodare`);
-//! - not (yet) the windows' application id: that stays GLib's program name, the binary's [`WINDOW_CLASS`] (the
-//!   Wayland `app_id`, the X11 `WM_CLASS`), which every desktop entry names as its `StartupWMClass`. Setting the
-//!   program name to the app id broke dropping a dragged Explorer row after it held over a folder in the E2E run (m3
-//!   on KWin, GNOME and X11; by hand on GNOME 46 it worked) — TASK-000093;
+//! - the window's application id on the desktop ([`crate::platform::app_id`]): the Wayland `app_id` and the X11
+//!   `WM_CLASS`, and the name of the desktop entry, `app.kodare.Kodare.desktop`, in the RPM, the .deb (and the AUR
+//!   package made from it) and the Flatpak: KWin finds the title bar's icon by that name (TASK-000125;
+//!   `build/release.sh` renames the bundler's `Kodare.desktop` with `kodare-repack`). The AppImage keeps the bundler's
+//!   `Kodare.desktop` (desktop integration tools name the entry themselves); every entry also has
+//!   `StartupWMClass=app.kodare.Kodare`, which docks and taskbars match windows by. One release
+//!   went out without it (TASK-000093): an E2E drag test failed beside it, but by a race in the test (rows measured
+//!   while the tree still re-listed folders), not by the program name;
 //! - the release build's single-instance D-Bus name ([`crate::cli::dbus_id`]), which also keys the instance lock and
 //!   the crash marker.
 //!
@@ -18,17 +22,15 @@
 use std::ffi::OsStr;
 use std::path::Path;
 
-/// The identity (the Tauri identifier, the release build's D-Bus name).
+/// The identity (the Tauri identifier, the window's app id, the release build's D-Bus name).
 pub const APP_ID: &str = "app.kodare.Kodare";
-/// The windows' application id (GLib's program name, the binary's name) and the desktop entries' `StartupWMClass`.
-pub const WINDOW_CLASS: &str = "kodare";
 /// The identity of Kodare up to 26.4.0373 and its pre-releases (TASK-000043).
 pub const LEGACY_APP_ID: &str = "se.kodare.app";
 /// The single-instance names a Kodare of the old identity owns: a release build's and a development build's. Both
 /// used the WebKit data folder of [`LEGACY_APP_ID`] (the identifier is the same for every build).
 pub const LEGACY_DBUS_IDS: [&str; 2] = ["se.kodare.app", "se.kodare.app.dev"];
-/// The desktop entry of the RPM, the .deb and the AppImage: the Tauri bundler names it after `productName`.
-pub const PACKAGE_DESKTOP_ENTRY: &str = "Kodare";
+/// The desktop entry of the RPM, the .deb and the Flatpak (without `.desktop`): the app id (TASK-000125).
+pub const PACKAGE_DESKTOP_ENTRY: &str = APP_ID;
 
 /// What the first start with the new identity does with the old WebKit data folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
