@@ -18,7 +18,7 @@ thiserror = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 libc = "0.2"
 globset = "0.4"
-sha2 = "0.10"
+sha2 = "0.11"
 # The parser reqwest uses (`reqwest::Url` is `url::Url`), for the Jira site check; not reqwest itself.
 url = "2"
 # The YAML 1.2 event parser under the safe decision-file parser (T-DEC-03, D-170): pure Rust, no aliases expanded.

@@ -45,7 +45,7 @@ tauri-plugin-dialog = "2"
 portable-pty = "0.9"
 globset = "0.4"
 ignore = "0.4"
-sha2 = "0.10"
+sha2 = "0.11"
 regex = "1"
 # Already in the tree through zbus (async-signal); the SIGTERM handler of S-B5.
 signal-hook-registry = "1"
