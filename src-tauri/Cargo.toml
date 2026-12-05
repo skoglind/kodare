@@ -49,7 +49,7 @@ sha2 = "0.10"
 regex = "1"
 # Already in the tree through zbus (async-signal); the SIGTERM handler of S-B5.
 signal-hook-registry = "1"
-notify = { version = "8", default-features = false }
+notify = { version = "9", default-features = false }
 zeroize = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 tokio = { version = "1", default-features = false, features = ["time", "rt-multi-thread"] }
