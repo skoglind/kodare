@@ -100,7 +100,7 @@ fn existing_new_data_is_never_overwritten() {
     let old = t.path().join(LEGACY_APP_ID);
     let new = t.path().join(APP_ID);
     std::fs::create_dir_all(&old).unwrap();
-    std::os::unix::fs::symlink(t.path().join("nowhere"), &new).unwrap();
+    kodare_core::platform::os::symlink(t.path().join("nowhere"), &new).unwrap();
     assert_eq!(move_web_data(&new, || false), None);
     assert!(old.is_dir());
 }

@@ -11,12 +11,12 @@
 //! our own webview (a dragged `<a href="file:///…">`), which would let a page script obtain a token for a path the
 //! user never dropped. Drags that begin in the webview are therefore ignored (F-T-M3-03-01).
 
-use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use kodare_core::platform::sys::{self, AsFd};
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::{DragDropEvent, Manager, Runtime, Window};
@@ -29,6 +29,7 @@ use super::ops::{copy_tree_with, count_tree, Budget, CopyError, MAX_COPY_ENTRIES
 use super::relpath;
 use crate::error::{AppError, AppResult};
 use kodare_core::decisions::protect::Protected;
+use kodare_core::platform::os::Canonical;
 
 /// How long a drop's token can be used.
 pub const TOKEN_TTL: Duration = Duration::from_secs(60);
@@ -319,14 +320,14 @@ pub fn import_protected(
             continue;
         }
         // A folder dropped into itself (or below itself) would copy forever.
-        if meta.is_dir() && src.canonicalize().is_ok_and(|c| dest.starts_with(c)) {
+        if meta.is_dir() && src.canonical().is_ok_and(|c| dest.starts_with(c)) {
             failed.push(format!("{label}: cannot be copied into itself"));
             continue;
         }
         // The source's folder as dropped (outside the root, recorded by the backend); the target opened beneath the
         // root (J16).
         let source_dir = src.parent().unwrap_or(Path::new("/"));
-        let Ok(from) = beneath::open_path(source_dir, beneath::O_PATH | libc::O_DIRECTORY) else {
+        let Ok(from) = beneath::open_path(source_dir, beneath::O_PATH | sys::O_DIRECTORY) else {
             failed.push(format!("{label}: no longer exists"));
             continue;
         };

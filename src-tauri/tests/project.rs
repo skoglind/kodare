@@ -1,8 +1,8 @@
 //! T-M1-02 — project registry and `.kodare/` files.
 //! AC-M1-09, AC-M1-13, AC-M1-15, AC-M1-16, AC-M1-17, AC-M1-23, AC-M1-25.
 
+use kodare_core::platform::os::symlink;
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 
@@ -162,7 +162,7 @@ fn only_existing_directories_can_be_opened_and_the_canonical_root_is_stored() {
     let opened = reg.open(&dir.path().join("p/../p")).unwrap();
     assert_eq!(
         opened.root,
-        fs::canonicalize(dir.path().join("p"))
+        kodare_core::platform::os::canonicalize(dir.path().join("p"))
             .unwrap()
             .to_string_lossy()
     );
@@ -265,23 +265,31 @@ fn corrupt_or_unsupported_project_file_is_preserved_and_defaults_used() {
     }
 }
 
-/// Root ignores permission bits, so permission-based tests are meaningless when run as root.
+/// Root ignores permission bits, so permission-based tests are meaningless when run as root — and on Windows, which
+/// has none (they are skipped there too).
 fn running_as_root() -> bool {
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    unsafe { libc::geteuid() == 0 }
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(windows)]
+    {
+        true
+    }
 }
 
 /// Sets permissions and restores 0o755 on drop, so a failed assertion does not break temp-dir cleanup.
 struct Mode<'a>(&'a Path);
 impl<'a> Mode<'a> {
     fn set(path: &'a Path, mode: u32) -> Self {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        kodare_core::platform::os::set_mode(path, mode).unwrap();
         Mode(path)
     }
 }
 impl Drop for Mode<'_> {
     fn drop(&mut self) {
-        let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o755));
+        let _ = kodare_core::platform::os::set_mode(self.0, 0o755);
     }
 }
 
@@ -371,8 +379,14 @@ fn unreadable_project_file_that_cannot_be_moved_aside_is_never_overwritten() {
 
 #[test]
 fn hostile_project_files_do_not_hang_or_exhaust_memory() {
-    // Review F-T-M1-02-01: a repository can ship `.kodare/project.json` as a FIFO or a symlink to a device.
-    for kind in ["fifo", "dev-zero", "outside-file"] {
+    // Review F-T-M1-02-01: a repository can ship `.kodare/project.json` as a FIFO or a symlink to a device (Unix's;
+    // Windows has neither in its file system).
+    let kinds: &[&str] = if cfg!(unix) {
+        &["fifo", "dev-zero", "outside-file"]
+    } else {
+        &["outside-file"]
+    };
+    for &kind in kinds {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("proj");
         let kodare = root.join(".kodare");

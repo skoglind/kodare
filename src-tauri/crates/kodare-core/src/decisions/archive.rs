@@ -23,10 +23,11 @@
 //!   status, versions, closure and references; [`DecisionState::archived`] marks it (read-only: no correction).
 //!   Provenance records (D-159) are keyed by the answer file's hash, which a move does not change.
 
+use crate::platform::sys;
+use crate::platform::sys::{AsFd, BorrowedFd, OwnedFd};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -45,7 +46,7 @@ use crate::fs::beneath;
 /// The archive folder in `decisions/`.
 pub const ARCHIVE_DIR: &str = "archive";
 /// Mode of the folders the archive creates.
-const DIR_MODE: libc::mode_t = 0o755;
+const DIR_MODE: sys::mode_t = 0o755;
 /// The marker between `.DEC-NNNNNN` and the random part of a staging folder's name.
 const STAGING_MARK: &str = ".tmp-";
 const DAY_NANOS: i128 = 86_400 * 1_000_000_000;
@@ -112,18 +113,18 @@ fn relative(root: &Path, dir: &Path) -> io::Result<PathBuf> {
     if dir.is_absolute() {
         dir.strip_prefix(root)
             .map(Path::to_path_buf)
-            .map_err(|_| io::Error::from_raw_os_error(libc::EXDEV))
+            .map_err(|_| io::Error::from_raw_os_error(sys::EXDEV))
     } else {
         Ok(dir.to_path_buf())
     }
 }
 
 fn is_dir_at(dir: BorrowedFd, name: &OsStr) -> bool {
-    beneath::lstat_at(dir, name).is_ok_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR)
+    beneath::lstat_at(dir, name).is_ok_and(|st| st.st_mode & sys::S_IFMT == sys::S_IFDIR)
 }
 
 fn open_dir_child(dir: BorrowedFd, name: &OsStr) -> io::Result<OwnedFd> {
-    beneath::open_child(dir, name, beneath::O_PATH | libc::O_DIRECTORY)
+    beneath::open_child(dir, name, beneath::O_PATH | sys::O_DIRECTORY)
 }
 
 fn sorted_names(dir: BorrowedFd) -> io::Result<Vec<OsString>> {
@@ -140,11 +141,11 @@ pub fn index(root: &Path, dir: &Path) -> io::Result<ArchiveIndex> {
     match beneath::open_at(
         root_fd.as_fd(),
         &rel,
-        beneath::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        beneath::O_PATH | sys::O_DIRECTORY | sys::O_NOFOLLOW,
         0,
     ) {
         Ok(fd) => index_at(fd.as_fd()),
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(ArchiveIndex::default()),
+        Err(e) if e.raw_os_error() == Some(sys::ENOENT) => Ok(ArchiveIndex::default()),
         Err(e) => Err(e),
     }
 }
@@ -381,7 +382,7 @@ impl ArchiveReport {
     }
 }
 
-fn same_file(a: &libc::stat, b: &libc::stat) -> bool {
+fn same_file(a: &sys::stat, b: &sys::stat) -> bool {
     a.st_dev == b.st_dev && a.st_ino == b.st_ino
 }
 
@@ -391,7 +392,7 @@ fn ensure_dir(dir: BorrowedFd, name: &OsStr) -> io::Result<OwnedFd> {
         Ok(()) => {
             let _ = beneath::sync_dir(dir);
         }
-        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+        Err(e) if e.raw_os_error() == Some(sys::EEXIST) => {}
         Err(e) => return Err(e),
     }
     open_dir_child(dir, name)
@@ -399,13 +400,9 @@ fn ensure_dir(dir: BorrowedFd, name: &OsStr) -> io::Result<OwnedFd> {
 
 /// The SHA-256 of regular file `name` in `dir` (None when it is not one, or too large to be a protocol file).
 fn hash_at(dir: BorrowedFd, name: &OsStr) -> io::Result<Option<String>> {
-    let fd = beneath::open_child(
-        dir,
-        name,
-        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY,
-    )?;
+    let fd = beneath::open_child(dir, name, sys::O_RDONLY | sys::O_NONBLOCK | sys::O_NOCTTY)?;
     let st = beneath::fstat(fd.as_fd())?;
-    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+    if st.st_mode & sys::S_IFMT != sys::S_IFREG {
         return Ok(None);
     }
     let mut bytes = Vec::new();
@@ -476,11 +473,11 @@ fn move_one(
     }
     // The commit point: the staging folder becomes the decision's folder in one step, never over anything.
     let renamed = match beneath::rename_at(year_fd, &staging, year_fd, OsStr::new(id), true) {
-        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+        Err(e) if e.raw_os_error() == Some(sys::EINVAL) => {
             // No RENAME_NOREPLACE here: a plain rename of a folder fails over a non-empty folder or a file and only
             // replaces an empty folder, so nothing can be lost; check first all the same.
             if beneath::lstat_at(year_fd, OsStr::new(id)).is_ok() {
-                Err(io::Error::from_raw_os_error(libc::EEXIST))
+                Err(io::Error::from_raw_os_error(sys::EEXIST))
             } else {
                 beneath::rename_at(year_fd, &staging, year_fd, OsStr::new(id), false)
             }
@@ -589,7 +586,7 @@ pub fn archive(w: &Writable, now: SystemTime, after_days: u32) -> io::Result<Arc
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let (Some(aiws), Some(name)) = (w.path().parent(), w.path().file_name()) else {
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        return Err(io::Error::from_raw_os_error(sys::EINVAL));
     };
     let dir = Path::new(name);
     let inbox = status::derive(aiws, dir, now, None)?;

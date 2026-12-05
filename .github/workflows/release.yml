@@ -60,9 +60,10 @@ permissions:
   contents: read
 
 env:
-  # Added to the release title ("Kodare <version> (beta)") while the project is beta (D-155); empty it to drop the
-  # label. Not a GitHub pre-release: releases/latest/download/<name> skips pre-releases (PR-B-12).
-  RELEASE_LABEL: beta
+  # An optional label added to the release title ("Kodare <version> (<label>)"); empty since the beta ended (the owner,
+  # 2026-12-05; TASK-000062, D-155). Never a GitHub pre-release: releases/latest/download/<name> skips pre-releases
+  # (PR-B-12).
+  RELEASE_LABEL: ""
   # The release key's primary fingerprint, as the README and SECURITY.md publish it (T-INV-26): build/signing-key.sh
   # refuses any other key and checks SHA256SUMS.asc against it. Not named *_KEY_*: secret scanners take that for an API
   # key.

@@ -14,6 +14,7 @@ use super::manager::{Foreground, PtyManager, Role, Slot};
 use super::session::{passwd_shell, ExitInfo, SessionEvent, SpawnSpec};
 use crate::error::{AppError, AppResult};
 use crate::project::registry::Registry;
+use kodare_core::platform::os::Canonical;
 
 /// Result of `pty_spawn`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -57,7 +58,7 @@ pub fn start_dir(root: &Path, requested: Option<&str>) -> (PathBuf, Option<Strin
     {
         return fallback("is not inside the project");
     }
-    match root.join(path).canonicalize() {
+    match root.join(path).canonical() {
         Ok(dir) if !dir.starts_with(root) => fallback("is not inside the project"),
         Ok(dir) if dir.is_dir() => (dir, None),
         Ok(_) => fallback("is not a directory"),
@@ -254,25 +255,57 @@ pub fn link_into_for(
     if let Some(app_id) = app_id {
         return write_script(&link, &flatpak_wrapper(name, app_id)).then_some(link);
     }
-    if std::fs::read_link(&link).ok().as_deref() == Some(program) {
+    #[cfg(unix)]
+    {
+        if std::fs::read_link(&link).ok().as_deref() == Some(program) {
+            return Some(program.to_path_buf());
+        }
+        let temp = bin.join(format!(".{name}.{}", std::process::id()));
+        let _ = std::fs::remove_file(&temp);
+        if std::os::unix::fs::symlink(program, &temp).is_err() {
+            return None;
+        }
+        if std::fs::rename(&temp, &link).is_err() {
+            let _ = std::fs::remove_file(&temp);
+            return None;
+        }
+        Some(program.to_path_buf())
+    }
+    #[cfg(windows)]
+    link_into_windows(bin, name, program)
+}
+
+/// [`link_into_for`] on Windows (TASK-000132), where a symbolic link needs a privilege most users lack: `bin\<name>.exe`
+/// is a hard link to `program` (the same file, so an upgraded Kodare's new file is linked again: its file ID differs),
+/// else a copy when the folders are on different volumes. A link in use by a running CLI cannot be replaced: the old
+/// one stays until the next terminal. The path a terminal runs it by: the program itself.
+#[cfg(windows)]
+fn link_into_windows(bin: &Path, name: &str, program: &Path) -> Option<PathBuf> {
+    use kodare_core::platform::os::identity;
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let link = bin.join(&file);
+    let id = identity(program)?;
+    if identity(&link) == Some(id) {
         return Some(program.to_path_buf());
     }
-    let temp = bin.join(format!(".{name}.{}", std::process::id()));
+    let temp = bin.join(format!(".{file}.{}", std::process::id()));
     let _ = std::fs::remove_file(&temp);
-    if std::os::unix::fs::symlink(program, &temp).is_err() {
+    let made =
+        std::fs::hard_link(program, &temp).or_else(|_| std::fs::copy(program, &temp).map(|_| ()));
+    if made.is_err() {
         return None;
     }
     if std::fs::rename(&temp, &link).is_err() {
         let _ = std::fs::remove_file(&temp);
-        return None;
+        return link.is_file().then(|| program.to_path_buf());
     }
     Some(program.to_path_buf())
 }
 
 /// Makes `path` an executable file (0700) holding `text`, replaced atomically unless it already is exactly that.
 fn write_script(path: &Path, text: &str) -> bool {
+    use kodare_core::platform::os::OpenOptionsExt;
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let current = std::fs::symlink_metadata(path)
         .ok()
         .filter(|m| m.is_file())
@@ -343,7 +376,8 @@ fn decision_env_for(
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
-    let program = exe_dir.as_ref().map(|d| d.join(DECISION_BIN));
+    let exe = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let program = exe_dir.as_ref().map(|d| d.join(exe(DECISION_BIN)));
     let runtime = crate::platform::runtime_dir();
     let bin = program
         .as_deref()
@@ -361,7 +395,7 @@ fn decision_env_for(
         crate::child_env::var_os("PATH"),
     );
     // `kodare-task` in the same private folder (T-TASK-b).
-    let task = exe_dir.as_ref().map(|d| d.join(TASK_BIN));
+    let task = exe_dir.as_ref().map(|d| d.join(exe(TASK_BIN)));
     let (task_set, task_remove) = task_env(bin.as_deref(), task.as_deref());
     set.extend(task_set);
     remove.extend(task_remove);
@@ -467,7 +501,7 @@ pub fn pty_spawn(
         }
     }
     let root = registry.root(&id)?;
-    let root = root.canonicalize().map_err(|e| AppError::io_at(&root, e))?;
+    let root = root.canonical().map_err(|e| AppError::io_at(&root, e))?;
     let project_id = registry.project_id(&id)?;
     crate::terminal_gate::check(
         crate::paths::config_dir().as_deref(),
@@ -680,7 +714,7 @@ pub(super) fn statuses(
                 registry
                     .root(&project)
                     .ok()
-                    .and_then(|r| r.canonicalize().ok())
+                    .and_then(|r| r.canonical().ok())
             })
             .clone();
         let (cwd, dir) = status_dirs(root.as_deref(), manager.cwd(&session_id).ok().flatten());
@@ -727,7 +761,7 @@ pub fn pty_cwd(
     session_id: String,
 ) -> AppResult<Option<String>> {
     let root = registry.root(&id)?;
-    let root = root.canonicalize().map_err(|e| AppError::io_at(&root, e))?;
+    let root = root.canonical().map_err(|e| AppError::io_at(&root, e))?;
     // A deleted directory reads as "<path> (deleted)"; record only directories that exist.
     Ok(manager
         .cwd(&session_id)?
@@ -743,10 +777,10 @@ mod status_dir_tests {
     fn the_header_folder_follows_the_shell_out_of_the_project() {
         // TASK-000131: `cd /tmp` left the header at the project's folder (the status had only the recorded cwd).
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dir.path().canonical().unwrap();
         std::fs::create_dir(root.join("src")).unwrap();
         let outside = tempfile::tempdir().unwrap();
-        let outside = outside.path().canonicalize().unwrap();
+        let outside = outside.path().canonical().unwrap();
         let s = |p: &Path| p.to_string_lossy().into_owned();
         assert_eq!(
             status_dirs(Some(&root), Some(root.join("src"))),
@@ -776,7 +810,7 @@ mod status_dir_tests {
     #[test]
     fn a_deleted_folder_is_shown_by_its_name_and_not_recorded() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dir.path().canonical().unwrap();
         let gone = root.join("gone (deleted)");
         assert_eq!(
             status_dirs(Some(&root), Some(gone)),

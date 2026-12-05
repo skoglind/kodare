@@ -1200,6 +1200,10 @@ describe("dependency watch and the pinned Rust toolchain (T-INV-10, SEC-01, STAB
       // The build job and the sbom job (T-INV-26).
       "release.yml: ${{ steps.rust.outputs.channel }}",
       "release.yml: ${{ steps.rust.outputs.channel }}",
+      // The Windows test, build and release jobs (TASK-000132).
+      "windows.yml: ${{ steps.rust.outputs.channel }}",
+      "windows.yml: ${{ steps.rust.outputs.channel }}",
+      "windows.yml: ${{ steps.rust.outputs.channel }}",
     ]);
     for (const w of workflows) {
       expect(w.text, w.name).not.toMatch(/toolchain: stable|rustup default stable/);
@@ -1232,9 +1236,9 @@ describe("dependency watch and the pinned Rust toolchain (T-INV-10, SEC-01, STAB
   });
 
   it("every workflow job runs only in the public repository (macOS builds also in the owner's private one)", () => {
-    // macos.yml's build, universal and rehearse and the packages rehearsal (run by hand) also run in the owner's private
-    // repository, to find problems before a release; the guard names no repository (the export allows no private
-    // name). Nothing else does.
+    // macos.yml's build, universal and rehearse, the packages rehearsal and windows.yml (the Windows study; all run by
+    // hand) also run in the owner's private repository, to find problems before a release; the guard names no
+    // repository (the export allows no private name). Nothing else does.
     const ownerOnly = new Set([
       "macos.yml: build",
       "macos.yml: universal",
@@ -1243,6 +1247,9 @@ describe("dependency watch and the pinned Rust toolchain (T-INV-10, SEC-01, STAB
       "packages-rehearsal.yml: flatpak",
       "packages-rehearsal.yml: flatpak-run",
       "packages-rehearsal.yml: snap",
+      "windows.yml: test",
+      "windows.yml: frontend",
+      "windows.yml: build",
     ]);
     for (const w of workflows) {
       const jobs = (parse(w.text) as { jobs: Record<string, { if?: string }> }).jobs;
@@ -1290,9 +1297,14 @@ describe("the Linux build base (T-INV-22, PLAT-02, DEC-000016)", () => {
           ? [...(m?.include?.map((i) => i.runner) ?? []), ...(m?.runner ?? [])]
           : [job["runs-on"]];
         expect(runners.length, `${file}: ${id}`).toBeGreaterThan(0);
-        // macos.yml's macOS jobs (TASK-000023) run on the macOS 15 images, Apple silicon and Intel.
+        // macos.yml's macOS jobs (TASK-000023) run on the macOS 15 images, Apple silicon and Intel; windows.yml's (the
+        // Windows study, TASK-000132) on Windows Server 2025, its attach job on Linux.
         const allowed =
-          file === "macos.yml" ? /^(ubuntu-24\.04|macos-15(-intel)?)$/ : /^ubuntu-24\.04(-arm)?$/;
+          file === "macos.yml"
+            ? /^(ubuntu-24\.04|macos-15(-intel)?)$/
+            : file === "windows.yml"
+              ? /^(windows-2025|ubuntu-24\.04)$/
+              : /^ubuntu-24\.04(-arm)?$/;
         for (const r of runners) expect(r, `${file}: ${id}`).toMatch(allowed);
       }
   });
@@ -2121,5 +2133,150 @@ describe("macOS (TASK-000023, TASK-000024, PLAT-13, PLAT-14)", () => {
     );
     for (const bin of ["kodare", "kodare-decision", "kodare-task"])
       expect(cask).toContain(`binary "#{appdir}/Kodare.app/Contents/MacOS/${bin}"`);
+  });
+});
+
+describe("Windows (TASK-000132)", () => {
+  type Step = {
+    uses?: string;
+    run?: string;
+    if?: string;
+    env?: Record<string, string>;
+    with?: Record<string, unknown>;
+  };
+  type Job = {
+    "runs-on": string;
+    if?: string;
+    needs?: string;
+    environment?: string;
+    permissions?: Record<string, string>;
+    steps: Step[];
+  };
+  const workflow = parse(read(".github/workflows/windows.yml")) as {
+    on: Record<string, unknown>;
+    permissions: Record<string, string>;
+    env: Record<string, string>;
+    jobs: Record<string, Job>;
+  };
+  const job = (id: string) => {
+    const j = workflow.jobs[id];
+    if (!j) throw new Error(`windows.yml has no job ${id}`);
+    return j;
+  };
+  const runs = (j: Job) => j.steps.map((s) => s.run ?? "").join("\n");
+
+  it("runs only when the owner starts it; read-only by default", () => {
+    expect(Object.keys(workflow.on)).toEqual(["workflow_dispatch"]);
+    expect(workflow.permissions).toEqual({ contents: "read" });
+  });
+
+  it("the jobs that build from any ref hold no secret and sign with a throw-away certificate only", () => {
+    for (const id of ["test", "frontend", "build"]) {
+      expect(JSON.stringify(job(id)), id).not.toMatch(/secrets\.|vars\.|id-token/);
+      expect(job(id).environment, id).toBeUndefined();
+    }
+    const r = runs(job("build"));
+    expect(r).toContain("./build/windows-sign.ps1 -Rehearse");
+    expect(r).toContain("KODARE_SIGN=rehearse build/release-windows.sh --sign");
+    expect(r).toContain("winget validate --manifest winget");
+  });
+
+  it("release and attach run for a release tag in the public repository, in the environment release", () => {
+    for (const id of ["release", "attach"]) {
+      expect(job(id).if, id).toBe(
+        "github.repository == 'skoglind/kodare' && startsWith(github.ref, 'refs/tags/v')",
+      );
+      expect(job(id).environment, id).toBe("release");
+    }
+    expect(job("attach").needs).toBe("release");
+    // The OIDC token (Artifact Signing) only where the build is signed; the release key only in attach.
+    expect(job("release").permissions).toEqual({ contents: "read", "id-token": "write" });
+    expect(job("attach").permissions).toEqual({ contents: "write" });
+    for (const [id, j] of Object.entries(workflow.jobs))
+      expect(JSON.stringify(j).includes("RPM_GPG"), id).toBe(id === "attach");
+    // The eSigner credentials (DEC-000058) reach one step only, which loads the certificate; it is unloaded always.
+    // The other secrets are identifiers (secrets because variables are unmasked in the public logs): the Azure IDs for
+    // azure/login and the signing route's names for the build.
+    const withSecrets = job("release").steps.filter((s) => JSON.stringify(s).includes("secrets."));
+    const names = (s: Step) => [...new Set(JSON.stringify(s).match(/secrets\.\w+/g) ?? [])].sort();
+    const esigner = withSecrets.filter((s) => JSON.stringify(s).includes("secrets.ES_"));
+    expect(esigner.map((s) => s.run)).toEqual(["./build/windows-esigner.ps1 load"]);
+    expect(names(esigner[0]!)).toEqual([
+      "secrets.ES_PASSWORD",
+      "secrets.ES_TOTP_SECRET",
+      "secrets.ES_USERNAME",
+    ]);
+    expect(
+      withSecrets
+        .flatMap(names)
+        .filter((n) => !n.startsWith("secrets.ES_"))
+        .sort(),
+    ).toEqual([
+      "secrets.AZURE_CLIENT_ID",
+      "secrets.AZURE_SUBSCRIPTION_ID",
+      "secrets.AZURE_TENANT_ID",
+      "secrets.WINDOWS_SIGN_ACCOUNT",
+      "secrets.WINDOWS_SIGN_ENDPOINT",
+      "secrets.WINDOWS_SIGN_PROFILE",
+      "secrets.WINDOWS_SIGN_THUMBPRINT",
+    ]);
+    // No variable but the switch: variables are printed unmasked in the public logs.
+    expect([...new Set(JSON.stringify(workflow).match(/vars\.\w+/g) ?? [])]).toEqual([
+      "vars.WINDOWS_SIGN",
+    ]);
+    const unload = job("release").steps.find((s) => s.run === "./build/windows-esigner.ps1 unload");
+    expect(unload?.if).toMatch(/^always\(\) && /);
+    const r = runs(job("release"));
+    // Unsigned while WINDOWS_SIGN is unset (DEC-000058: the first Windows releases), signed once a route is set.
+    expect(r).toContain(
+      'if [ -z "$ROUTE" ]; then\n  build/release-windows.sh --out release-assets',
+    );
+    expect(r).toContain("build/release-windows.sh --sign --out release-assets");
+    expect(r).toContain("$smoke.Signed = $true");
+    expect(r).toMatch(/""\)\n\s+# DEC-000058[^\n]*\n\s+echo "::notice::[^"]*released unsigned/);
+    // No build cache in the job that signs.
+    expect(JSON.stringify(job("release"))).not.toContain("rust-cache");
+  });
+
+  it("attach signs SHA256SUMS-windows with the release key and writes the winget manifests", () => {
+    const release = parse(read(".github/workflows/release.yml")) as { env: Record<string, string> };
+    expect(workflow.env.RELEASE_SIGNER_FINGERPRINT).toBe(release.env.RELEASE_SIGNER_FINGERPRINT);
+    const r = runs(job("attach"));
+    const order = [
+      "xargs sha256sum > SHA256SUMS-windows",
+      "build/signing-key.sh import",
+      "build/signing-key.sh sign-sums attach/SHA256SUMS-windows",
+      "gh release upload",
+      "build/winget-manifest.sh",
+    ].map((s) => r.indexOf(s));
+    expect(order.every((i) => i >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    // The stable names too: the README and the website link releases/latest/download/kodare-windows-x64-setup.exe.
+    expect(r).toContain(
+      "cp signed/kodare-*windows-x64-setup.exe signed/kodare-*windows-x64.zip attach/",
+    );
+    expect(r).toContain(
+      "test -f attach/kodare-windows-x64-setup.exe && test -f attach/kodare-windows-x64.zip",
+    );
+  });
+
+  it("build/release-windows.sh signs through build/windows-sign.ps1 and checks every signature", () => {
+    const sh = read("build/release-windows.sh");
+    expect(sh).toContain('\\"signCommand\\"');
+    expect(sh).toContain("build/windows-sign.ps1");
+    expect(sh).toMatch(/signed "\$f" \|\|/);
+    const ps = read("build/windows-sign.ps1");
+    // The Artifact Signing client is pinned by version and hash; every signature is timestamped and verified.
+    expect(ps).toMatch(/\$version = "\d+\.\d+\.\d+"/);
+    expect(ps).toMatch(/\$sha256 = "[0-9A-F]{64}"/);
+    expect(ps).toContain('"/tr", $timestamp');
+    expect(ps).toContain("verify /pa");
+    // The self-signed root is trusted only on a CI runner.
+    expect(ps).toContain("if (-not $env:GITHUB_ACTIONS)");
+    // eSigner CKA is pinned by version and hash, like the Artifact Signing client.
+    const cka = read("build/windows-esigner.ps1");
+    expect(cka).toMatch(/\$version = "\d+\.\d+\.\d+"/);
+    expect(cka).toMatch(/\$sha256 = "[0-9A-F]{64}"/);
+    expect(cka).toContain("Get-FileHash -Algorithm SHA256");
   });
 });

@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 use kodare_core::decisions::auto::{self, AutoLevel, AutoSetting};
 use kodare_core::decisions::model::QuestionAnswer;
 use kodare_core::decisions::validate::sha256_hex;
+use kodare_core::platform::os::Canonical;
 use kodare_lib::activity::{Activity, Key};
 use kodare_lib::aiws::lock::Locks;
 use kodare_lib::decisions::answer::{
@@ -81,7 +82,7 @@ fn qa(question: &str, options: &[&str], text: Option<&str>) -> QuestionAnswer {
 #[test]
 fn no_decision_write_changes_or_removes_an_existing_file() {
     let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path().canonicalize().unwrap();
+    let base = tmp.path().canonical().unwrap();
     let root = base.join("proj");
     let id = uuid::Uuid::new_v4();
     std::fs::create_dir_all(root.join(".kodare")).unwrap();

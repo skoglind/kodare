@@ -4,9 +4,6 @@ A Linux IDE built around [Claude Code](https://docs.anthropic.com/en/docs/claude
 terminals — the upper one runs Claude Code, the lower one is yours — and a docked Documents panel for code, Markdown,
 diffs, images and PDFs, all in project tabs. Website: <https://kodare.app>
 
-> **Beta.** Kodare is in beta: the first public releases are for trying it out and reporting what does not work
-> ([issues](https://github.com/skoglind/kodare/issues)). Keep your work in Git, as with any tool that edits files.
-
 ![Kodare with a project open: the Explorer, Claude Code in the upper terminal, a shell below and a document beside them](docs/images/overview.webp)
 
 - **Terminals first.** Real PTY terminals (xterm.js); every key except a short list of Kodare's own goes to the
@@ -176,6 +173,44 @@ updated with `brew upgrade --cask kodare`), listed in their own `SHA256SUMS-maco
 made from source: see `build/release-macos.sh` (unsigned; macOS then opens it only through System Settings › Privacy
 & Security › "Open Anyway").
 
+### Windows (unsigned)
+
+A native Windows build for Windows 10 22H2 and 11, x64: a per-user installer (no administrator)
+that installs into `%LOCALAPPDATA%\Kodare` and fetches Microsoft's WebView2 runtime if it is missing. It is **not
+signed** with a code-signing certificate yet, so Windows SmartScreen warns when you start the installer ("Windows
+protected your PC" › **More info** › **Run anyway**). Check the download first instead of trusting the warning away:
+the release lists the Windows files in `SHA256SUMS-windows`, signed by the release key above in
+`SHA256SUMS-windows.asc` (checked as `SHA256SUMS` below; in PowerShell `Get-FileHash kodare-windows-x64-setup.exe`
+shows the SHA-256). Releases from before the Windows build have no Windows files.
+
+```powershell
+Invoke-WebRequest -OutFile kodare-windows-x64-setup.exe https://github.com/skoglind/kodare/releases/latest/download/kodare-windows-x64-setup.exe
+.\kodare-windows-x64-setup.exe
+```
+
+The terminals run PowerShell (PowerShell 7 if installed); Git for Windows is recommended, as Claude Code's hooks and
+Kodare's statusline run in its Git Bash. Known limits on Windows: files cannot be dropped onto the Explorer from
+outside, Kodare does not create links (copying a folder that holds one stops part-way) and does not follow junctions,
+and updates are not installed for you (install the new release's installer over the old one).
+
+#### Windows through WSL2 (unofficial)
+
+The Linux Kodare can also run in WSL2 with WSLg, which shows Linux windows on the Windows desktop (Windows 11, or
+Windows 10 with the Store version of WSL). This route is **unofficial and not tested** by the project:
+
+```sh
+# In PowerShell: install WSL2 with Ubuntu, then start Ubuntu
+wsl --install -d Ubuntu
+# In Ubuntu: the .deb from the latest release
+curl -LO https://github.com/skoglind/kodare/releases/latest/download/kodare-amd64.deb
+sudo apt install ./kodare-amd64.deb
+kodare
+```
+
+Keep projects in the Linux file system (`~/…`), not under `/mnt/c`: files there are slow to reach and changes made
+from Windows are not noticed. Claude Code is installed inside Ubuntu too. Saved tokens (Jira, GitHub) need a keyring
+in the distribution (for example `gnome-keyring`); notifications and "Reveal in file manager" stay inside WSL.
+
 ### Updates
 
 The dnf and apt repositories update Kodare with the rest of the system; a .deb
@@ -214,7 +249,7 @@ changes, [SECURITY.md](SECURITY.md#release-signing) says how it is announced and
 
 - **Linux** with a graphical desktop. Developed and tested on Fedora (KDE Plasma on Wayland, x86_64 and aarch64).
   **Desktops:** KDE Plasma and GNOME on Wayland are tested (GNOME by the end-to-end tests on GNOME Shell; a full
-  GNOME session is on the manual checklist before the beta ends). X11 should work: the end-to-end tests also run
+  GNOME session is on the manual checklist). X11 should work: the end-to-end tests also run
   Kodare as an X11 client, but no X11 session has been tested as a whole (window placement, drag and drop from the
   file manager, notifications). Other desktops (Xfce, Cinnamon, Sway, …) are not tested.
   Before a release is published, its packages are installed and run in clean containers (`build/install-test.sh`):

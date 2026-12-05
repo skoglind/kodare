@@ -15,9 +15,10 @@
 //! - **Deleted**: `tasks/deleted.yaml` lists the IDs of the deleted tasks ([`parse_deleted`], [`emit_deleted`]) so no
 //!   new task ever takes one of them, as the archived IDs ([`retired_highest`]).
 
+use crate::platform::sys;
+use crate::platform::sys::{AsFd, BorrowedFd, OwnedFd};
 use std::ffi::OsStr;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -36,7 +37,7 @@ pub const ARCHIVE_DIR: &str = "archive";
 /// The record of deleted task IDs in `tasks/`.
 pub const DELETED_FILE: &str = "deleted.yaml";
 /// Mode of the folders the archive creates.
-const DIR_MODE: libc::mode_t = 0o755;
+const DIR_MODE: sys::mode_t = 0o755;
 const DAY_NANOS: i128 = 86_400 * 1_000_000_000;
 /// The most bytes one read of the whole archive takes (the files past it are left out).
 pub const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
@@ -73,18 +74,18 @@ fn sorted_names(dir: BorrowedFd) -> io::Result<Vec<std::ffi::OsString>> {
 }
 
 fn is_dir_at(dir: BorrowedFd, name: &OsStr) -> bool {
-    beneath::lstat_at(dir, name).is_ok_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR)
+    beneath::lstat_at(dir, name).is_ok_and(|st| st.st_mode & sys::S_IFMT == sys::S_IFDIR)
 }
 
 fn is_file_at(dir: BorrowedFd, name: &OsStr) -> bool {
-    beneath::lstat_at(dir, name).is_ok_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFREG)
+    beneath::lstat_at(dir, name).is_ok_and(|st| st.st_mode & sys::S_IFMT == sys::S_IFREG)
 }
 
 /// Opens folder `name` of `dir` (never through a link); `None` when it is missing.
 fn open_dir(dir: BorrowedFd, name: &OsStr) -> io::Result<Option<OwnedFd>> {
-    match beneath::open_child(dir, name, libc::O_RDONLY | libc::O_DIRECTORY) {
+    match beneath::open_child(dir, name, sys::O_RDONLY | sys::O_DIRECTORY) {
         Ok(fd) => Ok(Some(fd)),
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
+        Err(e) if e.raw_os_error() == Some(sys::ENOENT) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -124,7 +125,7 @@ pub fn index_at(dir: BorrowedFd) -> io::Result<Vec<Archived>> {
 /// Opens the tasks folder `rel` of the AI workspace `root` beneath it.
 fn open_tasks(root: &Path, rel: &Path) -> io::Result<OwnedFd> {
     let root_fd = beneath::open_root(root)?;
-    beneath::open_at(root_fd.as_fd(), rel, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+    beneath::open_at(root_fd.as_fd(), rel, sys::O_RDONLY | sys::O_DIRECTORY, 0)
 }
 
 /// [`index_at`] for the tasks folder `rel` of the AI workspace `root`.
@@ -222,7 +223,7 @@ pub fn emit_deleted(ids: &[String]) -> String {
 pub fn deleted_at(dir: BorrowedFd) -> io::Result<Vec<String>> {
     let name = std::ffi::OsString::from(DELETED_FILE);
     match beneath::lstat_at(dir, &name) {
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(Vec::new()),
+        Err(e) if e.raw_os_error() == Some(sys::ENOENT) => return Ok(Vec::new()),
         Err(e) => return Err(e),
         Ok(_) => {}
     }
@@ -321,14 +322,14 @@ fn ensure_dir(dir: BorrowedFd, name: &OsStr) -> io::Result<OwnedFd> {
         Ok(()) => {
             let _ = beneath::sync_dir(dir);
         }
-        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+        Err(e) if e.raw_os_error() == Some(sys::EEXIST) => {}
         Err(e) => return Err(e),
     }
-    beneath::open_child(dir, name, libc::O_RDONLY | libc::O_DIRECTORY)
+    beneath::open_child(dir, name, sys::O_RDONLY | sys::O_DIRECTORY)
 }
 
 /// Whether `a` and `b` are the same file.
-pub fn same_file(a: &libc::stat, b: &libc::stat) -> bool {
+pub fn same_file(a: &sys::stat, b: &sys::stat) -> bool {
     a.st_dev == b.st_dev && a.st_ino == b.st_ino
 }
 
@@ -339,7 +340,7 @@ pub(crate) fn move_into(dir: BorrowedFd, id: &str, year: &str) -> io::Result<()>
     let year_fd = ensure_dir(archive.as_fd(), OsStr::new(year))?;
     let name = std::ffi::OsString::from(file_name(id));
     match beneath::rename_at(dir, &name, year_fd.as_fd(), &name, true) {
-        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+        Err(e) if e.raw_os_error() == Some(sys::EINVAL) => {
             // No RENAME_NOREPLACE here: a hard link never replaces anything; then the folder's name goes.
             beneath::link_at(dir, &name, year_fd.as_fd(), &name)?;
             let _ = beneath::sync_dir(year_fd.as_fd());

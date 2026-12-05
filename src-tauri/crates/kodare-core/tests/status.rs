@@ -560,6 +560,7 @@ fn half_written_files_are_incomplete_for_two_seconds() {
     assert_eq!(get(&inbox, "DEC-000013").status, Status::Invalid);
 }
 
+#[cfg(unix)]
 #[test]
 fn non_regular_escaping_large_and_linked_files() {
     let tmp = workspace(&[
@@ -724,7 +725,7 @@ fn first_seen_cache_restart_and_edited_after_seen() {
 fn the_cache_is_never_written_through_a_link() {
     let project = tempfile::tempdir().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink(elsewhere.path(), project.path().join(".kodare")).unwrap();
+    kodare_core::platform::os::symlink(elsewhere.path(), project.path().join(".kodare")).unwrap();
     assert!(seen::save(project.path(), &SeenCache::default()).is_err());
     assert!(fs::read_dir(elsewhere.path()).unwrap().next().is_none());
 }

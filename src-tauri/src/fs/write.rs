@@ -3,15 +3,16 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
+use kodare_core::platform::sys::{self, AsFd};
 use serde::{Deserialize, Serialize};
 
 use super::beneath::{self, Parent};
 use super::guard::{beneath_error, resolve_in_root, shown};
 use super::read::{baseline_of, Baseline, READ_MAX};
 use crate::error::{AppError, AppResult};
+use kodare_core::platform::os::Canonical;
 
 /// The baseline the frontend last read or wrote (what it believes is on disk).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,7 +151,7 @@ fn new_file_target(root: &Path, rel: &Path) -> AppResult<PathBuf> {
             )));
         };
         let dir = dir
-            .canonicalize()
+            .canonical()
             .map_err(|_| AppError::NotFound(shown(rel)))?;
         if !dir.starts_with(root) {
             return Err(AppError::OutsideRoot(shown(rel)));
@@ -182,10 +183,10 @@ fn save(
     ));
     let mode = beneath::lstat_at(dir, &name)
         .ok()
-        .filter(|st| st.st_mode & libc::S_IFMT == libc::S_IFREG)
+        .filter(|st| st.st_mode & sys::S_IFMT == sys::S_IFREG)
         .map(|st| st.st_mode & 0o7777);
     let result = (|| {
-        let mut f = beneath::create_new(dir, &tmp, libc::O_WRONLY, 0o666)?;
+        let mut f = beneath::create_new(dir, &tmp, sys::O_WRONLY, 0o666)?;
         if let Some(mode) = mode {
             // fchmod with the `mode_t` itself (u32 on Linux, u16 on macOS).
             beneath::fchmod(f.as_fd(), mode)?;
@@ -254,6 +255,6 @@ fn open_existing(root: &Path, path: &Path) -> std::io::Result<fs::File> {
     beneath::open_file(
         root,
         path,
-        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW,
+        sys::O_RDONLY | sys::O_NONBLOCK | sys::O_NOFOLLOW,
     )
 }

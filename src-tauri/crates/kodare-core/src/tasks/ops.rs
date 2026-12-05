@@ -762,7 +762,7 @@ mod tests {
     #[test]
     fn the_whole_flow() {
         let tmp = tempfile::tempdir().unwrap();
-        let aiws = tmp.path().canonicalize().unwrap();
+        let aiws = crate::platform::os::canonicalize(tmp.path()).unwrap();
         let f = folder(&aiws);
         let now = SystemTime::now();
         let a = create(&f, &draft("A"), Actor::User, false, now).unwrap();
@@ -858,7 +858,7 @@ mod tests {
     #[test]
     fn edits_check_the_version_and_the_text() {
         let tmp = tempfile::tempdir().unwrap();
-        let aiws = tmp.path().canonicalize().unwrap();
+        let aiws = crate::platform::os::canonicalize(tmp.path()).unwrap();
         let f = folder(&aiws);
         let now = SystemTime::now();
         let t = create(&f, &draft("A"), Actor::User, false, now).unwrap();
@@ -909,7 +909,7 @@ mod tests {
     #[test]
     fn reorder_writes_only_the_order() {
         let tmp = tempfile::tempdir().unwrap();
-        let aiws = tmp.path().canonicalize().unwrap();
+        let aiws = crate::platform::os::canonicalize(tmp.path()).unwrap();
         let f = folder(&aiws);
         let now = SystemTime::now();
         for t in ["A", "B", "C"] {
@@ -939,7 +939,7 @@ mod tests {
     #[test]
     fn archive_by_hand_and_by_age_and_ids_never_reused() {
         let tmp = tempfile::tempdir().unwrap();
-        let aiws = tmp.path().canonicalize().unwrap();
+        let aiws = crate::platform::os::canonicalize(tmp.path()).unwrap();
         let f = folder(&aiws);
         let now = SystemTime::now();
         for t in ["A", "B", "C"] {
@@ -1012,7 +1012,7 @@ mod tests {
     #[test]
     fn an_interrupted_move_is_finished() {
         let tmp = tempfile::tempdir().unwrap();
-        let aiws = tmp.path().canonicalize().unwrap();
+        let aiws = crate::platform::os::canonicalize(tmp.path()).unwrap();
         let f = folder(&aiws);
         let now = SystemTime::now();
         create(&f, &draft("A"), Actor::User, false, now).unwrap();

@@ -122,10 +122,16 @@ fn a_message_names_its_path_first() {
     );
     #[cfg(target_os = "linux")]
     assert_eq!(exdev.to_string(), "Invalid cross-device link (os error 18)");
+    // The system's own text for the code: on Windows 5 is ERROR_ACCESS_DENIED.
+    let eio = Error::from_raw_os_error(libc::EIO);
     assert_eq!(
         write::backup_failed(rel(), &backup::source_error(Error::from_raw_os_error(libc::EIO)))
             .to_string(),
-        "Kodare could not make a backup of docs/sample.md before saving, so nothing was saved: the file could not \
-         be read (Input/output error (os error 5))"
+        format!(
+            "Kodare could not make a backup of docs/sample.md before saving, so nothing was saved: the file could not \
+             be read ({eio})"
+        )
     );
+    #[cfg(unix)]
+    assert_eq!(eio.to_string(), "Input/output error (os error 5)");
 }

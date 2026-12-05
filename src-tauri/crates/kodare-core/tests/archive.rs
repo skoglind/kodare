@@ -5,8 +5,8 @@
 
 mod common;
 
+use kodare_core::platform::sys::AsFd;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -71,6 +71,14 @@ fn listed(dir: &Path) -> Vec<String> {
     v
 }
 
+/// The file's inode (Windows: its file ID): the same file after a move.
+fn file_id(p: &Path) -> u64 {
+    let file = fs::File::open(p).unwrap();
+    kodare_core::fs::beneath::fstat(file.as_fd())
+        .unwrap()
+        .st_ino
+}
+
 #[test]
 fn used_marks_name_the_active_answer() {
     let tmp = workspace();
@@ -129,7 +137,7 @@ fn a_pass_moves_whole_decisions_with_their_bytes_and_history_reads_them() {
         .into_iter()
         .map(|n| {
             let p = dir.join(&n);
-            (n, fs::read(&p).unwrap(), fs::metadata(&p).unwrap().ino())
+            (n, fs::read(&p).unwrap(), file_id(&p))
         })
         .collect();
     let w = gate_external_folder(&dir).unwrap();
@@ -157,7 +165,7 @@ fn a_pass_moves_whole_decisions_with_their_bytes_and_history_reads_them() {
             dir.join("archive/2026").join(id).join(name)
         };
         assert_eq!(&fs::read(&at).unwrap(), bytes, "{name}");
-        assert_eq!(fs::metadata(&at).unwrap().ino(), *ino, "{name}");
+        assert_eq!(file_id(&at), *ino, "{name}");
     }
 
     // The folder's derivation: archived IDs are known (no warnings), not listed, counted.

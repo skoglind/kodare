@@ -8,7 +8,6 @@
 //! (F-T-M3-01-02). The frontend shows the lossy `name` from the listing.
 
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::{AppError, AppResult};
@@ -31,7 +30,7 @@ pub fn encode(rel: &Path) -> String {
             Some(s) => out.push_str(s),
             None => {
                 out.push(BYTES_PREFIX);
-                for b in name.as_bytes() {
+                for b in raw_name(name) {
                     out.push_str(&format!("{b:02x}"));
                 }
             }
@@ -54,20 +53,62 @@ pub fn decode(wire: &str) -> AppResult<PathBuf> {
                 let bytes = hex_bytes(hex).ok_or_else(invalid)?;
                 // Only names that are not UTF-8 have this form (one wire form per name), and never `.` or `..`
                 // (F-M3-S-05).
-                if bytes.is_empty()
-                    || bytes.contains(&0)
-                    || bytes.contains(&b'/')
-                    || std::str::from_utf8(&bytes).is_ok()
-                {
-                    return Err(invalid());
-                }
-                path.push(OsString::from_vec(bytes));
+                path.push(name_from_raw(bytes).ok_or_else(invalid)?);
             }
             None if component.contains('\0') => return Err(invalid()),
             None => path.push(component),
         }
     }
     Ok(path)
+}
+
+/// A name that is not Unicode, as bytes for the wire: its bytes on Unix; on Windows its UTF-16 code units (an
+/// unpaired surrogate is what makes such a name), little-endian.
+fn raw_name(name: &OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        std::os::unix::ffi::OsStrExt::as_bytes(name).to_vec()
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::ffi::OsStrExt::encode_wide(name)
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
+}
+
+/// The name [`raw_name`] gave `bytes`, or None when they are not one: empty, a NUL or a separator in it, or Unicode
+/// (such a name has its plain wire form instead).
+fn name_from_raw(bytes: Vec<u8>) -> Option<OsString> {
+    #[cfg(unix)]
+    {
+        if bytes.is_empty()
+            || bytes.contains(&0)
+            || bytes.contains(&b'/')
+            || std::str::from_utf8(&bytes).is_ok()
+        {
+            return None;
+        }
+        Some(std::os::unix::ffi::OsStringExt::from_vec(bytes))
+    }
+    #[cfg(windows)]
+    {
+        if bytes.is_empty() || bytes.len() % 2 != 0 {
+            return None;
+        }
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        if units
+            .iter()
+            .any(|&u| u == 0 || u == u16::from(b'/') || u == u16::from(b'\\'))
+            || String::from_utf16(&units).is_ok()
+        {
+            return None;
+        }
+        Some(std::os::windows::ffi::OsStringExt::from_wide(&units))
+    }
 }
 
 /// Strict lower-case hex (the only form [`encode`] produces), so each name has exactly one wire form.

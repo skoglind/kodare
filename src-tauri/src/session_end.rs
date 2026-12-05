@@ -8,15 +8,23 @@
 //! Shutdown: a logind delay inhibitor holds the shutdown until the same close has run ([`crate::platform::shutdown`]).
 //! Logout has no such signal natively: KDE either closes the window (the normal close) or systemd sends SIGTERM (manual
 //! check S-B6). In a Flatpak the Inhibit portal's session monitor runs the close at logout instead (TASK-000046).
+//!
+//! Windows (TASK-000132) has no POSIX signals, so nothing here is installed there: a logout or shutdown reaches the
+//! app as `WM_QUERYENDSESSION` / `WM_ENDSESSION` ([`crate::platform::shutdown`] runs the same close), `taskkill` without
+//! `/F` closes the window (the normal close path), and `taskkill /F` cannot be caught on any system. A console's
+//! Ctrl+C (only a development build started from one has a console) still ends the process at once.
 
+#[cfg(unix)]
 use std::io::Read;
 
 use tauri::{AppHandle, Runtime};
 
 /// The signals that end the session gracefully.
+#[cfg(unix)]
 pub const SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
 
 /// A readable name for `signal`.
+#[cfg(unix)]
 pub fn signal_name(signal: libc::c_int) -> &'static str {
     match signal {
         libc::SIGTERM => "SIGTERM",
@@ -28,6 +36,7 @@ pub fn signal_name(signal: libc::c_int) -> &'static str {
 }
 
 /// Installs handlers for `signals` and calls `on_signal` with each one received, on a thread of its own.
+#[cfg(unix)]
 pub fn watch_signals(
     signals: &[libc::c_int],
     mut on_signal: impl FnMut(libc::c_int) + Send + 'static,
@@ -59,15 +68,8 @@ pub fn watch_signals(
 /// Starts the signal handling and the session-end inhibitor (logind, or the portal in a Flatpak) for the app (from `setup`). Failures are logged: Kodare then
 /// ends on these signals as before.
 pub fn start<R: Runtime>(app: &AppHandle<R>) {
-    let handle = app.clone();
-    if let Err(e) = watch_signals(&SIGNALS, move |signal| {
-        crate::window::session_end(&handle, signal_name(signal));
-    }) {
-        crate::diag_warn!(
-            "session-end",
-            "kodare: cannot handle SIGTERM; a logout may lose unsaved state: {e}"
-        );
-    }
+    #[cfg(unix)]
+    watch_session_signals(app);
     let handle = app.clone();
     let _ = std::thread::Builder::new()
         .name("kodare-session-end".into())
@@ -77,4 +79,18 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
                 crate::diag_warn!("session-end", "kodare: no session-end inhibitor ({e})");
             }
         });
+}
+
+/// [`SIGNALS`] run the close path with a deadline (Unix: Windows has no signals, see the module's notes).
+#[cfg(unix)]
+fn watch_session_signals<R: Runtime>(app: &AppHandle<R>) {
+    let handle = app.clone();
+    if let Err(e) = watch_signals(&SIGNALS, move |signal| {
+        crate::window::session_end(&handle, signal_name(signal));
+    }) {
+        crate::diag_warn!(
+            "session-end",
+            "kodare: cannot handle SIGTERM; a logout may lose unsaved state: {e}"
+        );
+    }
 }

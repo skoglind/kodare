@@ -197,7 +197,7 @@ pub fn inspect(status: &AiwsStatus, project_id: &uuid::Uuid, root: &Path) -> Opt
 
 /// The AI workspace's path must still lead where its confirmation was checked (D-112, D-127 (7)).
 fn check_unchanged(status: &AiwsStatus) -> AppResult<()> {
-    match status.abs.canonicalize() {
+    match crate::platform::os::canonicalize(&status.abs) {
         Ok(c) if c == status.canonical => Ok(()),
         _ => Err(AppError::Unavailable(format!(
             "the AI workspace {} changed while its owner record was written; try again",
@@ -349,21 +349,23 @@ mod tests {
     #[test]
     fn parses_only_a_well_formed_record() {
         let id = uuid::Uuid::new_v4();
-        let ok = format!(r#"{{ "version": 1, "projectId": "{id}", "projectRoot": "/home/u/p" }}"#);
+        // An absolute folder, JSON-escaped.
+        let p = if cfg!(windows) { r"C:\\p" } else { "/p" };
+        let ok = format!(r#"{{ "version": 1, "projectId": "{id}", "projectRoot": "{p}" }}"#);
         assert_eq!(parse(ok.as_bytes()).unwrap().project_id, id);
         let extra = format!(
-            r#"{{ "version": 1, "projectId": "{id}", "projectRoot": "/p", "note": "kept out" }}"#
+            r#"{{ "version": 1, "projectId": "{id}", "projectRoot": "{p}", "note": "kept out" }}"#
         );
         assert!(parse(extra.as_bytes()).is_ok());
         for bad in [
             "{ not json".to_owned(),
             r#"{ "projectId": "x" }"#.to_owned(),
-            format!(r#"{{ "version": 2, "projectId": "{id}", "projectRoot": "/p" }}"#),
-            format!(r#"{{ "version": "1", "projectId": "{id}", "projectRoot": "/p" }}"#),
-            r#"{ "version": 1, "projectId": "not-a-uuid", "projectRoot": "/p" }"#.to_owned(),
+            format!(r#"{{ "version": 2, "projectId": "{id}", "projectRoot": "{p}" }}"#),
+            format!(r#"{{ "version": "1", "projectId": "{id}", "projectRoot": "{p}" }}"#),
+            format!(r#"{{ "version": 1, "projectId": "not-a-uuid", "projectRoot": "{p}" }}"#),
             format!(r#"{{ "version": 1, "projectId": "{id}", "projectRoot": 7 }}"#),
             format!(r#"{{ "version": 1, "projectId": "{id}", "projectRoot": "rel/p" }}"#),
-            format!(r#"{{ "version": 1, "projectId": "{id}", "projectRoot": "/p\u001b[2J" }}"#),
+            format!(r#"{{ "version": 1, "projectId": "{id}", "projectRoot": "{p}\u001b[2J" }}"#),
             format!(r#"{{ "version": 1, "projectId": "{id}" }}"#),
             "[]".to_owned(),
         ] {

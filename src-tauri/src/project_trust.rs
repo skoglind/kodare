@@ -1,6 +1,7 @@
 //! Project trust (D-135): the Tauri commands. The record and its readers live in [`kodare_core::project_trust`]
 //! (T-DEC-01) and are re-exported here.
 
+use kodare_core::platform::os::Canonical;
 use tauri::State;
 
 pub use kodare_core::project_trust::*;
@@ -36,7 +37,7 @@ pub fn project_trust_set(
     let config = crate::paths::config_dir();
     let after = set_at(config.as_deref(), &project, &root, trusted)?;
     if !trusted {
-        let canonical = root.canonicalize().unwrap_or(root);
+        let canonical = root.canonical().unwrap_or(root);
         gate.stop(&canonical);
         if let Some(dir) = config.as_deref() {
             terminal_gate::forget(dir, &canonical)?;

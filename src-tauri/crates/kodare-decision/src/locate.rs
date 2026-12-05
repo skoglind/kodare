@@ -6,6 +6,7 @@
 //! settings, the confirmations and the project trust from Kodare's config directory). Nothing is created: not
 //! `.kodare/`, not the AI workspace, not `decisions/` (AC-M6-09).
 
+use kodare_core::platform::os::Canonical;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -93,7 +94,7 @@ pub fn locate(inputs: &Inputs<'_>) -> Result<Location, String> {
             ));
         }
         let root = root
-            .canonicalize()
+            .canonical()
             .map_err(|e| format!("the project ${ENV_PROJECT} names, {}: {e}", root.display()))?;
         if std::fs::symlink_metadata(root.join(KODARE_DIR).join(PROJECT_FILE)).is_err() {
             return Err(format!(
@@ -137,7 +138,7 @@ fn project_above(cwd: &Path) -> Option<PathBuf> {
 fn from_project(inputs: &Inputs<'_>) -> Result<Location, String> {
     let cwd = inputs
         .cwd
-        .canonicalize()
+        .canonical()
         .map_err(|e| format!("the current folder {}: {e}", inputs.cwd.display()))?;
     let Some(root) = project_above(&cwd) else {
         return Err(format!(
@@ -239,9 +240,10 @@ mod tests {
     fn the_environment_comes_next() {
         let tmp = tempfile::tempdir().unwrap();
         let mut i = inputs(tmp.path(), tmp.path());
-        i.env_aiws = Some(OsStr::new("/ai/p"));
+        let abs = if cfg!(windows) { r"C:\ai\p" } else { "/ai/p" };
+        i.env_aiws = Some(OsStr::new(abs));
         let got = locate(&i).unwrap();
-        assert_eq!(got.decisions, PathBuf::from("/ai/p/decisions"));
+        assert_eq!(got.decisions, Path::new(abs).join("decisions"));
         assert_eq!(got.source, Source::Env);
         i.env_aiws = Some(OsStr::new("relative"));
         assert!(locate(&i).unwrap_err().contains("absolute"));
@@ -376,7 +378,7 @@ mod tests {
     impl CanonicalizeOrCreate for PathBuf {
         fn canonicalize_or_create(&self) -> PathBuf {
             std::fs::create_dir_all(self).unwrap();
-            self.canonicalize().unwrap()
+            kodare_core::platform::os::canonicalize(self).unwrap()
         }
     }
 }

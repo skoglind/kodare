@@ -4,11 +4,11 @@
 //! state files 0600 (SEC-09; `persist::atomic_write_private`). Existing ones are tightened at start
 //! ([`tighten_config_dir`]).
 
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use crate::platform::os;
 use std::path::{Path, PathBuf};
 
 pub use crate::xdg::config_dir;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::xdg::config_dir_from;
 
 /// Returns the config directory, creating it (0700) if needed.
@@ -29,7 +29,11 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    match builder.create(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
         other => other,
     }
@@ -39,7 +43,6 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 /// start, for folders and files made before Kodare created them private. Only what the user owns, never through a
 /// symbolic link (a dotfile repository's links and their targets are left alone); best effort.
 pub fn tighten_config_dir(dir: &Path) {
-    let uid = unsafe { libc::geteuid() };
     let tighten = |path: &Path, want_dir: bool| {
         let Ok(meta) = std::fs::symlink_metadata(path) else {
             return;
@@ -49,9 +52,9 @@ pub fn tighten_config_dir(dir: &Path) {
         } else {
             meta.is_file()
         };
-        let mode = meta.permissions().mode() & 0o7777;
-        if kind_ok && meta.uid() == uid && mode & 0o077 != 0 {
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & !0o077));
+        let mode = os::mode_of(&meta);
+        if kind_ok && os::private_owner_ok(&meta) && mode & 0o077 != 0 {
+            let _ = os::set_mode(path, mode & !0o077);
         }
     };
     tighten(dir, true);
@@ -63,32 +66,39 @@ pub fn tighten_config_dir(dir: &Path) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(unix)]
     #[test]
     fn prefers_absolute_xdg_config_home() {
         let got = config_dir_from(Some("/x/cfg".into()), Some("/home/u".into()));
         assert_eq!(got, Some(PathBuf::from("/x/cfg/kodare")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn ignores_relative_xdg_and_falls_back_to_home() {
         let got = config_dir_from(Some("rel".into()), Some("/home/u".into()));
         assert_eq!(got, Some(PathBuf::from("/home/u/.config/kodare")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn none_without_usable_base() {
         assert_eq!(config_dir_from(None, None), None);
         assert_eq!(config_dir_from(None, Some("rel".into())), None);
     }
 
+    #[cfg(unix)]
     fn mode(p: &Path) -> u32 {
         std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_config_folder_is_created_private_and_its_parents_as_usual() {
         let tmp = tempfile::tempdir().unwrap();
@@ -102,6 +112,7 @@ mod tests {
         assert_eq!(mode(&dir), 0o750);
     }
 
+    #[cfg(unix)]
     #[test]
     fn tightening_removes_group_and_other_bits_but_not_through_links() {
         let tmp = tempfile::tempdir().unwrap();

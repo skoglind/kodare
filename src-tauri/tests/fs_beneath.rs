@@ -4,11 +4,12 @@
 //! operation runs never lets it read, write or create outside the root — nor list names or search text from there
 //! (T-P10-07).
 
-use std::os::unix::fs::symlink;
+use kodare_core::platform::os::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::error::AppError;
 use kodare_lib::fs::beneath::{detect, with_resolver, Resolver};
 use kodare_lib::fs::exclude::Exclude;
@@ -27,7 +28,7 @@ struct Tree {
 
 fn tree() -> Tree {
     let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path().canonicalize().unwrap();
+    let base = tmp.path().canonical().unwrap();
     let root = base.join("proj");
     let out = base.join("out");
     std::fs::create_dir_all(root.join("a/b")).unwrap();

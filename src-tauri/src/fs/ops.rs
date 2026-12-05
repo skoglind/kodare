@@ -13,9 +13,9 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::ErrorKind;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+
+use kodare_core::platform::sys::{self, AsFd, BorrowedFd, OwnedFd};
 
 use super::beneath::{self, Parent};
 use super::guard::{
@@ -24,6 +24,7 @@ use super::guard::{
 };
 use super::relpath;
 use crate::error::{AppError, AppResult};
+use crate::os_bytes;
 use kodare_core::decisions::protect::Protected;
 
 /// Creates an empty file `name` in directory `dir`; returns its wire path.
@@ -31,7 +32,7 @@ pub fn create_file(root: &Path, dir: &Path, name: &str) -> AppResult<String> {
     let path = resolve_new(root, dir, name)?;
     let Parent { dir: at, name: n } =
         beneath::parent(root, &path).map_err(|e| create_error(dir, name, e))?;
-    beneath::create_new(at.as_fd(), &n, libc::O_WRONLY, 0o666)
+    beneath::create_new(at.as_fd(), &n, sys::O_WRONLY, 0o666)
         .map_err(|e| create_error(dir, name, e))?;
     Ok(relpath::encode(&plain_rel(root, dir, &path)))
 }
@@ -99,7 +100,7 @@ pub fn move_entry(root: &Path, rel: &Path, to_dir: &Path) -> AppResult<String> {
     let from = entry_dir(root, &entry)?;
     let to = open_target(root, &dest_dir, rel, to_dir)?;
     beneath::rename_at(from.as_fd(), &entry.name, to.as_fd(), &entry.name, true).map_err(|e| {
-        if e.raw_os_error() == Some(libc::EXDEV) {
+        if e.raw_os_error() == Some(sys::EXDEV) {
             AppError::Io(format!(
                 "{} cannot be moved to another file system",
                 shown(rel)
@@ -290,7 +291,7 @@ pub fn duplicate_name(name: &OsStr, n: usize, is_dir: bool) -> OsString {
     } else {
         format!(" copy {n}")
     };
-    let bytes = name.as_bytes();
+    let bytes = os_bytes::bytes(name);
     let split = if is_dir {
         None
     } else {
@@ -308,7 +309,7 @@ pub fn duplicate_name(name: &OsStr, n: usize, is_dir: bool) -> OsString {
             out.extend_from_slice(suffix.as_bytes());
         }
     }
-    OsString::from_vec(out)
+    os_bytes::from_pieces(out)
 }
 
 /// The directory holding `entry`, opened beneath the root (J16).
@@ -423,12 +424,12 @@ fn copy_level(
     };
     let st = beneath::lstat_at(src_dir, src)?;
     let mode = st.st_mode & 0o7777;
-    match st.st_mode & libc::S_IFMT {
-        libc::S_IFLNK => {
+    match st.st_mode & sys::S_IFMT {
+        sys::S_IFLNK => {
             beneath::symlink_at(&beneath::readlink_at(src_dir, src)?, dst_dir, dst)
                 .map_err(exists)?;
         }
-        libc::S_IFDIR => {
+        sys::S_IFDIR => {
             // Private while filling (a 0700 folder's files must not be readable through a 0755 copy meanwhile); its
             // own mode is set at the end (F-M3-S-07).
             beneath::mkdir_at(dst_dir, dst, 0o700).map_err(exists)?;
@@ -439,10 +440,10 @@ fn copy_level(
                 CopyError::Io(e) | CopyError::Partial(e) => CopyError::Partial(e),
             };
             let io = |e: std::io::Error| partial(CopyError::Io(e));
-            let from = beneath::open_child(src_dir, src, libc::O_RDONLY | libc::O_DIRECTORY)
-                .map_err(io)?;
-            let to = beneath::open_child(dst_dir, dst, libc::O_RDONLY | libc::O_DIRECTORY)
-                .map_err(io)?;
+            let from =
+                beneath::open_child(src_dir, src, sys::O_RDONLY | sys::O_DIRECTORY).map_err(io)?;
+            let to =
+                beneath::open_child(dst_dir, dst, sys::O_RDONLY | sys::O_DIRECTORY).map_err(io)?;
             for name in beneath::list(from.as_fd()).map_err(io)? {
                 copy_level(
                     from.as_fd(),
@@ -457,16 +458,16 @@ fn copy_level(
             }
             beneath::fchmod(to.as_fd(), mode).map_err(io)?;
         }
-        libc::S_IFREG => {
+        sys::S_IFREG => {
             let mut from = File::from(beneath::open_child(
                 src_dir,
                 src,
-                libc::O_RDONLY | libc::O_NONBLOCK,
+                sys::O_RDONLY | sys::O_NONBLOCK,
             )?);
             if !from.metadata()?.is_file() {
                 return Ok(());
             }
-            let mut to = beneath::create_new(dst_dir, dst, libc::O_WRONLY, mode).map_err(exists)?;
+            let mut to = beneath::create_new(dst_dir, dst, sys::O_WRONLY, mode).map_err(exists)?;
             // At most the remaining byte budget (+1 to notice going over it).
             let copied = std::io::copy(
                 &mut std::io::Read::take(&mut from, budget.bytes + 1),
@@ -530,7 +531,7 @@ pub(crate) fn op_error(rel: &Path, e: impl Into<OpError>) -> AppError {
             ErrorKind::NotFound => AppError::NotFound(shown(rel)),
             ErrorKind::PermissionDenied => AppError::NotWritable(format!("{}: {e}", shown(rel))),
             // renameat2(RENAME_NOREPLACE) is not supported everywhere (NFS, some FUSE) (F-T-M3-02-10).
-            _ if e.raw_os_error() == Some(libc::EINVAL) => AppError::Unavailable(format!(
+            _ if e.raw_os_error() == Some(sys::EINVAL) => AppError::Unavailable(format!(
                 "{}: this file system does not support renaming without overwriting; nothing was changed",
                 shown(rel)
             )),
@@ -584,7 +585,10 @@ mod tests {
                 std::io::Error::from(ErrorKind::AlreadyExists)
             )
             .to_string(),
-            "docs/a.txt already exists"
+            format!(
+                "{} already exists",
+                Path::new("docs").join("a.txt").display()
+            )
         );
     }
 }

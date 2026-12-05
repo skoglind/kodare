@@ -1,9 +1,12 @@
 //! Writing and file operations on temporary trees (AC-M3-03, -04, -05, -08, -28, -29; D-029, D-035).
 
+use kodare_core::platform::os::symlink;
 use std::ffi::OsStr;
-use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::error::AppError;
 use kodare_lib::fs::ops::MAX_COPY_ENTRIES;
 use kodare_lib::fs::ops::{
@@ -23,7 +26,7 @@ struct Tree {
 
 fn tree() -> Tree {
     let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path().canonicalize().unwrap();
+    let base = tmp.path().canonical().unwrap();
     let root = base.join("proj");
     std::fs::create_dir_all(root.join("sub/deep")).unwrap();
     std::fs::create_dir_all(root.join("other")).unwrap();
@@ -281,6 +284,7 @@ fn copy_and_duplicate_never_overwrite() {
 }
 
 // AC-M3-29: links are copied as links, never followed; modes are kept.
+#[cfg(unix)] // Windows: a copy cannot make a link (`symlink_at` is EOPNOTSUPP there: it needs a privilege)
 #[test]
 fn copies_keep_links_and_modes() {
     let t = tree();
@@ -288,11 +292,7 @@ fn copies_keep_links_and_modes() {
     symlink(t.base.join("outside/secret"), t.root.join("pkg/out")).unwrap();
     symlink(t.base.join("outside"), t.root.join("pkg/out-dir")).unwrap();
     std::fs::write(t.root.join("pkg/run.sh"), "#!/bin/sh\n").unwrap();
-    std::fs::set_permissions(
-        t.root.join("pkg/run.sh"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    kodare_core::platform::os::set_mode(t.root.join("pkg/run.sh"), 0o755).unwrap();
     assert_eq!(duplicate(&t.root, p("pkg")).unwrap(), "pkg copy");
     let copied = t.root.join("pkg copy");
     assert_eq!(
@@ -303,11 +303,9 @@ fn copies_keep_links_and_modes() {
         .unwrap()
         .file_type()
         .is_symlink());
+    #[cfg(unix)]
     assert_eq!(
-        std::fs::metadata(copied.join("run.sh"))
-            .unwrap()
-            .permissions()
-            .mode()
+        kodare_core::platform::os::mode_of(&std::fs::metadata(copied.join("run.sh")).unwrap())
             & 0o777,
         0o755
     );
@@ -381,6 +379,7 @@ fn trash_info_encodes_the_path() {
 // T-INV-04, DOC-15: a read-only file is reported as such (the tab asks before the first change), and a save the user
 // confirmed replaces it keeping its mode bits.
 #[test]
+#[cfg(unix)] // mode bits
 fn a_read_only_file_is_reported_and_keeps_its_mode_when_saved() {
     let t = tree();
     let read_only = |rel: &str| match read_file(&t.root, p(rel)).unwrap() {
@@ -388,7 +387,7 @@ fn a_read_only_file_is_reported_and_keeps_its_mode_when_saved() {
         other => panic!("{rel}: {other:?}"),
     };
     assert!(!read_only("a.md"));
-    std::fs::set_permissions(t.root.join("a.md"), std::fs::Permissions::from_mode(0o444)).unwrap();
+    kodare_core::platform::os::set_mode(t.root.join("a.md"), 0o444).unwrap();
     // Root may write anything: then the file is not read-only for it.
     let root = unsafe { libc::geteuid() } == 0;
     assert_eq!(read_only("a.md"), !root);
@@ -398,10 +397,7 @@ fn a_read_only_file_is_reported_and_keeps_its_mode_when_saved() {
         WriteOutcome::Saved { .. }
     ));
     assert_eq!(std::fs::read(t.root.join("a.md")).unwrap(), b"new\n");
-    let mode = std::fs::metadata(t.root.join("a.md"))
-        .unwrap()
-        .permissions()
-        .mode()
+    let mode = kodare_core::platform::os::mode_of(&std::fs::metadata(t.root.join("a.md")).unwrap())
         & 0o777;
     assert_eq!(mode, 0o444);
 }
@@ -410,6 +406,7 @@ fn a_read_only_file_is_reported_and_keeps_its_mode_when_saved() {
 // read-only folder it fails with NotWritable saying so — for an existing file and for a new one — and leaves the file
 // as it was, with no temp file behind.
 #[test]
+#[cfg(unix)] // a read-only folder by its mode bits
 fn a_save_into_a_read_only_folder_says_why_and_changes_nothing() {
     let t = tree();
     // Root may write anything: there is nothing to refuse.
@@ -418,7 +415,7 @@ fn a_save_into_a_read_only_folder_says_why_and_changes_nothing() {
     }
     let expected = expected_of(&t.root, "sub/b.txt");
     let folder = t.root.join("sub");
-    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    kodare_core::platform::os::set_mode(&folder, 0o555).unwrap();
     let existing = write_file(&t.root, p("sub/b.txt"), "new\n", Some(&expected), false);
     let forced = write_file(&t.root, p("sub/b.txt"), "new\n", None, true);
     let created = write_file(&t.root, p("sub/new.txt"), "new\n", None, false);
@@ -426,7 +423,7 @@ fn a_save_into_a_read_only_folder_says_why_and_changes_nothing() {
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    kodare_core::platform::os::set_mode(&folder, 0o755).unwrap();
     for (what, result) in [("existing", existing), ("forced", forced), ("new", created)] {
         match result {
             Err(AppError::NotWritable(message)) => {
@@ -448,17 +445,22 @@ fn a_save_into_a_read_only_folder_says_why_and_changes_nothing() {
 #[test]
 fn write_with_a_matching_baseline() {
     let t = tree();
-    std::fs::set_permissions(t.root.join("a.md"), std::fs::Permissions::from_mode(0o640)).unwrap();
+    kodare_core::platform::os::set_mode(t.root.join("a.md"), 0o640).unwrap();
     let expected = expected_of(&t.root, "a.md");
-    let ino_before = std::fs::metadata(t.root.join("a.md")).unwrap().ino();
+    let ino_before = kodare_core::platform::os::identity(&t.root.join("a.md")).unwrap();
     let baseline = match write_file(&t.root, p("a.md"), "new\n", Some(&expected), false).unwrap() {
         WriteOutcome::Saved { baseline } => baseline,
         other => panic!("{other:?}"),
     };
     assert_eq!(std::fs::read(t.root.join("a.md")).unwrap(), b"new\n");
     // Atomic: a new inode replaced the old one; mode kept; baseline describes the new content.
+    #[cfg(unix)]
     let meta = std::fs::metadata(t.root.join("a.md")).unwrap();
-    assert_ne!(meta.ino(), ino_before);
+    assert_ne!(
+        kodare_core::platform::os::identity(&t.root.join("a.md")).unwrap(),
+        ino_before
+    );
+    #[cfg(unix)]
     assert_eq!(meta.permissions().mode() & 0o777, 0o640);
     let reread = expected_of(&t.root, "a.md");
     assert_eq!(
@@ -521,21 +523,15 @@ fn write_conflicts() {
 fn write_through_links() {
     let t = tree();
     symlink("sub/b.txt", t.root.join("link.txt")).unwrap();
-    std::fs::set_permissions(
-        t.root.join("sub/b.txt"),
-        std::fs::Permissions::from_mode(0o640),
-    )
-    .unwrap();
+    kodare_core::platform::os::set_mode(t.root.join("sub/b.txt"), 0o640).unwrap();
     let expected = expected_of(&t.root, "link.txt");
     assert!(matches!(
         write_file(&t.root, p("link.txt"), "via link\n", Some(&expected), false).unwrap(),
         WriteOutcome::Saved { .. }
     ));
+    #[cfg(unix)]
     assert_eq!(
-        std::fs::metadata(t.root.join("sub/b.txt"))
-            .unwrap()
-            .permissions()
-            .mode()
+        kodare_core::platform::os::mode_of(&std::fs::metadata(t.root.join("sub/b.txt")).unwrap())
             & 0o777,
         0o640
     );
@@ -674,31 +670,27 @@ fn renames_never_replace_a_dangling_link() {
 #[test]
 fn copy_edge_cases() {
     let t = tree();
-    // A special file is refused, nothing is created.
-    let fifo = std::ffi::CString::new(t.root.join("pipe").as_os_str().as_encoded_bytes()).unwrap();
-    // SAFETY: mkfifo with a valid NUL-terminated path.
-    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-    assert_eq!(kind(duplicate(&t.root, p("pipe"))), "Invalid");
-    assert!(!t.root.join("pipe copy").exists());
-    // A partial copy is reported as such.
-    std::fs::create_dir(t.root.join("locked")).unwrap();
-    std::fs::write(t.root.join("locked/secret"), "x").unwrap();
-    std::fs::set_permissions(
-        t.root.join("locked/secret"),
-        std::fs::Permissions::from_mode(0o000),
-    )
-    .unwrap();
-    let err = duplicate(&t.root, p("locked")).unwrap_err();
-    std::fs::set_permissions(
-        t.root.join("locked/secret"),
-        std::fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
-    assert!(
-        err.to_string()
-            .contains("incomplete copy was left at locked copy"),
-        "{err}"
-    );
+    // Unix: a special file (a FIFO) is refused, nothing is created; a partial copy (an unreadable file by its mode)
+    // is reported as such. Windows has neither in the file system.
+    #[cfg(unix)]
+    {
+        let fifo =
+            std::ffi::CString::new(t.root.join("pipe").as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: mkfifo with a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(kind(duplicate(&t.root, p("pipe"))), "Invalid");
+        assert!(!t.root.join("pipe copy").exists());
+        std::fs::create_dir(t.root.join("locked")).unwrap();
+        std::fs::write(t.root.join("locked/secret"), "x").unwrap();
+        kodare_core::platform::os::set_mode(t.root.join("locked/secret"), 0o000).unwrap();
+        let err = duplicate(&t.root, p("locked")).unwrap_err();
+        kodare_core::platform::os::set_mode(t.root.join("locked/secret"), 0o600).unwrap();
+        assert!(
+            err.to_string()
+                .contains("incomplete copy was left at locked copy"),
+            "{err}"
+        );
+    }
     // Too many entries are refused before anything is created.
     std::fs::create_dir(t.root.join("many")).unwrap();
     for i in 0..MAX_COPY_ENTRIES {
@@ -709,10 +701,14 @@ fn copy_edge_cases() {
     // A created entry's path never contains `.` / `..`.
     assert_eq!(create_file(&t.root, p("sub/.."), "x.md").unwrap(), "x.md");
     assert_eq!(create_dir(&t.root, p("./sub"), "y").unwrap(), "sub/y");
-    // A link to a directory is named like a directory.
-    std::fs::create_dir(t.root.join("v1.2-real")).unwrap();
-    symlink("v1.2-real", t.root.join("v1.2")).unwrap();
-    assert_eq!(duplicate(&t.root, p("v1.2")).unwrap(), "v1.2 copy");
+    // A link to a directory is named like a directory (Unix: a copy cannot make a link on Windows, where
+    // `symlink_at` is EOPNOTSUPP).
+    #[cfg(unix)]
+    {
+        std::fs::create_dir(t.root.join("v1.2-real")).unwrap();
+        symlink("v1.2-real", t.root.join("v1.2")).unwrap();
+        assert_eq!(duplicate(&t.root, p("v1.2")).unwrap(), "v1.2 copy");
+    }
 }
 
 // F-T-M3-02-01/-02: the trash of another file system (project at a drive's top): relative `Path=`, and a hostile
@@ -729,7 +725,7 @@ fn file_system_trash() {
     let info = std::fs::read_to_string(dir.join("info/a.md.trashinfo")).unwrap();
     assert!(info.contains("\nPath=proj/a.md\n"), "{info}");
     assert_eq!(
-        std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        kodare_core::platform::os::mode_of(&std::fs::metadata(&dir).unwrap()) & 0o777,
         0o700
     );
 
@@ -752,7 +748,7 @@ fn file_system_trash() {
     // A sticky shared `.Trash` is used; a non-sticky one is not.
     let top = t.base.join("top-shared");
     std::fs::create_dir_all(top.join(".Trash")).unwrap();
-    std::fs::set_permissions(top.join(".Trash"), std::fs::Permissions::from_mode(0o1777)).unwrap();
+    kodare_core::platform::os::set_mode(top.join(".Trash"), 0o1777).unwrap();
     assert_eq!(
         topdir_trash(&top).unwrap(),
         top.join(format!(".Trash/{uid}"))
@@ -766,9 +762,9 @@ fn file_system_trash() {
 
     // A failed move into the trash removes the reserved info file and leaves the entry.
     let files = dir.join("files");
-    std::fs::set_permissions(&files, std::fs::Permissions::from_mode(0o500)).unwrap();
+    kodare_core::platform::os::set_mode(&files, 0o500).unwrap();
     let result = trash_to(&t.root, p("sub/b.txt"), Target::Topdir(&t.base));
-    std::fs::set_permissions(&files, std::fs::Permissions::from_mode(0o700)).unwrap();
+    kodare_core::platform::os::set_mode(&files, 0o700).unwrap();
     assert!(result.is_err());
     assert!(t.root.join("sub/b.txt").exists());
     assert!(!dir.join("info/b.txt.trashinfo").exists());
@@ -1015,6 +1011,7 @@ fn a_trash_on_another_file_system_says_why_and_deletes_nothing() {
     let other = tempfile::Builder::new()
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .unwrap();
+    use std::os::unix::fs::MetadataExt;
     let dev = |p: &Path| std::fs::metadata(p).unwrap().dev();
     if dev(project.path()) == dev(other.path()) {
         eprintln!("skipped: /dev/shm and the build folder are one file system here");

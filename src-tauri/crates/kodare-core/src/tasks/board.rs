@@ -11,10 +11,11 @@
 //! - A task file that is invalid and younger than [`INCOMPLETE_WINDOW`] is `incomplete` (being written by hand):
 //!   [`Board::recheck_after_ms`] says when to derive again.
 
+use crate::platform::sys;
+use crate::platform::sys::{AsFd, BorrowedFd};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, Read};
-use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -140,17 +141,13 @@ pub(crate) fn read_file(
     left: u64,
     budget: u64,
 ) -> Result<FileBytes, String> {
-    let fd = beneath::open_child(
-        dir,
-        name,
-        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY,
-    )
-    .map_err(|e| match e.raw_os_error() {
-        Some(libc::ELOOP) => "a link is not followed in the tasks folder".to_owned(),
-        _ => e.to_string(),
-    })?;
+    let fd = beneath::open_child(dir, name, sys::O_RDONLY | sys::O_NONBLOCK | sys::O_NOCTTY)
+        .map_err(|e| match e.raw_os_error() {
+            Some(sys::ELOOP) => "a link is not followed in the tasks folder".to_owned(),
+            _ => e.to_string(),
+        })?;
     let st = beneath::fstat(fd.as_fd()).map_err(|e| e.to_string())?;
-    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+    if st.st_mode & sys::S_IFMT != sys::S_IFREG {
         return Err("not a regular file".into());
     }
     let size = u64::try_from(st.st_size)
@@ -209,7 +206,7 @@ pub fn derive_dir(dir: BorrowedFd, now: SystemTime) -> io::Result<Board> {
 /// The state of the `tasks/` folder `rel` (relative to `root`, the AI workspace) at `now`.
 pub fn derive(root: &Path, rel: &Path, now: SystemTime) -> io::Result<Board> {
     let root_fd = beneath::open_root(root)?;
-    let dir = beneath::open_at(root_fd.as_fd(), rel, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+    let dir = beneath::open_at(root_fd.as_fd(), rel, sys::O_RDONLY | sys::O_DIRECTORY, 0)?;
     derive_dir(dir.as_fd(), now)
 }
 
@@ -395,7 +392,7 @@ mod tests {
     #[test]
     fn read_from_disk_without_following_links() {
         let tmp = tempfile::tempdir().unwrap();
-        let aiws = tmp.path().canonicalize().unwrap();
+        let aiws = crate::platform::os::canonicalize(tmp.path()).unwrap();
         let dir = aiws.join("tasks");
         std::fs::create_dir(&dir).unwrap();
         let t = "2026-11-29T10:00:00+01:00";
@@ -407,7 +404,7 @@ mod tests {
         std::fs::write(dir.join("README.md"), "# not a task").unwrap();
         std::fs::write(dir.join("notes.txt"), "ignored").unwrap();
         std::fs::write(aiws.join("outside.md"), file("TASK-000002", "todo", t, t)).unwrap();
-        std::os::unix::fs::symlink(aiws.join("outside.md"), dir.join("TASK-000002.md")).unwrap();
+        crate::platform::os::symlink(aiws.join("outside.md"), dir.join("TASK-000002.md")).unwrap();
         let board = derive(&aiws, Path::new("tasks"), SystemTime::now()).unwrap();
         assert_eq!(board.tasks.len(), 1);
         assert_eq!(board.files.len(), 1);
@@ -417,7 +414,7 @@ mod tests {
             derive(&aiws, Path::new("none"), SystemTime::now())
                 .unwrap_err()
                 .raw_os_error(),
-            Some(libc::ENOENT)
+            Some(sys::ENOENT)
         );
     }
 }

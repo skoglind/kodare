@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::activity::{Activity, AnsweredData, Key, Provenance};
 use kodare_lib::decisions::{
     ArchivePass, Archiver, DecisionsCore, DecisionsSummary, DecisionsUpdate, Locator, Place,
@@ -93,7 +94,7 @@ fn fixture_with(activity: Activity, folder: bool) -> Fixture {
     let root = dir.path().join("p");
     std::fs::create_dir_all(root.join("ai")).unwrap();
     std::fs::create_dir(root.join(".kodare")).unwrap();
-    let root = root.canonicalize().unwrap();
+    let root = root.canonical().unwrap();
     if folder {
         std::fs::create_dir(root.join("ai/decisions")).unwrap();
     }
@@ -254,7 +255,7 @@ fn a_burst_of_two_hundred_files_gives_one_or_two_updates() {
 fn changes_are_debounced_and_a_rescan_lists_the_folder_again() {
     // No watch here: the hook is called by hand, as the watcher would.
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     std::fs::create_dir_all(root.join("ai/decisions")).unwrap();
     let updates = Arc::new(Mutex::new(Vec::<DecisionsUpdate>::new()));
     let sink = Arc::clone(&updates);
@@ -456,7 +457,7 @@ fn context_files_missing_in_the_project_are_a_warning() {
         .is_empty());
     // A link leading out of the project is not there either.
     std::fs::remove_file(f.root.join("docs/reports.md")).unwrap();
-    std::os::unix::fs::symlink("/etc/hostname", f.root.join("docs/reports.md")).unwrap();
+    kodare_core::platform::os::symlink("/etc/hostname", f.root.join("docs/reports.md")).unwrap();
     f.core.refresh_now("p1").unwrap();
     assert_eq!(
         f.core.show("p1", "DEC-000012").unwrap().missing_files,

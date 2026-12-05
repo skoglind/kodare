@@ -1,0 +1,8 @@
+# The winget manifest of Kodare (TASK-000132), written per release by build/winget-manifest.sh from this template; the
+# owner submits the three files to microsoft/winget-pkgs (.kodare/workspace/project/release-signing-runbook.md).
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.10.0.schema.json
+PackageIdentifier: Kodare.Kodare
+PackageVersion: "{{VERSION}}"
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.10.0

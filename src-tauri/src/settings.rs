@@ -119,7 +119,7 @@ pub fn write_global(
 ) -> crate::error::AppResult<String> {
     use crate::error::AppError;
     let link = global_settings_path(config_dir);
-    let path = match std::fs::canonicalize(&link) {
+    let path = match kodare_core::platform::os::canonicalize(&link) {
         Ok(target) => target,
         // A symlink whose target is missing is refused: writing would replace the link with a regular file and
         // break the user's dotfile setup (F-T-M2-06-04).

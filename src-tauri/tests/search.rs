@@ -1,11 +1,12 @@
 //! Recursive file list and content search (AC-M3-31, AC-M3-32; D-040).
 
-use std::os::unix::fs::symlink;
+use kodare_core::platform::os::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::error::AppError;
 use kodare_lib::fs::exclude::Exclude;
 use kodare_lib::fs::walk::{list_files, Filter};
@@ -21,7 +22,7 @@ struct Tree {
 
 fn tree() -> Tree {
     let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path().canonicalize().unwrap();
+    let base = tmp.path().canonical().unwrap();
     let root = base.join("proj");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::create_dir_all(base.join("outside")).unwrap();

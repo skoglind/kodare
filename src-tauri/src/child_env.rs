@@ -20,10 +20,43 @@
 //! and `SNAP_*` (as VS Code's terminals do), every entry inside `$SNAP` from any variable (a variable left empty is
 //! removed, as is one left at the program's default, `SNAP_DEFAULTS`), snapd's `SNAP_LIBRARY_PATH` entries from
 //! `LD_LIBRARY_PATH` and that menu hint. Without `$SNAP` nothing changes.
+//!
+//! Windows (TASK-000132): neither `APPDIR` nor `SNAP` is set there, so nothing changes; the code is the same (the
+//! values' bytes are their WTF-8 form, [`bytes`]).
 
 use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
+
+/// The bytes of `s`: Unix's own; on Windows its WTF-8 form (UTF-8 for any valid Unicode).
+fn bytes(s: &OsStr) -> &[u8] {
+    #[cfg(unix)]
+    let b = s.as_bytes();
+    #[cfg(windows)]
+    let b = s.as_encoded_bytes();
+    b
+}
+
+/// [`bytes`] back: `b` is a piece of a value's bytes split at `:` (or such pieces joined with `:`).
+fn os_str(b: &[u8]) -> &OsStr {
+    #[cfg(unix)]
+    let s = OsStr::from_bytes(b);
+    // SAFETY: `b` is a piece of `as_encoded_bytes` split before or after an ASCII `:`, which the encoding allows.
+    #[cfg(windows)]
+    let s = unsafe { OsStr::from_encoded_bytes_unchecked(b) };
+    s
+}
+
+/// [`os_str`], owned.
+fn os_string(b: Vec<u8>) -> OsString {
+    #[cfg(unix)]
+    let s = OsString::from_vec(b);
+    // SAFETY: as in os_str; pieces joined with an ASCII `:` between them stay well-formed (no surrogates meet).
+    #[cfg(windows)]
+    let s = unsafe { OsString::from_encoded_bytes_unchecked(b) };
+    s
+}
 
 /// Variables whose entries inside `$APPDIR` are removed (`:`-separated; a single path is a list of one).
 const APPDIR_LISTS: &[&str] = &[
@@ -113,10 +146,10 @@ pub fn snap_changes(
     };
     let instance = get("SNAP_INSTANCE_NAME")
         .or_else(|| get("SNAP_NAME"))
-        .map(|n| n.as_bytes().to_vec());
+        .map(|n| bytes(n).to_vec());
     let library_path: Vec<&[u8]> = get("SNAP_LIBRARY_PATH")
         .map(|v| {
-            v.as_bytes()
+            bytes(v)
                 .split(|b| *b == b':')
                 .filter(|e| !e.is_empty())
                 .collect()
@@ -124,20 +157,20 @@ pub fn snap_changes(
         .unwrap_or_default();
     let mut out = Vec::new();
     for (key, value) in &vars {
-        let name = key.as_bytes();
+        let name = bytes(key);
         if name == b"SNAP" || name.starts_with(b"SNAP_") {
             out.push((key.clone(), None));
         } else if name == b"BAMF_DESKTOP_FILE_HINT" {
             let hint = instance
                 .as_ref()
                 .map(|i| [b"/var/lib/snapd/desktop/applications/".as_slice(), i, b"_"].concat());
-            if hint.is_some_and(|h| value.as_bytes().starts_with(&h)) {
+            if hint.is_some_and(|h| bytes(value).starts_with(&h)) {
                 out.push((key.clone(), None));
             }
         } else {
             let ld = name == b"LD_LIBRARY_PATH";
             let inside = |e: &[u8]| {
-                let path = Path::new(OsStr::from_bytes(e));
+                let path = Path::new(os_str(e));
                 (path.is_absolute() && path.starts_with(snap)) || (ld && library_path.contains(&e))
             };
             if let Some(change) = without_entries(value, inside) {
@@ -153,7 +186,7 @@ pub fn snap_changes(
 
 /// `value` without the entries `drop` picks: None when nothing changes, Some(None) when nothing is left.
 fn without_entries(value: &OsStr, drop: impl Fn(&[u8]) -> bool) -> Option<Option<OsString>> {
-    let entries: Vec<&[u8]> = value.as_bytes().split(|b| *b == b':').collect();
+    let entries: Vec<&[u8]> = bytes(value).split(|b| *b == b':').collect();
     let kept: Vec<&[u8]> = entries.iter().copied().filter(|e| !drop(e)).collect();
     if kept.len() == entries.len() {
         return None;
@@ -161,7 +194,7 @@ fn without_entries(value: &OsStr, drop: impl Fn(&[u8]) -> bool) -> Option<Option
     if kept.iter().all(|e| e.is_empty()) {
         return Some(None);
     }
-    Some(Some(OsString::from_vec(kept.join(&b':'))))
+    Some(Some(os_string(kept.join(&b':'))))
 }
 
 /// `value` without its entries inside `appdir` (and, for `XDG_DATA_DIRS`, the hook's `/usr/share` right after them):
@@ -170,8 +203,8 @@ fn without_appdir(value: &OsStr, appdir: &Path, data_dirs: bool) -> Option<Optio
     let mut kept: Vec<&[u8]> = Vec::new();
     let mut after_appdir = false;
     let mut changed = false;
-    for entry in value.as_bytes().split(|b| *b == b':') {
-        let path = Path::new(OsStr::from_bytes(entry));
+    for entry in bytes(value).split(|b| *b == b':') {
+        let path = Path::new(os_str(entry));
         if path.is_absolute() && path.starts_with(appdir) {
             after_appdir = true;
             changed = true;
@@ -191,7 +224,7 @@ fn without_appdir(value: &OsStr, appdir: &Path, data_dirs: bool) -> Option<Optio
     if kept.iter().all(|e| e.is_empty()) {
         return Some(None);
     }
-    Some(Some(OsString::from_vec(kept.join(&b':'))))
+    Some(Some(os_string(kept.join(&b':'))))
 }
 
 /// [`changes`] and [`snap_changes`] for this process's environment, and without `WEBKIT_FORCE_SANDBOX` (T-INV-29) or

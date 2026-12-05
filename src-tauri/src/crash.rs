@@ -26,12 +26,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use kodare_core::platform::os::{self, DirBuilderExt, OpenOptionsExt};
+use kodare_core::platform::sys;
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, Runtime, WebviewWindow};
 
@@ -124,7 +125,7 @@ impl Marker {
     pub fn system(instance: &str) -> Option<Self> {
         Self::from_env(
             crate::xdg::base_var("XDG_STATE_HOME"),
-            std::env::var_os("HOME").map(PathBuf::from),
+            crate::xdg::home(),
             instance,
         )
     }
@@ -168,7 +169,7 @@ impl Marker {
     pub fn read(&self) -> Option<Option<MarkerFile>> {
         let file = match OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .custom_flags(sys::O_NOFOLLOW | sys::O_NONBLOCK)
             .open(self.path())
         {
             Err(e) if e.kind() == ErrorKind::NotFound => return None,
@@ -198,9 +199,9 @@ impl Marker {
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(sys::O_NOFOLLOW)
                 .open(&tmp)?;
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+            os::set_file_mode(&f, 0o600)?;
             f.write_all(&bytes)?;
             drop(f);
             // A rename replaces whatever is at the name (a link included) without following it.
@@ -232,7 +233,7 @@ impl Marker {
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(sys::O_NOFOLLOW)
             .open(self.dir.join(OFFERED_NAME))
         {
             Err(e) if e.kind() != ErrorKind::AlreadyExists => Err(e),
@@ -598,6 +599,7 @@ pub fn run_drafts_offered(state: tauri::State<'_, RunState>) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
     fn marker(pid: u32) -> MarkerFile {
@@ -612,25 +614,19 @@ mod tests {
 
     #[test]
     fn locates_the_marker_like_the_xdg_spec() {
-        let m = Marker::from_env(
-            Some("/s".into()),
-            Some("/home/u".into()),
-            "app.kodare.Kodare",
-        )
-        .unwrap();
+        let abs = crate::test_abs;
+        let m =
+            Marker::from_env(Some(abs("/s")), Some(abs("/home/u")), "app.kodare.Kodare").unwrap();
+        assert_eq!(m.path(), abs("/s/kodare/running.app.kodare.Kodare.json"));
+        let m = Marker::from_env(Some("rel".into()), Some(abs("/home/u")), "x.y").unwrap();
         assert_eq!(
             m.path(),
-            PathBuf::from("/s/kodare/running.app.kodare.Kodare.json")
-        );
-        let m = Marker::from_env(Some("rel".into()), Some("/home/u".into()), "x.y").unwrap();
-        assert_eq!(
-            m.path(),
-            PathBuf::from("/home/u/.local/state/kodare/running.x.y.json")
+            abs("/home/u/.local/state/kodare/running.x.y.json")
         );
         assert!(Marker::from_env(None, None, "x.y").is_none());
         // Never a path from the instance name.
-        let m = Marker::at("/s".into(), "../a/b");
-        assert_eq!(m.path(), PathBuf::from("/s/running..._a_b.json"));
+        let m = Marker::at(abs("/s"), "../a/b");
+        assert_eq!(m.path(), abs("/s/running..._a_b.json"));
     }
 
     #[test]
@@ -702,7 +698,9 @@ mod tests {
                 lost_unsaved: 0
             }))
         );
+        #[cfg(unix)]
         assert_eq!(fs::metadata(m.path()).unwrap().mode() & 0o777, 0o600);
+        #[cfg(unix)]
         assert_eq!(fs::metadata(&state_dir).unwrap().mode() & 0o777, 0o700);
         // It crashes (no at_exit). The next run hears of it once.
         let next = RunState::default();
@@ -751,7 +749,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let m = Marker::at(dir.path().to_path_buf(), "i.d");
         fs::write(dir.path().join("elsewhere"), b"{}").unwrap();
-        std::os::unix::fs::symlink(dir.path().join("elsewhere"), m.path()).unwrap();
+        kodare_core::platform::os::symlink(dir.path().join("elsewhere"), m.path()).unwrap();
         assert_eq!(m.read(), Some(None));
         fs::remove_file(m.path()).unwrap();
         fs::write(m.path(), b"not json").unwrap();
@@ -760,7 +758,7 @@ mod tests {
         assert_eq!(m.read(), Some(None));
         // Writing replaces the link or file, never writing through it.
         fs::remove_file(m.path()).unwrap();
-        std::os::unix::fs::symlink(dir.path().join("elsewhere"), m.path()).unwrap();
+        kodare_core::platform::os::symlink(dir.path().join("elsewhere"), m.path()).unwrap();
         m.write(&marker(1)).unwrap();
         assert_eq!(fs::read(dir.path().join("elsewhere")).unwrap(), b"{}");
         assert_eq!(m.read(), Some(Some(marker(1))));

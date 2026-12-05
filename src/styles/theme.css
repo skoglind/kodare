@@ -127,6 +127,15 @@
 }
 
 /*
+ * Windows's fonts (TASK-000132): Windows Terminal's Cascadia Mono first (Windows 11; often installed on 10), else
+ * Consolas; the UI takes Segoe UI (Variable on Windows 11). `<html data-platform="windows">` comes the same way.
+ */
+:root[data-platform="windows"] {
+  --font-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", Consolas, monospace;
+}
+
+/*
  * The light palette (T-THEME-b, TH-03; values from .kodare/workspace/quality/inventory-2026-11-28/theme.md section 5,
  * accepted as a start in DEC-000017): kodare.se's hues darkened for a white page. Shown when the backend resolves
  * `appearance.theme` to light (src-tauri/src/appearance.rs, T-THEME-c). Shared with the dark palette:

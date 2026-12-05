@@ -223,6 +223,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_new_config_folder_is_0700_and_the_file_0600() {
         use std::os::unix::fs::PermissionsExt;

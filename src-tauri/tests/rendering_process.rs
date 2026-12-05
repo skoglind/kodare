@@ -3,11 +3,8 @@
 //! test only: it changes this test binary's own environment.
 
 use std::ffi::OsStr;
-use std::path::Path;
-use std::time::Duration;
 
 use kodare_lib::platform::rendering::{self, Asked, State, DMABUF};
-use kodare_lib::proc::{self, Spec};
 
 #[test]
 fn the_setting_sets_the_variable_for_kodare_and_not_for_its_children() {
@@ -40,18 +37,23 @@ fn the_setting_sets_the_variable_for_kodare_and_not_for_its_children() {
     assert!(kodare_lib::child_env::current()
         .iter()
         .any(|(k, v)| k == DMABUF && v.is_none()));
-    let out = proc::run(&Spec {
-        program: OsStr::new("/bin/sh"),
-        args: vec![
-            OsStr::new("-c"),
-            OsStr::new("printf '[%s]' \"${WEBKIT_DISABLE_DMABUF_RENDERER-unset}\""),
-        ],
-        cwd: Path::new("/"),
-        env: vec![],
-        env_remove: vec![],
-        timeout: Duration::from_secs(10),
-        max_stdout: 4096,
-    })
-    .unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "[unset]");
+    // A child, through `/bin/sh` (Unix; the scrubbed environment above is what Windows' children get too).
+    #[cfg(unix)]
+    {
+        use kodare_lib::proc::{self, Spec};
+        let out = proc::run(&Spec {
+            program: OsStr::new("/bin/sh"),
+            args: vec![
+                OsStr::new("-c"),
+                OsStr::new("printf '[%s]' \"${WEBKIT_DISABLE_DMABUF_RENDERER-unset}\""),
+            ],
+            cwd: std::path::Path::new("/"),
+            env: vec![],
+            env_remove: vec![],
+            timeout: std::time::Duration::from_secs(10),
+            max_stdout: 4096,
+        })
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "[unset]");
+    }
 }

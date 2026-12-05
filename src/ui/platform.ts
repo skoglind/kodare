@@ -24,6 +24,23 @@ export const IS_MAC: boolean = detectMac(
   page.navigator?.platform,
 );
 
+/** Whether `mark` (`<html data-platform>`) or `navigatorPlatform` ("Win32" in WebView2) names Windows. */
+export function detectWindows(
+  mark: string | undefined,
+  navigatorPlatform: string | undefined,
+): boolean {
+  return mark === "windows" || /^Win/i.test(navigatorPlatform ?? "");
+}
+
+/**
+ * Windows (TASK-000132): WebView2 serves Kodare's custom protocols as http origins of their own
+ * (`http://kodare-page.localhost`), and its fonts differ. The shortcuts stay Linux's (Ctrl).
+ */
+export const IS_WINDOWS: boolean = detectWindows(
+  page.document?.documentElement?.dataset?.platform,
+  page.navigator?.platform,
+);
+
 interface Modifiers {
   ctrlKey: boolean;
   metaKey: boolean;

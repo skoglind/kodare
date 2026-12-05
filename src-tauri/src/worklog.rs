@@ -46,6 +46,7 @@ use crate::fs::relpath;
 use crate::fs::watch::DECISIONS_DIR;
 use crate::managed::templates;
 use crate::project::registry::Registry;
+use kodare_core::platform::os::Canonical;
 
 pub const WORKLOG_DIR: &str = "worklog";
 pub const WORKLOG_NAME: &str = "worklog.md";
@@ -494,7 +495,7 @@ pub async fn worklog_resume_line(
     cwd: Option<String>,
 ) -> AppResult<String> {
     let root = registry.root(&id)?;
-    let root = root.canonicalize().map_err(|e| AppError::io_at(&root, e))?;
+    let root = root.canonical().map_err(|e| AppError::io_at(&root, e))?;
     let project_id = registry.project_id(&id)?;
     tauri::async_runtime::spawn_blocking(move || {
         let ctx = crate::aiws::context(&root, &project_id);
@@ -511,7 +512,7 @@ mod tests {
 
     fn root() -> (tempfile::TempDir, PathBuf) {
         let t = tempfile::tempdir().unwrap();
-        let r = t.path().canonicalize().unwrap();
+        let r = t.path().canonical().unwrap();
         (t, r)
     }
 
@@ -670,7 +671,7 @@ mod tests {
         // A tasks link out of the AI workspace is not followed.
         let (_o, outside) = root();
         fs::rename(&tasks, outside.join("tasks")).unwrap();
-        std::os::unix::fs::symlink(outside.join("tasks"), &tasks).unwrap();
+        kodare_core::platform::os::symlink(outside.join("tasks"), &tasks).unwrap();
         assert_eq!(task_in_progress(&r), None);
     }
 
@@ -713,7 +714,7 @@ mod tests {
     fn refuses_links_leading_out_and_files_in_the_way() {
         let (_t, r) = root();
         let (_o, outside) = root();
-        std::os::unix::fs::symlink(&outside, r.join("workspace")).unwrap();
+        kodare_core::platform::os::symlink(&outside, r.join("workspace")).unwrap();
         assert!(matches!(
             ensure(&r, Path::new("workspace")),
             Err(AppError::OutsideRoot(_))
@@ -749,7 +750,7 @@ mod tests {
             Err(AppError::NotADirectory(_))
         ));
         let (_o, outside) = root();
-        std::os::unix::fs::symlink(&outside, r.join("out")).unwrap();
+        kodare_core::platform::os::symlink(&outside, r.join("out")).unwrap();
         assert!(matches!(
             ensure_existing(&r, Path::new("out")),
             Err(AppError::OutsideRoot(_))
@@ -762,8 +763,11 @@ mod tests {
         let (_t, r) = root();
         let (_o, outside) = root();
         fs::create_dir_all(r.join("workspace/worklog")).unwrap();
-        std::os::unix::fs::symlink(outside.join("x"), r.join("workspace/worklog/worklog.md"))
-            .unwrap();
+        kodare_core::platform::os::symlink(
+            outside.join("x"),
+            r.join("workspace/worklog/worklog.md"),
+        )
+        .unwrap();
         let info = ensure(&r, Path::new("workspace")).unwrap();
         assert_eq!(info.created, vec!["workspace/worklog/README.md"]);
         assert!(!outside.join("x").exists());

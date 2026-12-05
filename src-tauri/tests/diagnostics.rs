@@ -24,8 +24,10 @@ fn a_panic_is_logged_once_without_secrets_or_home_paths() {
     let entries = log.tail(10);
     assert_eq!(entries.len(), 1, "{entries:?}");
     let e = &entries[0];
+    // The file as the compiler names it: `tests\diagnostics.rs` on Windows.
+    let file = std::path::Path::new("tests").join("diagnostics.rs");
     assert!(
-        e.contains(" panic: thread 'worker' at tests/diagnostics.rs:"),
+        e.contains(&format!(" panic: thread 'worker' at {}:", file.display())),
         "{e}"
     );
     assert!(

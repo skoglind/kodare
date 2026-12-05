@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use kodare_core::platform::os::Canonical;
 use kodare_core::tasks::file::Draft;
 use kodare_core::tasks::folder::gate_external_folder;
 use kodare_core::tasks::model::{Actor, Status};
@@ -38,7 +39,7 @@ impl Fixture {
     /// A project `p` with the AI workspace `workspace/` (no `tasks/`), watched and kept by the core.
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let base = dir.path().canonical().unwrap();
         let root = base.join("p");
         let id = uuid::Uuid::new_v4();
         std::fs::create_dir_all(root.join(".kodare")).unwrap();
@@ -327,7 +328,7 @@ fn the_first_quick_add_writes_the_protocol_readme_never_over_a_file() {
     let aiws = f.root.join("workspace");
     std::fs::remove_file(&readme).unwrap();
     let outside = f.root.join("elsewhere.md");
-    std::os::unix::fs::symlink(&outside, &readme).unwrap();
+    kodare_core::platform::os::symlink(&outside, &readme).unwrap();
     assert!(!ensure_readme(&aiws).unwrap());
     assert!(!outside.exists());
     std::fs::remove_file(&readme).unwrap();

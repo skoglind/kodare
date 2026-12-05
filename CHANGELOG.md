@@ -3,7 +3,12 @@
 User-facing changes in each release of Kodare. Releases and their packages:
 <https://github.com/skoglind/kodare/releases>.
 
-## Unreleased
+## 26.4.1090 (2026-12-05)
+
+### General
+
+- **Out of beta:** Kodare is no longer called a beta. Release titles, the README, SECURITY.md, the website and the
+  manual drop the word; only the latest release is supported, as before.
 
 ### Documents
 
@@ -64,6 +69,11 @@ User-facing changes in each release of Kodare. Releases and their packages:
 
 ### Installing
 
+- **Kodare for Windows:** a per-user installer for Windows 10 22H2 and 11, x64 (`kodare-windows-x64-setup.exe`; no
+  administrator rights; fetches Microsoft's WebView2 runtime if it is missing), and a zip of the four programs. Not
+  code-signed yet, so SmartScreen warns: check the file against `SHA256SUMS-windows` (signed by the release key in
+  `SHA256SUMS-windows.asc`) first. The terminals run PowerShell; Git for Windows is recommended. Limits: no drops onto
+  the Explorer from outside, no links created, junctions not followed, no automatic updates (README › Windows).
 - A Flatpak of Kodare and a classic snap are prepared but **not published yet** (README › Flatpak). In the Flatpak,
   Claude Code, Git and the terminals run on the host and share settings with a native install; the snap's terminals
   do not hold back snap updates.

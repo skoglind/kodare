@@ -3,7 +3,6 @@
 
 use std::fs;
 use std::io::{Cursor, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -13,10 +12,16 @@ use kodare_lib::claude_hooks::{
     record_of, settings_value, state_for, valid_pty_id, ClaudeState, HookState, StateRecord,
     EVENTS, SETTINGS, STATE, USAGE,
 };
-use kodare_lib::platform::process::{process_group, started_at_ms};
+use kodare_lib::platform::process::process_group;
+#[cfg(unix)]
+use kodare_lib::platform::process::started_at_ms;
 use kodare_lib::pty::hooks::{hook_command, hook_command_for, HookFiles};
 use kodare_lib::pty::manager::{PtyManager, Role};
 use kodare_lib::pty::session::SpawnSpec;
+use kodare_lib::statusline_install::hook_binary_file;
+
+mod support;
+use support::abs;
 
 const ID: &str = "0b7e8a52-1f0e-4c39-9d0a-5d2f9e3c1a77";
 
@@ -25,12 +30,12 @@ fn runtime() -> (tempfile::TempDir, PathBuf) {
     let t = tempfile::tempdir().unwrap();
     let run = t.path().join("run");
     fs::create_dir(&run).unwrap();
-    fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+    kodare_core::platform::os::set_mode(&run, 0o700).unwrap();
     (t, run)
 }
 
 fn mode(p: &Path) -> u32 {
-    fs::metadata(p).unwrap().permissions().mode() & 0o777
+    kodare_core::platform::os::mode_of(&fs::metadata(p).unwrap()) & 0o777
 }
 
 fn payload(event: &str, extra: &str) -> Vec<u8> {
@@ -57,13 +62,11 @@ fn only_kodares_own_terminal_ids_are_used_in_paths() {
         &"a".repeat(65),
     ] {
         assert!(!valid_pty_id(bad), "{bad:?}");
-        assert_eq!(file(Some(Path::new("/run/user/1")), bad, STATE), None);
+        assert_eq!(file(Some(&abs("/run/user/1")), bad, STATE), None);
     }
     assert_eq!(
-        file(Some(Path::new("/run/user/1")), ID, STATE),
-        Some(PathBuf::from(format!(
-            "/run/user/1/kodare/pty/{ID}.state.json"
-        )))
+        file(Some(&abs("/run/user/1")), ID, STATE),
+        Some(abs(&format!("/run/user/1/kodare/pty/{ID}.state.json")))
     );
     // A relative runtime folder is not used.
     assert_eq!(file(Some(Path::new("run")), ID, STATE), None);
@@ -306,18 +309,23 @@ fn the_hook_command_prefers_the_small_binary_next_to_kodare() {
     let exe = t.path().join("it's/kodare");
     fs::create_dir_all(exe.parent().unwrap()).unwrap();
     fs::write(&exe, "").unwrap();
-    let quoted_dir = format!("'{}/it'\\''s", t.path().display());
-    assert_eq!(hook_command(&exe), format!("{quoted_dir}/kodare' hook"));
-    fs::write(exe.with_file_name("kodare-statusline"), "").unwrap();
-    assert_eq!(
-        hook_command(&exe),
-        format!("{quoted_dir}/kodare-statusline' hook")
-    );
+    // The shell word (`statusline_install::quoted`): single-quoted for a POSIX shell; on Windows double-quoted for
+    // Git Bash, with `/` for `\`.
+    let (q, quoted_dir) = if cfg!(windows) {
+        let dir = t.path().display().to_string().replace('\\', "/");
+        ('"', format!("\"{dir}/it's"))
+    } else {
+        ('\'', format!("'{}/it'\\''s", t.path().display()))
+    };
+    assert_eq!(hook_command(&exe), format!("{quoted_dir}/kodare{q} hook"));
+    let small = hook_binary_file();
+    fs::write(exe.with_file_name(&small), "").unwrap();
+    assert_eq!(hook_command(&exe), format!("{quoted_dir}/{small}{q} hook"));
     // A running binary replaced by an upgrade: the new file at the plain path.
     let deleted = PathBuf::from(format!("{} (deleted)", exe.display()));
     assert_eq!(
         hook_command(&deleted),
-        format!("{quoted_dir}/kodare-statusline' hook")
+        format!("{quoted_dir}/{small}{q} hook")
     );
     // From the Flatpak (T-PUB-07d): the helper in the app's sandbox, whatever is next to the binary.
     assert_eq!(
@@ -482,11 +490,16 @@ fn replaces_orders_by_time_then_by_weight() {
 #[test]
 fn files_are_private_under_a_permissive_umask_and_a_settings_file_that_is_a_link_is_not_live() {
     // SAFETY: umask has no preconditions; restored at the end (the files of the other tests are private anyway).
+    // Windows has no umask.
+    #[cfg(unix)]
     let old = unsafe { libc::umask(0o002) };
     let (_t, run) = runtime();
     let files = HookFiles::prepare(Some(&run), ID, "'/x' hook").unwrap();
     hook_run(Cursor::new(payload("Stop", "")), Some(&run), Some(ID), 5);
-    unsafe { libc::umask(old) };
+    #[cfg(unix)]
+    unsafe {
+        libc::umask(old)
+    };
     let dir = run.join("kodare/pty");
     assert_eq!(mode(&run.join("kodare")), 0o700);
     assert_eq!(mode(&dir), 0o700);
@@ -505,7 +518,7 @@ fn files_are_private_under_a_permissive_umask_and_a_settings_file_that_is_a_link
     // A link in place of the settings file does not make a terminal live.
     let other = run.join("elsewhere.json");
     fs::write(&other, "{}").unwrap();
-    std::os::unix::fs::symlink(&other, file(Some(&run), ID, SETTINGS).unwrap()).unwrap();
+    kodare_core::platform::os::symlink(&other, file(Some(&run), ID, SETTINGS).unwrap()).unwrap();
     assert_eq!(live_file(Some(&run), ID, STATE), None);
 }
 
@@ -516,9 +529,13 @@ fn a_state_file_others_can_write_or_that_is_too_large_is_not_read() {
     let state = file(Some(&run), ID, STATE).unwrap();
     hook_run(Cursor::new(payload("Stop", "")), Some(&run), Some(ID), 5);
     assert!(read_state(&state).is_some());
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o622)).unwrap();
-    assert_eq!(read_state(&state), None);
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o600)).unwrap();
+    // Writable by others (Unix modes).
+    #[cfg(unix)]
+    {
+        kodare_core::platform::os::set_mode(&state, 0o622).unwrap();
+        assert_eq!(read_state(&state), None);
+        kodare_core::platform::os::set_mode(&state, 0o600).unwrap();
+    }
     fs::write(&state, vec![b' '; 5000]).unwrap();
     assert_eq!(read_state(&state), None);
     fs::write(
@@ -584,7 +601,12 @@ fn a_claude_started_by_hand_after_kodares_reads_unknown_not_the_old_sessions_sta
     let (_t, run) = runtime();
     let files = HookFiles::prepare(Some(&run), ID, "'/x' hook").unwrap();
     let me = std::process::id();
-    let my_group = process_group(me).expect("this process's group");
+    // Windows has no process groups: the terminal's foreground is a program's pid (TASK-000132).
+    let my_group = if cfg!(windows) {
+        i32::try_from(me).unwrap()
+    } else {
+        process_group(me).expect("this process's group")
+    };
     assert_eq!(claude_pid(Some(&me.to_string())), Some(me));
     for bad in [None, Some(""), Some("1"), Some("0"), Some("-5"), Some("x")] {
         assert_eq!(claude_pid(bad), None, "{bad:?}");
@@ -625,6 +647,7 @@ fn a_claude_started_by_hand_after_kodares_reads_unknown_not_the_old_sessions_sta
 }
 
 #[test]
+#[cfg(unix)] // a process group of its own (Windows has none; the foreground is found in the process tree)
 fn the_status_says_when_the_foreground_claude_code_started_also_before_its_first_event() {
     // T-INV-31b: with no hook event yet, the start of the Claude Code in the foreground (its group leader) is known,
     // so the frontend can tell "not yet" from "its hooks may not work".
@@ -671,9 +694,15 @@ fn the_manager_notes_the_users_esc_reports_the_status_and_removes_the_files_with
     let files = HookFiles::prepare(Some(&run), &id, "'/x' hook").unwrap();
     let settings = files.settings_path().to_path_buf();
     let manager = PtyManager::default();
+    // A program that reads its input until it is ended: `cmd.exe` waiting at its prompt on Windows.
+    let (program, args) = if cfg!(windows) {
+        ("cmd.exe", vec!["/d".into()])
+    } else {
+        ("/bin/sh", vec!["-c".into(), "cat > /dev/null".into()])
+    };
     let spec = SpawnSpec {
-        program: "/bin/sh".into(),
-        args: vec!["-c".into(), "cat > /dev/null".into()],
+        program: program.into(),
+        args,
         cwd: run.clone(),
         env: vec![],
         env_remove: vec![],

@@ -250,7 +250,7 @@ pub fn forward_inbox<R: Runtime>(app: &AppHandle<R>, argv: &[String], cwd: &Path
         return false;
     };
     let root = dir.map(|d| {
-        std::fs::canonicalize(&d)
+        kodare_core::platform::os::canonicalize(&d)
             .unwrap_or(d)
             .to_string_lossy()
             .into_owned()
@@ -280,7 +280,7 @@ pub fn forward_tasks_window<R: Runtime>(app: &AppHandle<R>, argv: &[String], cwd
         return false;
     };
     let root = dir.map(|d| {
-        std::fs::canonicalize(&d)
+        kodare_core::platform::os::canonicalize(&d)
             .unwrap_or(d)
             .to_string_lossy()
             .into_owned()

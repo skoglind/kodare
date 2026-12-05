@@ -16,9 +16,10 @@
 //! - State (REQ-AIW-04, AC-M5-03): checked without creating anything; permissions with `access(2)` semantics
 //!   (`faccessat`), so ACLs, read-only mounts and folders owned by someone else are reported as the kernel sees them.
 
+use crate::platform::sys;
+#[cfg(unix)]
 use std::ffi::CString;
 use std::io::ErrorKind;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -135,9 +136,7 @@ pub fn plain_path(path: &str) -> bool {
 
 /// `$HOME`, when it is set and absolute.
 pub fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
+    crate::xdg::home().filter(|p| p.is_absolute())
 }
 
 /// Why `value` cannot be an AI workspace path (the settings reader's check, T-M5-01); None when it can. Any relative
@@ -156,16 +155,19 @@ pub fn value_problem(value: &str, home: Option<&Path>) -> Option<String> {
     }
 }
 
-/// `path` with `.` dropped and each `..` removing the name before it (never above `/`). Lexical only: links are not
-/// followed (ADR-0007).
+/// `path` with `.` dropped and each `..` removing the name before it (never above `/`, nor above Windows' `C:\\`).
+/// Lexical only: links are not followed (ADR-0007).
 pub fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {
-            Component::RootDir => out.push("/"),
-            Component::CurDir | Component::Prefix(_) => {}
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(std::path::MAIN_SEPARATOR_STR),
+            Component::CurDir => {}
             Component::ParentDir => {
-                out.pop();
+                if out.file_name().is_some() {
+                    out.pop();
+                }
             }
             Component::Normal(name) => out.push(name),
         }
@@ -220,7 +222,7 @@ pub fn canonical_lenient(path: &Path) -> PathBuf {
     let mut rest = Vec::new();
     let mut at = path;
     loop {
-        if let Ok(c) = std::fs::canonicalize(at) {
+        if let Ok(c) = crate::platform::os::canonicalize(at) {
             return rest.iter().rev().fold(c, |p, name| p.join(name));
         }
         match (at.parent(), at.file_name()) {
@@ -250,21 +252,61 @@ pub fn state_of(path: &Path) -> State {
     match std::fs::metadata(path) {
         Ok(m) if m.is_dir() => {}
         Ok(_) => return State::NotADirectory,
+        Err(e) if e.kind() == ErrorKind::NotFound && under_a_file(path) => {
+            return State::NotADirectory
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => return State::Missing,
-        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => return State::NotADirectory,
+        Err(e) if e.raw_os_error() == Some(sys::ENOTDIR) => return State::NotADirectory,
         Err(_) => return State::Inaccessible,
     }
-    if !access(path, libc::R_OK | libc::X_OK) {
+    if !access(path, R_OK | X_OK) {
         State::Inaccessible
-    } else if !access(path, libc::W_OK) {
+    } else if !access(path, W_OK) {
         State::NotWritable
     } else {
         State::Ok
     }
 }
 
+/// Whether the nearest existing folder above the missing `path` is a file instead. Windows reports a path below a
+/// file as not found (`ERROR_PATH_NOT_FOUND`) where Unix says `ENOTDIR` (TASK-000132).
+#[cfg(windows)]
+fn under_a_file(path: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .find_map(|a| std::fs::metadata(a).ok())
+        .is_some_and(|m| !m.is_dir())
+}
+
+/// Unix reports a path below a file as `ENOTDIR`: a missing path is missing.
+#[cfg(unix)]
+fn under_a_file(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
+use libc::{R_OK, W_OK, X_OK};
+#[cfg(windows)]
+const R_OK: i32 = 4;
+#[cfg(windows)]
+const W_OK: i32 = 2;
+#[cfg(windows)]
+const X_OK: i32 = 1;
+
+/// Windows (TASK-000132): a folder that can be listed is readable and enterable; it is writable unless it is on a
+/// read-only volume or marked read-only. Its ACL's verdict on a write shows at the first write.
+#[cfg(windows)]
+fn access(path: &Path, mode: i32) -> bool {
+    if mode & (R_OK | X_OK) != 0 && std::fs::read_dir(path).is_err() {
+        return false;
+    }
+    mode & W_OK == 0 || std::fs::metadata(path).is_ok_and(|m| !m.permissions().readonly())
+}
+
 /// `faccessat(AT_FDCWD, path, mode, 0)`: the kernel's own permission check (ACLs, read-only mounts, capabilities).
-fn access(path: &Path, mode: libc::c_int) -> bool {
+#[cfg(unix)]
+fn access(path: &Path, mode: sys::c_int) -> bool {
+    use std::os::unix::ffi::OsStrExt;
     let Ok(c) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
@@ -306,6 +348,23 @@ const SYSTEM_FOLDERS: &[&str] = &[
     "/var",
     "/var/home",
 ];
+/// Windows' system trees, refused with everything beneath them as [`SYSTEM_TREES`] are (TASK-000132): the Windows
+/// folder and the programs' folders, as the environment names them.
+#[cfg(windows)]
+fn windows_system_trees() -> Vec<PathBuf> {
+    [
+        "SystemRoot",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+    ]
+    .into_iter()
+    .filter_map(std::env::var_os)
+    .map(PathBuf::from)
+    .filter(|p| p.is_absolute())
+    .collect()
+}
+
 /// Folders in the home folder that hold keys, refused with everything beneath them (D-143).
 const KEY_FOLDERS: &[(&str, &str)] = &[
     (".ssh", "it holds your SSH keys"),
@@ -315,7 +374,7 @@ const KEY_FOLDERS: &[(&str, &str)] = &[
 /// `path` and, when it differs, where it leads.
 fn with_target(path: &Path) -> Vec<PathBuf> {
     let mut v = vec![path.to_owned()];
-    if let Ok(c) = std::fs::canonicalize(path) {
+    if let Ok(c) = crate::platform::os::canonicalize(path) {
         if c != path {
             v.push(c);
         }
@@ -342,7 +401,8 @@ pub fn is_kodare_layout(abs: &Path, canonical: &Path, root: &Path, canonical_roo
 /// (`/bin` → `/usr/bin`, a home reached through a link). Refused: the project's own `.git/` and `.kodare/` (and
 /// anything beneath them; the project's `.kodare/` itself is the Kodare layout, [`is_kodare_layout`]), `/`, the home
 /// folder itself, `~/.ssh` and `~/.gnupg` (and beneath), the system trees
-/// ([`SYSTEM_TREES`]) and the system folders themselves ([`SYSTEM_FOLDERS`]). A warning: any other hidden folder in
+/// ([`SYSTEM_TREES`]; on Windows also the Windows and programs' folders) and the system folders themselves
+/// ([`SYSTEM_FOLDERS`]). A warning: any other hidden folder in
 /// the home folder (`~/.config`, `~/.claude`, `~/.local/…`) and a folder that contains the project or the home folder.
 pub fn caution(
     abs: &Path,
@@ -368,7 +428,8 @@ pub fn caution(
             return refused(&format!("it is in the project's {own} folder ({what})"));
         }
     }
-    if any(&|p| p == Path::new("/")) {
+    // `/`; on Windows a drive's or a share's root (`C:\`) too.
+    if any(&|p| p.has_root() && p.parent().is_none()) {
         return refused("it is the file system root");
     }
     let homes = home.map(with_target).unwrap_or_default();
@@ -392,13 +453,20 @@ pub fn caution(
             return refused(&format!("it is a system folder ({folder})"));
         }
     }
+    #[cfg(windows)]
+    for tree in windows_system_trees() {
+        let dirs = with_target(&tree);
+        if any(&|p| dirs.iter().any(|d| p.starts_with(d))) {
+            return refused(&format!("it is a system folder ({})", tree.display()));
+        }
+    }
 
     let hidden = any(&|p| {
         homes.iter().any(|h| {
             p.strip_prefix(h)
                 .ok()
                 .and_then(|rest| rest.components().next())
-                .is_some_and(|c| c.as_os_str().as_bytes().starts_with(b"."))
+                .is_some_and(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
         })
     });
     if hidden {
@@ -446,7 +514,8 @@ pub fn status_for(
     confirmed: impl FnOnce(&Path) -> bool,
 ) -> AiwsStatus {
     let canonical = canonical_lenient(&abs);
-    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
+    let canonical_root =
+        crate::platform::os::canonicalize(root).unwrap_or_else(|_| root.to_owned());
     let lexically_inside = abs.starts_with(root);
     let canonically_inside = canonical.starts_with(&canonical_root);
     // The project's own `.kodare/` (the Kodare layout) is Kodare's folder: never one to confirm.
@@ -468,7 +537,11 @@ pub fn status_for(
     let home_path = home
         .and_then(|h| abs.strip_prefix(h).ok())
         .filter(|rest| !rest.as_os_str().is_empty())
-        .map(|rest| format!("~/{}", rest.to_string_lossy()));
+        // `/` between the names on Windows too, as in the value the user writes (`~/notes/ai`).
+        .map(|rest| {
+            let names: Vec<_> = rest.iter().map(|n| n.to_string_lossy()).collect();
+            format!("~/{}", names.join("/"))
+        });
     AiwsStatus {
         configured,
         source,
@@ -812,7 +885,9 @@ mod tests {
     fn the_kodare_layout_is_the_projects_own_real_kodare_folder() {
         // TASK-000078 (D-321): `.kodare` resolves without a confirmation; a linked `.kodare` stays refused.
         let tmp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(tmp.path()).unwrap().join("proj");
+        let root = crate::platform::os::canonicalize(tmp.path())
+            .unwrap()
+            .join("proj");
         std::fs::create_dir_all(root.join(".kodare")).unwrap();
         let ai = ai("workspace", false, Some(".kodare"));
         let status = status(&root, &ai, None, |_| false);
@@ -824,9 +899,11 @@ mod tests {
 
         let other = tmp.path().join("elsewhere");
         std::fs::create_dir(&other).unwrap();
-        let linked = std::fs::canonicalize(tmp.path()).unwrap().join("linked");
+        let linked = crate::platform::os::canonicalize(tmp.path())
+            .unwrap()
+            .join("linked");
         std::fs::create_dir(&linked).unwrap();
-        std::os::unix::fs::symlink(&other, linked.join(".kodare")).unwrap();
+        crate::platform::os::symlink(&other, linked.join(".kodare")).unwrap();
         let status = super::status(&linked, &ai, None, |_| true);
         assert_eq!(status.state, State::Refused);
 

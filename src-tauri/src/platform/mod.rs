@@ -47,8 +47,9 @@
 //! `webkit_vars.rs` (std and libc only) by path and stubs `web_sandbox` and `rendering` for `child_env` with the same
 //! variable names.
 //!
-//! Flatpak (T-PUB-07a/b) runs the user's programs on the host and inspects the host's processes through [`host`]. A
-//! macOS port (DEC-000016 `macos`) adds an implementation of each module for its target.
+//! Flatpak (T-PUB-07a/b) runs the user's programs on the host and inspects the host's processes through [`host`]. The
+//! macOS port (DEC-000016 `macos`) and the Windows port (TASK-000132) add an implementation of each module for their
+//! target.
 //!
 //! macOS (TASK-000023, PLAT-13): each module that calls into Linux has a macOS file of the same name in `macos/`,
 //! chosen by a `cfg_attr(path)` on its declaration below, with the same functions and meaning — libproc and `sysctl`
@@ -61,59 +62,94 @@
 //! (WebKitGTK's environment switches, inert under WKWebView; [`web_sandbox`] says the system sandboxes the web content
 //! there). The statusline binary includes the macOS `process.rs` and `runtime.rs` on macOS.
 //!
+//! Windows (TASK-000132): likewise a file of the same name in `windows/` for each module that calls into Linux, chosen
+//! by a `cfg_attr(windows, path)`, with the same functions and meaning — the Toolhelp snapshot and process handles for
+//! [`process`], the Credential Manager, the Win32 clipboard, the shell's open, reveal (`SHOpenFolderAndSelectItems`)
+//! and Recycle Bin, the registry's `AppsUseLightTheme` for the light/dark preference, toast notifications under the
+//! AppUserModelID ([`app_id`]), a named pipe of Kodare's own for the hand-over, a hidden window answering
+//! `WM_QUERYENDSESSION` / `WM_ENDSESSION` for the session end, WebView2's `ProcessFailed` for the web process,
+//! `%LOCALAPPDATA%\Kodare\runtime` as the runtime folder; [`host`] is always "here" and [`snap_scope`] changes nothing.
+//! `windows/win.rs` holds the helpers they share. What Windows lacks is said where it is asked, never a silent no-op:
+//! another process's working directory, POSIX sessions and process groups, the primary selection, and telling a drag
+//! from the page apart from one from outside (file drops are then off). Shared as they are: [`dialog`] (`rfd`'s Win32
+//! backend), [`rendering`] and `webkit_vars` (inert without WebKitGTK). The statusline binary includes the Windows
+//! `host.rs`, `process.rs` and `runtime.rs` on Windows.
+//!
 //! Other targets stop at this module with a `compile_error!` (D-298) rather than building a Kodare whose credential
 //! store, notifications or trash silently do nothing.
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 compile_error!(
-    "Kodare builds for Linux and macOS only: the platform layer (src-tauri/src/platform/) has no implementation for \
-     this target yet (T-INV-84, D-298)"
+    "Kodare builds for Linux, macOS and Windows only: the platform layer (src-tauri/src/platform/) has no \
+     implementation for this target yet (T-INV-84, D-298)"
 );
 
 #[cfg_attr(target_os = "macos", path = "macos/activation.rs")]
+#[cfg_attr(windows, path = "windows/activation.rs")]
 pub mod activation;
 #[cfg_attr(target_os = "macos", path = "macos/app_id.rs")]
+#[cfg_attr(windows, path = "windows/app_id.rs")]
 pub mod app_id;
 #[cfg(target_os = "macos")]
 #[path = "macos/application.rs"]
 pub mod application;
 #[cfg_attr(target_os = "macos", path = "macos/clipboard.rs")]
+#[cfg_attr(windows, path = "windows/clipboard.rs")]
 pub mod clipboard;
 #[cfg_attr(target_os = "macos", path = "macos/desktop.rs")]
+#[cfg_attr(windows, path = "windows/desktop.rs")]
 pub mod desktop;
 pub mod dialog;
 #[cfg_attr(target_os = "macos", path = "macos/filesystem.rs")]
+#[cfg_attr(windows, path = "windows/filesystem.rs")]
 pub mod filesystem;
+#[cfg_attr(windows, path = "windows/host.rs")]
 pub mod host;
 #[cfg_attr(target_os = "macos", path = "macos/instance.rs")]
+#[cfg_attr(windows, path = "windows/instance.rs")]
 pub mod instance;
 #[cfg_attr(target_os = "macos", path = "macos/keyring.rs")]
+#[cfg_attr(windows, path = "windows/keyring.rs")]
 pub mod keyring;
 #[cfg(target_os = "macos")]
 #[path = "macos/login_env.rs"]
 pub mod login_env;
 #[cfg_attr(target_os = "macos", path = "macos/notify.rs")]
+#[cfg_attr(windows, path = "windows/notify.rs")]
 pub mod notify;
 #[cfg_attr(target_os = "macos", path = "macos/pipe.rs")]
+#[cfg_attr(windows, path = "windows/pipe.rs")]
 pub mod pipe;
 #[cfg_attr(target_os = "macos", path = "macos/portal.rs")]
+#[cfg_attr(windows, path = "windows/portal.rs")]
 pub mod portal;
 #[cfg_attr(target_os = "macos", path = "macos/process.rs")]
+#[cfg_attr(windows, path = "windows/process.rs")]
 pub mod process;
 pub mod rendering;
 #[cfg_attr(target_os = "macos", path = "macos/runtime.rs")]
+#[cfg_attr(windows, path = "windows/runtime.rs")]
 mod runtime;
 #[cfg_attr(target_os = "macos", path = "macos/shutdown.rs")]
+#[cfg_attr(windows, path = "windows/shutdown.rs")]
 pub mod shutdown;
+#[cfg_attr(windows, path = "windows/snap_scope.rs")]
 pub mod snap_scope;
 #[cfg_attr(target_os = "macos", path = "macos/system.rs")]
+#[cfg_attr(windows, path = "windows/system.rs")]
 pub mod system;
 #[cfg_attr(target_os = "macos", path = "macos/trash.rs")]
+#[cfg_attr(windows, path = "windows/trash.rs")]
 pub mod trash;
 #[cfg_attr(target_os = "macos", path = "macos/web_sandbox.rs")]
+#[cfg_attr(windows, path = "windows/web_sandbox.rs")]
 pub mod web_sandbox;
 mod webkit_vars;
 #[cfg_attr(target_os = "macos", path = "macos/webview.rs")]
+#[cfg_attr(windows, path = "windows/webview.rs")]
 pub mod webview;
+#[cfg(windows)]
+#[path = "windows/win.rs"]
+mod win;
 
 pub use runtime::runtime_dir;

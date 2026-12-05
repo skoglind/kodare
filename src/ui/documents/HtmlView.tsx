@@ -20,11 +20,20 @@ import { useEffect, useRef, useState } from "react";
 import type { Ipc } from "../../ipc/commands";
 import { toIpcError } from "../../ipc/errors";
 import { DialogButton, DialogCard } from "../common/DialogCard";
+import { IS_WINDOWS } from "../platform";
 import { tabView, viewsOf } from "./viewState";
 
-/** The address of a project file in the page protocol: each wire-path component percent-encoded. */
-export const pageUrl = (token: string, path: string, version: string): string =>
-  `kodare-page://localhost/${token}/${path.split("/").map(encodeURIComponent).join("/")}?v=${encodeURIComponent(version)}`;
+/**
+ * The address of a project file in the page protocol: each wire-path component percent-encoded. Under WebView2
+ * (Windows) the protocol is served as `http://kodare-page.localhost` (page.rs `ORIGIN`, TASK-000132).
+ */
+export const pageUrl = (
+  token: string,
+  path: string,
+  version: string,
+  windows: boolean = IS_WINDOWS,
+): string =>
+  `${windows ? "http://kodare-page.localhost" : "kodare-page://localhost"}/${token}/${path.split("/").map(encodeURIComponent).join("/")}?v=${encodeURIComponent(version)}`;
 
 /** A short stand-in for a long version string (FNV-1a, hex). */
 export function shortHash(s: string): string {

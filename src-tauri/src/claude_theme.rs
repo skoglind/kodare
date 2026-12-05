@@ -63,7 +63,7 @@ pub fn locations_from(
 pub fn locations() -> Locations {
     locations_from(
         std::env::var_os("CLAUDE_CONFIG_DIR"),
-        std::env::var_os("HOME"),
+        crate::xdg::home().map(std::path::PathBuf::into_os_string),
     )
 }
 

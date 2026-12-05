@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::error::AppError;
 use kodare_lib::jira::{CommentResult, SearchResult, TestResult};
 use kodare_lib::jira_site::{self, Site};
@@ -91,8 +92,8 @@ fn world(project_url: &str) -> World {
     }
     World {
         config: config.path().to_owned(),
-        root: a.path().canonicalize().unwrap(),
-        other_root: b.path().canonicalize().unwrap(),
+        root: a.path().canonical().unwrap(),
+        other_root: b.path().canonical().unwrap(),
         id: uuid::Uuid::new_v4(),
         _dirs: vec![config, a, b],
     }
@@ -226,7 +227,7 @@ fn the_global_site_and_the_same_host_in_a_project_need_no_confirmation() {
     assert!(site.env_ok);
     // No project file: the global site.
     let none = tempfile::tempdir().unwrap();
-    let root = none.path().canonicalize().unwrap();
+    let root = none.path().canonical().unwrap();
     let site = jira_site::site_at(Some(&w.config), Some((&w.id, &root)));
     assert_eq!(site.host.as_deref(), Some("global.example"));
     assert!(!site.unconfirmed);
@@ -344,7 +345,7 @@ fn a_refused_site_or_email_is_named_as_refused_not_missing() {
         "ftp://project.example",
     );
     let id = uuid::Uuid::new_v4();
-    let root = project.path().canonicalize().unwrap();
+    let root = project.path().canonical().unwrap();
     let site = jira_site::site_at(Some(config.path()), Some((&id, &root)));
     assert_eq!(site.host.as_deref(), Some("global.example"));
     assert!(site.refused.is_empty(), "{:?}", site.refused);

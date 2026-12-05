@@ -7,6 +7,7 @@ fn url(s: &str) -> Url {
     Url::parse(s).unwrap()
 }
 
+#[cfg(not(windows))]
 #[test]
 fn only_the_app_and_the_dev_server_load() {
     for ok in ["tauri://localhost/", "tauri://localhost/index.html#x"] {
@@ -38,6 +39,7 @@ fn only_the_app_and_the_dev_server_load() {
     assert!(!allowed(&url("https://example.com/"), Some(&dev)));
 }
 
+#[cfg(not(windows))]
 #[test]
 fn the_html_views_project_pages_load_in_its_frame() {
     // T-M4-12: WebKit asks about frame navigations too; the page protocol on localhost only. The guard cannot tell
@@ -52,6 +54,34 @@ fn the_html_views_project_pages_load_in_its_frame() {
     for bad in [
         "kodare-page://evil/tok/a.html",
         "kodare-page://localhost:1/tok/a.html",
+    ] {
+        assert!(!allowed(&url(bad), None), "{bad}");
+    }
+}
+
+/// Windows (TASK-000132): WebView2 serves the app as `http://tauri.localhost` and the page protocol as
+/// `http://kodare-page.localhost`; the WebKit forms are nothing there.
+#[cfg(windows)]
+#[test]
+fn on_windows_the_webview2_origins_and_nothing_else() {
+    for ok in [
+        "http://tauri.localhost/",
+        "https://tauri.localhost/index.html#x",
+    ] {
+        assert!(allowed(&url(ok), None) && is_app(&url(ok), None), "{ok}");
+    }
+    let page = url("http://kodare-page.localhost/tok/site/index.html");
+    assert!(allowed(&page, None) && !is_app(&page, None));
+    for bad in [
+        "tauri://localhost/",
+        "kodare-page://localhost/tok/a.html",
+        "http://tauri.localhost:8080/",
+        "http://kodare-page.localhost:1/tok/a.html",
+        "https://kodare-page.localhost/tok/a.html",
+        "http://evil.localhost/",
+        "http://localhost/",
+        "https://example.com/",
+        "file:///C:/Windows/win.ini",
     ] {
         assert!(!allowed(&url(bad), None), "{bad}");
     }

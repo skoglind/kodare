@@ -5,10 +5,13 @@
 //! does (T-INV-49, SEC-12, DEC-000013 `cli_provenance`) — read-only: the CLI loads the key with [`Key::load`], which
 //! never creates or changes it, and writes no record.
 
+use crate::fs::beneath;
+use crate::platform::os;
+use crate::platform::sys::{self, AsFd};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -108,24 +111,19 @@ impl Key {
     /// Kodare's key file (a link, another size or owner) or others can read or write it — a key that is not private
     /// is not believed here; Kodare tightens it at its next start (SEC-09).
     pub fn load(config_dir: &Path) -> std::io::Result<Option<Self>> {
-        use std::os::unix::fs::MetadataExt;
         let path = config_dir.join(KEY_FILE);
-        let mut f = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
-        {
+        let mut f = match os::nofollow(OpenOptions::new().read(true), 0o600).open(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
         let meta = f.metadata()?;
-        if !meta.is_file() || meta.len() != 32 || meta.uid() != unsafe { libc::geteuid() } {
+        if !meta.is_file() || meta.len() != 32 || !os::private_owner_ok(&meta) {
             return Err(std::io::Error::other(
                 "activity.key is not Kodare's key file",
             ));
         }
-        if meta.mode() & 0o077 != 0 {
+        if os::mode_of(&meta) & 0o077 != 0 {
             return Err(std::io::Error::other("activity.key is readable by others"));
         }
         let mut k = [0u8; 32];
@@ -137,23 +135,17 @@ impl Key {
     /// caller then uses a key for this run only.
     pub fn load_or_create(config_dir: &Path) -> std::io::Result<Self> {
         let path = config_dir.join(KEY_FILE);
-        match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
-        {
+        match os::nofollow(OpenOptions::new().read(true), 0o600).open(&path) {
             Ok(mut f) => {
                 let meta = f.metadata()?;
-                use std::os::unix::fs::MetadataExt;
-                if !meta.is_file() || meta.len() != 32 || meta.uid() != unsafe { libc::geteuid() } {
+                if !meta.is_file() || meta.len() != 32 || !os::private_owner_ok(&meta) {
                     return Err(std::io::Error::other(
                         "activity.key is not Kodare's key file",
                     ));
                 }
                 // Readable or writable by others: made private on the open file, or not used (SEC-09).
-                if meta.mode() & 0o077 != 0 {
-                    use std::os::unix::fs::PermissionsExt;
-                    f.set_permissions(fs::Permissions::from_mode(0o600))
+                if os::mode_of(&meta) & 0o077 != 0 {
+                    os::set_file_mode(&f, 0o600)
                         .map_err(|e| {
                             std::io::Error::other(format!(
                                 "activity.key is readable by others and could not be made private ({e})"
@@ -167,11 +159,7 @@ impl Key {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 crate::paths::create_private_dir(config_dir)?;
                 let key = Key::random();
-                let mut f = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW)
+                let mut f = os::nofollow(OpenOptions::new().write(true).create_new(true), 0o600)
                     .open(&path)?;
                 f.write_all(&key.0)?;
                 f.sync_all()?;
@@ -225,68 +213,43 @@ impl Key {
 
 // --- Files: opened relative to `.kodare` itself, never through a link, regular files only (F-M12-S-01, -03) ---
 
-fn cstr(name: &str) -> std::io::Result<std::ffi::CString> {
-    std::ffi::CString::new(name).map_err(std::io::Error::other)
-}
-
 /// `<root>/.kodare` as a directory descriptor (`O_NOFOLLOW`: a link there is refused).
-pub fn open_kodare(root: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::FromRawFd;
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(root.join(KODARE_DIR).as_os_str().as_bytes())
-        .map_err(std::io::Error::other)?;
-    // SAFETY: a valid C string; the descriptor is owned by the returned value.
-    let fd = unsafe {
-        libc::open(
-            path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+pub fn open_kodare(root: &Path) -> std::io::Result<crate::platform::sys::OwnedFd> {
+    beneath::open_path(
+        &root.join(KODARE_DIR),
+        sys::O_RDONLY | sys::O_DIRECTORY | sys::O_NOFOLLOW,
+    )
 }
 
 /// Opens `name` in `dir` without following a link and without blocking on a FIFO; anything but a regular file with
 /// one link is refused (a hard link could make the write land in a file elsewhere).
 fn open_at(
-    dir: &std::os::fd::OwnedFd,
+    dir: &crate::platform::sys::OwnedFd,
     name: &str,
-    flags: libc::c_int,
+    flags: sys::c_int,
 ) -> std::io::Result<fs::File> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::fs::MetadataExt;
-    let c = cstr(name)?;
-    // SAFETY: a valid descriptor and C string; the new descriptor is owned by the returned File.
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            c.as_ptr(),
-            flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let file = unsafe { fs::File::from_raw_fd(fd) };
+    let fd = beneath::open_at(
+        dir.as_fd(),
+        Path::new(name),
+        flags | sys::O_NOFOLLOW | sys::O_NONBLOCK,
+        0o600,
+    )?;
+    let file = fs::File::from(fd);
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.nlink() != 1 {
+    if !meta.is_file() || beneath::fstat(file.as_fd())?.st_nlink != 1 {
         return Err(std::io::Error::other(format!("{name} is not a plain file")));
     }
     Ok(file)
 }
 
-fn rename_at(dir: &std::os::fd::OwnedFd, from: &str, to: &str) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let (a, b) = (cstr(from)?, cstr(to)?);
-    // SAFETY: valid descriptor and C strings.
-    let r = unsafe { libc::renameat(dir.as_raw_fd(), a.as_ptr(), dir.as_raw_fd(), b.as_ptr()) };
-    if r < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+fn rename_at(dir: &crate::platform::sys::OwnedFd, from: &str, to: &str) -> std::io::Result<()> {
+    beneath::rename_at(
+        dir.as_fd(),
+        OsStr::new(from),
+        dir.as_fd(),
+        OsStr::new(to),
+        false,
+    )
 }
 
 /// Appends one event, authenticated with `key`, to its source's file in `<root>/.kodare/` (`activity.jsonl` or
@@ -310,7 +273,7 @@ pub fn append_line(
         return Err(std::io::Error::other("activity event too large"));
     }
     let dir = open_kodare(root)?;
-    let flags = libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT;
+    let flags = sys::O_WRONLY | sys::O_APPEND | sys::O_CREAT;
     let mut f = open_at(&dir, current, flags)?;
     let size = f.metadata()?.len();
     if size > 0 && size + line.len() as u64 > cap {
@@ -327,12 +290,12 @@ pub fn append_line(
 /// Calls `each` with every non-blank line of `<.kodare>/<name>`, read up to `limit` bytes. Ok(false): the file does
 /// not exist; Err: it cannot be opened (a link, not a plain file) or read to the end.
 pub fn each_line(
-    dir: &std::os::fd::OwnedFd,
+    dir: &crate::platform::sys::OwnedFd,
     name: &str,
     limit: u64,
     mut each: impl FnMut(&[u8]),
 ) -> std::io::Result<bool> {
-    let file = match open_at(dir, name, libc::O_RDONLY) {
+    let file = match open_at(dir, name, sys::O_RDONLY) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
@@ -530,12 +493,15 @@ pub fn answer_records(root: &Path, key: &Key) -> HashMap<String, AnsweredRecord>
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     // T-INV-49: the CLI's read-only key load never creates, tightens or believes a key others can read.
+    // Permission bits and links: Unix (on Windows the key lives in the user's own profile folder).
+    #[cfg(unix)]
     #[test]
     fn the_read_only_key_load() {
         let tmp = tempfile::tempdir().unwrap();

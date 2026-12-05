@@ -8,9 +8,15 @@
 //! `flatpak-spawn`, which passes the pipes on and exits with the program's code. A kill of its group (timeout, output
 //! cap) ends `flatpak-spawn`, and the session helper then sends SIGINT to the program's group on the host
 //! (`--watch-bus`).
+//!
+//! Windows (TASK-000132): the group is a job object ([`kodare_core::platform::os::ProcessTree`]) that kills the
+//! program and what it started, at the same moments a group is killed here, and at the latest when the run ends; the
+//! program starts without a console window of its own (`CREATE_NO_WINDOW`: Kodare is a GUI process, and each `git`
+//! would flash one).
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -127,8 +133,11 @@ fn run_mode(spec: &Spec<'_>, tail: bool) -> Result<Tail, ProcError> {
         .args(&launch.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
     if let Some(cwd) = &launch.cwd {
         command.current_dir(cwd);
     }
@@ -142,12 +151,29 @@ fn run_mode(spec: &Spec<'_>, tail: bool) -> Result<Tail, ProcError> {
         std::io::ErrorKind::NotFound => ProcError::NotFound(name.clone()),
         _ => ProcError::Io(name.clone(), e.to_string()),
     })?;
-    let pid = child.id() as libc::pid_t;
-    let kill_group = move || {
-        // The group id is the child's pid (process_group(0)); negative: the whole group.
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
+    #[cfg(unix)]
+    let kill_group = {
+        let pid = child.id() as libc::pid_t;
+        move || {
+            // The group id is the child's pid (process_group(0)); negative: the whole group.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
         }
+    };
+    #[cfg(windows)]
+    let kill_group = {
+        let tree = kodare_core::platform::os::ProcessTree::new()
+            .and_then(|t| t.add(child.id()).map(|()| t));
+        let tree = match tree {
+            Ok(tree) => Arc::new(tree),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ProcError::Io(name, format!("no job object for it: {e}")));
+            }
+        };
+        move || tree.kill()
     };
 
     let too_large = Arc::new(AtomicBool::new(false));
@@ -161,13 +187,18 @@ fn run_mode(spec: &Spec<'_>, tail: bool) -> Result<Tail, ProcError> {
     let (out_tx, out_rx) = std::sync::mpsc::channel::<()>();
     let (err_tx, err_rx) = std::sync::mpsc::channel::<()>();
     let out_kept = Arc::clone(&out_buf);
+    // The reader's own copy (Unix: the closure is Copy; Windows: it shares the job).
+    #[cfg(unix)]
+    let kill_from_reader = kill_group;
+    #[cfg(windows)]
+    let kill_from_reader = kill_group.clone();
     std::thread::spawn(move || {
         if tail {
             read_tail(stdout, cap, &flag, &out_kept)
         } else {
             read_capped(stdout, cap, &out_kept, &|| {
                 flag.store(true, Ordering::SeqCst);
-                kill_group();
+                kill_from_reader();
             })
         }
         let _ = out_tx.send(());
@@ -242,6 +273,10 @@ fn run_mode(spec: &Spec<'_>, tail: bool) -> Result<Tail, ProcError> {
 }
 
 type Shared = Arc<std::sync::Mutex<Vec<u8>>>;
+
+/// `CREATE_NO_WINDOW` (Win32 process creation flag): a console program started by Kodare gets no console window.
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Reads `pipe` to its end keeping its last `cap` bytes in `kept`; sets `cut` when there were more.
 fn read_tail(mut pipe: impl Read, cap: usize, cut: &AtomicBool, kept: &Shared) {

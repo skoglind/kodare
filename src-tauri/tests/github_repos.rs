@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 
 use kodare_lib::fs::exclude::Exclude;
 use kodare_lib::git::{GitError, RemoteList};
-use kodare_lib::github::{self, GithubInbox, SshHostname};
+#[cfg(unix)] // used by the fake-`gh` test only
+use kodare_lib::github::GithubInbox;
+use kodare_lib::github::{self, SshHostname};
 use kodare_lib::github_repos::{self as repos, Asked, Found, GithubRepos, RepoChoice};
 
 mod support;
@@ -25,11 +27,18 @@ fn repo_dir(root: &Path, rel: &str) {
     fs::create_dir_all(root.join(rel).join(".git")).unwrap();
 }
 
+/// The folders found, `/`-separated (Windows joins them with `\`).
 fn rels(found: &Found) -> Vec<String> {
     found
         .folders
         .iter()
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| {
+            let names: Vec<_> = p
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect();
+            names.join("/")
+        })
         .collect()
 }
 
@@ -55,8 +64,8 @@ fn repositories_are_found_below_the_project_but_not_in_heavy_hidden_excluded_or_
     repo_dir(&root, "generated/thing");
     // A link to a repository outside the project, and a link to one inside: neither is followed.
     repo_dir(t.path(), "outside");
-    std::os::unix::fs::symlink(t.path().join("outside"), root.join("link-out")).unwrap();
-    std::os::unix::fs::symlink(root.join("app"), root.join("link-in")).unwrap();
+    kodare_core::platform::os::symlink(t.path().join("outside"), root.join("link-out")).unwrap();
+    kodare_core::platform::os::symlink(root.join("app"), root.join("link-in")).unwrap();
 
     let found = repos::find_repositories(&root, &Exclude::new(&["generated"]));
     assert_eq!(
@@ -281,6 +290,7 @@ fn ticked_repositories_are_asked_only_when_found_under_the_project() {
 }
 
 /// A fake `gh` recording its arguments in `dir/args`, answering every search and notification list empty.
+#[cfg(unix)] // a fake `gh`: a `#!/bin/sh` script, which Windows cannot start as a program
 fn empty_gh(dir: &Path) -> PathBuf {
     support::write_script(
         &dir.join("gh"),
@@ -293,6 +303,7 @@ fn empty_gh(dir: &Path) -> PathBuf {
 }
 
 /// Runs `f` again while the fake script is "Text file busy" (as `tests/github.rs` does).
+#[cfg(unix)] // a fake `gh`: a `#!/bin/sh` script, which Windows cannot start as a program
 fn settled<T, E: std::fmt::Debug>(f: impl Fn() -> Result<T, E>) -> Result<T, E> {
     for _ in 0..50 {
         match f() {
@@ -305,6 +316,7 @@ fn settled<T, E: std::fmt::Debug>(f: impl Fn() -> Result<T, E>) -> Result<T, E> 
     f()
 }
 
+#[cfg(unix)] // a fake `gh`: a `#!/bin/sh` script, which Windows cannot start as a program
 #[test]
 fn the_widget_asks_for_the_ticked_repositories_and_says_when_none_is() {
     let dir = tempfile::tempdir().unwrap();

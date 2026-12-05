@@ -2,7 +2,6 @@
 //! ([`crate::platform::desktop::show_items`]). Kodare spawns no process itself; if the call fails, the entry's folder
 //! is opened with the default handler.
 
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use tauri::State;
@@ -14,10 +13,25 @@ use crate::project::registry::Registry;
 
 /// `file://` URI of an absolute path: bytes outside the unreserved set and `/` are percent-encoded (a space, `#`
 /// and `%` must not end or change the URI).
+/// Windows (TASK-000132): `C:\a b` is `file:///C:/a%20b` (the drive's `:` kept), `\\server\share` is
+/// `file://server/share`.
 pub fn file_uri(path: &Path) -> String {
-    let mut uri = String::from("file://");
-    for &b in path.as_os_str().as_bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) {
+    #[cfg(unix)]
+    let (mut uri, text) = (
+        String::from("file://"),
+        crate::os_bytes::bytes(path.as_os_str()).to_vec(),
+    );
+    #[cfg(windows)]
+    let (mut uri, text) = {
+        let text = path.to_string_lossy().replace('\\', "/");
+        match text.strip_prefix("//") {
+            Some(unc) => (String::from("file://"), unc.as_bytes().to_vec()),
+            None => (String::from("file:///"), text.into_bytes()),
+        }
+    };
+    for (i, &b) in text.iter().enumerate() {
+        let drive_colon = cfg!(windows) && i == 1 && b == b':';
+        if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) || drive_colon {
             uri.push(b as char);
         } else {
             uri.push_str(&format!("%{b:02X}"));

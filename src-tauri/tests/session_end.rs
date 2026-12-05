@@ -1,5 +1,8 @@
 //! T-P10-02 — a signal reaches the close path instead of ending the process (S-B5). SIGUSR1 stands in for SIGTERM:
 //! the handling is the same, and the test runner is not at risk should the handler not be installed.
+//!
+//! Unix: Windows has no signals (its session end is `platform::shutdown`'s window messages, TASK-000132).
+#![cfg(unix)]
 
 use std::sync::mpsc;
 use std::time::Duration;

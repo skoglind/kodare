@@ -13,9 +13,11 @@
 //!   ([`Locked::replace`]: a temporary file, `fsync`, `renameat`, the folder `fsync`ed). Readers see the old file or
 //!   the new one, never a mix.
 
+use crate::platform::os;
+use crate::platform::sys;
+use crate::platform::sys::{AsFd, OwnedFd};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -36,16 +38,17 @@ pub struct Folder {
     hold: Option<ExternalHold>,
 }
 
-/// The folder's `flock`, held while it lives.
-#[derive(Debug)]
+/// The folder's `flock` (on Windows a named mutex for the folder, [`os::lock_dir`]), held while it lives.
 pub struct Locked<'a> {
     folder: &'a Folder,
+    _lock: os::DirLock<'a>,
 }
 
-impl Drop for Locked<'_> {
-    fn drop(&mut self) {
-        // SAFETY: the descriptor is open for the folder's lifetime.
-        unsafe { libc::flock(self.folder.dir.as_raw_fd(), libc::LOCK_UN) };
+impl std::fmt::Debug for Locked<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Locked")
+            .field("folder", &self.folder)
+            .finish_non_exhaustive()
     }
 }
 
@@ -62,23 +65,16 @@ impl Folder {
 
     /// Takes the folder's exclusive `flock` (waits for another writer's change to end).
     pub fn lock(&self) -> io::Result<Locked<'_>> {
-        loop {
-            // SAFETY: the descriptor is open for the folder's lifetime.
-            let r = unsafe { libc::flock(self.dir.as_raw_fd(), libc::LOCK_EX) };
-            if r == 0 {
-                return Ok(Locked { folder: self });
-            }
-            let e = io::Error::last_os_error();
-            if e.raw_os_error() != Some(libc::EINTR) {
-                return Err(e);
-            }
-        }
+        Ok(Locked {
+            folder: self,
+            _lock: os::lock_dir(self.dir.as_fd())?,
+        })
     }
 }
 
 impl Locked<'_> {
     /// The folder's descriptor (for the archive's moves, made under this lock).
-    pub(crate) fn dir(&self) -> std::os::fd::BorrowedFd<'_> {
+    pub(crate) fn dir(&self) -> crate::platform::sys::BorrowedFd<'_> {
         self.folder.dir.as_fd()
     }
 
@@ -97,7 +93,7 @@ impl Locked<'_> {
     pub fn replace(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         let dir = self.folder.dir.as_fd();
         let temp: OsString = format!(".{name}.tmp-{}", uuid::Uuid::new_v4().simple()).into();
-        let mut file = beneath::create_new(dir, &temp, libc::O_WRONLY, 0o600)?;
+        let mut file = beneath::create_new(dir, &temp, sys::O_WRONLY, 0o600)?;
         let written = (|| {
             file.write_all(bytes)?;
             beneath::fchmod(file.as_fd(), FILE_MODE)?;
@@ -134,8 +130,8 @@ fn open(
     let path = aiws.join(name);
     let refusal = |e: io::Error| {
         Refusal::State(match e.raw_os_error() {
-            Some(libc::ENOENT) => AppError::Unavailable(missing_text(&path)),
-            Some(libc::ENOTDIR) => AppError::NotADirectory(path.display().to_string()),
+            Some(sys::ENOENT) => AppError::Unavailable(missing_text(&path)),
+            Some(sys::ENOTDIR) => AppError::NotADirectory(path.display().to_string()),
             _ if beneath::is_escape(&e) => AppError::Unavailable(format!(
                 "the tasks folder {} leads outside its AI workspace; nothing was written",
                 path.display()
@@ -144,12 +140,12 @@ fn open(
         })
     };
     let root = beneath::open_root(aiws).map_err(refusal)?;
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY;
+    let flags = sys::O_RDONLY | sys::O_DIRECTORY;
     let dir = match beneath::open_at(root.as_fd(), Path::new(name), flags, 0) {
-        Err(e) if create && e.raw_os_error() == Some(libc::ENOENT) => {
+        Err(e) if create && e.raw_os_error() == Some(sys::ENOENT) => {
             match beneath::mkdir_at(root.as_fd(), name, 0o755) {
                 Ok(()) => {}
-                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+                Err(e) if e.raw_os_error() == Some(sys::EEXIST) => {}
                 Err(e) => return Err(refusal(e)),
             }
             beneath::open_at(root.as_fd(), Path::new(name), flags, 0)
@@ -199,7 +195,7 @@ pub fn gate_external_folder(tasks: &Path, create: bool) -> Result<Folder, Refusa
     } else {
         aiws
     };
-    let canonical = aiws.canonicalize().map_err(|e| {
+    let canonical = crate::platform::os::canonicalize(aiws).map_err(|e| {
         Refusal::State(AppError::Unavailable(format!(
             "the AI workspace {} cannot be used ({e})",
             aiws.display()
@@ -216,7 +212,7 @@ mod tests {
     #[test]
     fn replace_and_create_in_a_folder() {
         let tmp = tempfile::tempdir().unwrap();
-        let aiws = tmp.path().canonicalize().unwrap();
+        let aiws = crate::platform::os::canonicalize(tmp.path()).unwrap();
         let err = gate_external_folder(&aiws.join("tasks"), false).unwrap_err();
         assert!(
             err.message().contains("does not exist"),
@@ -239,7 +235,7 @@ mod tests {
         );
         // A link is replaced, its target untouched.
         std::fs::write(aiws.join("target"), b"keep").unwrap();
-        std::os::unix::fs::symlink(aiws.join("target"), aiws.join("tasks/backlog.yaml")).unwrap();
+        crate::platform::os::symlink(aiws.join("target"), aiws.join("tasks/backlog.yaml")).unwrap();
         locked.replace("backlog.yaml", b"order: []\n").unwrap();
         assert_eq!(std::fs::read(aiws.join("target")).unwrap(), b"keep");
         assert!(std::fs::symlink_metadata(aiws.join("tasks/backlog.yaml"))

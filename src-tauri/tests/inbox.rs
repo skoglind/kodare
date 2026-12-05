@@ -370,9 +370,10 @@ fn a_second_instance_forwards_decisions_to_the_running_kodare() {
     assert_eq!(hub.request_open(None, root.clone()), OpenNow::AtStart);
     assert!(hub.start());
     assert_eq!(hub.request_open(None, root), OpenNow::Now);
+    let want = Path::new("/home/u").join("proj");
     assert_eq!(
         hub.snapshot().request.unwrap().root.as_deref(),
-        Some("/home/u/proj")
+        want.to_str()
     );
 }
 

@@ -3,11 +3,13 @@
 //! Every test works in a temporary HOME.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use kodare_lib::appearance::Theme;
 use kodare_lib::claude_theme::{backup_dir, follow, locations_from, Locations, Outcome};
+
+mod support;
+use support::abs;
 
 struct Home {
     _dir: tempfile::TempDir,
@@ -61,18 +63,16 @@ fn read(p: &Path) -> String {
 
 #[test]
 fn claude_codes_files_are_found_in_home_or_an_absolute_claude_config_dir() {
-    let at = locations_from(None, Some("/home/u".into()));
-    assert_eq!(
-        at.settings,
-        Some(PathBuf::from("/home/u/.claude/settings.json"))
-    );
-    assert_eq!(at.legacy, Some(PathBuf::from("/home/u/.claude.json")));
-    let at = locations_from(Some("/x/cc".into()), Some("/home/u".into()));
-    assert_eq!(at.settings, Some(PathBuf::from("/x/cc/settings.json")));
-    assert_eq!(at.legacy, Some(PathBuf::from("/x/cc/.claude.json")));
+    let home = || -> Option<std::ffi::OsString> { Some(abs("/home/u").into()) };
+    let at = locations_from(None, home());
+    assert_eq!(at.settings, Some(abs("/home/u/.claude/settings.json")));
+    assert_eq!(at.legacy, Some(abs("/home/u/.claude.json")));
+    let at = locations_from(Some(abs("/x/cc").into()), home());
+    assert_eq!(at.settings, Some(abs("/x/cc/settings.json")));
+    assert_eq!(at.legacy, Some(abs("/x/cc/.claude.json")));
     // A relative CLAUDE_CONFIG_DIR is ignored, as for the statusline; no HOME, nothing.
-    let at = locations_from(Some("rel".into()), Some("/home/u".into()));
-    assert_eq!(at.legacy, Some(PathBuf::from("/home/u/.claude.json")));
+    let at = locations_from(Some("rel".into()), home());
+    assert_eq!(at.legacy, Some(abs("/home/u/.claude.json")));
     assert_eq!(
         locations_from(None, None),
         Locations {
@@ -87,7 +87,7 @@ fn a_plain_theme_changes_in_place_and_every_other_byte_stays() {
     let h = Home::new();
     let text = "{\n    \"model\": \"opus\",\n    \"theme\": \"dark\",\n    \"statusLine\": {\"type\": \"command\"}\n}\n";
     fs::write(h.settings(), text).unwrap();
-    fs::set_permissions(h.settings(), fs::Permissions::from_mode(0o640)).unwrap();
+    kodare_core::platform::os::set_mode(h.settings(), 0o640).unwrap();
     assert_eq!(
         h.follow(Theme::Light),
         Outcome::Changed {
@@ -96,9 +96,12 @@ fn a_plain_theme_changes_in_place_and_every_other_byte_stays() {
         }
     );
     assert_eq!(read(&h.settings()), text.replace("\"dark\"", "\"light\""));
-    // The file keeps its mode; the whole old file is in the backup.
-    let mode = fs::metadata(h.settings()).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o640);
+    // The file keeps its mode (Unix); the whole old file is in the backup.
+    #[cfg(unix)]
+    assert_eq!(
+        kodare_core::platform::os::mode_of(&fs::metadata(h.settings()).unwrap()) & 0o777,
+        0o640
+    );
     assert_eq!(h.backups(), 1);
     let backup = fs::read_dir(backup_dir(&h.config))
         .unwrap()
@@ -156,7 +159,7 @@ fn unset_is_claude_codes_default_dark_and_the_key_is_added() {
     );
     let v: serde_json::Value = serde_json::from_str(&read(&h.settings())).unwrap();
     assert_eq!(v, serde_json::json!({ "theme": "light" }));
-    let mode = fs::metadata(h.settings()).unwrap().permissions().mode() & 0o777;
+    let mode = kodare_core::platform::os::mode_of(&fs::metadata(h.settings()).unwrap()) & 0o777;
     assert_eq!(mode, 0o600);
     // A file without the key gets it after its last member.
     fs::write(h.settings(), "{\n  \"model\": \"opus\"\n}\n").unwrap();

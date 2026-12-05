@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::fs::guard::RootKind;
 use kodare_lib::fs::watch::{
     resolve_watch_set, DecisionsChange, DecisionsPlace, WatchBatch, WatchCore,
@@ -26,7 +27,7 @@ fn fixture() -> Fixture {
     let root = dir.path().join("p");
     std::fs::create_dir_all(root.join("ai")).unwrap();
     std::fs::create_dir(root.join(".kodare")).unwrap();
-    let root = root.canonicalize().unwrap();
+    let root = root.canonical().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
     let core = WatchCore::new(move |b| sink.lock().unwrap().push(b)).unwrap();
@@ -172,7 +173,7 @@ fn an_ai_workspace_outside_the_project_reports_under_its_root() {
     let f = fixture();
     let outside = f.dir.path().join("outside-ai");
     std::fs::create_dir_all(outside.join("decisions")).unwrap();
-    let outside = outside.canonicalize().unwrap();
+    let outside = outside.canonical().unwrap();
     *f.place.lock().unwrap() = Some(DecisionsPlace {
         kind: RootKind::AiWorkspace,
         root: outside.clone(),
@@ -248,7 +249,7 @@ fn a_closed_project_ends_it_and_it_costs_at_most_two_watches() {
 fn a_linked_folder_is_watched_at_its_target_only_inside_the_ai_workspace() {
     let f = fixture();
     std::fs::create_dir_all(f.root.join("ai/store/real")).unwrap();
-    std::os::unix::fs::symlink("store/real", f.root.join("ai/decisions")).unwrap();
+    kodare_core::platform::os::symlink("store/real", f.root.join("ai/decisions")).unwrap();
     f.core.refresh_decisions("p1");
     assert_eq!(
         f.core.decisions_folder("p1"),
@@ -262,8 +263,8 @@ fn a_linked_folder_is_watched_at_its_target_only_inside_the_ai_workspace() {
     );
     // A link out of the AI workspace (into the project, or outside it) is not followed.
     std::fs::create_dir_all(f.root.join("elsewhere")).unwrap();
-    std::fs::remove_file(f.root.join("ai/decisions")).unwrap();
-    std::os::unix::fs::symlink("../elsewhere", f.root.join("ai/decisions")).unwrap();
+    kodare_core::platform::os::remove_symlink(f.root.join("ai/decisions")).unwrap();
+    kodare_core::platform::os::symlink("../elsewhere", f.root.join("ai/decisions")).unwrap();
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(f.core.decisions_folder("p1"), None);
     assert!(!f.core.watched().contains(&f.root.join("elsewhere")));

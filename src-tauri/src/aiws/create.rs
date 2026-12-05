@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use super::resolve::State;
 use super::AiwsStatus;
 use crate::error::{AppError, AppResult};
+use kodare_core::platform::os::Canonical;
 
 /// Why `status` cannot be created; None when it is `missing`.
 fn refusal(status: &AiwsStatus) -> Option<AppError> {
@@ -114,7 +115,7 @@ pub fn create(status: &AiwsStatus, root: &Path) -> AppResult<()> {
     } else {
         create_outside(&status.abs)?;
     }
-    match status.abs.canonicalize() {
+    match status.abs.canonical() {
         Ok(c) if c == status.canonical => Ok(()),
         _ => Err(AppError::Unavailable(format!(
             "the AI workspace {} changed while it was created; look at it, then try again",
