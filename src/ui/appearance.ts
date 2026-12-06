@@ -13,18 +13,23 @@ import { createStore } from "zustand/vanilla";
 import type { Ipc } from "../ipc/commands";
 import { toIpcError } from "../ipc/errors";
 import type { Look, Theme } from "../ipc/types";
-import { IS_MAC } from "./platform";
+import { IS_MAC, IS_WINDOWS } from "./platform";
 
 /** The look besides the theme. */
 export type LookSettings = Omit<Look, "theme">;
 
 /**
  * Kodare's monospace font (`--font-mono` in theme.css): what an empty font family means. macOS (TASK-000122): the
- * system's monospace font first, WKWebView's `monospace` being Courier.
+ * system's monospace font first, WKWebView's `monospace` being Courier. Windows (TASK-000132): Cascadia Mono, else
+ * Consolas.
  */
-export const monoFont = (mac: boolean): string =>
-  mac ? "ui-monospace, Menlo, monospace" : "monospace";
-export const MONO_FONT = monoFont(IS_MAC);
+export const monoFont = (mac: boolean, windows = false): string =>
+  mac
+    ? "ui-monospace, Menlo, monospace"
+    : windows
+      ? '"Cascadia Mono", Consolas, monospace'
+      : "monospace";
+export const MONO_FONT = monoFont(IS_MAC, IS_WINDOWS);
 /** The default text size of the terminals and the editor, in pixels. */
 export const DEFAULT_FONT_SIZE = 13;
 /** `appearance.zoom`'s bounds and default, percent (the Rust settings model has the same). */

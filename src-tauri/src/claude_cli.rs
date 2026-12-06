@@ -7,9 +7,14 @@
 //! official installer's target). A configured path that is not an executable file is "not found" with that path —
 //! never a fallback (F-T-M2-09-04). The CLI runs through [`crate::proc`]: no shell, arguments as a vector, a timeout
 //! and an output cap, off the async runtime.
+//!
+//! Windows (TASK-000132): `claude.exe`, else `claude.cmd` (npm's shim) in each `PATH` entry; the installer's target is
+//! `~\.local\bin\claude.exe`; the `PATH` is this process's own (PowerShell's profile is not asked: a `PATH` that only
+//! the profile extends is not seen here, though the terminals see it).
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -69,7 +74,7 @@ pub fn discover_in(
     }
     if let Some(p) = std::env::split_paths(search_path)
         .filter(|d| d.is_absolute())
-        .map(|d| d.join("claude"))
+        .flat_map(|d| CLAUDE_NAMES.iter().map(move |n| d.join(n)))
         .find(|p| is_executable(p))
     {
         return Discovery::Found {
@@ -86,28 +91,43 @@ pub fn discover_in(
     Discovery::NotFound { configured: None }
 }
 
+/// The file names `claude` is looked for by in each `PATH` entry.
+#[cfg(unix)]
+const CLAUDE_NAMES: &[&str] = &["claude"];
+#[cfg(windows)]
+const CLAUDE_NAMES: &[&str] = &["claude.exe", "claude.cmd"];
+
 /// The login shell's `PATH`, asked once per run (the profile may extend it); the process's own `PATH` when the shell
 /// does not answer. On macOS the shell is asked as an interactive login shell first (`-l -i`, TASK-000122): a `PATH`
 /// set only in `~/.zshrc` (nvm, Homebrew set up there) is seen as the terminals see it; should that shell not answer
 /// in time (an rc file that waits for input), the login shell's alone.
 pub fn login_path() -> std::ffi::OsString {
-    static CACHED: OnceLock<std::ffi::OsString> = OnceLock::new();
-    CACHED
-        .get_or_init(|| {
-            let shell = crate::pty::session::passwd_shell();
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            let cwd = home.as_deref().unwrap_or(Path::new("/"));
-            let interactive = cfg!(target_os = "macos")
-                .then(|| shell_path(&shell, cwd, &["-l", "-i", "-c"], Duration::from_secs(3)))
-                .flatten();
-            interactive
-                .or_else(|| shell_path(&shell, cwd, &["-l", "-c"], Duration::from_secs(5)))
-                .unwrap_or_else(|| crate::child_env::var_os("PATH").unwrap_or_default())
-        })
-        .clone()
+    // Windows: this process's own (see the module's notes).
+    #[cfg(windows)]
+    {
+        crate::child_env::var_os("PATH").unwrap_or_default()
+    }
+    #[cfg(unix)]
+    {
+        static CACHED: OnceLock<std::ffi::OsString> = OnceLock::new();
+        CACHED
+            .get_or_init(|| {
+                let shell = crate::pty::session::passwd_shell();
+                let home = crate::xdg::home();
+                let cwd = home.as_deref().unwrap_or(Path::new("/"));
+                let interactive = cfg!(target_os = "macos")
+                    .then(|| shell_path(&shell, cwd, &["-l", "-i", "-c"], Duration::from_secs(3)))
+                    .flatten();
+                interactive
+                    .or_else(|| shell_path(&shell, cwd, &["-l", "-c"], Duration::from_secs(5)))
+                    .unwrap_or_else(|| crate::child_env::var_os("PATH").unwrap_or_default())
+            })
+            .clone()
+    }
 }
 
 /// `$PATH` as `shell` started with `flags` (ending in `-c`) prints it; None when it does not answer in time.
+#[cfg(unix)]
 fn shell_path(
     shell: &Path,
     cwd: &Path,
@@ -138,9 +158,15 @@ fn shell_path(
         .filter(|p| !p.is_empty())
 }
 
+/// The official installer's target under the home folder.
+#[cfg(unix)]
+const INSTALLED: &str = ".local/bin/claude";
+#[cfg(windows)]
+const INSTALLED: &str = ".local\\bin\\claude.exe";
+
 /// [`discover_in`] with the global settings, the login shell's `PATH` and `~/.local/bin/claude`.
 pub fn discover(configured: Option<&str>) -> Discovery {
-    let installed = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin/claude"));
+    let installed = crate::xdg::home().map(|h| h.join(INSTALLED));
     discover_in(configured, &login_path(), installed.as_deref())
 }
 
@@ -151,7 +177,7 @@ pub fn run(claude: &Path, args: &[&str]) -> Result<proc::Output, ProcError> {
 
 /// [`run`] with another output cap.
 pub fn run_capped(claude: &Path, args: &[&str], cap: usize) -> Result<proc::Output, ProcError> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::xdg::home();
     let cwd = home.as_deref().unwrap_or(Path::new("/"));
     let path = login_path();
     let path = path.to_string_lossy();
@@ -357,7 +383,12 @@ pub fn ai_tool_status_with(
             name: "Claude Code".into(),
             installed: state == AiToolState::Ready,
             can_install: settings.auto_install,
-            install_command: format!("curl -fsSL {} | bash", crate::pty::claude::INSTALL_URL),
+            // Anthropic's installer for this platform: PowerShell's on Windows, as the launcher runs (TASK-000132).
+            install_command: if cfg!(windows) {
+                "irm https://claude.ai/install.ps1 | iex".to_owned()
+            } else {
+                format!("curl -fsSL {} | bash", crate::pty::claude::INSTALL_URL)
+            },
         }],
     }
 }

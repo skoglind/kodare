@@ -2,8 +2,8 @@
 //! global < config.json < settings.json, local-only keys refused there, writes to the file a value comes from, the
 //! user's "Share with the project" move, and the `.kodare/.gitignore` exception offered with a preview.
 
+use kodare_core::platform::os::symlink;
 use std::fs;
-use std::os::unix::fs::symlink;
 
 use kodare_lib::error::AppError;
 use kodare_lib::project::gitignore::{self, GitignoreStatus};

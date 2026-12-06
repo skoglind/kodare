@@ -4,6 +4,7 @@
 //! answer file or anything outside `decisions/`. Each run gets its own `HOME` / `XDG_CONFIG_HOME` and no inherited
 //! `KODARE_AIWS`.
 
+use kodare_core::platform::os::Canonical;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -78,7 +79,7 @@ impl Fixture {
     }
 
     fn path(&self) -> PathBuf {
-        self.tmp.path().canonicalize().unwrap()
+        kodare_core::platform::os::canonicalize(self.tmp.path()).unwrap()
     }
 
     fn config(&self) -> PathBuf {
@@ -134,10 +135,16 @@ impl Fixture {
         std::fs::create_dir_all(self.config()).unwrap();
         std::fs::write(
             self.config().join("decisions-auto.json"),
-            format!(
-                r#"{{"version":1,"projects":[{{"projectId":"{id}","root":"{}","level":"{level}","countdownSeconds":10}}]}}"#,
-                root.display()
-            ),
+            serde_json::json!({
+                "version": 1,
+                "projects": [{
+                    "projectId": id.to_string(),
+                    "root": root,
+                    "level": level,
+                    "countdownSeconds": 10,
+                }],
+            })
+            .to_string(),
         )
         .unwrap();
     }
@@ -256,7 +263,7 @@ fn list_agrees_with_the_library_on_every_fixture_folder() {
         .collect();
     dirs.push(corpus().join("valid"));
     for dir in dirs {
-        let dir = dir.canonicalize().unwrap();
+        let dir = kodare_core::platform::os::canonicalize(dir).unwrap();
         let lib = library(&dir);
         let shown = dir.to_str().unwrap();
         let bad = lib
@@ -301,7 +308,7 @@ fn list_agrees_with_the_library_on_every_fixture_folder() {
 #[test]
 fn list_pending_text_shows_blocking_tasks_and_open_questions() {
     let f = Fixture::new();
-    let dir = corpus().join("dirs/pending").canonicalize().unwrap();
+    let dir = corpus().join("dirs/pending").canonical().unwrap();
     let out = expect(
         f.run(
             &f.path(),
@@ -324,7 +331,7 @@ fn list_pending_text_shows_blocking_tasks_and_open_questions() {
 #[test]
 fn show_prints_the_active_version_first_and_marks_recommendations() {
     let f = Fixture::new();
-    let dir = corpus().join("valid").canonicalize().unwrap();
+    let dir = corpus().join("valid").canonical().unwrap();
     let d = dir.to_str().unwrap();
     let out = expect(f.run(&f.path(), &["--dir", d, "show", "DEC-000012"]), 0);
     let text = stdout(&out);
@@ -374,6 +381,7 @@ fn show_prints_the_active_version_first_and_marks_recommendations() {
     assert!(stderr(&out).contains("not a decision ID"));
 }
 
+#[cfg(unix)]
 #[test]
 fn list_and_show_print_no_raw_control_characters() {
     // SEC-17: a folder name and a decision with C1 controls / DEL (8-bit CSI U+009B, OSC U+009D) reach the terminal
@@ -431,7 +439,7 @@ fn list_and_show_print_no_raw_control_characters() {
 #[test]
 fn validate_agrees_with_the_library_over_the_corpus() {
     let f = Fixture::new();
-    let valid = corpus().join("valid").canonicalize().unwrap();
+    let valid = corpus().join("valid").canonical().unwrap();
     expect(
         f.run(&f.path(), &["--dir", valid.to_str().unwrap(), "validate"]),
         0,
@@ -711,11 +719,12 @@ fn the_gate_refuses_when_another_project_owns_the_ai_workspace() {
     std::fs::create_dir_all(&other).unwrap();
     std::fs::write(
         aiws.join(".kodare/owner.json"),
-        format!(
-            r#"{{"version":1,"projectId":"{}","projectRoot":"{}"}}"#,
-            uuid::Uuid::new_v4(),
-            other.display()
-        ),
+        serde_json::json!({
+            "version": 1,
+            "projectId": uuid::Uuid::new_v4().to_string(),
+            "projectRoot": other,
+        })
+        .to_string(),
     )
     .unwrap();
     f.write("draft.yaml", DRAFT);
@@ -1222,6 +1231,7 @@ fn list_and_show_mark_an_answer_without_a_kodare_record_as_external() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_key_others_can_read_is_not_used_nor_changed() {
     use std::os::unix::fs::PermissionsExt;

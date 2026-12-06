@@ -3,11 +3,13 @@
 // one diagram of each type. Prints JSON: the failures caused by the frozen prototype.
 import { readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
-const { DIAGRAMS } = await import(join(root, "tests/frozen/diagrams.ts"));
-const { JSDOM } = await import(join(root, "node_modules/jsdom/lib/api.js"));
+// A file URL for import(): Windows' absolute paths are no module specifiers ("d:" reads as a scheme).
+const url = (...parts) => pathToFileURL(join(...parts)).href;
+const { DIAGRAMS } = await import(url(root, "tests/frozen/diagrams.ts"));
+const { JSDOM } = await import(url(root, "node_modules/jsdom/lib/api.js"));
 // DOMPurify (inside Mermaid) needs a window when it loads; jsdom is created before the freeze.
 const dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true });
 globalThis.window = dom.window;
@@ -32,13 +34,13 @@ const modules = [
 ];
 for (const m of modules) {
   try {
-    await import(m);
+    await import(url(m));
   } catch (e) {
     if (frozen(e))
       failures.push({ step: `import ${m.slice(root.length + 1)}`, error: String(e), at: where(e) });
   }
 }
-const { default: mermaid } = await import(modules[0]);
+const { default: mermaid } = await import(url(modules[0]));
 mermaid.initialize({ startOnLoad: false, securityLevel: "strict" });
 const parsed = [];
 for (const [name, source] of Object.entries(DIAGRAMS)) {
@@ -50,7 +52,7 @@ for (const [name, source] of Object.entries(DIAGRAMS)) {
   }
 }
 // lodash's wrapper still chains after the rewrites.
-const { default: _ } = await import(join(root, "node_modules/lodash-es/lodash.js"));
+const { default: _ } = await import(url(root, "node_modules/lodash-es/lodash.js"));
 if (
   _.chain([1, 2])
     .map((x) => x * 2)

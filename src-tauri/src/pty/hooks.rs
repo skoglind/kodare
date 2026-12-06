@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use serde::Serialize;
 
 use crate::claude_hooks::{self, ClaudeState, SETTINGS, STATE, USAGE};
-use crate::platform::process::{process_group, started_at_ms};
+use crate::platform::process::started_at_ms;
 use crate::statusline::{private_dir, read_snapshot, write_private, UsageSnapshot};
 
 /// One Claude terminal's hook state for the frontend (`pty_status`'s `claude`).
@@ -71,8 +71,8 @@ pub fn hook_command_for(exe: &Path, app_id: Option<&str>) -> String {
         return format!("{} hook", crate::statusline_install::flatpak_helper(app_id));
     }
     let exe = crate::statusline_install::live_path(exe);
-    let small = exe.with_file_name(crate::statusline_install::HOOK_BINARY);
-    let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', r"'\''"));
+    let small = exe.with_file_name(crate::statusline_install::hook_binary_file());
+    let quoted = crate::statusline_install::quoted;
     if small.is_file() {
         format!("{} hook", quoted(&small))
     } else {
@@ -132,7 +132,7 @@ impl HookFiles {
             .and_then(|g| u32::try_from(g).ok())
             .and_then(started_at_ms);
         let other = match (claude_group, record.as_ref().and_then(|r| r.claude_pid)) {
-            (Some(group), Some(pid)) => process_group(pid) != Some(group),
+            (Some(group), Some(pid)) => !in_foreground(pid, group),
             _ => false,
         };
         if other {
@@ -162,6 +162,18 @@ impl HookFiles {
             started_at,
         }
     }
+}
+
+/// Whether the process `pid` (the Claude Code a hook came from) is the terminal's foreground program `group`: in that
+/// process group (Unix); that process or one below it (Windows, where the foreground is a program's pid and a
+/// `claude.cmd` runs Claude Code in a child; TASK-000132).
+fn in_foreground(pid: u32, group: i32) -> bool {
+    #[cfg(unix)]
+    return crate::platform::process::process_group(pid) == Some(group);
+    #[cfg(windows)]
+    return i32::try_from(pid).is_ok_and(|pid| {
+        crate::pty::session::descendants(&crate::platform::process::table(), group).contains(&pid)
+    });
 }
 
 impl Drop for HookFiles {

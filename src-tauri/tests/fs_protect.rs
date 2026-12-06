@@ -4,12 +4,13 @@
 //! AI workspace that is a folder of the project, and one outside it). `README.md`, `schema/` and other files stay
 //! editable; a protocol file reads as read-only with its decision ID.
 
+use kodare_core::platform::os::symlink;
 use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use kodare_core::decisions::protect::{Protected, REFUSED};
+use kodare_core::platform::os::Canonical;
 use kodare_lib::aiws::{confirm_at, resolve_at, AiwsStatus};
 use kodare_lib::error::AppError;
 use kodare_lib::fs::drop::import_protected;
@@ -55,7 +56,7 @@ impl Fixture {
 
     fn build(kind: RootKind, layout: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let base = dir.path().canonical().unwrap();
         let project = base.join("proj");
         fs::create_dir_all(project.join(".kodare")).unwrap();
         fs::create_dir_all(project.join("src")).unwrap();
@@ -178,7 +179,7 @@ fn write_with(f: &Fixture, rel: &Path, text: &str) -> Result<(), AppError> {
 fn the_folder_is_found_under_its_own_root_only() {
     for kind in KINDS {
         let f = Fixture::new(kind);
-        let folder = f.abs(&f.rel).canonicalize().unwrap();
+        let folder = f.abs(&f.rel).canonical().unwrap();
         assert_eq!(f.protected().folder(), Some(folder.as_path()));
         let other = match kind {
             RootKind::Project => RootKind::AiWorkspace,

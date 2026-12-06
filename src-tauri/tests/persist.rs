@@ -1,8 +1,8 @@
 //! T-M1-01 — AC-M1-14 (atomic write), AC-M1-16 / REQ-PER-08 (corrupt or unreadable files are preserved,
 //! defaults used, never silently overwritten), AC-M1-19 groundwork (user files are never renamed).
 
+use kodare_core::platform::os::symlink;
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 
 use kodare_lib::persist::{
@@ -107,10 +107,10 @@ fn atomic_write_preserves_permission_bits() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("secret.json");
     fs::write(&path, "old").unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    kodare_core::platform::os::set_mode(&path, 0o600).unwrap();
     atomic_write(&path, b"new").unwrap();
     assert_eq!(
-        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        kodare_core::platform::os::mode_of(&fs::metadata(&path).unwrap()) & 0o777,
         0o600
     );
 }
@@ -118,7 +118,7 @@ fn atomic_write_preserves_permission_bits() {
 #[test]
 fn private_writes_create_0600_files_and_keep_an_existing_mode() {
     let dir = tempfile::tempdir().unwrap();
-    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let mode = |p: &Path| kodare_core::platform::os::mode_of(&fs::metadata(p).unwrap()) & 0o777;
     // SEC-09: a new state file in the config folder is the user's only, whatever the umask.
     let new = dir.path().join("app.json");
     save_versioned_private(&new, &Doc::default()).unwrap();
@@ -126,10 +126,13 @@ fn private_writes_create_0600_files_and_keep_an_existing_mode() {
     let raw = dir.path().join("settings.json");
     atomic_write_private(&raw, b"{}").unwrap();
     assert_eq!(mode(&raw), 0o600);
-    // An existing file keeps the mode its owner gave it (tightened once at start, not on every write).
-    fs::set_permissions(&raw, fs::Permissions::from_mode(0o640)).unwrap();
-    atomic_write_private(&raw, b"{\"a\":1}").unwrap();
-    assert_eq!(mode(&raw), 0o640);
+    // An existing file keeps the mode its owner gave it (tightened once at start, not on every write; Unix modes).
+    #[cfg(unix)]
+    {
+        kodare_core::platform::os::set_mode(&raw, 0o640).unwrap();
+        atomic_write_private(&raw, b"{\"a\":1}").unwrap();
+        assert_eq!(mode(&raw), 0o640);
+    }
 }
 
 #[test]
@@ -354,12 +357,13 @@ fn a_newer_file_is_read_as_far_as_it_goes_when_the_type_allows() {
 }
 
 #[test]
+#[cfg(unix)] // unreadable by its mode
 fn unreadable_file_is_preserved_not_overwritten() {
     // F-T-M1-01-01: a file that cannot be read must never be replaced by defaults on the next save.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("d.json");
     fs::write(&path, r#"{"version":1,"name":"precious"}"#).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    kodare_core::platform::os::set_mode(&path, 0o000).unwrap();
     let loaded = load_app_state::<Doc>(&path, Source::Config);
     assert!(loaded
         .notice
@@ -369,13 +373,14 @@ fn unreadable_file_is_preserved_not_overwritten() {
     assert!(loaded.writable, "moved aside, so saving is safe");
     let kept = corrupt_files(dir.path());
     assert_eq!(kept.len(), 1);
-    fs::set_permissions(dir.path().join(&kept[0]), fs::Permissions::from_mode(0o600)).unwrap();
+    kodare_core::platform::os::set_mode(dir.path().join(&kept[0]), 0o600).unwrap();
     assert!(fs::read_to_string(dir.path().join(&kept[0]))
         .unwrap()
         .contains("precious"));
 }
 
 #[test]
+#[cfg(unix)] // a read-only folder by its mode
 fn file_that_cannot_be_moved_aside_is_marked_not_writable() {
     // F-T-M1-01-02: corrupt file in a read-only directory stays where it is, and callers are told not to write.
     let dir = tempfile::tempdir().unwrap();
@@ -383,9 +388,9 @@ fn file_that_cannot_be_moved_aside_is_marked_not_writable() {
     fs::create_dir(&sub).unwrap();
     let path = sub.join("d.json");
     fs::write(&path, "{ corrupt").unwrap();
-    fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
+    kodare_core::platform::os::set_mode(&sub, 0o555).unwrap();
     let loaded = load_app_state::<Doc>(&path, Source::Config);
-    fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+    kodare_core::platform::os::set_mode(&sub, 0o755).unwrap();
     assert!(!loaded.writable);
     assert!(loaded
         .notice
@@ -426,6 +431,7 @@ fn missing_user_file_gives_defaults_without_notice() {
 
 // ---- bounded, type-checked reads (untrusted project files; review F-T-M1-02-01) ----
 
+#[cfg(unix)] // a FIFO (Windows has none in its file system)
 #[test]
 fn reads_refuse_fifos_without_blocking() {
     let dir = tempfile::tempdir().unwrap();
@@ -442,6 +448,7 @@ fn reads_refuse_fifos_without_blocking() {
     assert!(loaded.notice.unwrap().contains("not a regular file"));
 }
 
+#[cfg(unix)] // a link to `/dev/zero` (no device files on Windows)
 #[test]
 fn reads_refuse_devices_even_when_symlinks_are_followed() {
     let dir = tempfile::tempdir().unwrap();

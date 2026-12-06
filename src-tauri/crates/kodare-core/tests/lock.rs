@@ -4,10 +4,9 @@
 //! opened beneath the AI workspace with both resolvers. "Another Kodare process" is this test binary run again
 //! ([`child_holder`]), taking the lock with Kodare's own code.
 
+use kodare_core::platform::os::{self, symlink};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -32,7 +31,7 @@ impl Fixture {
     /// A project whose AI workspace is the default `workspace/` inside it, with `decisions/`.
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let base = tmp.path().canonicalize().unwrap();
+        let base = kodare_core::platform::os::canonicalize(tmp.path()).unwrap();
         let root = base.join("proj");
         let aiws = root.join("workspace");
         let id = uuid::Uuid::new_v4();
@@ -69,7 +68,8 @@ impl Fixture {
         std::fs::create_dir_all(self.aiws.join(".kodare")).unwrap();
         std::fs::write(
             owner_path(&self.aiws),
-            format!(r#"{{"version":1,"projectId":"{id}","projectRoot":"{root}"}}"#),
+            serde_json::json!({"version": 1, "projectId": id.to_string(), "projectRoot": root})
+                .to_string(),
         )
         .unwrap();
     }
@@ -124,8 +124,8 @@ fn message(r: Result<Writable, Refusal>) -> String {
 /// Tries Kodare's exclusive lock on the lock file through a new open file (another process's view).
 fn exclusive_free(aiws: &Path) -> bool {
     let file = File::open(lock_path(aiws)).unwrap();
-    // SAFETY: the descriptor is open and owned by `file` for the call; the lock goes with the file.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    // The lock goes with the file.
+    os::try_lock(&file, true).unwrap()
 }
 
 const CHILD_ENV: &str = "KODARE_TEST_LOCK_CHILD";
@@ -273,10 +273,15 @@ fn a_record_naming_this_projects_folder_with_another_id_passes() {
 #[test]
 fn another_projects_record_refuses_and_nothing_is_written() {
     let f = Fixture::new();
-    f.write_owner(&uuid::Uuid::new_v4(), "/elsewhere/other");
+    let other = if cfg!(windows) {
+        r"C:\elsewhere\other"
+    } else {
+        "/elsewhere/other"
+    };
+    f.write_owner(&uuid::Uuid::new_v4(), other);
     let before = f.snapshot();
     let m = message(f.cli());
-    assert!(m.contains("the project other (/elsewhere/other)"), "{m}");
+    assert!(m.contains(&format!("the project other ({other})")), "{m}");
     assert!(m.contains("kodare-decision writes nothing"), "{m}");
     assert_eq!(f.snapshot(), before);
 }
@@ -339,11 +344,8 @@ fn a_lock_held_without_a_readable_holder_record_refuses() {
         .truncate(true)
         .open(lock_path(&f.aiws))
         .unwrap();
-    // SAFETY: the descriptor is open and owned by `file`; the lock goes with it.
-    assert_eq!(
-        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
+    // The lock goes with the file.
+    assert!(os::try_lock(&file, true).unwrap());
     let m = message(f.cli());
     assert!(
         m.contains("in use by another project open in Kodare"),
@@ -394,7 +396,7 @@ fn a_decisions_link_is_followed_only_inside_the_ai_workspace() {
         assert!(m.contains("leads outside its AI workspace"), "{m}");
         assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
         // A link to a folder inside the AI workspace is the folder.
-        std::fs::remove_file(f.aiws.join("decisions")).unwrap();
+        kodare_core::platform::os::remove_symlink(f.aiws.join("decisions")).unwrap();
         std::fs::create_dir(f.aiws.join("real")).unwrap();
         symlink("real", f.aiws.join("decisions")).unwrap();
         f.cli()

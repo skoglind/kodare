@@ -2,7 +2,6 @@
 
 use std::fs;
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use kodare_lib::app_state::{
@@ -10,6 +9,8 @@ use kodare_lib::app_state::{
 };
 use kodare_lib::error::AppError;
 use kodare_lib::window::next_geometry;
+
+mod support;
 
 // `path` is always `<config dir>/app.json`.
 fn load(path: &Path) -> AppStateLoaded {
@@ -209,6 +210,7 @@ fn no_config_directory_gives_defaults_with_a_notice() {
 }
 
 #[test]
+#[cfg(unix)] // a read-only folder by its mode
 fn a_file_that_could_not_be_preserved_is_never_overwritten_later() {
     // REQ-PER-08, review F-T-M1-03-02: the rename fails while the directory is read-only; a save after the
     // directory becomes writable again must still be refused.
@@ -220,9 +222,9 @@ fn a_file_that_could_not_be_preserved_is_never_overwritten_later() {
     let path = dir.path().join("app.json");
     fs::write(&path, "{ corrupt").unwrap();
     let store = AppStateStore::default();
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+    kodare_core::platform::os::set_mode(dir.path(), 0o555).unwrap();
     let loaded = store.load(Some(dir.path()));
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    kodare_core::platform::os::set_mode(dir.path(), 0o755).unwrap();
     assert!(loaded.notices[0].contains("will not be overwritten"));
     assert!(matches!(
         store.save_session(dir.path(), session(AppState::default())),
@@ -320,6 +322,7 @@ fn an_exit_save_writes_the_window_geometry_with_the_last_session() {
 }
 
 #[test]
+#[cfg(unix)] // a read-only folder by its mode
 fn a_session_saved_before_any_load_still_respects_an_unpreservable_file() {
     // The store loads (and checks the file) on demand, so a save can never skip the REQ-PER-08 protection.
     if unsafe { libc::geteuid() } == 0 {
@@ -328,10 +331,10 @@ fn a_session_saved_before_any_load_still_respects_an_unpreservable_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("app.json");
     fs::write(&path, "{ corrupt").unwrap();
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+    kodare_core::platform::os::set_mode(dir.path(), 0o555).unwrap();
     let store = AppStateStore::default();
     let result = store.save_session(dir.path(), session(AppState::default()));
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    kodare_core::platform::os::set_mode(dir.path(), 0o755).unwrap();
     assert!(matches!(result, Err(AppError::NotWritable(_))));
     assert_eq!(fs::read_to_string(&path).unwrap(), "{ corrupt");
 }
@@ -504,8 +507,8 @@ fn home_folders_lists_home_and_its_canonical_path() {
     let real = dir.path().join("var-home").join("u");
     fs::create_dir_all(&real).unwrap();
     let link = dir.path().join("home");
-    std::os::unix::fs::symlink(dir.path().join("var-home"), &link).unwrap();
-    let canonical = fs::canonicalize(&real).unwrap();
+    kodare_core::platform::os::symlink(dir.path().join("var-home"), &link).unwrap();
+    let canonical = kodare_core::platform::os::canonicalize(&real).unwrap();
     let via_link = link.join("u");
     assert_eq!(
         home_folders(Some(&via_link)),
@@ -521,9 +524,10 @@ fn home_folders_lists_home_and_its_canonical_path() {
         vec![canonical.to_str().unwrap().to_owned()]
     );
     // A missing home is still named as given.
+    let missing = support::abs("/nonexistent/kodare-home");
     assert_eq!(
-        home_folders(Some(Path::new("/nonexistent/kodare-home"))),
-        vec!["/nonexistent/kodare-home".to_owned()]
+        home_folders(Some(&missing)),
+        vec![missing.to_str().unwrap().to_owned()]
     );
     // None, relative or `/`: nothing (every path would become `~`).
     assert!(home_folders(None).is_empty());

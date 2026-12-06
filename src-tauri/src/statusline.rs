@@ -18,10 +18,11 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use kodare_core::platform::os::{DirBuilderExt, OpenOptionsExt};
+use kodare_core::platform::sys;
 use serde_json::{Map, Value};
 
 /// The statusline input parsed at most.
@@ -108,11 +109,11 @@ pub fn parse(input: &[u8], now_ms: i64) -> Parsed {
     Parsed::Snapshot(m.into())
 }
 
-/// Owned by this user, with none of the `forbidden` permission bits.
+/// Owned by this user, with none of the `forbidden` permission bits (Windows: in the user's profile, private by its
+/// ACL, [`kodare_core::platform::os::private_owner_ok`]).
 fn private(meta: &fs::Metadata, forbidden: u32) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    // SAFETY: geteuid has no preconditions.
-    meta.uid() == unsafe { libc::geteuid() } && meta.mode() & forbidden == 0
+    use kodare_core::platform::os;
+    os::private_owner_ok(meta) && os::mode_of(meta) & forbidden == 0
 }
 
 /// `$XDG_RUNTIME_DIR/kodare/claude-usage.json` (None without an absolute runtime directory).
@@ -161,7 +162,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(sys::O_NOFOLLOW)
             .open(&tmp)?;
         f.write_all(bytes)?;
         drop(f);
@@ -190,7 +191,7 @@ pub fn read_private(path: &Path, max: u64) -> Option<Vec<u8>> {
     }
     let mut file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(sys::O_NOFOLLOW | sys::O_NONBLOCK)
         .open(path)
         .ok()?;
     let meta = file.metadata().ok()?;
@@ -211,7 +212,7 @@ pub fn read_record(dir: &Path) -> Option<Value> {
     }
     let mut file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(sys::O_NOFOLLOW | sys::O_NONBLOCK)
         .open(dir.join(PREVIOUS_FILE))
         .ok()?;
     let meta = file.metadata().ok()?;
@@ -257,18 +258,20 @@ pub fn chain_within(
     out: &mut impl Write,
     timeout: std::time::Duration,
 ) -> i32 {
-    use std::os::unix::process::CommandExt;
     // Without the AppImage's additions (T-INV-12, PLAT-03): `'<appimage>' statusline` runs through AppRun again.
     let mut env = crate::child_env::current();
     env.push((DEPTH_ENV.into(), Some("1".into())));
+    // The shell Claude Code ran the command with: `sh` here, Git Bash on Windows (none there: it cannot run).
+    #[cfg(unix)]
+    let shell = std::path::PathBuf::from("/bin/sh");
+    #[cfg(windows)]
+    let Some(shell) = git_bash() else {
+        return 1;
+    };
     // Here, or on the host from the Flatpak, where Claude Code and the user's command are (T-PUB-07a, D-entry of
     // TASK-000044: it gets the host's session environment, not Claude Code's).
-    let launch = crate::platform::host::launch(
-        std::ffi::OsStr::new("/bin/sh"),
-        &["-c".into(), command.into()],
-        None,
-        env,
-    );
+    let launch =
+        crate::platform::host::launch(shell.as_os_str(), &["-c".into(), command.into()], None, env);
     let mut cmd = Command::new(&launch.program);
     cmd.args(&launch.args)
         .stdin(Stdio::piped())
@@ -281,25 +284,49 @@ pub fn chain_within(
         };
     }
     // Its own process group, killed with us (F-M12-S-08): nothing is left running when Claude Code ends the hook.
-    // SAFETY: only async-signal-safe calls between fork and exec.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            crate::platform::process::die_with_parent();
-            Ok(())
-        });
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: only async-signal-safe calls between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                crate::platform::process::die_with_parent();
+                Ok(())
+            });
+        }
     }
+    // Windows: no console window of its own; the group is a job object (below), which also ends with this process.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // CREATE_NO_WINDOW
     let Ok(mut child) = cmd.spawn() else {
         return 1;
     };
     // A command still running after the timeout is ended with its whole group. The watchdog waits on a channel, so it
     // ends the moment the command does (F-M13-A-03).
-    let group = child.id() as libc::pid_t;
+    #[cfg(unix)]
+    let kill_group = {
+        let group = child.id() as libc::pid_t;
+        // SAFETY: a negative pid names the child's own process group.
+        move || unsafe {
+            libc::kill(-group, libc::SIGKILL);
+        }
+    };
+    #[cfg(windows)]
+    let kill_group = {
+        let Ok(tree) = kodare_core::platform::os::ProcessTree::new()
+            .and_then(|t| t.add(child.id()).map(|()| t))
+        else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return 1;
+        };
+        move || tree.kill()
+    };
     let (done, finished) = std::sync::mpsc::channel::<()>();
     let watchdog = std::thread::spawn(move || {
         if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(timeout) {
-            // SAFETY: a negative pid names the child's own process group.
-            unsafe { libc::kill(-group, libc::SIGKILL) };
+            kill_group();
         }
     });
     let mut stdin = child.stdin.take();
@@ -325,6 +352,55 @@ pub fn chain_within(
     // The feeder is not waited for: it may still be copying a stdin the command never read.
     drop(feeder);
     code
+}
+
+/// Git for Windows' `bash.exe`, the shell Claude Code runs commands with on Windows (TASK-000132): Claude Code's own
+/// `CLAUDE_CODE_GIT_BASH_PATH` when it names a file, else the `bash.exe` of the Git found on `PATH` (`<git>\cmd` or
+/// `<git>\bin` or `<git>\mingw64\bin` there), else `%ProgramFiles%\Git\bin\bash.exe`. None without Git for Windows.
+#[cfg(windows)]
+pub fn git_bash() -> Option<PathBuf> {
+    git_bash_from(
+        std::env::var_os("CLAUDE_CODE_GIT_BASH_PATH"),
+        std::env::var_os("PATH"),
+        std::env::var_os("ProgramFiles"),
+        |p| p.is_file(),
+    )
+}
+
+/// [`git_bash`] over the given variables and file test (tests).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn git_bash_from(
+    claude_bash: Option<std::ffi::OsString>,
+    path: Option<std::ffi::OsString>,
+    program_files: Option<std::ffi::OsString>,
+    is_file: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if let Some(bash) = claude_bash.map(PathBuf::from).filter(|b| is_file(b)) {
+        return Some(bash);
+    }
+    // Windows' `PATH` separator; the entries are folders (quotes around one are allowed and dropped).
+    let path = path.unwrap_or_default();
+    for dir in path.to_string_lossy().split(';') {
+        let dir = Path::new(dir.trim().trim_matches('"'));
+        if dir.as_os_str().is_empty() || !is_file(&dir.join("git.exe")) {
+            continue;
+        }
+        let up = |n: usize| {
+            dir.ancestors()
+                .nth(n)
+                .map(|d| d.join("bin").join("bash.exe"))
+        };
+        let found = [Some(dir.join("bash.exe")), up(1), up(2)]
+            .into_iter()
+            .flatten()
+            .find(|b| is_file(b));
+        if found.is_some() {
+            return found;
+        }
+    }
+    program_files
+        .map(|p| PathBuf::from(p).join("Git").join("bin").join("bash.exe"))
+        .filter(|b| is_file(b))
 }
 
 /// The whole command over explicit inputs (tests): returns the exit code.
@@ -492,4 +568,51 @@ pub fn read_snapshot(path: &Path) -> Option<UsageSnapshot> {
         effort: short(v.get("effort")),
         context_used: number(v.get("contextUsed")),
     })
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn git_bash_is_claude_codes_then_the_one_beside_git_then_the_default_install() {
+        let files =
+            |list: &'static [&'static str]| move |p: &Path| list.iter().any(|f| Path::new(f) == p);
+        let path = Some(r#"relative;"C:\Program Files\Git\cmd";C:\Windows"#.into());
+        let pf = || Some(r"C:\Program Files".into());
+        // CLAUDE_CODE_GIT_BASH_PATH first, when it is a file.
+        assert_eq!(
+            git_bash_from(
+                Some(r"D:\tools\bash.exe".into()),
+                path.clone(),
+                pf(),
+                files(&[r"D:\tools\bash.exe", r"C:\Program Files\Git\bin\bash.exe"])
+            ),
+            Some(PathBuf::from(r"D:\tools\bash.exe"))
+        );
+        // Beside `git.exe` on PATH: `cmd\git.exe` → `bin\bash.exe`.
+        assert_eq!(
+            git_bash_from(
+                Some(r"D:\missing.exe".into()),
+                path.clone(),
+                None,
+                files(&[
+                    r"C:\Program Files\Git\cmd\git.exe",
+                    r"C:\Program Files\Git\bin\bash.exe"
+                ])
+            ),
+            Some(PathBuf::from(r"C:\Program Files\Git\bin\bash.exe"))
+        );
+        // The default install, else none.
+        assert_eq!(
+            git_bash_from(
+                None,
+                None,
+                pf(),
+                files(&[r"C:\Program Files\Git\bin\bash.exe"])
+            ),
+            Some(PathBuf::from(r"C:\Program Files\Git\bin\bash.exe"))
+        );
+        assert_eq!(git_bash_from(None, path, pf(), files(&[])), None);
+    }
 }

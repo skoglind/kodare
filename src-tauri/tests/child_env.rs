@@ -1,6 +1,9 @@
 //! The environment of programs started from the AppImage (T-INV-12, PLAT-03): a fake environment built the way the
 //! released AppImage's chain builds it (runtime → `AppRun` → GTK hook → `AppRun.wrapped`), scrubbed back. The
 //! classic snap's the same way (T-PUB-08c): `snap run` and the app's `environment:`, scrubbed back.
+//!
+//! Unix only: the AppImage and the snap are Linux packages, and their `:`-separated lists are Unix's.
+#![cfg(unix)]
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -233,6 +236,7 @@ fn an_appdir_that_is_not_an_absolute_folder_below_the_root_changes_nothing() {
 }
 
 #[test]
+#[cfg(unix)] // bytes that are not UTF-8 (Windows' strings are UTF-16)
 fn a_non_utf8_entry_is_kept() {
     use std::os::unix::ffi::OsStringExt;
     let odd = OsString::from_vec(b"/opt/\xff/bin".to_vec());

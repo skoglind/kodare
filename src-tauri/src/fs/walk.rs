@@ -15,8 +15,9 @@
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
-use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
+
+use kodare_core::platform::sys::{self, AsFd, BorrowedFd};
 
 use super::beneath;
 use super::exclude::Exclude;
@@ -106,7 +107,7 @@ pub fn walk_within(
         let Ok(dir_fd) = beneath::open_at(
             root_fd.as_fd(),
             &rel_dir,
-            beneath::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            beneath::O_PATH | sys::O_DIRECTORY | sys::O_NOFOLLOW,
             0,
         ) else {
             continue;
@@ -147,11 +148,11 @@ pub fn walk_within(
                 continue;
             };
             let (kind, link) = match mode {
-                libc::S_IFLNK => match link_target(&place, &item.name, &rel) {
+                sys::S_IFLNK => match link_target(&place, &item.name, &rel) {
                     (EntryKind::File, false, false) => (EntryKind::File, true),
                     _ => continue, // directory links, outside or broken links
                 },
-                libc::S_IFDIR | libc::S_IFREG => (kind_of_mode(mode), false),
+                sys::S_IFDIR | sys::S_IFREG => (kind_of_mode(mode), false),
                 _ => continue,
             };
             if !show_excluded && exclude.is_excluded(&rel, kind == EntryKind::Dir) {

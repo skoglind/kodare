@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use kodare_core::decisions::status::{self, Inbox};
+use kodare_core::platform::os::Canonical;
 use kodare_lib::activity::{
     decision_events, read, record_file_action, record_github, record_jira_comment, Activity, Event,
     FileAction, GithubAction, Key,
@@ -21,7 +22,7 @@ fn k() -> &'static Key {
 /// A project with `.kodare/` and an AI workspace `ai/` with `decisions/`.
 fn project() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().canonical().unwrap();
     std::fs::create_dir(root.join(".kodare")).unwrap();
     std::fs::create_dir_all(root.join("ai/decisions")).unwrap();
     (dir, root)

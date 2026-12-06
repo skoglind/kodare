@@ -197,6 +197,19 @@ const COMMANDS: &[&str] = &[
 ];
 
 fn main() {
+    // Windows (TASK-000132): tauri-build gives the app the manifest that selects Common Controls 6, but not the test
+    // programs; one that pulls in an import only version 6 has (TaskDialogIndirect, through the dialog plugin) then
+    // fails to start with STATUS_ENTRYPOINT_NOT_FOUND (tests/appearance.rs, run 47516899453). The linker embeds the
+    // same dependency into the tests.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg-tests=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-tests=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' \
+             version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
+        );
+    }
     tauri_build::try_build(
         tauri_build::Attributes::new()
             .app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)),

@@ -1,10 +1,11 @@
 //! T-M5-01 — the effective AI workspace: resolution on real trees (AC-M5-02), states (AC-M5-03) and the
 //! confirmation of outside paths (D-112).
 
+use kodare_core::platform::os::symlink;
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::aiws::resolve::{State, ValueSource};
 use kodare_lib::aiws::{self, confirm_at, resolve_at, trust, AiwsStatus};
 use kodare_lib::error::AppError;
@@ -22,7 +23,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let base = dir.path().canonical().unwrap();
         let config = base.join("config");
         let root = base.join("proj");
         let home = base.join("home");
@@ -72,9 +73,18 @@ fn dir_json(key: &str, value: &Path) -> String {
     serde_json::json!({ "aiWorkspace": { key: value.to_str().unwrap() } }).to_string()
 }
 
+/// Whether permission bits cannot shut this user out: root, or Windows (no permission bits; the cases that need them
+/// are skipped).
 fn root_user() -> bool {
-    // SAFETY: geteuid has no preconditions.
-    (unsafe { libc::geteuid() }) == 0
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions.
+        (unsafe { libc::geteuid() }) == 0
+    }
+    #[cfg(windows)]
+    {
+        true
+    }
 }
 
 #[test]
@@ -110,7 +120,7 @@ fn a_sibling_folder_through_dotdot_needs_a_confirmation_then_is_used() {
     // AC-M5-02, D-112.
     let f = Fixture::new();
     f.project(r#"{ "aiWorkspace": { "directory": "../ai/p" } }"#);
-    let sibling = f.base.join("ai/p");
+    let sibling = f.base.join("ai").join("p");
     fs::create_dir_all(&sibling).unwrap();
     let s = f.status();
     assert_eq!(s.abs, sibling);
@@ -354,7 +364,7 @@ fn reports_each_state() {
     if !root_user() {
         for (name, mode) in [("closed", 0o000), ("read-only", 0o555), ("no-exec", 0o666)] {
             fs::create_dir(t.join(name)).unwrap();
-            fs::set_permissions(t.join(name), fs::Permissions::from_mode(mode)).unwrap();
+            kodare_core::platform::os::set_mode(t.join(name), mode).unwrap();
         }
         cases.extend([
             ("closed", State::Inaccessible),
@@ -369,7 +379,7 @@ fn reports_each_state() {
         assert_eq!(s.state, want, "{name}");
     }
     for name in ["closed", "no-exec"] {
-        let _ = fs::set_permissions(t.join(name), fs::Permissions::from_mode(0o755));
+        let _ = kodare_core::platform::os::set_mode(t.join(name), 0o755);
     }
     // Nothing was created.
     assert!(!t.join("missing").exists() && !t.join("nowhere").exists());
@@ -420,11 +430,18 @@ mod owner {
     use kodare_lib::aiws::marker::{owner_path, Owner, OwnerRecord, MAX_OWNER_BYTES};
     use kodare_lib::aiws::{open_at, take_ownership_with};
     use kodare_lib::project::registry::Registry;
-    use std::os::unix::fs::MetadataExt;
+
+    /// One entry of a [`snapshot`]: its path, contents (or link target), identity (device, inode) and mtime.
+    pub(super) type Entry = (
+        PathBuf,
+        Vec<u8>,
+        Option<(u64, u64)>,
+        Option<std::time::SystemTime>,
+    );
 
     /// Every file and link under `dir` with its contents (or target), and each entry's inode and mtime: equal
     /// snapshots mean nothing was written.
-    pub(super) fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>, u64, i64, i64)> {
+    pub(super) fn snapshot(dir: &Path) -> Vec<Entry> {
         let mut out = Vec::new();
         let mut stack = vec![dir.to_owned()];
         while let Some(d) = stack.pop() {
@@ -445,7 +462,8 @@ mod owner {
                     stack.push(p.clone());
                     Vec::new()
                 };
-                out.push((p, bytes, m.ino(), m.mtime(), m.mtime_nsec()));
+                let identity = kodare_core::platform::os::identity(&p);
+                out.push((p, bytes, identity, m.modified().ok()));
             }
         }
         out.sort();
@@ -546,7 +564,7 @@ mod owner {
         if !root_user() {
             let ro = f.base.join("ro");
             fs::create_dir(&ro).unwrap();
-            fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+            kodare_core::platform::os::set_mode(&ro, 0o555).unwrap();
             f.global(&dir_json("defaultDirectory", &ro));
             f.project("{}");
             assert_eq!(f.status().state, State::NotWritable);
@@ -557,7 +575,7 @@ mod owner {
                 f.take(&f.status().path),
                 Err(AppError::NotWritable(_))
             ));
-            fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+            kodare_core::platform::os::set_mode(&ro, 0o755).unwrap();
         }
     }
 
@@ -771,12 +789,13 @@ mod owner {
         let ai = f.root.join("workspace");
         let elsewhere = f.base.join("elsewhere");
         fs::create_dir(&elsewhere).unwrap();
-        let huge = format!(
-            r#"{{ "version": 1, "projectId": "{}", "projectRoot": "{}", "pad": "{}" }}"#,
-            f.id,
-            f.root.display(),
-            "x".repeat(MAX_OWNER_BYTES as usize)
-        );
+        let huge = serde_json::json!({
+            "version": 1,
+            "projectId": f.id.to_string(),
+            "projectRoot": f.root,
+            "pad": "x".repeat(MAX_OWNER_BYTES as usize),
+        })
+        .to_string();
         type Setup = Box<dyn Fn(&Path)>;
         let file = |content: String| -> Setup {
             Box::new(move |ai: &Path| {
@@ -848,7 +867,7 @@ mod owner {
 // keys go through the preserving settings writes (AC-M5-08).
 
 mod create_and_change {
-    use super::owner::snapshot;
+    use super::owner::{snapshot, Entry};
     use super::*;
     use kodare_lib::aiws::location::{locations_path, Previous};
     use kodare_lib::aiws::marker::{owner_path, Owner, OwnerRecord};
@@ -883,7 +902,7 @@ mod create_and_change {
         }
 
         /// Everything but Kodare's own config folder.
-        fn tree(&self) -> Vec<(PathBuf, Vec<u8>, u64, i64, i64)> {
+        fn tree(&self) -> Vec<Entry> {
             snapshot(&self.base)
                 .into_iter()
                 .filter(|(p, ..)| !p.starts_with(&self.config))
@@ -951,7 +970,7 @@ mod create_and_change {
 
         // Outside the root (a trusted global absolute path), missing parents included.
         let g = Fixture::new();
-        let ai = g.base.join("x/y/ai");
+        let ai = g.base.join("x").join("y").join("ai");
         g.global(&dir_json("defaultDirectory", &ai));
         let before = g.tree();
         let after = g.create(ai.to_str().unwrap()).unwrap();
@@ -1012,11 +1031,11 @@ mod create_and_change {
             let locked = h.base.join("locked");
             fs::create_dir(&locked).unwrap();
             h.global(&dir_json("defaultDirectory", &locked.join("ai")));
-            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            kodare_core::platform::os::set_mode(&locked, 0o000).unwrap();
             let status = h.status();
             assert_eq!(status.state, State::Inaccessible);
             let refused = h.create(&status.path);
-            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            kodare_core::platform::os::set_mode(&locked, 0o755).unwrap();
             assert!(matches!(refused, Err(AppError::Unavailable(_))));
             assert!(!locked.join("ai").exists());
         }
@@ -1250,7 +1269,7 @@ mod create_and_change {
 
 /// T-M5-05 — "Initialize structure": create-only, versioned templates (AC-M5-10, REQ-AIW-09, D-120).
 mod init {
-    use super::owner::snapshot;
+    use super::owner::{snapshot, Entry};
     use super::*;
     use kodare_lib::aiws::init::{InitReport, Kept, NewerAvailable, UserFile};
     use kodare_lib::aiws::init_structure_at;
@@ -1291,15 +1310,15 @@ mod init {
     }
 
     /// [`snapshot`] without folders' mtimes (an entry created and removed again changes its folder's).
-    fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>, u64, i64, i64)> {
+    fn files(dir: &Path) -> Vec<Entry> {
         snapshot(dir)
             .into_iter()
-            .map(|(p, b, ino, s, ns)| {
+            .map(|(p, b, ino, mtime)| {
                 let real_dir = fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir());
                 if real_dir {
-                    (p, b, ino, 0, 0)
+                    (p, b, ino, None)
                 } else {
-                    (p, b, ino, s, ns)
+                    (p, b, ino, mtime)
                 }
             })
             .collect()
@@ -1604,9 +1623,9 @@ mod init {
         if !root_user() {
             let h = Fixture::new();
             let (ai, path) = h.with_workspace();
-            fs::set_permissions(&ai, fs::Permissions::from_mode(0o555)).unwrap();
+            kodare_core::platform::os::set_mode(&ai, 0o555).unwrap();
             let refused = h.init(&path);
-            fs::set_permissions(&ai, fs::Permissions::from_mode(0o755)).unwrap();
+            kodare_core::platform::os::set_mode(&ai, 0o755).unwrap();
             match refused {
                 Err(AppError::NotWritable(m)) => assert!(m.contains(&path), "{m}"),
                 other => panic!("{other:?}"),
@@ -1623,12 +1642,12 @@ mod init {
         let f = Fixture::new();
         let (ai, path) = f.with_workspace();
         fs::create_dir(ai.join("requirements")).unwrap();
-        fs::set_permissions(ai.join("requirements"), fs::Permissions::from_mode(0o555)).unwrap();
+        kodare_core::platform::os::set_mode(ai.join("requirements"), 0o555).unwrap();
         // The write gate's owner record and lock (T-M5-06) are written before the run, and stay.
         kodare_lib::aiws::lock::gate(&f.status(), &f.id, &f.root).unwrap();
         let before = files(&f.base);
         let failed = f.init(&path);
-        fs::set_permissions(ai.join("requirements"), fs::Permissions::from_mode(0o755)).unwrap();
+        kodare_core::platform::os::set_mode(ai.join("requirements"), 0o755).unwrap();
         match failed {
             Err(AppError::NotWritable(m)) => {
                 assert!(
@@ -1803,7 +1822,7 @@ mod consumers {
             .prefix("kodare-t")
             .tempdir()
             .unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let base = dir.path().canonical().unwrap();
         if !aiws::resolve::plain_path(base.to_str().unwrap()) {
             eprintln!("skipped: {} is not a plain path", base.display());
             return None;
@@ -1823,7 +1842,8 @@ mod consumers {
     }
 
     fn outside(f: &Fixture, rel: &str) -> PathBuf {
-        let ai = f.base.join(rel);
+        // Per component: Kodare names the folder canonical, with the platform's separators.
+        let ai = rel.split('/').fold(f.base.clone(), |p, c| p.join(c));
         fs::create_dir_all(&ai).unwrap();
         f.global(&dir_json("defaultDirectory", &ai));
         ai
@@ -2504,7 +2524,7 @@ mod consumers {
         f.global(&dir_json("defaultDirectory", &a));
         gate_with(&locks, &f.ctx().status, &f.id, &f.root).unwrap();
         let ro = outside(&f, "ro");
-        fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+        kodare_core::platform::os::set_mode(&ro, 0o555).unwrap();
         if !root_user() {
             assert!(matches!(
                 gate_with(&locks, &f.ctx().status, &f.id, &f.root),
@@ -2512,7 +2532,7 @@ mod consumers {
             ));
             assert_eq!(locks.held_by(&f.root), None);
         }
-        fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+        kodare_core::platform::os::set_mode(&ro, 0o755).unwrap();
     }
 
     #[test]
@@ -2690,15 +2710,30 @@ mod sensitive {
         let ssh = f.home.join(".ssh");
         fs::create_dir_all(&ssh).unwrap();
         fs::create_dir_all(f.home.join(".gnupg/private")).unwrap();
-        for (value, why) in [
-            ("~/.ssh", "SSH keys"),
-            ("~/.gnupg/private", "GnuPG keys"),
-            ("~/", "your home folder"),
-            ("/", "file system root"),
-            ("/etc", "system folder (/etc)"),
-            ("/usr/share/ai", "system folder (/usr)"),
-            ("/var", "system folder (/var)"),
-        ] {
+        let mut cases = vec![
+            ("~/.ssh".to_owned(), "SSH keys"),
+            ("~/.gnupg/private".to_owned(), "GnuPG keys"),
+            ("~/".to_owned(), "your home folder"),
+            // On Windows the root of the project's drive.
+            ("/".to_owned(), "file system root"),
+        ];
+        #[cfg(unix)]
+        cases.extend([
+            ("/etc".to_owned(), "system folder (/etc)"),
+            ("/usr/share/ai".to_owned(), "system folder (/usr)"),
+            ("/var".to_owned(), "system folder (/var)"),
+        ]);
+        // Windows' own system folders (TASK-000132).
+        #[cfg(windows)]
+        cases.extend([
+            (std::env::var("SystemRoot").unwrap(), "system folder"),
+            (
+                format!("{}\\ai", std::env::var("ProgramFiles").unwrap()),
+                "system folder",
+            ),
+        ]);
+        for (value, why) in cases {
+            let value = value.as_str();
             f.project(&serde_json::json!({ "aiWorkspace": { "directory": value } }).to_string());
             let s = f.status();
             assert_eq!(s.source, ValueSource::Project, "{value}");

@@ -1,6 +1,7 @@
 //! The decisions folder a command works on: reading its derived state ([`Ctx::derive`]), the write gate
 //! ([`Ctx::gate`], T-M6-03) and the project's auto level ([`Ctx::auto`], §7.1).
 
+use kodare_core::platform::os::Canonical;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -58,7 +59,7 @@ fn split(decisions: &Path) -> Result<(PathBuf, PathBuf), String> {
             decisions.display()
         ));
     };
-    let aiws = parent.canonicalize().map_err(|e| {
+    let aiws = kodare_core::platform::os::canonicalize(parent).map_err(|e| {
         format!(
             "the decisions folder {} does not exist: its AI workspace {} cannot be read ({e})",
             decisions.display(),
@@ -201,8 +202,8 @@ impl Ctx {
 
 /// A folder's identity for comparison: its canonical parent and its name (it need not exist).
 fn same_folder(path: &Path) -> Option<PathBuf> {
-    if let Ok(c) = path.canonicalize() {
+    if let Ok(c) = kodare_core::platform::os::canonicalize(path) {
         return Some(c);
     }
-    Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
+    Some(path.parent()?.canonical().ok()?.join(path.file_name()?))
 }

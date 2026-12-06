@@ -5,9 +5,9 @@
 //! meanwhile never shows names from outside the root.
 
 use std::ffi::OsStr;
-use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Component, Path, PathBuf};
 
+use kodare_core::platform::sys::{self, AsFd, BorrowedFd};
 use serde::Serialize;
 
 use super::beneath;
@@ -82,11 +82,11 @@ pub fn list_dir(
     let dir_fd = beneath::open_at(
         root_fd.as_fd(),
         dir_rel,
-        beneath::O_PATH | libc::O_DIRECTORY,
+        beneath::O_PATH | sys::O_DIRECTORY,
         0,
     )
     .map_err(|e| match e.raw_os_error() {
-        Some(libc::ENOTDIR) => AppError::NotADirectory(shown(rel)),
+        Some(sys::ENOTDIR) => AppError::NotADirectory(shown(rel)),
         _ => beneath_error(rel, e),
     })?;
     let listing = beneath::entries(dir_fd.as_fd(), MAX_SCANNED, &|| false).map_err(io)?;
@@ -98,7 +98,7 @@ pub fn list_dir(
         };
         let name = item.name;
         let entry_rel = base.join(&name);
-        let (kind, symlink, outside_root, broken) = if mode == libc::S_IFLNK {
+        let (kind, symlink, outside_root, broken) = if mode == sys::S_IFLNK {
             let place = Place {
                 root,
                 root_fd: root_fd.as_fd(),
@@ -174,7 +174,7 @@ pub(crate) fn link_target(
             match beneath::open_at(place.root_fd, rel, beneath::O_PATH, 0)
                 .and_then(|fd| beneath::fstat(fd.as_fd()))
             {
-                Ok(st) => (kind_of_mode(st.st_mode & libc::S_IFMT), false, false),
+                Ok(st) => (kind_of_mode(st.st_mode & sys::S_IFMT), false, false),
                 Err(e) if beneath::is_escape(&e) => (EntryKind::Other, true, false),
                 Err(_) => (EntryKind::Other, false, false),
             }
@@ -204,10 +204,10 @@ fn lexically_outside(root: &Path, dir: &Path, target: &Path) -> bool {
 }
 
 /// The kind for `S_IFMT` bits.
-pub(crate) fn kind_of_mode(mode: libc::mode_t) -> EntryKind {
+pub(crate) fn kind_of_mode(mode: sys::mode_t) -> EntryKind {
     match mode {
-        libc::S_IFDIR => EntryKind::Dir,
-        libc::S_IFREG => EntryKind::File,
+        sys::S_IFDIR => EntryKind::Dir,
+        sys::S_IFREG => EntryKind::File,
         _ => EntryKind::Other,
     }
 }

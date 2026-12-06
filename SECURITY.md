@@ -116,7 +116,7 @@ announces it.
 
 ## Supported versions
 
-Kodare is in beta and only the **latest release** is supported: security fixes go into a new release, not into older
+Of Kodare, only the **latest release** is supported: security fixes go into a new release, not into older
 ones. The dnf and apt repositories bring it with the system's updates (`sudo dnf upgrade kodare`,
 `sudo apt upgrade`); with a .deb installed by hand or the AppImage, download the new release, and turn on
 Settings › General › Updates (off by default; one anonymous request a day, see the README's "Updates") or use About ›

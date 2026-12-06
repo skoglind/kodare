@@ -148,8 +148,8 @@ fn ask_user() -> Choice {
 /// same `app.json` and project state; this lock refuses the second one. Keyed by the D-Bus name like the hand-over, so
 /// a development build and the installed Kodare still run side by side.
 pub fn hold_instance_lock(config_dir: &std::path::Path, dbus_id: &str) -> Result<(), String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
+    use kodare_core::platform::os::OpenOptionsExt;
+    use kodare_core::platform::sys;
     static HELD: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
     if HELD.get().is_some() {
         return Ok(());
@@ -163,23 +163,40 @@ pub fn hold_instance_lock(config_dir: &std::path::Path, dbus_id: &str) -> Result
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(sys::O_NOFOLLOW | sys::O_CLOEXEC)
         .open(lock_path(config_dir, dbus_id))
     else {
         return Ok(());
     };
-    // SAFETY: flock on a descriptor we own; LOCK_NB returns at once.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+    match lock_now(&file) {
+        Some(true) => {}
+        Some(false) => {
             return Err("Kodare is already running for this user, and this start could not reach it (no D-Bus session \
                         bus?). Use the running Kodare, or end it first."
                 .into());
         }
-        return Ok(()); // a file system without locks: the D-Bus guard is all there is
+        None => return Ok(()), // a file system without locks: the D-Bus guard is all there is
     }
     let _ = HELD.set(file);
     Ok(())
+}
+
+/// Takes the exclusive lock on `file` without waiting: Some(false) when another process holds it, None when the file
+/// system has no locks. Unix: `flock(LOCK_EX | LOCK_NB)`; Windows: `LockFileEx` ([`kodare_core::platform::os::try_lock`]),
+/// released when the process ends.
+fn lock_now(file: &std::fs::File) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: flock on a descriptor we own; LOCK_NB returns at once.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Some(true);
+        }
+        let err = std::io::Error::last_os_error();
+        (err.raw_os_error() == Some(libc::EWOULDBLOCK)).then_some(false)
+    }
+    #[cfg(windows)]
+    kodare_core::platform::os::try_lock(file, true).ok()
 }
 
 /// `<config>/instance.<D-Bus name>.lock` (characters other than letters, digits, `.`, `_` and `-` as `_`).
@@ -201,18 +218,20 @@ fn lock_path(config_dir: &std::path::Path, dbus_id: &str) -> std::path::PathBuf 
 /// [`hold_instance_lock`] does not see under the new name). A missing file or a file system without locks: false.
 /// The probe takes the lock for a moment when it is free and lets it go at once.
 pub fn instance_lock_held(config_dir: &std::path::Path, dbus_id: &str) -> bool {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
+    use kodare_core::platform::os::OpenOptionsExt;
+    use kodare_core::platform::sys;
     let Ok(file) = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(sys::O_NOFOLLOW | sys::O_CLOEXEC)
         .open(lock_path(config_dir, dbus_id))
     else {
         return false;
     };
-    // SAFETY: flock on a descriptor we own; LOCK_NB returns at once. Closing the file (drop) releases it.
-    let taken = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-    !taken && std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
+    // Closing the file (drop) releases a lock the probe took (Windows: released at once here).
+    let held = lock_now(&file) == Some(false);
+    #[cfg(windows)]
+    kodare_core::platform::os::unlock(&file);
+    held
 }
 
 /// Says why this start ends (STAB-13): stderr and, before Tauri, a native dialog (from a desktop launcher stderr is

@@ -291,7 +291,7 @@ mod tests {
 
     fn project() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(tmp.path()).unwrap();
+        let root = crate::platform::os::canonicalize(tmp.path()).unwrap();
         (tmp, root)
     }
 

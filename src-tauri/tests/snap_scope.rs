@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::platform::host::Launch;
 use kodare_lib::platform::snap_scope::{
     find_in_path, in_snap_scope, probe, scoped, ScopeRunner, NO_EXPANSION, SYSTEMD_RUN_ARGS,
@@ -91,8 +92,7 @@ fn systemd_run_is_found_in_the_path_s_absolute_folders() {
     // Not executable: skipped.
     let path = format!("relative:{}", bin.display());
     assert_eq!(find_in_path(path.as_ref(), "systemd-run".as_ref()), None);
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755)).unwrap();
+    kodare_core::platform::os::set_mode(&plain, 0o755).unwrap();
     assert_eq!(
         find_in_path(path.as_ref(), "systemd-run".as_ref()),
         Some(plain)
@@ -140,8 +140,8 @@ fn the_program_runs_in_a_new_scope_as_the_same_process_with_its_environment() {
     // `systemd-run --scope` executes the program in its own process: the terminal's session leader stays the same.
     assert_eq!(lines[0], pid.to_string(), "{text}");
     assert_eq!(
-        Path::new(lines[1]).canonicalize().unwrap(),
-        dir.path().canonicalize().unwrap()
+        Path::new(lines[1]).canonical().unwrap(),
+        dir.path().canonical().unwrap()
     );
     assert_eq!(lines[2], "kept $$");
     let cgroup = lines[3..].join("\n");

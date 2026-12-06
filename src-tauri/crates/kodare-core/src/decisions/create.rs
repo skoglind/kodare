@@ -14,15 +14,15 @@
 //! nothing is written: there is no fallback (`rename` would replace, and `renameat2(RENAME_NOREPLACE)` is missing on
 //! exactly those file systems).
 
+use crate::platform::sys;
+use crate::platform::sys::{AsFd, BorrowedFd};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
-use std::os::fd::{AsFd, BorrowedFd};
-use std::os::unix::ffi::OsStrExt;
 
 use crate::fs::beneath;
 
 /// The mode of every file created here (set explicitly, whatever the umask).
-pub const FILE_MODE: libc::mode_t = 0o644;
+pub const FILE_MODE: sys::mode_t = 0o644;
 /// The temporary name's marker between the final name and the random part.
 const TEMP_MARK: &str = ".tmp-";
 /// The longest final name taken (the temporary name adds 38 bytes; `NAME_MAX` is 255).
@@ -54,7 +54,7 @@ impl CreateError {
     pub fn raw_os_error(&self) -> Option<i32> {
         match self {
             CreateError::NoHardLinks(_, e) | CreateError::Io(_, e) => e.raw_os_error(),
-            CreateError::Exists(_) => Some(libc::EEXIST),
+            CreateError::Exists(_) => Some(sys::EEXIST),
             CreateError::InvalidName(_) => None,
         }
     }
@@ -62,7 +62,7 @@ impl CreateError {
 
 /// Whether `name` is one plain name a file can be created under (and no temporary name of this module).
 fn plain(name: &OsStr) -> bool {
-    let b = name.as_bytes();
+    let b = name.as_encoded_bytes();
     !b.is_empty() && b.len() <= MAX_NAME && b[0] != b'.' && !b.contains(&b'/') && !b.contains(&0)
 }
 
@@ -90,8 +90,8 @@ fn temp_name(name: &OsStr) -> OsString {
 /// The error of a failed `linkat`.
 fn link_error(shown: String, e: io::Error) -> CreateError {
     match e.raw_os_error() {
-        Some(libc::EEXIST) => CreateError::Exists(shown),
-        Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS) => CreateError::NoHardLinks(shown, e),
+        Some(sys::EEXIST) => CreateError::Exists(shown),
+        Some(sys::EPERM | sys::EOPNOTSUPP | sys::ENOSYS) => CreateError::NoHardLinks(shown, e),
         _ => CreateError::Io(shown, e),
     }
 }
@@ -108,17 +108,15 @@ pub fn create_exclusive(dir: BorrowedFd, name: &OsStr, bytes: &[u8]) -> Result<(
     // Taken already: say so before writing anything (`linkat` checks again, atomically).
     match beneath::lstat_at(dir, name) {
         Ok(_) => return Err(CreateError::Exists(shown)),
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+        Err(e) if e.raw_os_error() == Some(sys::ENOENT) => {}
         Err(e) => return Err(CreateError::Io(shown, e)),
     }
     let mut tries = 0;
     let (temp, mut file) = loop {
         let temp = temp_name(name);
-        match beneath::create_new(dir, &temp, libc::O_WRONLY, 0o600) {
+        match beneath::create_new(dir, &temp, sys::O_WRONLY, 0o600) {
             Ok(file) => break (temp, file),
-            Err(e) if e.raw_os_error() == Some(libc::EEXIST) && tries + 1 < TEMP_TRIES => {
-                tries += 1
-            }
+            Err(e) if e.raw_os_error() == Some(sys::EEXIST) && tries + 1 < TEMP_TRIES => tries += 1,
             Err(e) => return Err(CreateError::Io(shown, e)),
         }
     };
@@ -147,13 +145,13 @@ mod tests {
     #[test]
     fn link_errors_are_told_apart() {
         let of = |code| link_error("f".into(), io::Error::from_raw_os_error(code));
-        assert!(matches!(of(libc::EEXIST), CreateError::Exists(_)));
-        for code in [libc::EPERM, libc::EOPNOTSUPP, libc::ENOSYS] {
+        assert!(matches!(of(sys::EEXIST), CreateError::Exists(_)));
+        for code in [sys::EPERM, sys::EOPNOTSUPP, sys::ENOSYS] {
             let e = of(code);
             assert!(matches!(e, CreateError::NoHardLinks(..)), "{code}");
             assert!(e.to_string().contains("hard links"), "{e}");
         }
-        assert!(matches!(of(libc::ENOSPC), CreateError::Io(..)));
+        assert!(matches!(of(sys::ENOSPC), CreateError::Io(..)));
     }
 
     #[test]

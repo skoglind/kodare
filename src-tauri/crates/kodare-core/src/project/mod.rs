@@ -64,7 +64,7 @@ mod tests {
 
     #[test]
     fn lookup_refuses_links() {
-        use std::os::unix::fs::symlink;
+        use crate::platform::os::symlink;
         let tmp = tempfile::tempdir().unwrap();
         let other = tmp.path().join("other");
         std::fs::create_dir_all(other.join(".kodare")).unwrap();

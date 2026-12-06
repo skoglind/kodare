@@ -1,0 +1,20 @@
+# The winget locale manifest of Kodare (TASK-000132; build/winget-manifest.sh).
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: Kodare.Kodare
+PackageVersion: "{{VERSION}}"
+PackageLocale: en-US
+Publisher: Kodare
+PublisherUrl: https://kodare.app/
+PackageName: Kodare
+PackageUrl: https://kodare.app/
+License: MIT with Commons Clause
+LicenseUrl: https://github.com/skoglind/kodare/blob/main/LICENSE
+ShortDescription: Terminal-centric engineering workspace around Claude Code
+Moniker: kodare
+Tags:
+  - claude-code
+  - ide
+  - terminal
+ReleaseNotesUrl: https://github.com/skoglind/kodare/releases/tag/v{{VERSION}}
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

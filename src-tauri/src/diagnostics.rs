@@ -16,11 +16,12 @@
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use kodare_core::platform::os::{DirBuilderExt, OpenOptionsExt};
+use kodare_core::platform::sys;
 use regex::Regex;
 
 /// The log file's name in Kodare's state folder.
@@ -45,17 +46,15 @@ pub struct Log {
 impl Log {
     /// The log for this user (`$XDG_STATE_HOME/kodare`, else `$HOME/.local/state/kodare`); None without either.
     pub fn system() -> Option<Self> {
-        Self::from_env(
-            crate::xdg::base_var("XDG_STATE_HOME"),
-            std::env::var_os("HOME").map(PathBuf::from),
-        )
+        Self::from_env(crate::xdg::base_var("XDG_STATE_HOME"), crate::xdg::home())
     }
 
     pub fn from_env(state_home: Option<PathBuf>, home: Option<PathBuf>) -> Option<Self> {
         let home = home.filter(|p| p.is_absolute());
         let state = match state_home.filter(|p| p.is_absolute()) {
             Some(p) => p,
-            None => home.as_ref()?.join(".local/state"),
+            // Per component: the report shows this path, with Windows' own separators there (TASK-000132).
+            None => home.as_ref()?.join(".local").join("state"),
         };
         Some(Self::new(
             state.join("kodare"),
@@ -105,8 +104,16 @@ impl Log {
             .create(true)
             .append(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(sys::O_NOFOLLOW)
             .open(&path)?;
+        // Windows opens a link at the name itself rather than refusing it (`OpenOptionsExt::custom_flags`): only a
+        // plain file is written to (TASK-000132).
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a plain file", path.display()),
+            ));
+        }
         file.write_all(line.as_bytes())
     }
 
@@ -323,16 +330,17 @@ pub fn startup_line(ready_ms: Option<u64>) -> String {
 
 /// The resident memory of this process and of the WebKit processes below it (the web page, network, GPU; a sandboxed
 /// one under its `bwrap`), from `/proc` ([`crate::platform::process`]); on macOS WKWebView's helper processes that
-/// work for Kodare.
+/// work for Kodare; on Windows WebView2's `msedgewebview2.exe` processes below Kodare (TASK-000132).
 pub fn memory_line() -> String {
     use crate::platform::process;
     let Some(backend) = process::resident_kib(None) else {
         return "unknown (no /proc)".into();
     };
-    // macOS (TASK-000122): WKWebView's helpers are launchd's children, found by the process they work for.
-    #[cfg(target_os = "macos")]
+    // macOS (TASK-000122): WKWebView's helpers are launchd's children, found by the process they work for. Windows
+    // (TASK-000132): WebView2's processes, named `msedgewebview2.exe`, not "WebKit…".
+    #[cfg(any(target_os = "macos", windows))]
     let helpers = process::webkit_helpers();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let helpers = webkit_below(&process::table(), std::process::id());
     let (mut web, mut count) = (0u64, 0usize);
     for pid in helpers {
@@ -543,7 +551,6 @@ pub async fn diagnostics_report(version: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::time::Duration;
 
@@ -559,19 +566,18 @@ mod tests {
 
     #[test]
     fn locates_the_log_like_the_xdg_spec() {
-        let at = |s: Option<&str>, h: Option<&str>| {
-            Log::from_env(s.map(PathBuf::from), h.map(PathBuf::from)).map(|l| l.path())
-        };
+        let abs = crate::test_abs;
+        let at = |s: Option<PathBuf>, h: Option<PathBuf>| Log::from_env(s, h).map(|l| l.path());
         assert_eq!(
-            at(Some("/s"), Some("/h")),
-            Some(PathBuf::from("/s/kodare/kodare.log"))
+            at(Some(abs("/s")), Some(abs("/h"))),
+            Some(abs("/s/kodare/kodare.log"))
         );
         assert_eq!(
-            at(Some("rel"), Some("/h")),
-            Some(PathBuf::from("/h/.local/state/kodare/kodare.log"))
+            at(Some("rel".into()), Some(abs("/h"))),
+            Some(abs("/h/.local/state/kodare/kodare.log"))
         );
         assert_eq!(at(None, None), None);
-        assert_eq!(at(None, Some("rel")), None);
+        assert_eq!(at(None, Some("rel".into())), None);
     }
 
     #[test]
@@ -640,7 +646,7 @@ mod tests {
             "1970-01-01T00:01:00Z window: TypeError: x |   at ~/a.js:1 |  token [redacted]\n\
              1970-01-01T00:01:00Z panic: boom\n"
         );
-        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let mode = |p: &Path| kodare_core::platform::os::mode_of(&fs::metadata(p).unwrap()) & 0o777;
         assert_eq!(mode(&log.path()), 0o600);
         assert_eq!(mode(&t.path().join("state/kodare")), 0o700);
         assert_eq!(log.tail(1), vec!["1970-01-01T00:01:00Z panic: boom"]);
@@ -674,7 +680,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let log = Log::new(t.path().to_path_buf(), None);
         let target = t.path().join("elsewhere");
-        std::os::unix::fs::symlink(&target, log.path()).unwrap();
+        kodare_core::platform::os::symlink(&target, log.path()).unwrap();
         assert!(log.append("window", "x").is_err());
         assert!(!target.exists());
     }
@@ -745,7 +751,8 @@ mod tests {
     fn a_report_holds_the_system_and_the_newest_entries_redacted() {
         let t = tempfile::tempdir().unwrap();
         let home = t.path().to_str().unwrap().to_owned();
-        let log = Log::new(t.path().join(".local/state/kodare"), Some(home.clone()));
+        let state = |p: &Path| p.join(".local").join("state").join("kodare");
+        let log = Log::new(state(t.path()), Some(home.clone()));
         let system = System {
             os: "Fedora Linux 44".into(),
             kernel: "6.1".into(),
@@ -768,7 +775,9 @@ mod tests {
             "Start-up: ready in 840 ms (process start to the main window's first paint)\n"
         ));
         assert!(empty.contains("Memory: Kodare 80 MB, 3 WebKit processes 400 MB (resident)\n"));
-        assert!(empty.contains("Log: ~/.local/state/kodare/kodare.log — no errors recorded\n"));
+        // `~/.local/state/kodare/kodare.log`, with the platform's separators.
+        let shown = state(Path::new("~")).join(LOG_NAME);
+        assert!(empty.contains(&format!("Log: {} — no errors recorded\n", shown.display())));
         for i in 0..(REPORT_ENTRIES + 5) {
             log.append("window", &format!("error {i}")).unwrap();
         }

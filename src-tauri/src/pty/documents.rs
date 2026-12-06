@@ -6,7 +6,7 @@
 //!   only such sessions, so the main window's terminals stay out of its reach even with a session id (ADR-0001: its
 //!   capability has no `pty_*` command).
 //! - **Following the document** ([`documents_terminal_cd`], [`follow`]): `cd -- '<folder>'` is typed only while the
-//!   shell is at its prompt — checked in the same call as the write — into a shell whose quoting [`cd_command`]
+//!   shell is at its prompt — checked in the same call as the write — into a shell whose quoting [`command_for`]
 //!   matches, for a folder the path guard resolved inside the project. A running command is never interrupted: the
 //!   answer [`Follow::Busy`] lets the page offer the folder as a suggestion instead. The page holds back by itself
 //!   while the user has typed something not yet sent (its unsent-input proxy), since the `cd` clears the line first.
@@ -21,7 +21,7 @@ use serde::Serialize;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::State;
 
-use super::cd::{cd_command, SHELLS};
+use super::cd::{command_for, supported};
 use super::commands::{
     channel_sink, check_size, relative_to, session_spec, start_dir, statuses, SessionStatus,
     SpawnResult,
@@ -31,6 +31,7 @@ use crate::error::{AppError, AppResult};
 use crate::fs::guard::{resolve_in_root, shown};
 use crate::fs::relpath;
 use crate::project::registry::Registry;
+use kodare_core::platform::os::Canonical;
 
 /// What following a document's folder did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -55,7 +56,7 @@ fn documents_session(manager: &PtyManager, id: &str) -> AppResult<()> {
 }
 
 /// Types the `cd` to folder `rel` of `root` into project `project`'s Documents-window terminal when its shell is idle
-/// (see the module comment). Refused: a folder outside the root or not a directory, a path [`cd_command`] refuses,
+/// (see the module comment). Refused: a folder outside the root or not a directory, a path [`command_for`] refuses,
 /// a shell whose quoting is not known, no such terminal.
 pub fn follow(manager: &PtyManager, root: &Path, project: &str, rel: &Path) -> AppResult<Follow> {
     let dir = resolve_in_root(root, rel)?;
@@ -72,19 +73,23 @@ pub fn follow(manager: &PtyManager, root: &Path, project: &str, rel: &Path) -> A
         return Ok(Follow::Ended);
     }
     // Read now, not from the status cache: a `cd` the user typed a moment ago counts.
-    if crate::platform::process::cwd(manager.pid(&session)?).as_deref() == Some(dir.as_path()) {
+    if manager.cwd_now(&session)?.as_deref() == Some(dir.as_path()) {
         return Ok(Follow::Here);
     }
     if foreground != Foreground::Shell {
         return Ok(Follow::Busy);
     }
-    let command = cd_command(&dir)?;
-    let shell = manager.program(&session)?;
-    if !SHELLS.contains(&shell.as_str()) {
-        return Err(AppError::Unavailable(format!(
-            "the terminal follows the document in sh, bash, ksh, zsh and fish, not {shell}; nothing was typed"
-        )));
+    // As before the shell is known, a path the POSIX line refuses is refused first (on Windows the shell decides).
+    if !cfg!(windows) {
+        super::cd::cd_command(&dir)?;
     }
+    let shell = manager.program(&session)?;
+    let command = command_for(&shell, &dir)?.ok_or_else(|| {
+        AppError::Unavailable(format!(
+            "the terminal follows the document in {}, not {shell}; nothing was typed",
+            supported()
+        ))
+    })?;
     // Checked again right before the write: a command started since is never typed into.
     if manager.foreground(&session)? != Foreground::Shell {
         return Ok(Follow::Busy);
@@ -109,7 +114,7 @@ pub fn documents_terminal_spawn(
     on_output: Channel<InvokeResponseBody>,
 ) -> AppResult<SpawnResult> {
     let root = registry.root(&id)?;
-    let root = root.canonicalize().map_err(|e| AppError::io_at(&root, e))?;
+    let root = root.canonical().map_err(|e| AppError::io_at(&root, e))?;
     let project_id = registry.project_id(&id)?;
     crate::terminal_gate::check(
         crate::paths::config_dir().as_deref(),
@@ -273,6 +278,6 @@ pub fn documents_terminal_cd(
     path: String,
 ) -> AppResult<Follow> {
     let root = registry.root(&id)?;
-    let root = root.canonicalize().map_err(|e| AppError::io_at(&root, e))?;
+    let root = root.canonical().map_err(|e| AppError::io_at(&root, e))?;
     follow(&manager, &root, &id, &relpath::decode(&path)?)
 }

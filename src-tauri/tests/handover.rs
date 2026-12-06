@@ -94,7 +94,6 @@ fn end_it_ends_the_other_and_starts_normally() {
 #[test]
 fn a_second_process_of_the_same_build_is_refused_by_the_instance_lock() {
     // STAB-13: the lock is the other process's here (an open file description with the flock held).
-    use std::os::unix::io::AsRawFd;
     let t = tempfile::tempdir().unwrap();
     let other = std::fs::OpenOptions::new()
         .read(true)
@@ -103,11 +102,8 @@ fn a_second_process_of_the_same_build_is_refused_by_the_instance_lock() {
         .truncate(false)
         .open(t.path().join("instance.app.kodare.e2e.lock"))
         .unwrap();
-    // SAFETY: flock on our own descriptor.
-    assert_eq!(
-        unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
+    // flock on Unix, LockFileEx on Windows.
+    assert!(kodare_core::platform::os::try_lock(&other, true).unwrap());
     let refused = kodare_lib::handover::hold_instance_lock(t.path(), "app.kodare.e2e").unwrap_err();
     assert!(refused.contains("already running"), "{refused}");
     // Another build (another D-Bus name) is not held up.
@@ -123,17 +119,13 @@ fn a_second_process_of_the_same_build_is_refused_by_the_instance_lock() {
 fn a_held_lock_of_another_name_is_seen_without_taking_it() {
     // TASK-000043: a Kodare of the old identity holds `instance.se.kodare.app.lock`.
     use kodare_lib::handover::instance_lock_held;
-    use std::os::unix::io::AsRawFd;
     let t = tempfile::tempdir().unwrap();
     assert!(!instance_lock_held(t.path(), "se.kodare.app"), "no file");
     let path = t.path().join("instance.se.kodare.app.lock");
     let other = std::fs::File::create(&path).unwrap();
     assert!(!instance_lock_held(t.path(), "se.kodare.app"), "not locked");
-    // SAFETY: flock on our own descriptor.
-    assert_eq!(
-        unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
+    // flock on Unix, LockFileEx on Windows.
+    assert!(kodare_core::platform::os::try_lock(&other, true).unwrap());
     assert!(instance_lock_held(t.path(), "se.kodare.app"));
     assert!(instance_lock_held(t.path(), "se.kodare.app"), "still held");
     drop(other);

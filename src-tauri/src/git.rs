@@ -14,7 +14,6 @@
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -22,6 +21,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::fs::relpath;
+use crate::os_bytes;
 use crate::proc::{self, ProcError, Spec};
 
 /// The most uncommitted paths listed (REQ-GIT-01: "bounded, with and N more").
@@ -395,7 +395,8 @@ pub fn find_git() -> Option<PathBuf> {
     let path = crate::child_env::var_os("PATH")?;
     std::env::split_paths(&path)
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("git"))
+        // Windows: `git.exe` (no execute bit: `PATHEXT` decides; TASK-000132).
+        .map(|dir| dir.join(format!("git{}", std::env::consts::EXE_SUFFIX)))
         .find(|p| crate::platform::host::is_executable(p))
 }
 
@@ -466,8 +467,8 @@ pub fn status_limited(
         // Inside `.git` itself, or a bare repository: no work tree.
         return Ok(GitStatus::NotRepository);
     }
-    let prefix = Path::new(OsStr::from_bytes(lines[1])).to_path_buf();
-    let git_dir = PathBuf::from(OsStr::from_bytes(lines[2]));
+    let prefix = os_bytes::path(lines[1]).into_owned();
+    let git_dir = os_bytes::path(lines[2]).into_owned();
 
     // Filter drivers (`filter.<name>.clean` / `.process`) would run programs from the repository's configuration
     // when status compares a file's content (F-M9-R-02): each one configured is turned off for this call. The
@@ -478,7 +479,7 @@ pub fn status_limited(
     overrides.extend(cache_overrides(&config, || fsmonitor_listening(&git_dir)));
     // A large repository (T-INV-71): a longer limit; after a status that ran out of time listing untracked files,
     // one without them for a while (and at once, in the same read).
-    let top = PathBuf::from(OsStr::from_bytes(lines[0]));
+    let top = os_bytes::path(lines[0]).into_owned();
     let mut skip = skipping_untracked()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -675,8 +676,47 @@ pub fn cache_overrides(
 
 /// Whether Git's built-in fsmonitor daemon of the Git directory `git_dir` is running: its socket accepts a
 /// connection (closed at once, which the daemon takes as a client that left).
+#[cfg(unix)]
 fn fsmonitor_listening(git_dir: &Path) -> bool {
     std::os::unix::net::UnixStream::connect(git_dir.join("fsmonitor--daemon.ipc")).is_ok()
+}
+
+/// [`fsmonitor_listening`] on Windows (TASK-000132): the daemon listens on a named pipe instead, named as Git for
+/// Windows derives it from the socket's real path ([`fsmonitor_pipe`]); a pipe whose instances are all busy listens
+/// too.
+#[cfg(windows)]
+fn fsmonitor_listening(git_dir: &Path) -> bool {
+    /// ERROR_PIPE_BUSY.
+    const PIPE_BUSY: i32 = 231;
+    let Ok(dir) = kodare_core::platform::os::canonicalize(git_dir) else {
+        return false;
+    };
+    let pipe = fsmonitor_pipe(&dir.join("fsmonitor--daemon.ipc").to_string_lossy());
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pipe)
+    {
+        Ok(_) => true,
+        Err(e) => e.raw_os_error() == Some(PIPE_BUSY),
+    }
+}
+
+/// The named pipe of the IPC path `path` (absolute, `C:\…` or `C:/…`) as Git for Windows names it
+/// (`compat/simple-ipc/ipc-win32.c`, `initialize_pipe_name`): `\\.\pipe\`, then the path with its drive `C:` as
+/// `/C` and every `/` as `\`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn fsmonitor_pipe(path: &str) -> String {
+    let mut name: Vec<char> = path.chars().collect();
+    if name.len() >= 2 && name[1] == ':' {
+        name[1] = name[0];
+        name[0] = '/';
+    }
+    let tail: String = name
+        .into_iter()
+        .map(|c| if c == '/' { '\\' } else { c })
+        .collect();
+    format!(r"\\.\pipe\{tail}")
 }
 
 /// `-c filter.<name>.<key>=` for every filter driver in the configuration (an empty command is no filter), so no
@@ -1198,7 +1238,7 @@ pub fn parse_name_status(out: &[u8], prefix: &Path) -> Vec<CommitFile> {
     let mut fields = out.split(|b| *b == 0).filter(|f| !f.is_empty());
     let mut files = Vec::new();
     let shown = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
-    let wire = |b: &[u8]| relpath::encode(Path::new(OsStr::from_bytes(b)));
+    let wire = |b: &[u8]| relpath::encode(&os_bytes::path(b));
     while let Some(status) = fields.next() {
         let Some(&kind) = status.first() else {
             continue;
@@ -1208,7 +1248,7 @@ pub fn parse_name_status(out: &[u8], prefix: &Path) -> Vec<CommitFile> {
         let Some(path) = fields.next() else {
             break;
         };
-        let p = Path::new(OsStr::from_bytes(path));
+        let p = os_bytes::path(path);
         files.push(CommitFile {
             code: (kind as char).to_string(),
             display: shown(path),
@@ -1270,7 +1310,7 @@ pub enum CommitDiff {
 fn repo_path(path: &Path) -> Result<(), GitError> {
     use std::path::Component;
     let plain = !path.as_os_str().is_empty()
-        && !path.as_os_str().as_bytes().contains(&0)
+        && !os_bytes::bytes(path.as_os_str()).contains(&0)
         && path.components().all(|c| matches!(c, Component::Normal(_)));
     if plain {
         Ok(())
@@ -1613,7 +1653,7 @@ pub fn parse_status(out: &[u8], prefix: &Path) -> RepoStatus {
             continue;
         }
         listed += 1;
-        let path = Path::new(OsStr::from_bytes(path_bytes));
+        let path = os_bytes::path(path_bytes);
         repo.paths.push(ChangedPath {
             display: path.to_string_lossy().into_owned(),
             path: path.strip_prefix(prefix).ok().map(relpath::encode),
@@ -1921,8 +1961,8 @@ fn renamed_from(
     }
     let from = parse_renames(&out.stdout)
         .into_iter()
-        .find(|(_, to)| Path::new(OsStr::from_bytes(to)) == rel)
-        .map(|(from, _)| PathBuf::from(OsStr::from_bytes(&from)));
+        .find(|(_, to)| os_bytes::path(to) == rel)
+        .map(|(from, _)| os_bytes::path(&from).into_owned());
     Ok(from.and_then(|f| guarded_file(root, &f).ok()))
 }
 
@@ -2250,5 +2290,20 @@ pub fn rewrite_url(url: &str, rewrites: &[(String, String)]) -> String {
     match best {
         Some((base, prefix)) => format!("{base}{}", &url[prefix.len()..]),
         None => url.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_fsmonitor_pipe_is_named_as_git_for_windows_names_it() {
+        assert_eq!(
+            super::fsmonitor_pipe(r"C:\Users\u\repo\.git\fsmonitor--daemon.ipc"),
+            r"\\.\pipe\\C\Users\u\repo\.git\fsmonitor--daemon.ipc"
+        );
+        assert_eq!(
+            super::fsmonitor_pipe("D:/r/.git/fsmonitor--daemon.ipc"),
+            r"\\.\pipe\\D\r\.git\fsmonitor--daemon.ipc"
+        );
     }
 }

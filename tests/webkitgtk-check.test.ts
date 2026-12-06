@@ -19,7 +19,10 @@ const check = (...args: string[]) => {
   return { status: r.status, out: r.stdout, err: r.stderr };
 };
 
-describe("build/webkitgtk-check.sh", () => {
+// Linux release tooling (bash, ELF files, symbolic links): not run on Windows (TASK-000132).
+const linuxTools = describe.skipIf(process.platform === "win32");
+
+linuxTools("build/webkitgtk-check.sh", () => {
   it("is quiet when the bundled WebKitGTK is Ubuntu 22.04's or newer", () => {
     for (const bundled of ["2.50.4", "2.50.10", "2.52.0"]) {
       const r = check(

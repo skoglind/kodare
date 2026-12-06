@@ -9,23 +9,32 @@ use tauri::{Manager, Runtime, Url};
 /// WebKit asks for frame navigations too), and in development the dev server.
 pub fn allowed(url: &Url, dev_url: Option<&Url>) -> bool {
     // The app is served as `tauri://localhost` on Linux and macOS; `http(s)://tauri.localhost` (Windows' form) would
-    // be any local web server there (F-M3-S-06; macOS too, TASK-000023). No explicit port either way.
+    // be any local web server there (F-M3-S-06; macOS too, TASK-000023), and WebView2 serves nothing as `tauri:`
+    // (TASK-000132). No explicit port either way.
     let app = url.port().is_none()
         && match url.scheme() {
-            "tauri" => url.host_str() == Some("localhost"),
+            "tauri" => !cfg!(windows) && url.host_str() == Some("localhost"),
             "http" | "https" => cfg!(windows) && url.host_str() == Some("tauri.localhost"),
             _ => false,
         };
-    // The rendered HTML view's frame (T-M4-12): its own pages, served by the project-scoped protocol.
-    let page = url.scheme() == crate::page::SCHEME
-        && url.host_str() == Some("localhost")
-        && url.port().is_none();
-    app || page || dev_url.is_some_and(|dev| dev.origin() == url.origin())
+    app || is_page(url) || dev_url.is_some_and(|dev| dev.origin() == url.origin())
+}
+
+/// Whether `url` is one of the rendered HTML view's pages (T-M4-12), served by the project-scoped protocol:
+/// `kodare-page://localhost/…`, or on Windows `http://kodare-page.localhost/…` (WebView2's form of a custom protocol,
+/// [`crate::page::ORIGIN`]; TASK-000132). No explicit port.
+pub fn is_page(url: &Url) -> bool {
+    let (scheme, host) = if cfg!(windows) {
+        ("http", "kodare-page.localhost")
+    } else {
+        (crate::page::SCHEME, "localhost")
+    };
+    url.scheme() == scheme && url.host_str() == Some(host) && url.port().is_none()
 }
 
 /// Whether `url` is Kodare's own page (the app, or the dev server in development) — not the HTML view's project pages.
 pub fn is_app(url: &Url, dev_url: Option<&Url>) -> bool {
-    allowed(url, dev_url) && url.scheme() != crate::page::SCHEME
+    allowed(url, dev_url) && !is_page(url)
 }
 
 /// The dev server's address in a development build, else None.
@@ -39,7 +48,13 @@ pub fn dev_url<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<Url> {
 
 /// Where Kodare's own page is: the dev server in development, else the app protocol.
 pub fn app_url<R: Runtime>(app: &tauri::AppHandle<R>) -> Url {
-    dev_url(app).unwrap_or_else(|| Url::parse("tauri://localhost/").expect("a valid URL"))
+    // WebView2 serves the app protocol as `http://tauri.localhost` (Windows, TASK-000132).
+    let own = if cfg!(windows) {
+        "http://tauri.localhost/"
+    } else {
+        "tauri://localhost/"
+    };
+    dev_url(app).unwrap_or_else(|| Url::parse(own).expect("a valid URL"))
 }
 
 /// Wraps the command handler: a command is carried out only for Kodare's own page. A project page that ever ended up in

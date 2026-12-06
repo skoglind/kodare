@@ -1,0 +1,407 @@
+# Windows (TASK-000132, the Windows study and launch): run by hand only (workflow_dispatch). Windows runner minutes cost
+# twice Linux's, so nothing starts it by itself. test, frontend and build run in the owner's repositories (guarded with
+# `github.repository_owner == 'skoglind'`, no repository named: the export allows no private name); release and attach
+# only in the public repository on a release tag, like macos.yml's sign and attach. Third-party actions are pinned to
+# full commit SHAs (the release in a comment), as in the other workflows.
+#
+# - test (windows-2025): cargo clippy -D warnings and cargo test on the MSVC target for the packages given ("crates";
+#   default the whole workspace). Links: the runner's account may create symbolic links (an administrator with UAC
+#   off), so the confined file access's link tests run as on Linux. Git keeps LF line endings (core.autocrlf off
+#   before the checkout): the tests compare files byte for byte.
+# - frontend (windows-2025, when "frontend" is ticked): npm ci and the frontend tests, which hold path fixtures.
+# - build (windows-2025, when "build" is ticked): build/release-windows.sh — an unsigned NSIS installer (per user) and a
+#   zip of the four programs, the C runtime linked statically — as the artifact windows-x64; then the smoke start:
+#   Claude Code installed with Anthropic's PowerShell installer, and build/windows-smoke.ps1 installs Kodare silently
+#   and starts it on the runner's desktop with this checkout as its project (still running, a window, terminal shells,
+#   Claude Code, a screenshot) — the artifact windows-smoke. With "rehearse_signing" (on by default) the build is
+#   signed with a throw-away self-signed certificate (build/windows-sign.ps1 -Rehearse; trusted on the runner only)
+#   through the same path a release takes — Tauri's signCommand for the programs, the NSIS plug-ins, the uninstaller
+#   and the installer, signtool verify — the smoke start checks the installed programs' signatures, and the winget
+#   manifests are written from it (build/winget-manifest.sh) and checked with `winget validate`.
+# - release (started on a release tag v*: "Run workflow" with the tag as its ref): in the environment `release`. It
+#   builds the Windows release from the tag and starts it (build/windows-smoke.ps1); artifact windows-x64-release.
+#   Unsigned while the variable WINDOWS_SIGN is unset — the owner's choice for the first Windows releases (DEC-000058,
+#   2026-12-05): SmartScreen warns about the installer. Signed (build/release-windows.sh --sign, the smoke start with
+#   -Signed) once WINDOWS_SIGN names a route: ssl-com-esigner (an SSL.com IV certificate, prepared), artifact-signing or
+#   certificate (build/windows-sign.ps1). Unlike macOS's sign job it runs the build's npm and cargo code in the job that
+#   may sign: Tauri signs during its build (each program after patching it, then the installer it made), so the signing
+#   cannot move to a job of its own without rebuilding the installer by hand. The signing access is limited instead:
+#   the eSigner credentials reach only the step that loads the certificate (and it is unloaded at the end), Artifact
+#   Signing goes through OIDC (azure/login; a token for this job only), the environment `release` admits release tags
+#   only (the owner may require an approval), and the dependencies are locked (npm ci, cargo --locked).
+# - attach (a tag too): uploads the installer and zip (versioned and stable names) and their SHA256SUMS (as kodare-windows-x64.sha256sums)
+#   to the tag's GitHub release, writes SHA256SUMS-windows over them and signs it with the release key
+#   (build/signing-key.sh: SHA256SUMS-windows.asc, as SHA256SUMS-macos), and writes the winget manifests
+#   (build/winget-manifest.sh) as the artifact winget for microsoft/winget-pkgs.
+#
+# The release settings (environment `release`; the owner's steps are in the release-signing runbook): the variable
+# WINDOWS_SIGN, a switch (unset: unsigned); for ssl-com-esigner the secrets ES_USERNAME, ES_PASSWORD, ES_TOTP_SECRET
+# (the eSigner account; build/windows-esigner.ps1, the only step that sees them); for artifact-signing the secrets
+# AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID (an app registration with a federated credential for this
+# environment) and WINDOWS_SIGN_ENDPOINT, WINDOWS_SIGN_ACCOUNT, WINDOWS_SIGN_PROFILE; for certificate the secret
+# WINDOWS_SIGN_THUMBPRINT and the vendor's own step that makes the key usable on the runner. Identifiers are secrets,
+# not variables: variables are printed unmasked in the public logs. attach uses release.yml's RPM_GPG_PRIVATE_KEY and
+# RPM_GPG_PASSPHRASE, so no new secret.
+name: Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      crates:
+        description: "cargo package selection for clippy and test (for example: -p kodare-core -p kodare-task)"
+        type: string
+        default: "--workspace"
+      frontend:
+        description: "Also run the frontend tests (vitest) on Windows"
+        type: boolean
+        default: false
+      build:
+        description: "Also build the installer and start it (smoke test)"
+        type: boolean
+        default: false
+      rehearse_signing:
+        description: "Build: sign with a throw-away certificate (the release's signing path) and write the winget manifests"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The release key's primary fingerprint (release.yml has the same; build/signing-key.sh accepts only this key).
+  RELEASE_SIGNER_FINGERPRINT: 8010D0CF2709A1675EA919C236BBFF0157D84EA6
+
+jobs:
+  test:
+    if: github.repository_owner == 'skoglind'
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: LF line endings in the checkout
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: The Rust version pinned in rust-toolchain.toml
+        id: rust
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+          key: windows-x64
+          # Saved after a failed run too: the port is verified run after run, mostly failing ones.
+          cache-on-failure: true
+      # The app embeds the built frontend (frontendDist), so it is built before the Rust crate compiles.
+      - run: npm ci
+      - run: npm run build
+      - name: Whether this account may create symbolic links
+        run: |
+          cd "$RUNNER_TEMP" && echo x > target.txt
+          cmd //c "mklink link.txt target.txt" && cat link.txt
+      - name: cargo clippy
+        working-directory: src-tauri
+        env:
+          CRATES: ${{ inputs.crates }}
+        run: cargo clippy $CRATES --all-targets -- -D warnings
+      - name: cargo test
+        working-directory: src-tauri
+        env:
+          CRATES: ${{ inputs.crates }}
+        run: cargo test $CRATES --no-fail-fast
+
+  frontend:
+    if: github.repository_owner == 'skoglind' && inputs.frontend
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: LF line endings in the checkout
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # tests/version.test.ts runs build/version.sh on this checkout: it counts the commits.
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx vitest run --maxWorkers=4
+
+  build:
+    if: github.repository_owner == 'skoglind' && inputs.build
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: LF line endings in the checkout
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # build/version.sh counts the commits.
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: The Rust version pinned in rust-toolchain.toml
+        id: rust
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+          key: windows-x64-release
+          cache-on-failure: true
+      - run: npm ci
+      - name: A throw-away signing certificate, trusted on this runner only
+        if: inputs.rehearse_signing
+        shell: pwsh
+        run: ./build/windows-sign.ps1 -Rehearse
+      - name: The installer and zip (signed with the throw-away certificate when rehearsing)
+        env:
+          REHEARSE: ${{ inputs.rehearse_signing }}
+        run: |
+          if [ "$REHEARSE" = true ]; then
+            KODARE_SIGN=rehearse build/release-windows.sh --sign --out release-assets
+          else
+            build/release-windows.sh --out release-assets
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64
+          path: release-assets/
+          if-no-files-found: error
+      - name: The winget manifests of this build, checked with winget validate
+        if: inputs.rehearse_signing
+        shell: pwsh
+        run: |
+          $version = (Get-ChildItem release-assets -Filter "kodare-*-windows-x64-setup.exe").Name -replace '^kodare-(.*)-windows-x64-setup\.exe$', '$1'
+          bash build/winget-manifest.sh $version release-assets/SHA256SUMS winget
+          if (Get-Command winget -ErrorAction SilentlyContinue) {
+            winget validate --manifest winget
+            if ($LASTEXITCODE -ne 0) { throw "winget validate refused the manifests" }
+          } else { Write-Output "::warning::no winget on this runner: the manifests are not validated" }
+      - name: Claude Code, for the Claude terminal (Anthropic's PowerShell installer)
+        shell: pwsh
+        run: |
+          irm https://claude.ai/install.ps1 | iex
+          $bin = Join-Path $env:USERPROFILE ".local\bin"
+          Add-Content $env:GITHUB_PATH $bin
+          & (Join-Path $bin "claude.exe") --version
+      - name: Install and start Kodare
+        shell: pwsh
+        env:
+          REHEARSE: ${{ inputs.rehearse_signing }}
+        run: |
+          $smoke = @{ Setup = "release-assets/kodare-windows-x64-setup.exe"; Out = "smoke"; Project = $env:GITHUB_WORKSPACE }
+          if ($env:REHEARSE -eq "true") { $smoke.Signed = $true }
+          ./build/windows-smoke.ps1 @smoke
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-smoke
+          path: |
+            smoke/
+            winget/
+          if-no-files-found: warn
+
+  release:
+    if: github.repository == 'skoglind/kodare' && startsWith(github.ref, 'refs/tags/v')
+    environment: release
+    runs-on: windows-2025
+    permissions:
+      contents: read
+      # Artifact Signing's credential: an OIDC token for this job (azure/login), no stored secret.
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Signed or unsigned?
+        id: route
+        env:
+          WINDOWS_SIGN: ${{ vars.WINDOWS_SIGN }}
+        run: |
+          case "$WINDOWS_SIGN" in
+            artifact-signing | certificate | ssl-com-esigner) echo "signed=1" >> "$GITHUB_OUTPUT" ;;
+            "")
+              # DEC-000058 (the owner, 2026-12-05): Windows is released unsigned to begin with.
+              echo "::notice::No WINDOWS_SIGN in the environment release: the Windows build is released unsigned (SmartScreen warns)."
+              echo "signed=0" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::WINDOWS_SIGN is '$WINDOWS_SIGN': ssl-com-esigner, artifact-signing, certificate or unset"
+              exit 1
+              ;;
+          esac
+      - name: LF line endings in the checkout
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: The Rust version pinned in rust-toolchain.toml
+        id: rust
+        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+      # No build cache in the job that signs: the release is built from the tag alone.
+      - run: npm ci
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        if: vars.WINDOWS_SIGN == 'artifact-signing'
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      # SSL.com eSigner (DEC-000058: an Individual Validated certificate): eSigner CKA loads the certificate into the
+      # user's store and sets KODARE_SIGN_THUMBPRINT; the account's credentials reach this step only.
+      - name: The eSigner certificate (SSL.com eSigner CKA)
+        if: vars.WINDOWS_SIGN == 'ssl-com-esigner'
+        shell: pwsh
+        env:
+          ES_USERNAME: ${{ secrets.ES_USERNAME }}
+          ES_PASSWORD: ${{ secrets.ES_PASSWORD }}
+          ES_TOTP_SECRET: ${{ secrets.ES_TOTP_SECRET }}
+        run: ./build/windows-esigner.ps1 load
+      - name: Build (and sign when a route is set)
+        env:
+          ROUTE: ${{ vars.WINDOWS_SIGN }}
+          THUMBPRINT: ${{ secrets.WINDOWS_SIGN_THUMBPRINT }}
+          ENDPOINT: ${{ secrets.WINDOWS_SIGN_ENDPOINT }}
+          ACCOUNT: ${{ secrets.WINDOWS_SIGN_ACCOUNT }}
+          PROFILE: ${{ secrets.WINDOWS_SIGN_PROFILE }}
+        run: |
+          export KODARE_SIGN="$ROUTE"
+          if [ "$ROUTE" = ssl-com-esigner ]; then
+            # The certificate eSigner CKA loaded (KODARE_SIGN_THUMBPRINT from the step above), SSL.com's timestamps.
+            export KODARE_SIGN=certificate KODARE_SIGN_TIMESTAMP=http://ts.ssl.com
+          elif [ "$ROUTE" = certificate ]; then
+            export KODARE_SIGN_THUMBPRINT="$THUMBPRINT"
+          fi
+          if [ "$ROUTE" = artifact-signing ]; then
+            export KODARE_SIGN_METADATA="$(cygpath -w "$RUNNER_TEMP/artifact-signing.json")"
+            jq -n --arg e "$ENDPOINT" --arg a "$ACCOUNT" --arg p "$PROFILE" \
+              '{Endpoint: $e, CodeSigningAccountName: $a, CertificateProfileName: $p}' > "$RUNNER_TEMP/artifact-signing.json"
+          fi
+          if [ -z "$ROUTE" ]; then
+            build/release-windows.sh --out release-assets
+          else
+            build/release-windows.sh --sign --out release-assets
+          fi
+      - name: Claude Code, for the Claude terminal (Anthropic's PowerShell installer)
+        shell: pwsh
+        run: |
+          irm https://claude.ai/install.ps1 | iex
+          Add-Content $env:GITHUB_PATH (Join-Path $env:USERPROFILE ".local\bin")
+      - name: Install and start the release build
+        shell: pwsh
+        env:
+          SIGNED: ${{ steps.route.outputs.signed }}
+        run: |
+          $smoke = @{ Setup = "release-assets/kodare-windows-x64-setup.exe"; Out = "smoke"; Project = $env:GITHUB_WORKSPACE }
+          if ($env:SIGNED -eq "1") { $smoke.Signed = $true }
+          ./build/windows-smoke.ps1 @smoke
+      - name: Unload the eSigner certificate
+        if: always() && vars.WINDOWS_SIGN == 'ssl-com-esigner'
+        shell: pwsh
+        run: ./build/windows-esigner.ps1 unload
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64-release
+          path: release-assets/
+          if-no-files-found: error
+
+  attach:
+    needs: release
+    if: github.repository == 'skoglind/kodare' && startsWith(github.ref, 'refs/tags/v')
+    environment: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The signed build, if any
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name' |
+            grep -qx windows-x64-release; then
+            echo "present=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No Windows release build (the release job failed): nothing attached."
+            echo "present=0" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.build.outputs.present == '1'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x64-release
+          path: signed
+      - name: The release files and SHA256SUMS-windows over them
+        if: steps.build.outputs.present == '1'
+        run: |
+          (cd signed && sha256sum -c SHA256SUMS)
+          mkdir -p attach
+          cp signed/SHA256SUMS attach/kodare-windows-x64.sha256sums
+          # The versioned and the stable names (kodare-windows-x64-setup.exe, kodare-windows-x64.zip): the README and the
+          # website link releases/latest/download/<stable name>, as the Linux packages.
+          cp signed/kodare-*windows-x64-setup.exe signed/kodare-*windows-x64.zip attach/
+          test -f attach/kodare-windows-x64-setup.exe && test -f attach/kodare-windows-x64.zip
+          # Every Windows file of this release, as publish lists the Linux files in SHA256SUMS; the redirection must
+          # not list its own file.
+          (cd attach && find . -maxdepth 1 -type f ! -name SHA256SUMS-windows -printf '%P\n' | sort |
+            xargs sha256sum > SHA256SUMS-windows)
+          cat attach/SHA256SUMS-windows
+      - name: Import the release signing key
+        if: steps.build.outputs.present == '1'
+        env:
+          RPM_GPG_PRIVATE_KEY: ${{ secrets.RPM_GPG_PRIVATE_KEY }}
+          RPM_GPG_PASSPHRASE: ${{ secrets.RPM_GPG_PASSPHRASE }}
+        run: build/signing-key.sh import
+      - name: Sign SHA256SUMS-windows (SHA256SUMS-windows.asc) and check the signature with gpgv
+        if: steps.build.outputs.present == '1'
+        run: build/signing-key.sh sign-sums attach/SHA256SUMS-windows
+      - name: Forget the passphrase
+        if: always()
+        run: rm -f "$RUNNER_TEMP/rpm-passphrase"
+      - name: Attach the Windows files to the release
+        if: steps.build.outputs.present == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" attach/* --clobber --repo "$GITHUB_REPOSITORY"
+      - name: The winget manifests for microsoft/winget-pkgs
+        if: steps.build.outputs.present == '1'
+        run: build/winget-manifest.sh "${GITHUB_REF_NAME#v}" signed/SHA256SUMS winget
+      - if: steps.build.outputs.present == '1'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: winget
+          path: winget/
+          if-no-files-found: error

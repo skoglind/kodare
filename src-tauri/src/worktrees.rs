@@ -11,7 +11,6 @@
 //! (links leading out are not followed).
 
 use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -20,6 +19,7 @@ use tauri::State;
 use crate::error::{AppError, AppResult};
 use crate::fs::relpath;
 use crate::git::{self, GitError, GitVersion, Ready};
+use crate::os_bytes;
 use crate::proc::ProcError;
 use crate::project::registry::Registry;
 
@@ -67,7 +67,7 @@ pub fn parse_porcelain(out: &[u8], z: bool) -> Vec<Record> {
         if key == b"worktree" {
             records.extend(current.take());
             current = Some(Record {
-                path: PathBuf::from(OsStr::from_bytes(value.unwrap_or_default())),
+                path: os_bytes::path(value.unwrap_or_default()).into_owned(),
                 ..Record::default()
             });
             continue;
@@ -135,7 +135,8 @@ pub fn claims_worktree(dir: &Path, common: &Path, main: bool) -> bool {
         return false;
     };
     if main {
-        return meta.is_dir() && std::fs::canonicalize(&dot).is_ok_and(|c| c == common);
+        return meta.is_dir()
+            && kodare_core::platform::os::canonicalize(&dot).is_ok_and(|c| c == common);
     }
     if !meta.is_file() || meta.len() > 4096 {
         return false;
@@ -146,7 +147,7 @@ pub fn claims_worktree(dir: &Path, common: &Path, main: bool) -> bool {
     let Some(target) = text.lines().next().and_then(|l| l.strip_prefix("gitdir:")) else {
         return false;
     };
-    std::fs::canonicalize(dir.join(target.trim()))
+    kodare_core::platform::os::canonicalize(dir.join(target.trim()))
         .ok()
         .and_then(|g| g.parent().map(Path::to_path_buf))
         .is_some_and(|parent| parent == common.join("worktrees"))
@@ -184,7 +185,7 @@ pub fn worktrees_using(program: &OsStr, root: &Path) -> Result<WorktreeList, Git
     };
     let common_text = rev.stdout.strip_suffix(b"\n").unwrap_or(&rev.stdout);
     // Relative to the folder Git ran in unless absolute.
-    let common = std::fs::canonicalize(root.join(OsStr::from_bytes(common_text)))
+    let common = kodare_core::platform::os::canonicalize(root.join(os_bytes::path(common_text)))
         .map_err(|e| GitError(format!("the repository's git directory: {e}")))?;
     let z = git::version_of(program)
         .ok()
@@ -216,7 +217,9 @@ pub fn describe(records: Vec<Record>, root: &Path, common: &Path) -> Vec<Worktre
     let mut canonical: Vec<Option<PathBuf>> = Vec::with_capacity(records.len());
     for (i, r) in records.into_iter().enumerate() {
         let main = i == 0;
-        let real = std::fs::canonicalize(&r.path).ok().filter(|p| p.is_dir());
+        let real = kodare_core::platform::os::canonicalize(&r.path)
+            .ok()
+            .filter(|p| p.is_dir());
         // A worktree in the project's own `.kodare/` (the Kodare layout's `worktrees/`, TASK-000082) is browsed as
         // one of its own, like one outside: `.kodare/` is Kodare's folder, hidden from the Files tab.
         let inside = real
@@ -277,7 +280,7 @@ pub fn outside_worktree(root: &Path, worktree: &str) -> AppResult<PathBuf> {
         .iter()
         .find(|w| w.path == worktree && w.browsable && w.inside.is_none())
         .ok_or_else(refused)?;
-    std::fs::canonicalize(&found.path).map_err(|_| refused())
+    kodare_core::platform::os::canonicalize(&found.path).map_err(|_| refused())
 }
 
 async fn blocking<T: Send + 'static>(

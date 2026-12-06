@@ -20,17 +20,26 @@
 //! Before the copy, the free space of the backup folder's file system is checked (D-072 triage, D-144): a backup that
 //! would leave less than [`FREE_RESERVE`] free is not made (an error, like any other failed backup). A failed backup
 //! stops the save; the caller turns it into `BackupFailed`, and the user may then save once without a backup (J15).
+//!
+//! Windows (TASK-000132): `<base>` is the runtime folder's `kodare-backups` (`%LOCALAPPDATA%\Kodare\runtime`, which
+//! is not emptied at logout or reboot), else `%TEMP%\kodare-backups`; the folders are the user's by their place in
+//! the profile (no modes); the free space is `GetDiskFreeSpaceExW`'s. As a reboot empties the runtime folder on Linux,
+//! each start removes the backups older than [`MAX_AGE`] there ([`Store::prune_older_than`]).
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use kodare_core::platform::os::{DirBuilderExt, OpenOptionsExt};
+use kodare_core::platform::sys;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, AppResult};
+use crate::os_bytes;
 
 pub const KEEP_PER_FILE: usize = 10;
 pub const MAX_TOTAL: u64 = 200 * 1024 * 1024;
@@ -38,6 +47,8 @@ pub const MAX_TOTAL: u64 = 200 * 1024 * 1024;
 pub const MAX_ONE: u64 = 50 * 1024 * 1024;
 /// What a backup must leave free on its file system (the runtime folder is a small tmpfs shared with the session).
 pub const FREE_RESERVE: u64 = 4 * 1024 * 1024;
+/// Windows (TASK-000132): backups older than this are removed at start, the runtime folder not being a tmpfs.
+pub const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(14 * 24 * 60 * 60);
 const PATH_FILE: &str = "path";
 const SUFFIX: &str = ".bak";
 
@@ -63,10 +74,29 @@ fn hash16(bytes: &[u8]) -> String {
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The bytes a file's backups are keyed by: `rel` as it is on Unix; on Windows its components joined with `/`, since
+/// both `\` and `/` separate them there — a wire path decoded per component (`a\b`) and the same path joined with
+/// `/` (`a/b`, a folder's moved path joined with its rest) are one file with one series of backups.
+fn file_key(rel: &Path) -> std::borrow::Cow<'_, [u8]> {
+    #[cfg(windows)]
+    let key = {
+        let mut joined = std::ffi::OsString::new();
+        for (i, c) in rel.components().enumerate() {
+            if i > 0 {
+                joined.push("/");
+            }
+            joined.push(c.as_os_str());
+        }
+        std::borrow::Cow::Owned(os_bytes::bytes(&joined).to_vec())
+    };
+    #[cfg(not(windows))]
+    let key = std::borrow::Cow::Borrowed(os_bytes::bytes(rel.as_os_str()));
+    key
+}
+
 /// The scope of a project's backups (its canonical root).
 pub fn project_scope(root: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
-    hash16(root.as_os_str().as_bytes())
+    hash16(os_bytes::bytes(root.as_os_str()))
 }
 
 pub const GLOBAL_SETTINGS_SCOPE: &str = "global-settings";
@@ -92,10 +122,18 @@ fn private_dir(dir: &Path) -> AppResult<()> {
 }
 
 /// Whether `meta` is this user's own (uid) and closed to others.
+#[cfg(unix)]
 fn owned_private(meta: &fs::Metadata) -> bool {
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() };
     meta.uid() == uid && meta.mode() & 0o077 == 0
+}
+
+/// Windows: in the user's profile, private by its ACL ([`kodare_core::platform::os::private_owner_ok`]).
+#[cfg(windows)]
+fn owned_private(meta: &fs::Metadata) -> bool {
+    use kodare_core::platform::os;
+    os::private_owner_ok(meta) && os::mode_of(meta) & 0o077 == 0
 }
 
 /// Checks an existing `dir`: a real folder (not a link) of this user, closed to others.
@@ -116,11 +154,15 @@ impl Store {
     pub fn system() -> Self {
         let base = match crate::platform::runtime_dir() {
             Some(dir) => dir.join("kodare-backups"),
+            #[cfg(unix)]
             None => {
                 // SAFETY: getuid has no preconditions.
                 let uid = unsafe { libc::getuid() };
                 PathBuf::from(format!("/tmp/kodare-backups-{uid}"))
             }
+            // The user's own temporary folder (in the profile, not shared).
+            #[cfg(windows)]
+            None => std::env::temp_dir().join("kodare-backups"),
         };
         Store { base }
     }
@@ -146,10 +188,7 @@ impl Store {
     }
 
     fn file_dir(&self, scope: &str, rel: &Path) -> PathBuf {
-        use std::os::unix::ffi::OsStrExt;
-        self.base
-            .join(scope)
-            .join(hash16(rel.as_os_str().as_bytes()))
+        self.base.join(scope).join(hash16(&file_key(rel)))
     }
 
     /// Copies `file` (the existing file about to be replaced; `rel` names it within `scope`). An error means no
@@ -157,7 +196,7 @@ impl Store {
     pub fn backup(&self, scope: &str, rel: &Path, file: &Path) -> AppResult<()> {
         let source = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(sys::O_NONBLOCK)
             .open(file)
             .map_err(|e| io(file, e))?;
         self.backup_open(scope, rel, source)
@@ -195,8 +234,7 @@ impl Store {
         }
         let path_file = dir.join(PATH_FILE);
         if fs::symlink_metadata(&path_file).is_err() {
-            use std::os::unix::ffi::OsStrExt;
-            write_new(&path_file, rel.as_os_str().as_bytes()).or_else(|e| {
+            write_new(&path_file, os_bytes::bytes(rel.as_os_str())).or_else(|e| {
                 if e.kind() == ErrorKind::AlreadyExists {
                     Ok(())
                 } else {
@@ -240,7 +278,6 @@ impl Store {
     /// ones stay under the old name). Best effort: a failure leaves the backups under the old path; it never fails the
     /// rename. Returns how many files' backups moved.
     pub fn follow_rename(&self, scope: &str, from: &Path, to: &Path) -> usize {
-        use std::os::unix::ffi::{OsStrExt, OsStringExt};
         let scope_dir = self.base.join(scope);
         if fs::symlink_metadata(&scope_dir).is_err() || check_private(&scope_dir).is_err() {
             return 0;
@@ -261,7 +298,7 @@ impl Store {
             if bytes.len() > 4096 {
                 continue;
             }
-            let old = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+            let old = PathBuf::from(os_bytes::os_string(bytes));
             let Ok(rest) = old.strip_prefix(from) else {
                 continue;
             };
@@ -277,7 +314,7 @@ impl Store {
             // The new path, written next to the old file and renamed over it.
             let tmp = target.join(format!(".{PATH_FILE}.new"));
             let _ = fs::remove_file(&tmp);
-            if write_new(&tmp, new.as_os_str().as_bytes()).is_ok()
+            if write_new(&tmp, os_bytes::bytes(new.as_os_str())).is_ok()
                 && fs::rename(&tmp, target.join(PATH_FILE)).is_ok()
             {
                 moved += 1;
@@ -312,7 +349,7 @@ impl Store {
         let path = self.file_dir(scope, rel).join(name);
         let file = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(sys::O_NOFOLLOW)
             .open(&path)
             .map_err(|e| match e.kind() {
                 ErrorKind::NotFound => AppError::NotFound(format!("the backup {name}")),
@@ -341,6 +378,44 @@ impl Store {
         for old in list.iter().skip(KEEP_PER_FILE) {
             let _ = fs::remove_file(dir.join(&old.name));
         }
+    }
+
+    /// Removes the backups made more than `max_age` before `now`, and a file's folder once it holds none (its `path`
+    /// file with it). Returns how many backups were removed. Windows runs it at start ([`MAX_AGE`]); a folder that is
+    /// not this user's private one is left alone.
+    pub fn prune_older_than(&self, max_age: std::time::Duration, now: SystemTime) -> usize {
+        let Some(cutoff) = now.checked_sub(max_age) else {
+            return 0;
+        };
+        let cutoff_ms = cutoff
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        if check_private(&self.base).is_err() {
+            return 0;
+        }
+        let mut removed = 0;
+        for scope in read_dirs(&self.base) {
+            if check_private(&scope).is_err() {
+                continue;
+            }
+            for dir in read_dirs(&scope) {
+                if check_private(&dir).is_err() {
+                    continue;
+                }
+                let list = entries(&dir);
+                for old in list.iter().filter(|b| b.time_ms < cutoff_ms) {
+                    if fs::remove_file(dir.join(&old.name)).is_ok() {
+                        removed += 1;
+                    }
+                }
+                if entries(&dir).is_empty() {
+                    let _ = fs::remove_file(dir.join(PATH_FILE));
+                    let _ = fs::remove_dir(&dir);
+                }
+            }
+            let _ = fs::remove_dir(&scope);
+        }
+        removed
     }
 
     /// Removes the oldest backups of all files until at most MAX_TOTAL bytes remain; never `keep` (just made).
@@ -373,7 +448,9 @@ impl Store {
 }
 
 /// The bytes free for this user on the file system of `dir`.
+#[cfg(unix)]
 pub(crate) fn free_bytes(dir: &Path) -> std::io::Result<u64> {
+    #[cfg(unix)]
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "a NUL in the path"))?;
@@ -385,6 +462,12 @@ pub(crate) fn free_bytes(dir: &Path) -> std::io::Result<u64> {
     }
     #[allow(clippy::unnecessary_cast)]
     Ok((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
+/// The bytes free for this user on the volume of `dir`.
+#[cfg(windows)]
+pub(crate) fn free_bytes(dir: &Path) -> std::io::Result<u64> {
+    kodare_core::platform::os::free_bytes(dir)
 }
 
 /// Refuses a backup of `size` bytes that would leave less than [`FREE_RESERVE`] free in `dir` (D-144).
@@ -411,7 +494,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(sys::O_NOFOLLOW)
         .open(path)?;
     f.write_all(bytes)?;
     f.sync_all()
@@ -453,7 +536,6 @@ fn entries(dir: &Path) -> Vec<BackupInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn store() -> (tempfile::TempDir, Store) {
         let t = tempfile::tempdir().unwrap();
@@ -476,7 +558,7 @@ mod tests {
             s.read("p", Path::new("src/a.txt"), &list[1].name).unwrap(),
             b"one"
         );
-        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let mode = |p: &Path| kodare_core::platform::os::mode_of(&fs::metadata(p).unwrap()) & 0o777;
         assert_eq!(mode(&t.path().join("b")), 0o700);
         let dir = s.file_dir("p", Path::new("src/a.txt"));
         assert_eq!(mode(&dir), 0o700);
@@ -517,6 +599,39 @@ mod tests {
     }
 
     #[test]
+    fn removes_backups_older_than_the_age_and_emptied_folders() {
+        let (t, s) = store();
+        let f = t.path().join("a");
+        fs::write(&f, "old").unwrap();
+        s.backup("p", Path::new("old"), &f).unwrap();
+        s.backup("p", Path::new("both"), &f).unwrap();
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        // Fifteen days later: both backups so far are past the fourteen days.
+        let later = SystemTime::now() + 15 * day;
+        fs::write(&f, "new").unwrap();
+        s.backup("p", Path::new("both"), &f).unwrap();
+        let fresh = s.list("p", Path::new("both")).unwrap()[0].clone();
+        // Make the newest one "fresh" relative to `later`: rename it to a time one day before.
+        let dir = s.file_dir("p", Path::new("both"));
+        let nanos = (later - day).duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        fs::rename(dir.join(&fresh.name), dir.join(format!("{nanos}.bak"))).unwrap();
+        assert_eq!(s.prune_older_than(MAX_AGE, later), 2);
+        assert!(!s.file_dir("p", Path::new("old")).exists());
+        let left = s.list("p", Path::new("both")).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            s.read("p", Path::new("both"), &left[0].name).unwrap(),
+            b"new"
+        );
+        assert_eq!(s.prune_older_than(MAX_AGE, later), 0);
+        // Nothing there yet: nothing to do.
+        assert_eq!(
+            Store::at(t.path().join("none")).prune_older_than(MAX_AGE, later),
+            0
+        );
+    }
+
+    #[test]
     fn skips_files_over_the_limit_and_repeats_of_the_newest() {
         let (t, s) = store();
         let big = t.path().join("big");
@@ -553,6 +668,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // Unix modes; Windows keeps the folder's default ACL
     fn listing_and_reading_refuse_folders_open_to_others() {
         let (t, s) = store();
         let f = t.path().join("a");
@@ -560,11 +676,11 @@ mod tests {
         s.backup("p", Path::new("a"), &f).unwrap();
         let name = s.list("p", Path::new("a")).unwrap()[0].name.clone();
         let dir = s.file_dir("p", Path::new("a"));
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        kodare_core::platform::os::set_mode(&dir, 0o777).unwrap();
         assert!(s.list("p", Path::new("a")).is_err());
         assert!(s.read("p", Path::new("a"), &name).is_err());
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::set_permissions(dir.join(&name), fs::Permissions::from_mode(0o644)).unwrap();
+        kodare_core::platform::os::set_mode(&dir, 0o700).unwrap();
+        kodare_core::platform::os::set_mode(dir.join(&name), 0o644).unwrap();
         assert!(s.read("p", Path::new("a"), &name).is_err());
     }
 
@@ -573,17 +689,21 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let elsewhere = t.path().join("elsewhere");
         fs::create_dir(&elsewhere).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, t.path().join("b")).unwrap();
+        kodare_core::platform::os::symlink(&elsewhere, t.path().join("b")).unwrap();
         let s = Store::at(t.path().join("b"));
         let f = t.path().join("a");
         fs::write(&f, "x").unwrap();
         assert!(s.backup("p", Path::new("a"), &f).is_err());
         assert!(fs::read_dir(&elsewhere).unwrap().next().is_none());
 
-        let open = Store::at(t.path().join("open"));
-        fs::create_dir(t.path().join("open")).unwrap();
-        fs::set_permissions(t.path().join("open"), fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(open.backup("p", Path::new("a"), &f).is_err());
+        // A folder open to others (Unix modes).
+        #[cfg(unix)]
+        {
+            let open = Store::at(t.path().join("open"));
+            fs::create_dir(t.path().join("open")).unwrap();
+            kodare_core::platform::os::set_mode(t.path().join("open"), 0o755).unwrap();
+            assert!(open.backup("p", Path::new("a"), &f).is_err());
+        }
     }
 
     #[test]

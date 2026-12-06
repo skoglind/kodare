@@ -7,6 +7,7 @@
 //!
 //! Exit 1 on any problem.
 
+use kodare_core::platform::os::Canonical;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -100,7 +101,7 @@ fn one(path: &Path, shown: &Path) -> Result<Vec<String>, String> {
     let parent = path
         .parent()
         .ok_or_else(|| "not in a folder".to_owned())?
-        .canonicalize()
+        .canonical()
         .map_err(|e| format!("its folder cannot be read ({e})"))?;
     let (root, rel) = match (parent.parent(), parent.file_name()) {
         (Some(up), Some(dir)) => (up.to_path_buf(), PathBuf::from(dir)),

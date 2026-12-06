@@ -14,14 +14,25 @@
 //! (`O_SYMLINK`, `freadlink`). Callers pass `beneath::O_PATH` (Linux's own there). Both test suites must run on a Mac
 //! (the macOS workflow): the walk's guarantees are this module's tests, unchanged.
 //!
+//! Windows (TASK-000132): `beneath_windows` gives the walk its primitives over NT handles — each name opened with
+//! `NtCreateFile` relative to the directory handle before it, reparse points opened themselves (never followed by the
+//! system), renames and links relative to the target directory's handle, removal by handle. [`sys`] is the shared
+//! vocabulary (descriptor types, flags, file types, error numbers) so callers read the same on every platform.
+//!
 //! Other targets stop here with a `compile_error!`, as the app's seam does (D-298): this code does not build elsewhere.
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 compile_error!(
-    "kodare-core builds for Linux and macOS only: its confined file access (crates/kodare-core/src/platform/beneath.rs) \
-     has no implementation for this target yet (TASK-000063, D-298)"
+    "kodare-core builds for Linux, macOS and Windows only: its confined file access \
+     (crates/kodare-core/src/platform/beneath.rs) has no implementation for this target yet (TASK-000063, D-298)"
 );
 
 pub mod beneath;
 #[cfg(target_os = "macos")]
 mod beneath_macos;
+#[cfg(unix)]
+mod beneath_unix;
+#[cfg(windows)]
+mod beneath_windows;
+pub mod os;
+pub mod sys;

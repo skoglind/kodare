@@ -3,9 +3,11 @@
 // (markdown-it-footnote, prosemirror-inputrules; T-INV-66) and parses, edits and writes a sample. Prints JSON: the
 // steps that ran and the failures.
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+// A file URL for import(): Windows' absolute paths are no module specifiers ("d:" reads as a scheme).
+const url = (...parts) => pathToFileURL(join(...parts)).href;
 
 Object.freeze(Object.prototype); // exactly what Tauri injects
 
@@ -42,11 +44,11 @@ const SAMPLE = [
 ].join("\n");
 let model;
 await step("load model", async () => {
-  model = await import(join(root, "src/ui/documents/markdown/wysiwyg/model.ts"));
+  model = await import(url(root, "src/ui/documents/markdown/wysiwyg/model.ts"));
 });
 await step("load structure", async () => {
   const { structureRules } = await import(
-    join(root, "src/ui/documents/markdown/wysiwyg/structure.ts")
+    url(root, "src/ui/documents/markdown/wysiwyg/structure.ts")
   );
   if (!structureRules) throw new Error("no input rules");
 });
@@ -56,7 +58,7 @@ await step("round trip", () => {
 });
 await step("edit a table", async () => {
   const { touchEveryBlock } = await import(
-    join(root, "src/ui/documents/markdown/wysiwyg/touch.testkit.ts")
+    url(root, "src/ui/documents/markdown/wysiwyg/touch.testkit.ts")
   );
   const problems = touchEveryBlock(SAMPLE);
   if (problems.length > 0) throw new Error(problems.join("; "));

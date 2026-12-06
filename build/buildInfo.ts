@@ -7,8 +7,8 @@
 // Everything else (`tauri dev`, the E2E build, a plain `npm run tauri build`) is a development build, shown with a
 // "-dev" marker so it is never mistaken for a release build of the same commit.
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 
 export interface BuildInfo {
   /** The package version (semver), e.g. "26.4.307". */
@@ -25,6 +25,28 @@ export interface BuildInfo {
   dirty: boolean;
   /** When it was built (ISO 8601, UTC). */
   date: string;
+}
+
+/**
+ * How to run the shell script `script` with `args`: itself on Linux and macOS; on Windows (TASK-000132), which cannot
+ * start a script, through Git for Windows' bash — the one beside the `git` on the PATH (`git --exec-path` is
+ * `<Git>/mingw64/libexec/git-core`), never `bash` from the PATH, which may be WSL's launcher.
+ */
+export function scriptCommand(
+  script: string,
+  args: string[],
+  platform: string = process.platform,
+): [string, string[]] {
+  if (platform !== "win32") return [script, args];
+  let bash = "bash";
+  try {
+    const exec = execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim();
+    const found = resolve(exec, "..", "..", "..", "bin", "bash.exe");
+    if (existsSync(found)) bash = found;
+  } catch {
+    // No git: the version falls back to the placeholder anyway.
+  }
+  return [bash, [script, ...args]];
 }
 
 function run(cwd: string, file: string, args: string[]): string | null {
@@ -45,9 +67,10 @@ export function buildInfo({
   now = new Date(),
 }: { cwd?: string; env?: Record<string, string | undefined>; now?: Date } = {}): BuildInfo {
   const script = join(cwd, "build", "version.sh");
-  const version = run(cwd, script, []);
-  const display = run(cwd, script, ["display"]);
-  const build = Number(run(cwd, script, ["build"]));
+  const versionSh = (args: string[]) => run(cwd, ...scriptCommand(script, args));
+  const version = versionSh([]);
+  const display = versionSh(["display"]);
+  const build = Number(versionSh(["build"]));
   const commit = run(cwd, "git", ["rev-parse", "--short", "HEAD"]);
   const changes =
     commit === null ? null : run(cwd, "git", ["status", "--porcelain", "--untracked-files=no"]);

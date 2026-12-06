@@ -10,6 +10,7 @@
 //! swapped for a link between the check and the use cannot carry the operation out of the root (it fails with
 //! `OutsideRoot` instead, [`beneath_error`]).
 
+use crate::platform::sys;
 use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
 use std::io::ErrorKind;
@@ -94,7 +95,7 @@ pub fn prompts_root(config_dir: Option<&Path>) -> AppResult<PathBuf> {
             )))
         }
     }
-    std::fs::canonicalize(&dir).map_err(|e| AppError::io_at(&dir, e))
+    crate::platform::os::canonicalize(&dir).map_err(|e| AppError::io_at(&dir, e))
 }
 
 /// The canonical root of an AI workspace outside the project at `project_root` with status `status` (T-M5-02). Usable
@@ -139,7 +140,7 @@ pub fn aiws_root(project_root: &Path, status: &AiwsStatus, access: Access) -> Ap
             status.path
         )));
     }
-    let canonical = status.abs.canonicalize().map_err(|e| match e.kind() {
+    let canonical = crate::platform::os::canonicalize(&status.abs).map_err(|e| match e.kind() {
         ErrorKind::NotFound => {
             AppError::Unavailable(format!("the AI workspace {} does not exist", status.path))
         }
@@ -164,7 +165,7 @@ pub fn aiws_root(project_root: &Path, status: &AiwsStatus, access: Access) -> Ap
 pub fn resolve_in_root(root: &Path, rel: &Path) -> AppResult<PathBuf> {
     check_lexically_inside(rel)?;
     let joined = root.join(rel);
-    match joined.canonicalize() {
+    match crate::platform::os::canonicalize(&joined) {
         Ok(canonical) => inside(root, canonical, rel),
         Err(e) if e.kind() == ErrorKind::NotFound => {
             // Missing, but a dangling link may still lead out (a later create or write through it would land
@@ -310,8 +311,8 @@ enum Place {
 
 /// A root's `.kodare/` and its `prompts/`, with their `lstat` for the device + inode comparison (F-M3-S-04).
 struct KodareDir {
-    kodare: (PathBuf, Option<Metadata>),
-    prompts: (PathBuf, Option<Metadata>),
+    kodare: (PathBuf, Option<(u64, u64)>),
+    prompts: (PathBuf, Option<(u64, u64)>),
 }
 
 impl KodareDir {
@@ -319,8 +320,8 @@ impl KodareDir {
         let kodare = root.join(crate::project::registry::KODARE_DIR);
         let prompts = kodare.join(PROMPTS_DIR);
         let lstat = |p: PathBuf| {
-            let meta = std::fs::symlink_metadata(&p).ok();
-            (p, meta)
+            let id = crate::platform::os::identity(&p);
+            (p, id)
         };
         Self {
             kodare: lstat(kodare),
@@ -330,15 +331,11 @@ impl KodareDir {
 
     /// Whether `p` (not followed) is the folder `which` names: by path, or by device + inode, so `.KODARE` on a
     /// case-insensitive file system or a bind mount is the same folder.
-    fn same(which: &(PathBuf, Option<Metadata>), p: &Path) -> bool {
-        use std::os::unix::fs::MetadataExt;
+    fn same(which: &(PathBuf, Option<(u64, u64)>), p: &Path) -> bool {
         if p == which.0 {
             return true;
         }
-        match (&which.1, std::fs::symlink_metadata(p)) {
-            (Some(b), Ok(a)) => a.dev() == b.dev() && a.ino() == b.ino(),
-            _ => false,
-        }
+        which.1.is_some() && which.1 == crate::platform::os::identity(p)
     }
 
     /// Whether `p` is `.kodare/` or its `prompts/`, under any name.
@@ -385,9 +382,9 @@ fn missing_leads_outside(root: &Path, path: &Path, hops: u32) -> std::io::Result
         let Ok(meta) = prefix.symlink_metadata() else {
             continue;
         };
-        if meta.file_type().is_symlink() && prefix.canonicalize().is_err() {
+        if meta.file_type().is_symlink() && crate::platform::os::canonicalize(prefix).is_err() {
             if hops == 0 {
-                return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+                return Err(std::io::Error::from_raw_os_error(sys::ELOOP));
             }
             let target = std::fs::read_link(prefix)?;
             let rest = path.strip_prefix(prefix).unwrap_or(Path::new(""));
@@ -399,7 +396,7 @@ fn missing_leads_outside(root: &Path, path: &Path, hops: u32) -> std::io::Result
             }
             return missing_leads_outside(root, &next, hops - 1);
         }
-        return Ok(!prefix.canonicalize()?.starts_with(root));
+        return Ok(!crate::platform::os::canonicalize(prefix)?.starts_with(root));
     }
     Ok(true)
 }
@@ -434,9 +431,9 @@ fn inside(root: &Path, canonical: PathBuf, rel: &Path) -> AppResult<PathBuf> {
 }
 
 fn resolve_error(rel: &Path, e: std::io::Error) -> AppError {
-    if e.raw_os_error() == Some(libc::ELOOP) {
+    if e.raw_os_error() == Some(sys::ELOOP) {
         AppError::Invalid(format!("{}: too many levels of symbolic links", shown(rel)))
-    } else if e.raw_os_error() == Some(libc::ENOTDIR) {
+    } else if e.raw_os_error() == Some(sys::ENOTDIR) {
         AppError::NotFound(shown(rel))
     } else {
         AppError::Io(format!("{}: {e}", shown(rel)))
@@ -473,13 +470,13 @@ mod prompts_root_tests {
     fn only_kodares_own_prompts_folder_and_only_when_it_is_a_folder() {
         // TASK-000076.
         let tmp = tempfile::tempdir().unwrap();
-        let config = tmp.path().canonicalize().unwrap();
+        let config = crate::platform::os::canonicalize(tmp.path()).unwrap();
         assert!(matches!(prompts_root(None), Err(AppError::Unavailable(_))));
         assert!(matches!(
             prompts_root(Some(&config)),
             Err(AppError::NotFound(_))
         ));
-        std::os::unix::fs::symlink("/etc", config.join("prompts")).unwrap();
+        crate::platform::os::symlink("/etc", config.join("prompts")).unwrap();
         assert!(prompts_root(Some(&config)).is_err(), "a link is refused");
         std::fs::remove_file(config.join("prompts")).unwrap();
         std::fs::create_dir(config.join("prompts")).unwrap();
@@ -512,7 +509,7 @@ mod kodare_dir_tests {
     fn two_levels_below_kodare_are_the_users_and_aliases_do_not_get_around_the_rest() {
         // TASK-000084 (D-042, F-M3-S-04): the same folder under another name is judged by device + inode.
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
+        let root = crate::platform::os::canonicalize(tmp.path()).unwrap();
         for dir in [".kodare/tasks", ".kodare/prompts", "sub"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }

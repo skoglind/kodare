@@ -27,6 +27,39 @@ use crate::fs::relpath;
 use crate::project::registry::Registry;
 
 pub const SCHEME: &str = "kodare-page";
+/// Where the pages are, as the webview sees them: `kodare-page://localhost` under WebKit (Linux, macOS);
+/// `http://kodare-page.localhost` under WebView2 (Windows, TASK-000132), which serves a custom protocol as an http
+/// origin of its own (wry's form; Tauri's `useHttpsScheme` is off).
+#[cfg(not(windows))]
+pub const ORIGIN: &str = "kodare-page://localhost";
+#[cfg(windows)]
+pub const ORIGIN: &str = "http://kodare-page.localhost";
+/// The CSP source of the pages ([`ORIGIN`] as a source expression).
+#[cfg(not(windows))]
+macro_rules! page_source {
+    () => {
+        "kodare-page:"
+    };
+}
+#[cfg(windows)]
+macro_rules! page_source {
+    () => {
+        "http://kodare-page.localhost"
+    };
+}
+/// The page script's test for a link to the project's own pages (`u` is the link's URL).
+#[cfg(not(windows))]
+macro_rules! own_page_test {
+    () => {
+        r#"u.protocol==="kodare-page:""#
+    };
+}
+#[cfg(windows)]
+macro_rules! own_page_test {
+    () => {
+        r#"u.origin==="http://kodare-page.localhost""#
+    };
+}
 /// The largest file served (a page's assets; larger ones are refused).
 pub const MAX_FILE: u64 = 32 * 1024 * 1024;
 
@@ -86,13 +119,20 @@ impl Drop for Pending {
 /// (no `http:`/`https:`, so no CDN), no connections at all (`fetch`, XHR, WebSocket, EventSource, beacons), no
 /// `eval`/`new Function`, no form submission, no Kodare IPC. Navigating the frame elsewhere is refused by Kodare's
 /// `frame-src` and the navigation guard (nav_guard.rs).
-pub const PAGE_CSP: &str =
-    "default-src kodare-page: data: blob: 'unsafe-inline'; connect-src 'none'; \
-     form-action 'none'; base-uri kodare-page:";
+pub const PAGE_CSP: &str = concat!(
+    "default-src ",
+    page_source!(),
+    " data: blob: 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri ",
+    page_source!()
+);
 
 /// Put first into an HTML page: clicked links (outside the project's pages) and `window.open` go to the Kodare
 /// window, which opens http(s) ones in the system browser.
-pub const LINK_SCRIPT: &str = r##"<script>(()=>{const send=(u)=>{try{parent.postMessage({kodarePage:"open",url:String(new URL(u,location.href))},"*")}catch(e){}};document.addEventListener("click",(e)=>{if(e.defaultPrevented||e.button!==0)return;const t=e.target;const a=t&&t.closest?t.closest("a[href]"):null;if(!a)return;const h=a.getAttribute("href")||"";if(h.startsWith("#"))return;const u=new URL(a.href,location.href);if(u.protocol==="kodare-page:")return;e.preventDefault();send(u.href)},true);window.open=(u)=>{if(u)send(u);return null}})()</script>"##;
+pub const LINK_SCRIPT: &str = concat!(
+    r##"<script>(()=>{const send=(u)=>{try{parent.postMessage({kodarePage:"open",url:String(new URL(u,location.href))},"*")}catch(e){}};document.addEventListener("click",(e)=>{if(e.defaultPrevented||e.button!==0)return;const t=e.target;const a=t&&t.closest?t.closest("a[href]"):null;if(!a)return;const h=a.getAttribute("href")||"";if(h.startsWith("#"))return;const u=new URL(a.href,location.href);if("##,
+    own_page_test!(),
+    r##")return;e.preventDefault();send(u.href)},true);window.open=(u)=>{if(u)send(u);return null}})()</script>"##
+);
 
 /// The window's background while Kodare's page loads in the dark theme (`backgroundColor` in tauri.conf.json: no
 /// white flash). The light theme's is [`crate::appearance::Theme::canvas`] (T-THEME-c).
@@ -350,6 +390,7 @@ pub fn handle<R: Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kodare_core::platform::os::Canonical;
 
     #[test]
     fn paths_are_decoded_per_component() {
@@ -367,12 +408,13 @@ mod tests {
     #[test]
     fn serves_project_files_only() {
         let t = tempfile::tempdir().unwrap();
-        let base = t.path().canonicalize().unwrap();
+        let base = t.path().canonical().unwrap();
         let root = base.join("proj");
         std::fs::create_dir_all(root.join("site")).unwrap();
         std::fs::write(root.join("site/style.css"), "body{}").unwrap();
         std::fs::write(base.join("secret.txt"), "secret").unwrap();
-        std::os::unix::fs::symlink(base.join("secret.txt"), root.join("site/link.txt")).unwrap();
+        kodare_core::platform::os::symlink(base.join("secret.txt"), root.join("site/link.txt"))
+            .unwrap();
         let ok = serve(root.clone(), "site/style.css");
         assert_eq!(ok.status(), StatusCode::OK);
         assert_eq!(ok.body(), b"body{}");
@@ -401,13 +443,23 @@ mod tests {
     #[test]
     fn the_page_csp_allows_no_network_and_no_eval() {
         // J1 (D-131), AC-M3-47': the page's own files and inline code only.
+        let own = if cfg!(windows) {
+            "http://kodare-page.localhost"
+        } else {
+            "kodare-page:"
+        };
+        // Windows' own origin is an http one (WebView2, TASK-000132): with it taken out, no network source is left.
+        let rest = PAGE_CSP.replace(own, "");
         for bad in ["http:", "https:", "ws:", "wss:", "'unsafe-eval'", "*"] {
-            assert!(!PAGE_CSP.contains(bad), "{bad} in {PAGE_CSP}");
+            assert!(!rest.contains(bad), "{bad} in {PAGE_CSP}");
         }
         let directives: Vec<&str> = PAGE_CSP.split(';').map(str::trim).collect();
         assert!(directives.contains(&"connect-src 'none'"));
         assert!(directives.contains(&"form-action 'none'"));
-        assert!(directives.contains(&"default-src kodare-page: data: blob: 'unsafe-inline'"));
+        assert!(
+            directives.contains(&format!("default-src {own} data: blob: 'unsafe-inline'").as_str())
+        );
+        assert!(directives.contains(&format!("base-uri {own}").as_str()));
         // Every directive is one the page needs; nothing falls back to something wider than default-src.
         assert_eq!(directives.len(), 4, "{directives:?}");
     }

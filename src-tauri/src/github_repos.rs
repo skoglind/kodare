@@ -97,9 +97,14 @@ pub fn find_repositories(root: &Path, exclude: &Exclude) -> Found {
     Found { folders, truncated }
 }
 
-/// A folder as the settings show it: `/`-separated, relative to the project (`""` for the project folder).
+/// A folder as the settings show it: `/`-separated, relative to the project (`""` for the project folder) — also on
+/// Windows, whose own separator is `\`.
 fn shown(rel: &Path) -> String {
-    rel.to_string_lossy().into_owned()
+    let names: Vec<_> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
+    names.join("/")
 }
 
 /// One github.com repository found under the project, with the folders whose remotes name it.

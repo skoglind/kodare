@@ -20,9 +20,10 @@
 //! file's permission bits are preserved; a new file in Kodare's config folder is created 0600
 //! ([`atomic_write_private`], [`save_versioned_private`]; SEC-09).
 
+use crate::platform::os;
+use crate::platform::sys;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -94,19 +95,21 @@ fn write_atomically(path: &Path, bytes: &[u8], private: bool) -> AppResult<()> {
     let mode = fs::symlink_metadata(path)
         .ok()
         .filter(|m| m.is_file())
-        .map(|m| m.permissions().mode())
+        .map(|m| os::mode_of(&m))
         .or(private.then_some(0o600));
 
     let result = (|| -> std::io::Result<()> {
         // A private file is never readable by others, not even for a moment before `set_permissions`.
         let new_mode = if private { 0o600 } else { 0o666 };
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(new_mode)
-            .open(&tmp)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, new_mode);
+        #[cfg(windows)]
+        let _ = new_mode;
+        let mut f = options.open(&tmp)?;
         if let Some(mode) = mode {
-            f.set_permissions(fs::Permissions::from_mode(mode))?;
+            os::set_file_mode(&f, mode)?;
         }
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -146,22 +149,33 @@ pub fn read_json_file(path: &Path, source: Source) -> std::io::Result<Vec<u8>> {
 /// [`read_json_file`] with a lower bound of `max` bytes (e.g. the AI workspace's owner record, T-M5-03).
 pub fn read_bounded(path: &Path, source: Source, max: u64) -> std::io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind};
-    let mut flags = libc::O_NONBLOCK;
-    if source == Source::Project {
-        flags |= libc::O_NOFOLLOW;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        let mut flags = sys::O_NONBLOCK;
+        if source == Source::Project {
+            flags |= sys::O_NOFOLLOW;
+        }
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, flags);
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(path)
-        .map_err(|e| {
-            if e.raw_os_error() == Some(libc::ELOOP) {
-                Error::new(ErrorKind::InvalidData, "it is a symbolic link")
-            } else {
-                e
-            }
-        })?;
+    // Windows: a link in a project is opened itself, which the regular-file check below refuses.
+    #[cfg(windows)]
+    if source == Source::Project {
+        os::nofollow(&mut options, 0);
+    }
+    let file = options.open(path).map_err(|e| {
+        if e.raw_os_error() == Some(sys::ELOOP) {
+            Error::new(ErrorKind::InvalidData, "it is a symbolic link")
+        } else {
+            e
+        }
+    })?;
     let meta = file.metadata()?;
+    // Windows: the link itself, opened above (Unix refuses it at the open, ELOOP).
+    if meta.file_type().is_symlink() {
+        return Err(Error::new(ErrorKind::InvalidData, "it is a symbolic link"));
+    }
     if !meta.is_file() {
         return Err(Error::new(
             ErrorKind::InvalidData,

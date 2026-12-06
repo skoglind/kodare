@@ -39,6 +39,7 @@ pub mod json_edit;
 pub mod managed;
 pub mod nav_guard;
 pub mod open_url;
+pub mod os_bytes;
 pub mod page;
 pub mod platform;
 pub mod proc;
@@ -62,6 +63,17 @@ pub mod usage;
 pub mod window;
 pub mod worklog;
 pub mod worktrees;
+
+/// `p`, a `/`-rooted path of a unit test, absolute on this platform: as it is on Unix; on drive `C:` on Windows, where
+/// a path without a drive is not absolute and Kodare ignores it as it would a relative one (TASK-000132).
+#[cfg(test)]
+pub(crate) fn test_abs(p: &str) -> std::path::PathBuf {
+    if cfg!(windows) {
+        format!("C:{p}").into()
+    } else {
+        p.into()
+    }
+}
 
 // Moved into the Tauri-free core (T-DEC-01); re-exported so `crate::error`, `crate::persist`, … keep working.
 pub use kodare_core::{error, paths, persist, xdg};
@@ -88,6 +100,7 @@ pub fn run() {
     platform::activation::capture_env();
     // In a Flatpak: the runtime folders shared with the host, which Flatpak creates 0755, are private again before the
     // hooks, the usage snapshot and the backups check them (TASK-000045).
+    #[cfg(unix)]
     if xdg::flatpak() {
         if let Some(runtime) = platform::runtime_dir() {
             xdg::tighten_runtime_shares(&runtime);
@@ -146,8 +159,9 @@ pub fn run() {
     let builder = tauri::Builder::default();
     // Must be the first plugin: a second instance hands its arguments over and exits before anything else runs. On
     // macOS the hand-over is Kodare's own socket, one per build ([`platform::instance::listen`] in `setup`;
-    // TASK-000122): the plugin's would be one per bundle identifier.
-    #[cfg(not(target_os = "macos"))]
+    // TASK-000122): the plugin's would be one per bundle identifier. Windows likewise (TASK-000132): Kodare's own named
+    // pipe, so a second start hands over with the time limit and the "not responding" dialog of [`handover`].
+    #[cfg(target_os = "linux")]
     let builder = builder.plugin(
         tauri_plugin_single_instance::Builder::new()
             .dbus_id(cli::dbus_id())
@@ -191,6 +205,16 @@ pub fn run() {
             // TASK-000043: the first start with the new app id takes the web view's data along, before the first web
             // view opens it.
             move_web_data(app.handle());
+            // Windows (TASK-000132): the backups' runtime folder is not emptied at logout or reboot, so each start
+            // removes the backups older than two weeks (in the background: it only reads and removes files).
+            #[cfg(windows)]
+            std::thread::spawn(|| {
+                let removed = fs::backup::Store::system()
+                    .prune_older_than(fs::backup::MAX_AGE, std::time::SystemTime::now());
+                if let (true, Some(log)) = (removed > 0, diagnostics::log()) {
+                    let _ = log.append("startup", &format!("removed {removed} backups older than two weeks"));
+                }
+            });
             // T-THEME-c: the main window is built here (`create: false` in tauri.conf.json), in the effective theme:
             // its canvas, GTK theme and an initialization script setting `<html data-theme>` before the page paints.
             build_main_window(app)?;
@@ -276,6 +300,11 @@ pub fn run() {
                 if let Err(e) = platform::application::watch_quit(app.handle()) {
                     crate::diag_warn!("startup", "kodare: Quit (Cmd+Q) will not ask before closing: {e}");
                 }
+            }
+            // macOS and Windows (TASK-000122, TASK-000132): later starts of this build hand over through Kodare's own
+            // socket or named pipe.
+            #[cfg(any(target_os = "macos", windows))]
+            {
                 if let Err(e) = platform::instance::listen(app.handle(), &cli::dbus_id()) {
                     crate::diag_warn!("startup", "kodare: a second start cannot hand over to this Kodare: {e}");
                 }

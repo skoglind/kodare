@@ -20,7 +20,7 @@ impl Fixture {
 
     /// The canonical temp folder (the binary canonicalizes the current folder).
     fn path(&self) -> PathBuf {
-        self.tmp.path().canonicalize().unwrap()
+        kodare_core::platform::os::canonicalize(self.tmp.path()).unwrap()
     }
 
     fn run(&self, cwd: &Path, env_aiws: Option<&str>, args: &[&str]) -> Output {
@@ -28,7 +28,7 @@ impl Fixture {
         cmd.args(args)
             .current_dir(cwd)
             .env("HOME", self.path().join("home"))
-            .env("XDG_CONFIG_HOME", self.path().join("home/.config"))
+            .env("XDG_CONFIG_HOME", self.path().join("home").join(".config"))
             .env_remove("KODARE_AIWS")
             .env_remove("KODARE_PROJECT")
             .env_remove("DBUS_SESSION_BUS_ADDRESS");
@@ -59,12 +59,12 @@ impl Fixture {
         let root = self.path().join(name);
         std::fs::create_dir_all(root.join(".kodare")).unwrap();
         std::fs::write(
-            root.join(".kodare/project.json"),
+            root.join(".kodare").join("project.json"),
             format!(r#"{{"version":1,"projectId":"{}"}}"#, uuid::Uuid::new_v4()),
         )
         .unwrap();
         if let Some(s) = settings {
-            std::fs::write(root.join(".kodare/settings.json"), s).unwrap();
+            std::fs::write(root.join(".kodare").join("settings.json"), s).unwrap();
         }
         root
     }
@@ -107,7 +107,7 @@ fn help_and_version() {
 fn usage_errors_exit_2_and_touch_nothing() {
     let f = Fixture::new();
     let root = f.project("p", None);
-    std::fs::create_dir_all(root.join("workspace/decisions")).unwrap();
+    std::fs::create_dir_all(root.join("workspace").join("decisions")).unwrap();
     let before = f.snapshot();
     for args in [
         &[][..],
@@ -140,15 +140,20 @@ fn discovery_table() {
     let f = Fixture::new();
     let root = f.project("p", None);
     std::fs::create_dir_all(root.join("workspace")).unwrap();
-    let nested = root.join("src/deep");
+    let nested = root.join("src").join("deep");
     std::fs::create_dir_all(&nested).unwrap();
-    let other = f.path().join("other/decisions");
+    let other = f.path().join("other").join("decisions");
     let before = f.snapshot();
+    let env_aiws = if cfg!(windows) {
+        r"C:\env\aiws"
+    } else {
+        "/env/aiws"
+    };
 
     // --dir wins over the environment and the project.
     let out = f.run(
         &nested,
-        Some("/env/aiws"),
+        Some(env_aiws),
         &["list", "--dir", other.to_str().unwrap()],
     );
     assert_eq!(folder_of(&out), other.display().to_string());
@@ -158,8 +163,14 @@ fn discovery_table() {
     assert_eq!(folder_of(&out), nested.join("d").display().to_string());
 
     // $KODARE_AIWS over the project.
-    let out = f.run(&nested, Some("/env/aiws"), &["show", "DEC-000001"]);
-    assert_eq!(folder_of(&out), "/env/aiws/decisions");
+    let out = f.run(&nested, Some(env_aiws), &["show", "DEC-000001"]);
+    assert_eq!(
+        folder_of(&out),
+        std::path::Path::new(env_aiws)
+            .join("decisions")
+            .display()
+            .to_string()
+    );
     assert!(stderr(&out).contains("from $KODARE_AIWS"));
     let out = f.run(&nested, Some("rel/aiws"), &["list"]);
     assert_eq!(out.status.code(), Some(2));
@@ -169,7 +180,10 @@ fn discovery_table() {
     let out = f.run(&nested, None, &["list", "--pending"]);
     assert_eq!(
         folder_of(&out),
-        root.join("workspace/decisions").display().to_string()
+        root.join("workspace")
+            .join("decisions")
+            .display()
+            .to_string()
     );
     assert!(stderr(&out).contains("from the project above"));
 
@@ -200,7 +214,7 @@ fn an_untrusted_outside_ai_workspace_is_refused_with_the_reason() {
 #[test]
 fn no_project_above_creates_nothing() {
     let f = Fixture::new();
-    let plain = f.path().join("plain/sub");
+    let plain = f.path().join("plain").join("sub");
     std::fs::create_dir_all(&plain).unwrap();
     let before = f.snapshot();
     for args in [&["list"][..], &["new", "-"], &["answer", "DEC-000001", "-"]] {
@@ -227,11 +241,11 @@ fn the_kodare_layout_finds_the_projects_kodare_decisions_folder() {
         let out = f.run(&cwd, None, &["list"]);
         assert_eq!(
             folder_of(&out),
-            root.join(".kodare/decisions").display().to_string()
+            root.join(".kodare").join("decisions").display().to_string()
         );
     }
     assert_eq!(f.snapshot(), before);
-    std::fs::create_dir(root.join(".kodare/decisions")).unwrap();
+    std::fs::create_dir(root.join(".kodare").join("decisions")).unwrap();
     let out = f.run(&root, None, &["list", "--pending"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
 }

@@ -109,7 +109,6 @@ fn look(ctx: &Ctx, inbox: &Inbox, id: &str) -> Result<Seen, String> {
 /// The folder's entries (name, size, change time, inode), sorted, as a cheap sign that something changed; `None`
 /// when it cannot be listed.
 fn fingerprint(dir: &Path) -> Option<Vec<(std::ffi::OsString, u64, SystemTime, u64)>> {
-    use std::os::unix::fs::MetadataExt;
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;
@@ -118,7 +117,7 @@ fn fingerprint(dir: &Path) -> Option<Vec<(std::ffi::OsString, u64, SystemTime, u
             entry.file_name(),
             m.len(),
             m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-            m.ino(),
+            kodare_core::platform::os::identity(&entry.path()).map_or(0, |(_, ino)| ino),
         ));
     }
     out.sort();

@@ -1,11 +1,12 @@
 //! External drops (AC-M3-30): tokens, position conversion, import rules.
 
+use kodare_core::platform::os::symlink;
+use kodare_core::platform::sys::AsFd;
 use std::ffi::OsStr;
-use std::os::fd::AsFd;
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use kodare_core::platform::os::Canonical;
 use kodare_lib::fs::drop::{css_point, import, DropTokens, Drops, Point, TOKEN_TTL};
 use kodare_lib::fs::ops::{copy_tree_with, Budget, CopyError, MAX_COPY_ENTRIES};
 
@@ -17,7 +18,7 @@ struct Tree {
 
 fn tree() -> Tree {
     let tmp = tempfile::tempdir().unwrap();
-    let base = tmp.path().canonicalize().unwrap();
+    let base = tmp.path().canonical().unwrap();
     let root = base.join("proj");
     let outside = base.join("dolphin");
     std::fs::create_dir_all(root.join("docs")).unwrap();
@@ -98,22 +99,39 @@ fn import_copies_without_following_links_or_overwriting() {
         &mut |copied, total| calls.push((copied, total)),
     )
     .unwrap();
-    assert_eq!(result.copied, ["docs/folder"]);
-    assert_eq!(result.failed, ["a.txt: already exists"]);
     assert_eq!(std::fs::read(t.root.join("docs/a.txt")).unwrap(), b"mine");
-    assert_eq!(
-        std::fs::read(t.root.join("docs/folder/sub/b.txt")).unwrap(),
-        b"b"
-    );
-    let link = t.root.join("docs/folder/link");
-    assert!(std::fs::symlink_metadata(&link)
-        .unwrap()
-        .file_type()
-        .is_symlink());
-    // Progress ends at the total (a.txt was counted but not copied).
-    let (copied, total) = *calls.last().unwrap();
-    assert_eq!(total, 5);
-    assert_eq!(copied, 4);
+    // Windows: Kodare makes no symbolic links (`beneath::symlink_at`), so the folder holding one is copied in part,
+    // and the link is neither copied nor followed (TASK-000132).
+    #[cfg(windows)]
+    {
+        assert!(result.copied.is_empty(), "{result:?}");
+        assert_eq!(result.failed[0], "a.txt: already exists");
+        assert!(
+            result.failed[1].starts_with("folder: ")
+                && result.failed[1].contains("an incomplete copy was left"),
+            "{result:?}"
+        );
+        assert!(std::fs::symlink_metadata(t.root.join("docs/folder/link")).is_err());
+        let _ = calls;
+    }
+    #[cfg(unix)]
+    {
+        assert_eq!(result.copied, ["docs/folder"]);
+        assert_eq!(result.failed, ["a.txt: already exists"]);
+        assert_eq!(
+            std::fs::read(t.root.join("docs/folder/sub/b.txt")).unwrap(),
+            b"b"
+        );
+        let link = t.root.join("docs/folder/link");
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        // Progress ends at the total (a.txt was counted but not copied).
+        let (copied, total) = *calls.last().unwrap();
+        assert_eq!(total, 5);
+        assert_eq!(copied, 4);
+    }
     // Sources stay where they were (copy, never move).
     assert!(t.outside.join("a.txt").exists() && t.outside.join("folder/sub/b.txt").exists());
 }
@@ -201,18 +219,39 @@ fn import_sources_of_every_kind() {
     let none = &mut |_: u64, _: u64| {};
     let link = t.outside.join("link-to-secret");
     symlink(t.outside.join("a.txt"), &link).unwrap();
-    let fifo = t.outside.join("pipe");
-    let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-    // SAFETY: mkfifo with a valid NUL-terminated path.
-    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
-    let result = import(&t.root, Path::new(""), &[link, fifo], none).unwrap();
-    assert_eq!(result.copied, ["link-to-secret"]);
-    assert!(std::fs::symlink_metadata(t.root.join("link-to-secret"))
-        .unwrap()
-        .file_type()
-        .is_symlink());
-    assert_eq!(result.failed, ["pipe: a special file cannot be copied"]);
-    assert!(!t.root.join("pipe").exists());
+    // A FIFO (Unix; Windows has none in the file system).
+    #[cfg(unix)]
+    let sources = {
+        let fifo = t.outside.join("pipe");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: mkfifo with a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        [link, fifo]
+    };
+    #[cfg(windows)]
+    let sources = [link];
+    let result = import(&t.root, Path::new(""), &sources, none).unwrap();
+    #[cfg(unix)]
+    {
+        assert_eq!(result.copied, ["link-to-secret"]);
+        assert!(std::fs::symlink_metadata(t.root.join("link-to-secret"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(result.failed, ["pipe: a special file cannot be copied"]);
+        assert!(!t.root.join("pipe").exists());
+    }
+    // Windows: Kodare makes no symbolic links (`beneath::symlink_at`): the link is refused, never followed.
+    #[cfg(windows)]
+    {
+        assert!(result.copied.is_empty(), "{result:?}");
+        assert_eq!(result.failed.len(), 1, "{result:?}");
+        assert!(
+            result.failed[0].starts_with("link-to-secret: "),
+            "{result:?}"
+        );
+        assert!(std::fs::symlink_metadata(t.root.join("link-to-secret")).is_err());
+    }
     // More than 1 GiB (a sparse file): refused before anything is copied.
     let big = t.outside.join("big.bin");
     std::fs::File::create(&big)
@@ -226,9 +265,12 @@ fn import_sources_of_every_kind() {
     assert!(!t.root.join("big.bin").exists());
 }
 
-fn dir(path: &Path) -> std::os::fd::OwnedFd {
-    kodare_lib::fs::beneath::open_path(path, kodare_lib::fs::beneath::O_PATH | libc::O_DIRECTORY)
-        .unwrap()
+fn dir(path: &Path) -> kodare_core::platform::sys::OwnedFd {
+    kodare_lib::fs::beneath::open_path(
+        path,
+        kodare_lib::fs::beneath::O_PATH | kodare_core::platform::sys::O_DIRECTORY,
+    )
+    .unwrap()
 }
 
 // F-T-M3-03-03: the budget also stops a copy that turns out larger while copying.

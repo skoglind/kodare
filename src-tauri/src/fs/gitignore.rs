@@ -195,6 +195,7 @@ impl GitIgnore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kodare_core::platform::os::Canonical;
 
     fn write(root: &Path, rel: &str, text: &str) {
         let p = root.join(rel);
@@ -205,7 +206,7 @@ mod tests {
     #[test]
     fn outside_a_repository_nothing_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dir.path().canonical().unwrap();
         write(&root, ".gitignore", "*.txt\n");
         let g = GitIgnore::for_root_with(&root, false).enter(&root);
         assert!(!g.is_ignored(&root.join("a.txt"), false));
@@ -214,7 +215,7 @@ mod tests {
     #[test]
     fn rules_from_the_top_info_exclude_and_negation() {
         let dir = tempfile::tempdir().unwrap();
-        let top = dir.path().canonicalize().unwrap();
+        let top = dir.path().canonical().unwrap();
         std::fs::create_dir_all(top.join(".git/info")).unwrap();
         write(&top, ".git/info/exclude", "secret.txt\n");
         write(&top, ".gitignore", "*.log\n!keep.log\n/anchored.txt\n");
@@ -239,7 +240,7 @@ mod tests {
     #[test]
     fn a_nested_repository_starts_over() {
         let dir = tempfile::tempdir().unwrap();
-        let top = dir.path().canonicalize().unwrap();
+        let top = dir.path().canonical().unwrap();
         std::fs::create_dir_all(top.join(".git")).unwrap();
         write(&top, ".gitignore", "*.gen\n");
         let nested = top.join("vendor/lib");
@@ -257,10 +258,10 @@ mod tests {
     // size 0 but does not end for hundreds of GiB.
     #[test]
     fn ignore_files_are_read_with_a_cap_and_a_linked_gitignore_is_not_followed() {
-        use std::os::unix::fs::symlink;
+        use kodare_core::platform::os::symlink;
         use std::time::{Duration, Instant};
         let dir = tempfile::tempdir().unwrap();
-        let top = dir.path().canonicalize().unwrap();
+        let top = dir.path().canonical().unwrap();
         std::fs::create_dir_all(top.join(".git/info")).unwrap();
         write(&top, "rules", "*.log\n");
         symlink(top.join("rules"), top.join(".gitignore")).unwrap();
