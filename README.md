@@ -1,7 +1,7 @@
 # Kodare
 
-A Linux IDE built around [Claude Code](https://docs.anthropic.com/en/docs/claude-code): a project Explorer, two real
-terminals — the upper one runs Claude Code, the lower one is yours — and a docked Documents panel for code, Markdown,
+A desktop IDE for Linux, Windows and macOS built around
+[Claude Code](https://docs.anthropic.com/en/docs/claude-code): a project Explorer, two real terminals — the upper one runs Claude Code, the lower one is yours — and a docked Documents panel for code, Markdown,
 diffs, images and PDFs, all in project tabs. Website: <https://kodare.app>
 
 ![Kodare with a project open: the Explorer, Claude Code in the upper terminal, a shell below and a document beside them](docs/images/overview.webp)
@@ -23,8 +23,9 @@ Kodare is an independent project. It is **not affiliated with, endorsed by or sp
 
 ## Install
 
-Every [release](https://github.com/skoglind/kodare/releases) has packages for x86_64 and aarch64 (ARM64) and a
-`SHA256SUMS` file. These names always download the latest release:
+Every [release](https://github.com/skoglind/kodare/releases) has Linux packages for x86_64 and aarch64 (ARM64) with
+a `SHA256SUMS` file, an installer for [Windows](#windows-unsigned) and a .dmg for [macOS](#macos-unsigned), each with
+its own signed sums. On Linux these names always download the latest release:
 
 | Distribution                                    | Package (x86_64 / aarch64)                           | Install                                      |
 | ----------------------------------------------- | ---------------------------------------------------- | -------------------------------------------- |
@@ -162,16 +163,23 @@ show the fingerprint above. The repository holds the newest release only. To rem
 - **Diagnostics** (About › Copy diagnostics) say `Installed as: Flatpak` with the runtime, and name the host's
   distribution.
 
-### macOS (not released yet)
+### macOS (unsigned)
 
-Kodare is being ported to macOS 13 and newer (Apple silicon and Intel). It is **not released**: there is no download
-yet, and nothing below has been tried on a Mac. When it is, each release will add a signed and notarized
-`kodare-macos-arm64.dmg` / `kodare-macos-x86_64.dmg` and a Homebrew cask (`brew trust --cask skoglind/kodare/kodare` once — Homebrew 6
-and newer load casks from other taps only when trusted — then `brew install --cask skoglind/kodare/kodare`,
-updated with `brew upgrade --cask kodare`), listed in their own `SHA256SUMS-macos` with its signature
-`SHA256SUMS-macos.asc` by the same release key (checked as `SHA256SUMS` below). Until then a Mac build can only be
-made from source: see `build/release-macos.sh` (unsigned; macOS then opens it only through System Settings › Privacy
-& Security › "Open Anyway").
+A native macOS build for macOS 13 and newer, Apple silicon and Intel: `kodare-macos-arm64.dmg` /
+`kodare-macos-x86_64.dmg` (or the zipped app, `kodare-macos-arm64.zip` / `kodare-macos-x86_64.zip`). Open the .dmg
+and drag Kodare to Applications. It is **not signed** with an Apple Developer ID nor notarized yet, so macOS refuses
+the first start ("Apple could not verify …"): open System Settings › Privacy & Security, find Kodare under Security
+and choose **Open Anyway** (once). Check the download first instead: the release lists the macOS files in
+`SHA256SUMS-macos`, signed by the release key above in `SHA256SUMS-macos.asc` (checked as `SHA256SUMS` below; on the
+Mac `shasum -a 256 -c --ignore-missing SHA256SUMS-macos`). Releases from before the macOS build have no macOS files.
+
+```sh
+curl -LO https://github.com/skoglind/kodare/releases/latest/download/kodare-macos-arm64.dmg
+```
+
+The terminals run your login shell (zsh by default) with its `PATH`; saved tokens (Jira, GitHub) go to the login
+Keychain. Updates are not installed for you: install the new release's .dmg over the old app. A Homebrew cask follows
+with the signed build.
 
 ### Windows (unsigned)
 
@@ -213,7 +221,8 @@ in the distribution (for example `gnome-keyring`); notifications and "Reveal in 
 
 ### Updates
 
-The dnf and apt repositories update Kodare with the rest of the system; a .deb
+On Windows and macOS nothing updates Kodare yet: install the new release over the old one. On Linux, the dnf and apt
+repositories update Kodare with the rest of the system; a .deb
 installed by hand is not updated by anything, and the AppImage only by a tool that reads its update information
 (AppImageUpdate, above).
 **About › Check for updates** asks once. **Settings › Global › Updates** (`"updates": { "check": true }` in
@@ -247,6 +256,8 @@ changes, [SECURITY.md](SECURITY.md#release-signing) says how it is announced and
 
 ### Requirements
 
+- **Windows 10 22H2 or 11, x64**, or **macOS 13 or newer** (Apple silicon or Intel): see [Windows](#windows-unsigned)
+  and [macOS](#macos-unsigned) above. The rest of this list is about Linux, except Claude Code and the optional tools.
 - **Linux** with a graphical desktop. Developed and tested on Fedora (KDE Plasma on Wayland, x86_64 and aarch64).
   **Desktops:** KDE Plasma and GNOME on Wayland are tested (GNOME by the end-to-end tests on GNOME Shell; a full
   GNOME session is on the manual checklist). X11 should work: the end-to-end tests also run

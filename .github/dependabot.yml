@@ -22,6 +22,10 @@ updates:
       npm-minor-patch:
         applies-to: version-updates
         update-types: [minor, patch]
+    # The workflows build with Node 22: its types follow that release line, not the newest Node.
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: cargo
     directory: /src-tauri
