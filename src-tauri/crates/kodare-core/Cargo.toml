@@ -29,7 +29,7 @@ libc = "0.2"
 # Windows (TASK-000132): the confined file access over NT handles (platform/beneath_windows.rs), the locks and the job
 # objects that stand in for process groups (platform/os.rs, ProcessTree).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Wdk_Foundation",
   "Wdk_Storage_FileSystem",
   "Win32_Foundation",
