@@ -16,7 +16,10 @@
 #   notarizes and staples the app, makes the .dmg, signs, notarizes and staples it. Artifacts macos-<arch>-signed.
 # - attach (a tag too): uploads the signed .dmg and .zip files and their SHA256SUMS (as kodare-macos-<arch>.sha256sums)
 #   to the tag's GitHub release, and writes the Homebrew cask (build/homebrew-cask.sh) as the artifact homebrew-cask
-#   for the tap repository. The release's SHA256SUMS cannot list them (release.yml's publish job has signed it by
+#   for the tap repository. Without the Apple secrets (no signed build) it uploads the build job's unsigned files
+#   instead (ad hoc signed, Tauri's default; macOS opens them through System Settings › Privacy & Security › "Open
+#   Anyway"; TASK-000137, the owner 2026-12-06: macOS is released unsigned until the Developer ID is there, as
+#   Windows); the cask waits for signed builds. The release's SHA256SUMS cannot list them (release.yml's publish job has signed it by
 #   then), so attach writes SHA256SUMS-macos over the macOS files and signs it with the release key, as publish signs
 #   SHA256SUMS (build/signing-key.sh: SHA256SUMS-macos.asc, checked with gpgv against the release key alone;
 #   TASK-000122) — the same secrets as release.yml's signing jobs, RPM_GPG_PRIVATE_KEY and RPM_GPG_PASSPHRASE, so no
@@ -90,7 +93,7 @@ jobs:
           persist-credentials: false
           # build/version.sh counts the commits.
           fetch-depth: 0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -131,7 +134,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -210,7 +213,8 @@ jobs:
           brew tap-new --no-git kodare-rehearsal/local
           # Newer Homebrew refuses casks from a tap it was not told to trust ("Refusing to load cask … from untrusted
           # tap"); an older one has no `brew trust`.
-          if brew commands | grep -qx trust; then brew trust kodare-rehearsal/local; fi
+          # (`brew commands` does not list it, so it is simply tried.)
+          brew trust kodare-rehearsal/local 2>/dev/null || echo "This Homebrew has no brew trust"
           tap="$(brew --repository)/Library/Taps/kodare-rehearsal/homebrew-local"
           mkdir -p "$tap/Casks"
           cp rehearse/cask/kodare.rb "$tap/Casks/kodare.rb"
@@ -363,27 +367,35 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The signed builds (macos-<arch>-signed) and the build job's unsigned ones (macos-<arch>).
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: macos-*-signed
+          pattern: macos-*
           path: signed
-      - name: The signed files and SHA256SUMS-macos over them
+      - name: The signed files, else the unsigned ones, and SHA256SUMS-macos over them
         id: files
         run: |
           shopt -s nullglob
           mkdir -p attach
           for arch in arm64 x86_64; do
             dir="signed/macos-$arch-signed"
-            [ -f "$dir/SHA256SUMS" ] || continue
+            if [ ! -f "$dir/SHA256SUMS" ]; then
+              dir="signed/macos-$arch"
+              [ -f "$dir/SHA256SUMS" ] || continue
+              echo "::notice::macOS $arch: no signed build (no Apple secrets), the unsigned build is attached."
+            fi
             (cd "$dir" && sha256sum -c SHA256SUMS)
             cp "$dir/SHA256SUMS" "attach/kodare-macos-$arch.sha256sums"
             cp "$dir"/*.dmg "$dir"/*.zip attach/
           done
           if [ -z "$(ls attach)" ]; then
-            echo "::warning::No signed macOS build: nothing attached (add the Apple secrets, see the runbook)."
+            echo "::warning::No macOS build: nothing attached."
             echo "present=0" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # Both architectures, versioned and stable names: the README and the website link
+          # releases/latest/download/kodare-macos-<arch>.dmg.
+          for arch in arm64 x86_64; do test -f "attach/kodare-macos-$arch.dmg" && test -f "attach/kodare-macos-$arch.zip"; done
           # Every macOS file of this release (the .dmg and .zip files and the per-architecture sums), as publish
           # lists the Linux files in SHA256SUMS; the redirection must not list its own file.
           (cd attach && find . -maxdepth 1 -type f ! -name SHA256SUMS-macos -printf '%P\n' | sort |
@@ -402,7 +414,7 @@ jobs:
       - name: Forget the passphrase
         if: always()
         run: rm -f "$RUNNER_TEMP/rpm-passphrase"
-      - name: Attach the signed files to the release
+      - name: Attach the files to the release
         if: steps.files.outputs.present == '1'
         env:
           GH_TOKEN: ${{ github.token }}

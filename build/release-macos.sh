@@ -99,9 +99,19 @@ if [ "$build" = 1 ]; then
     done
   fi
   for h in $helpers; do check_links "src-tauri/binaries/$h-$target"; done
-  KODARE_VERSION="$version" CARGO_TARGET_DIR="$cargo_target" npm run tauri build -- --target "$target" \
+  # Up to three tries: hdiutil on GitHub's macOS runners at times cannot eject the .dmg's interstitial image
+  # ("couldn't eject disk2 - Resource busy"), which fails bundle_dmg.sh; a retry compiles nothing again, and
+  # bundle_dmg.sh itself detaches an interstitial image left mounted (no other disk image is touched).
+  tries=0
+  until KODARE_VERSION="$version" CARGO_TARGET_DIR="$cargo_target" npm run tauri build -- --target "$target" \
     --bundles app,dmg \
-    --config "{\"version\":\"$version\",\"bundle\":{\"externalBin\":[\"binaries/kodare-decision\",\"binaries/kodare-task\"]}}"
+    --config "{\"version\":\"$version\",\"bundle\":{\"externalBin\":[\"binaries/kodare-decision\",\"binaries/kodare-task\"]}}"; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 3 ] || { echo "tauri build failed three times" >&2; exit 1; }
+    echo "tauri build failed (try $tries of 3); the .dmg step is retried in 15 s" >&2
+    rm -f "$bundle_dir/dmg/"*.dmg "$bundle_dir/macos/"rw.*.dmg
+    sleep 15
+  done
 fi
 
 app="$bundle_dir/macos/Kodare.app"

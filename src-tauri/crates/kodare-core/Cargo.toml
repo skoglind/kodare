@@ -48,4 +48,4 @@ windows-sys = { version = "0.61", features = [
 tempfile = "3"
 # Only for tests/schema_consistency.rs (T-M6-01, ADR-0009): the published JSON Schemas against the fixture corpus.
 # Without its default features (no HTTP or file resolving of `$ref`s, no TLS).
-jsonschema = { version = "0.63", default-features = false }
+jsonschema = { version = "0.64", default-features = false }

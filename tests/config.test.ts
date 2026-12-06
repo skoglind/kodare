@@ -2045,6 +2045,21 @@ describe("macOS (TASK-000023, TASK-000024, PLAT-13, PLAT-14)", () => {
     expect(attach.steps[upload]?.run).toContain("attach/* --clobber");
   });
 
+  it("attach takes the unsigned builds while there is no signed one, both architectures, no cask (TASK-000137)", () => {
+    const attach = job("attach");
+    const download = attach.steps.find((s) => s.uses?.startsWith("actions/download-artifact@"));
+    expect(download?.with?.pattern).toBe("macos-*");
+    const r = runs(attach);
+    expect(r).toContain('dir="signed/macos-$arch-signed"');
+    expect(r).toContain('dir="signed/macos-$arch"');
+    expect(r).toContain(
+      'for arch in arm64 x86_64; do test -f "attach/kodare-macos-$arch.dmg" && test -f "attach/kodare-macos-$arch.zip"; done',
+    );
+    // The cask is written only from signed builds.
+    expect(r).toContain("signed/macos-arm64-signed/SHA256SUMS \\");
+    expect(r).toContain("The cask needs both signed builds.");
+  });
+
   it("rehearses the release without Apple and without secrets: self-signed hardened runtime, the cask, a start", () => {
     const rehearse = job("rehearse");
     expect(rehearse.needs).toBe("build");

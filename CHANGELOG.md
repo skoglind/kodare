@@ -3,6 +3,16 @@
 User-facing changes in each release of Kodare. Releases and their packages:
 <https://github.com/skoglind/kodare/releases>.
 
+## 26.4.1101 (2026-12-06)
+
+### Installing
+
+- **Kodare for macOS:** a .dmg and a zipped app for macOS 13 and newer, Apple silicon (`kodare-macos-arm64.dmg`) and
+  Intel (`kodare-macos-x86_64.dmg`). Not signed with an Apple Developer ID nor notarized yet, so macOS refuses the
+  first start: System Settings › Privacy & Security › **Open Anyway** (once); check the file against
+  `SHA256SUMS-macos` (signed by the release key in `SHA256SUMS-macos.asc`) first. Updates are not installed for you;
+  a Homebrew cask follows with the signed build (README › macOS).
+
 ## 26.4.1090 (2026-12-05)
 
 ### General
