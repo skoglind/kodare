@@ -1,57 +1,114 @@
+
 name: Bug report
-description: Something in Kodare does not work as it should.
+description: Report a bug or unexpected behavior in Kodare.
+title: "[Bug]: "
 labels: ["bug"]
+
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug. Security problems: please do not use this form — see SECURITY.md.
-  - type: input
+        Thanks for reporting a bug!
+
+        Please provide enough information to help us understand and reproduce the problem.
+        For security vulnerabilities, please do not use this form — see SECURITY.md.
+
+  - type: dropdown
     id: version
     attributes:
       label: Kodare version
-      description: Shown at the far right of the statusbar and in About Kodare.
-      placeholder: "e.g. v26.4.0312"
+      description: Select the version shown in the status bar or About Kodare.
+      options:
+        - v26.4.1101
+        - v26.4.1090
+        - v26.4.881
+        - v26.4.373
+        - Other / Not sure
     validations:
       required: true
-  - type: input
-    id: distro
+
+  - type: dropdown
+    id: environment
     attributes:
-      label: Distribution and desktop
-      placeholder: "e.g. Fedora 44, KDE Plasma on Wayland, x86_64"
+      label: Operating system
+      description: Select your operating system or Linux distribution.
+      options:
+        - Windows 10 22H2 (x64)
+        - Windows 11 (x64)
+        - macOS – Apple Silicon (ARM64)
+        - macOS – Intel (x86_64)
+        - Fedora
+        - openSUSE Tumbleweed
+        - AlmaLinux 10 / RHEL 10
+        - Ubuntu 22.04+
+        - Debian 12+
+        - Linux Mint
+        - Pop!_OS
+        - Arch Linux
+        - Manjaro
+        - Other / Not sure
     validations:
       required: true
+
+  - type: input
+    id: environment_other
+    attributes:
+      label: Environment details (optional)
+      description: If you selected Other, or if relevant, specify OS version, desktop environment and architecture.
+      placeholder: "e.g. Fedora 45, KDE Plasma on Wayland, aarch64"
+
   - type: dropdown
     id: install
     attributes:
-      label: How Kodare was installed
+      label: Installation method
+      description: How did you install Kodare?
       options:
+        - Windows installer (.exe)
+        - Windows ZIP
+        - macOS DMG
+        - macOS ZIP
         - RPM
-        - .deb
+        - DEB
         - AppImage
         - Built from source
+        - Other / Not sure
     validations:
       required: true
+
   - type: textarea
     id: steps
     attributes:
       label: Steps to reproduce
+      description: Describe the steps needed to reproduce the problem.
       placeholder: |
-        1. Open a project …
-        2. …
+        1. Open Kodare.
+        2. Open a project.
+        3. ...
     validations:
       required: true
+
   - type: textarea
-    id: expected
+    id: behavior
     attributes:
-      label: What you expected, and what happened instead
+      label: Expected vs actual behavior
+      description: What did you expect to happen, and what happened instead?
+      placeholder: |
+        Expected:
+        ...
+
+        Actual:
+        ...
     validations:
       required: true
+
   - type: textarea
     id: diagnostics
     attributes:
       label: Diagnostics (optional)
-      description: >-
-        About Kodare › Copy diagnostics… shows Kodare's version, your system and the newest entries of Kodare's local
-        error log, with tokens and home folder paths removed. Check the text, then paste it here.
+      description: |
+        In Kodare, go to About Kodare > Copy diagnostics.
+        Review the output and paste it here.
+
+        It includes system information and recent error log entries.
+        Tokens and home folder paths are removed.
       render: text
