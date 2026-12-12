@@ -100,7 +100,7 @@ jobs:
       - name: The Rust version pinned in rust-toolchain.toml
         id: rust
         run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-11-15
         with:
           toolchain: ${{ steps.rust.outputs.channel }}
           components: clippy
@@ -141,7 +141,7 @@ jobs:
       - name: The Rust version pinned in rust-toolchain.toml
         id: rust
         run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-11-15
         with:
           toolchain: ${{ steps.rust.outputs.channel }}
           targets: aarch64-apple-darwin,x86_64-apple-darwin
