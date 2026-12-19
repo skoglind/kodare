@@ -46,7 +46,7 @@
     "dompurify": "^3.5.1",
     "markdown-it": "^14.3.3",
     "markdown-it-footnote": "4.0.0",
-    "mermaid": "^12.4.1",
+    "mermaid": "^13.0.0",
     "pdfjs-dist": "^6.5.438",
     "prettier": "^3.10.1",
     "prosemirror-commands": "^1.7.2",
