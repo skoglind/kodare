@@ -101,7 +101,7 @@ objc2-user-notifications = { version = "0.3", default-features = false, features
 keyring = { version = "3", features = ["windows-native"] }
 rfd = { version = "0.17", default-features = false }
 webview2-com = "0.39"
-windows-core = "0.62"
+windows-core = "0.101"
 windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications"] }
 windows-sys = { version = "0.61", features = [
   "Wdk_System_SystemServices",
