@@ -1,0 +1,41 @@
+/* The task or decision that is open, in every list: a frame of two pixels, as the status fills rows and frames them with one. */
+:is(.decision-row, .decisions__row, .tasks__row, .board__card)[aria-current="true"] {
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel));
+  border-color: var(--accent-2);
+}
+
+:is(.decision-row, .decisions__row, .tasks__row, .board__card)[aria-current="true"]:not(
+    [class*="--drop-"]
+  ) {
+  box-shadow: inset 0 0 0 1px var(--accent-2);
+}
+
+:is(.decision-row, .decisions__row, .tasks__row, .board__card)[aria-current="true"]
+  :is(
+    .decision__id,
+    .decision-row__meta,
+    .decision-row__date,
+    .decisions__meta,
+    .decisions__when,
+    .decisions__status--closed,
+    .tasks__assignee--user,
+    .tasks__label,
+    .board__card-agent,
+    .board__card-log
+  ) {
+  color: var(--muted-on-selection);
+}
+
+/* Green and red are too weak on it; the dot keeps the colour. */
+:is(.decision-row, .decisions__row, .tasks__row, .board__card)[aria-current="true"]
+  :is(
+    .decision-row__status--answered,
+    .decision-row__status--invalid,
+    .decisions__status--answered,
+    .decisions__status--invalid,
+    .decisions__title,
+    .tasks__title,
+    .board__card-title
+  ) {
+  color: inherit;
+}

@@ -1,29 +1,31 @@
-//! The vocabulary of the confined file access ([`super::beneath`]) on every platform (TASK-000132): descriptor types,
-//! open flags, file types, the `stat` fields callers read, and the error numbers the walk and its callers compare.
-//!
-//! On Unix these are `libc`'s and the standard library's own, re-exported unchanged, so Linux and macOS behave exactly
-//! as before. On Windows they are Kodare's own stand-ins with the same names, which `beneath_windows` translates:
-//!
-//! - a descriptor is a handle (`OwnedHandle`, `BorrowedHandle`), with [`AsFd::as_fd`] as on Unix;
-//! - the `O_*` flags are bits of Kodare's own (the values mean nothing to Windows; `beneath_windows` maps them to
-//!   access rights, a create disposition and create options);
-//! - the `S_IF*` file types and `mode_t` keep the POSIX values, so `st_mode & S_IFMT == S_IFDIR` reads the same;
-//! - the `E*` error numbers are Win32 error codes: the ones the Windows primitives return for the POSIX condition (each
-//!   NTSTATUS is turned into exactly one of them), so `e.raw_os_error() == Some(sys::ENOENT)` holds on both, and the
-//!   standard library's `io::ErrorKind` mapping (`NotFound`, `AlreadyExists`, …) still applies.
+//! The vocabulary of [`super::beneath`]. On Unix it is `libc`'s own, re-exported. On Windows it is
+//! Kodare's stand-ins with the same names: handles as descriptors, flag bits that `beneath_windows`
+//! translates, and the Win32 error code each POSIX condition is reported with, so the standard
+//! library's `io::ErrorKind` still applies.
 
 #[cfg(unix)]
 pub use libc::{
     c_int, mode_t, stat, EEXIST, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOSPC, ENOSYS,
     ENOTDIR, ENOTEMPTY, EOPNOTSUPP, EPERM, EXDEV, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY,
-    O_EXCL, O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, S_IFDIR,
-    S_IFLNK, S_IFMT, S_IFREG,
+    O_EXCL, O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, R_OK, S_IFDIR,
+    S_IFLNK, S_IFMT, S_IFREG, W_OK, X_OK,
 };
 #[cfg(unix)]
 pub use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 #[cfg(windows)]
 pub use self::windows::*;
+
+/// When the file or what is known of it changed last: no program sets it. Windows' time of writing stands for it there.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast, clippy::useless_conversion)] // The fields' types differ by system.
+pub fn changed(st: &stat) -> (i64, i64) {
+    (st.st_ctime as i64, st.st_ctime_nsec as i64)
+}
+#[cfg(windows)]
+pub fn changed(st: &stat) -> (i64, i64) {
+    (st.st_mtime, st.st_mtime_nsec)
+}
 
 #[cfg(windows)]
 #[allow(non_camel_case_types)]
@@ -35,7 +37,7 @@ mod windows {
     pub type c_int = i32;
     pub type mode_t = u32;
 
-    /// A borrowed handle of an open file or directory, as `std::os::fd::AsFd` on Unix.
+    /// As `std::os::fd::AsFd` on Unix.
     pub trait AsFd {
         fn as_fd(&self) -> BorrowedFd<'_>;
     }
@@ -55,7 +57,7 @@ mod windows {
         }
     }
 
-    // Open flags (Kodare's own bits; see beneath_windows::open_how).
+    // Kodare's own bits; Windows never sees them.
     pub const O_RDONLY: c_int = 0;
     pub const O_WRONLY: c_int = 1;
     pub const O_RDWR: c_int = 2;
@@ -65,7 +67,7 @@ mod windows {
     pub const O_TRUNC: c_int = 0x200;
     pub const O_APPEND: c_int = 0x400;
     pub const O_NONBLOCK: c_int = 0x800;
-    /// No controlling terminal: nothing to say on Windows.
+    /// Nothing to say on Windows.
     pub const O_NOCTTY: c_int = 0;
     pub const O_DIRECTORY: c_int = 0x1_0000;
     pub const O_NOFOLLOW: c_int = 0x2_0000;
@@ -73,13 +75,17 @@ mod windows {
     /// Resolve only: a handle with attribute access, the entry itself (never its data).
     pub const O_PATH: c_int = 0x20_0000;
 
-    // File types: the POSIX values.
+    // The POSIX values, for `os::access`.
+    pub const R_OK: c_int = 4;
+    pub const W_OK: c_int = 2;
+    pub const X_OK: c_int = 1;
+
+    // The POSIX values.
     pub const S_IFMT: mode_t = 0o170000;
     pub const S_IFDIR: mode_t = 0o040000;
     pub const S_IFREG: mode_t = 0o100000;
     pub const S_IFLNK: mode_t = 0o120000;
 
-    // Error numbers: the Win32 error code each POSIX condition is reported with.
     /// ERROR_FILE_NOT_FOUND (also for a missing directory on the way).
     pub const ENOENT: c_int = 2;
     /// ERROR_ACCESS_DENIED.
@@ -107,13 +113,12 @@ mod windows {
     /// ERROR_CANT_RESOLVE_FILENAME: too many links, or a link where none may be.
     pub const ELOOP: c_int = 1921;
 
-    /// What `fstat` reports: the fields Kodare reads.
     #[derive(Debug, Clone, Copy, Default)]
     pub struct stat {
         /// File type (`S_IF*`) and permission bits (0o666 / 0o777, without write bits when read-only).
         pub st_mode: mode_t,
         pub st_size: i64,
-        /// Last write, seconds since the Unix epoch, and the nanoseconds within it.
+        /// Seconds since the Unix epoch.
         pub st_mtime: i64,
         pub st_mtime_nsec: i64,
         /// The volume's serial number and the file's ID on it: one file has one (dev, ino).

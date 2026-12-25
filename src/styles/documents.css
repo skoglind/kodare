@@ -1,0 +1,943 @@
+.documents__close,
+.documents__new,
+.documents__list {
+  color: var(--muted);
+  border-radius: var(--radius-m);
+  padding: 0 5px;
+}
+
+.documents__close:hover,
+.documents__new:hover,
+.documents__list:hover {
+  color: var(--text);
+  background: var(--panel-2);
+}
+
+.documents__new {
+  flex: none;
+  font-size: var(--size-xl);
+  padding: 0 14px;
+  border-radius: 0;
+  border-right: 1px solid var(--border);
+}
+
+.documents__list {
+  flex: none;
+  margin-left: auto;
+  padding: 0 10px;
+  border-radius: 0;
+  border-left: 1px solid var(--border);
+}
+
+.documents__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+p.documents__note {
+  margin: 1em 0;
+}
+
+.documents__note {
+  padding: 12px;
+  color: var(--muted);
+}
+
+.documents__note-actions {
+  margin: 0;
+  padding: 0 12px 12px;
+}
+
+.documents__note-actions .documents__notice-action {
+  margin-left: 0;
+}
+
+.settings-file {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-file__bar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.settings-file__bar input[type="search"] {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.settings-file__count {
+  color: var(--muted);
+  margin-right: auto;
+}
+
+.settings-file__group {
+  padding: 4px 12px 12px;
+}
+
+.settings-file__section {
+  margin: 12px 0 4px;
+  font-size: 1em;
+  font-family: var(--font-mono);
+}
+
+.settings-file__rows {
+  margin: 0;
+}
+
+.settings-file__row {
+  display: grid;
+  grid-template-columns: minmax(140px, 1fr) minmax(0, 2fr);
+  gap: 4px 16px;
+  align-items: start;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-file__row dd {
+  margin: 0;
+}
+
+.settings-file__key {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.settings-file__description {
+  display: block;
+  margin-top: 2px;
+  font-family: var(--font-ui);
+  color: var(--muted);
+  white-space: pre-line;
+}
+
+.settings-file__value {
+  display: flex;
+  gap: 6px;
+}
+
+.settings-file__input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+}
+
+.settings-file__input--number {
+  flex: 0 1 12em;
+}
+
+.documents__empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 12px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.documents__icon {
+  flex: none;
+  display: block;
+}
+
+.documents__logo {
+  opacity: 0.55;
+}
+
+/* Faded, the dark tile looks broken on a light ground: here it is a light one with a dark mark. */
+:root[data-theme="light"] .documents__logo {
+  filter: invert(1) hue-rotate(180deg);
+  opacity: 0.4;
+}
+
+.documents__text {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.documents__modes {
+  flex: none;
+  display: flex;
+  gap: 4px;
+  padding: 4px 6px;
+  font-size: var(--size-s);
+}
+
+.documents__modebar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.documents__options {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  font-size: var(--size-s);
+  color: var(--muted);
+}
+
+.documents__indent {
+  white-space: nowrap;
+}
+
+.documents__image-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* The padding is PADDING in ImageView.tsx. */
+.documents__image {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px;
+  /* Centred while it fits (auto margins); zoomed larger, it starts at the edges, all of it
+     reachable by scrolling. */
+  display: flex;
+}
+
+.documents__image .documents__note {
+  padding: 0;
+}
+
+.documents__image img {
+  flex: none;
+  margin: auto;
+  background-color: var(--panel-2);
+  background-image: conic-gradient(
+    var(--border) 25%,
+    transparent 0 50%,
+    var(--border) 0 75%,
+    transparent 0
+  );
+  background-size: 16px 16px;
+}
+
+/* An SVG without width / height: the panel's width. */
+.documents__image img.documents__image-unsized {
+  width: 100%;
+  margin: 0;
+}
+
+.documents__image img.documents__image-pixels {
+  image-rendering: pixelated;
+}
+
+.documents__image-size {
+  white-space: nowrap;
+}
+
+.documents__image-zoom {
+  min-width: 4ch;
+  text-align: center;
+}
+
+.documents__csv {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.documents__tree {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.tree__bar,
+.documents__format {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.tree__filter {
+  font-size: var(--size-s);
+  width: 16em;
+  background: var(--panel-2);
+  padding: 2px 6px;
+}
+
+.documents__notice-action {
+  margin-left: 8px;
+}
+
+.tree__count {
+  font-size: var(--size-s);
+  color: var(--muted);
+}
+
+.tree__rows {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--panel);
+  font-family: var(--font-mono);
+  font-size: var(--size-m);
+}
+
+.tree__rows:focus-visible {
+  outline-offset: -2px;
+}
+
+.tree__row {
+  height: var(--row-height);
+  line-height: var(--row-height);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding-right: 8px;
+  cursor: default;
+}
+
+.tree__row:hover {
+  background: var(--hover);
+}
+
+.tree__row--active {
+  background: var(--active-row);
+}
+
+.tree__rows:focus .tree__row--active {
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.tree__row--match .tree__key,
+.tree__row--match .tree__value {
+  text-decoration: underline;
+  text-decoration-color: var(--warning);
+  text-underline-offset: 3px;
+}
+
+.tree__row > .twisty {
+  margin-right: 4px;
+}
+
+.tree__key {
+  color: var(--syn-property);
+}
+
+.tree__key--index {
+  color: var(--muted);
+}
+
+.tree__key--selector {
+  color: var(--text);
+}
+
+.tree__key--at {
+  color: var(--warning);
+}
+
+.tree__key--custom {
+  color: var(--success);
+}
+
+.tree__sep {
+  color: var(--muted);
+}
+
+.tree__value {
+  color: var(--text);
+}
+
+.tree__value--string {
+  color: var(--syn-string);
+}
+
+.tree__value--number {
+  color: var(--syn-number);
+}
+
+.tree__value--boolean,
+.tree__value--null {
+  color: var(--syn-number);
+}
+
+.tree__value--date,
+.tree__value--alias {
+  color: var(--success);
+}
+
+.tree__size,
+.tree__type {
+  color: var(--muted);
+  font-size: var(--size-xs);
+}
+
+.tree__type {
+  margin-left: 8px;
+  font-family: var(--font-ui);
+}
+
+.tree__swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 4px;
+  vertical-align: -1px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-s);
+}
+
+.tree__badge {
+  margin-left: 6px;
+  font-size: var(--size-xs);
+  color: var(--danger);
+}
+
+.documents__notice {
+  flex: none;
+  margin: 0;
+  padding: 4px 10px;
+  font-size: var(--size-s);
+  color: var(--text);
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--border);
+}
+
+.documents__table {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--panel);
+}
+
+.documents__table:focus-visible {
+  outline-offset: -2px;
+}
+
+.documents__table table {
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-family: var(--font-mono);
+  font-size: var(--size-s);
+}
+
+/* One line per cell at a fixed height. */
+.documents__table th,
+.documents__table td {
+  box-sizing: border-box;
+  height: var(--row-height);
+  border: 1px solid var(--border);
+  padding: 0 8px;
+  text-align: left;
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.documents__table th {
+  position: sticky;
+  top: 0;
+  background: var(--panel-2);
+  font-weight: 600;
+}
+
+.documents__code {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.documents__code .cm-editor {
+  height: 100%;
+}
+
+.md-preview {
+  -webkit-user-select: text;
+  user-select: text;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+.md-preview__outline-toggle {
+  --control-height: 22px;
+  position: absolute;
+  top: -25px;
+  right: 8px;
+  font-size: var(--size-s);
+}
+
+.md-preview__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.md-preview__outline {
+  flex: none;
+  width: 200px;
+  overflow: auto;
+  border-right: 1px solid var(--border);
+  font-size: var(--size-s);
+}
+
+.md-preview__outline ul {
+  list-style: none;
+  margin: 0;
+  padding: 6px 4px;
+}
+
+.md-preview__outline ul ul {
+  padding: 0 0 0 12px;
+}
+
+.md-preview__heading-link {
+  padding: 2px 4px;
+  color: var(--muted);
+  text-align: left;
+}
+
+.md-preview__heading-link:focus-visible {
+  outline-offset: -2px;
+}
+
+.md-preview__heading-link:hover {
+  color: var(--text);
+}
+
+.md-preview__content {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  background: var(--panel);
+  outline: none;
+}
+
+.md-preview__content:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.documents__view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.documents__sync {
+  flex: none;
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 5px 10px;
+  font-size: var(--size-s);
+  border-bottom: 1px solid var(--border);
+}
+
+.documents__sync--info {
+  color: var(--text);
+  background: color-mix(in srgb, var(--info) 18%, var(--panel));
+}
+
+.documents__sync--warning {
+  color: var(--text);
+  background: color-mix(in srgb, var(--warning) 22%, var(--panel));
+}
+
+.documents__sync--danger {
+  color: var(--text);
+  background: color-mix(in srgb, var(--danger) 20%, var(--panel));
+}
+
+.documents__html {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.documents__html-bar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.documents__html-note {
+  margin-right: auto;
+  color: var(--muted);
+}
+
+/* The host lets clicks through beside the card, so the bar stays usable. */
+.documents__html-ask-host {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.documents__html-ask-host > .dialog-card {
+  pointer-events: auto;
+}
+
+.documents__html-ask code {
+  overflow-wrap: anywhere;
+}
+
+.draft-recovery {
+  margin: 10px;
+  max-height: 40vh;
+  overflow: auto;
+}
+
+.draft-recovery__list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.draft-recovery__item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.draft-recovery__name {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.draft-recovery__meta {
+  color: var(--muted);
+  font-size: var(--size-s);
+  overflow-wrap: anywhere;
+}
+
+.draft-recovery__buttons {
+  display: flex;
+  gap: 8px;
+}
+
+.documents__html-frame {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+  /* Pages assume a white canvas unless they set their own. */
+  background: var(--paper);
+}
+
+.documents__pdf {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.documents__pdf-bar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.documents__pdf-page {
+  margin-right: auto;
+  color: var(--muted);
+}
+
+.documents__pdf-page-field {
+  text-align: center;
+  padding: 0 2px;
+}
+
+.documents__pdf-zoom {
+  min-width: 4ch;
+  text-align: center;
+  color: var(--muted);
+}
+
+.documents__pdf-pages {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px;
+  background: var(--bg);
+}
+
+.documents__pdf-sheet {
+  position: relative;
+  flex: none;
+  /* Centred while it fits; when zoomed wider than the panel it starts at the left edge, all of it
+     reachable by scrolling. */
+  margin-inline: auto;
+  background: var(--paper);
+  box-shadow: 0 1px 4px var(--shadow-paper);
+}
+
+.documents__pdf-host {
+  position: absolute;
+  inset: 0;
+}
+
+.documents__pdf-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* The text layer for selection and copy: rules from pdf.js's own viewer CSS (pdfjs-dist,
+   Apache-2.0). */
+.documents__pdf-text {
+  position: absolute;
+  inset: 0;
+  /* pdf.js sizes the layer with these (setLayerDimensions); --total-scale-factor is set per page. */
+  --scale-round-x: 1px;
+  --scale-round-y: 1px;
+  overflow: clip;
+  line-height: 1;
+  text-align: initial;
+  letter-spacing: normal;
+  word-spacing: normal;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  caret-color: CanvasText;
+  z-index: 0;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+
+.documents__pdf-text :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  user-select: text;
+}
+
+.documents__pdf-text > :not(.markedContent),
+.documents__pdf-text .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+
+.documents__pdf-text .markedContent {
+  display: contents;
+}
+
+.documents__pdf-text[data-main-rotation="90"] {
+  transform: rotate(90deg) translateY(-100%);
+}
+
+.documents__pdf-text[data-main-rotation="180"] {
+  transform: rotate(180deg) translate(-100%, -100%);
+}
+
+.documents__pdf-text[data-main-rotation="270"] {
+  transform: rotate(270deg) translateX(-100%);
+}
+
+.documents__pdf-text ::selection {
+  background: var(--paper-selection);
+}
+
+.documents {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.documents__panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.documents .panel__tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.documents__bar {
+  flex: none;
+  display: flex;
+  align-items: stretch;
+  border-bottom: 1px solid var(--border);
+}
+
+.documents__tabs {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+  overflow-x: auto;
+}
+
+/* A styled scrollbar takes its own space below the tabs: WebKitGTK's overlay scrollbar covers
+   them, so none can be clicked. */
+.documents__tabs::-webkit-scrollbar {
+  height: 5px;
+}
+
+.documents__tabs::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.documents__tabs::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: var(--radius-m);
+}
+
+.documents__tabs::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
+}
+
+.documents__tab {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 240px;
+  padding: 6px 8px 6px 14px;
+  font-size: var(--size-s);
+  color: var(--muted);
+  border-right: 1px solid var(--border);
+  cursor: pointer;
+  user-select: none;
+}
+
+.documents__tab--active {
+  color: var(--text);
+  background: var(--panel-2);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+.documents__title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.documents__hint {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--size-xs);
+  color: var(--muted);
+}
+
+.documents__tab--dragging {
+  opacity: 0.6;
+}
+
+.documents__tab--drop-before {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.documents__tab--drop-after {
+  box-shadow: inset -2px 0 0 var(--accent);
+}
+
+.documents__tab--active.documents__tab--drop-before {
+  box-shadow:
+    inset 0 -2px 0 var(--accent),
+    inset 2px 0 0 var(--accent);
+}
+
+.documents__tab--active.documents__tab--drop-after {
+  box-shadow:
+    inset 0 -2px 0 var(--accent),
+    inset -2px 0 0 var(--accent);
+}
+
+.documents__tab--preview .documents__title {
+  font-style: italic;
+}
+
+.documents__tab-label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+/* A drawn dot, not a "●" glyph: a glyph sits on the text baseline and reads low. */
+.documents__dirty {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-left: 1px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.md-preview--compact {
+  flex: none;
+}
+
+.md-preview--compact .md-preview__content {
+  overflow: visible;
+  background: none;
+}
+
+.draft-recovery__ask {
+  color: var(--text);
+  margin-right: 8px;
+}

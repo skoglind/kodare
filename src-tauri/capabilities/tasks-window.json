@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "tasks-window",
-  "description": "Permissions for the Tasks window only (T-TASK-e, ADR-0001 least privilege): reading the tasks, the kanban board's two changes (a task's status, the backlog's order), a task's fields and comments in its task pane (TASK-000053), its own window commands, a card's task opened in the main window, the error log and the effective light/dark theme (read only). No files, terminals, settings, network, task creation or core window permissions. Every entry is listed and justified in tests/config.test.ts.",
+  "description": "Permissions for the Tasks window only (least privilege): reading the tasks, the kanban board's two changes (a task's status, the backlog's order), a task's fields and comments in its task pane, a reviewed task sent back, a task archived or deleted, its own window commands, what is half-written there kept as drafts in Kodare's private state folder, a card's task opened in the main window, writing to the clipboard (never reading it), the error log and the effective light/dark theme (read only). No files, terminals, settings, network, task creation or core window permissions.",
   "webviews": ["tasks"],
   "permissions": [
     "allow-tasks-listen",
@@ -11,13 +11,22 @@
     "allow-task-reorder",
     "allow-task-update",
     "allow-task-comment",
+    "allow-task-send-back",
     "allow-task-archive",
     "allow-task-delete",
     "allow-diagnostics-log",
     "allow-tasks-window-listen",
     "allow-tasks-window-options-set",
+    "allow-side-window-close-heard",
+    "allow-side-window-forms",
+    "allow-side-window-kept",
+    "allow-drafts-write",
+    "allow-drafts-delete",
     "allow-tasks-window-close",
+    "allow-tasks-window-edited",
     "allow-tasks-window-open-task",
+    "allow-clipboard-write",
+    "allow-user-here",
     "allow-appearance-listen"
   ]
 }

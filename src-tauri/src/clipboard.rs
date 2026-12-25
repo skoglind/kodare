@@ -1,34 +1,23 @@
-//! System clipboard and the Linux primary selection for the terminals (REQ-TERM-05, REQ-TERM-06; D-021).
-//!
-//! GTK's clipboard API is used directly ([`crate::platform::clipboard`]), because the clipboard plugin does not offer
-//! the primary selection. GTK must be called on its main thread: each command posts its work there and waits for the
-//! result with a timeout, so a stuck clipboard owner cannot hang the command.
+//! The clipboard and the Linux primary selection for the terminals. Each command posts its work to
+//! the main thread and waits with a time limit, so a stuck clipboard owner cannot hang it.
 
 use std::sync::mpsc;
 use std::time::Duration;
 
-use serde::Deserialize;
-use tauri::{AppHandle, Runtime};
+use tauri::AppHandle;
 
 use crate::error::{AppError, AppResult};
-use crate::platform;
+use crate::platform::{self, Selection};
 
-/// How long a clipboard read may take (the owning application has to answer).
+/// The owning application has to answer.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
-/// Larger texts are refused when written (a pasted log file is fine; a runaway selection is not).
+/// The owning application may have to make a PNG of a large screen first.
+const PICTURE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Of a text read or written: a pasted log file is fine, a runaway selection is not.
 pub const MAX_TEXT_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Selection {
-    /// Ctrl+Shift+C / Ctrl+Shift+V.
-    Clipboard,
-    /// Select to copy, middle-click to paste.
-    Primary,
-}
-
-fn on_main<R: Runtime, T: Send + 'static>(
-    app: &AppHandle<R>,
+fn on_main<T: Send + 'static>(
+    app: &AppHandle,
     timeout: Duration,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> AppResult<T> {
@@ -41,23 +30,33 @@ fn on_main<R: Runtime, T: Send + 'static>(
         .map_err(|_| AppError::Unavailable("the clipboard did not answer in time".into()))
 }
 
-/// The text in the clipboard or primary selection, or `None` when it holds no text.
-#[tauri::command(async)]
-pub fn clipboard_read<R: Runtime>(
-    app: AppHandle<R>,
-    which: Selection,
-) -> AppResult<Option<String>> {
+fn request<T: Send + 'static>(
+    app: &AppHandle,
+    timeout: Duration,
+    ask: impl FnOnce(Box<dyn FnOnce(T)>) + Send + 'static,
+) -> AppResult<T> {
     let (tx, rx) = mpsc::channel();
     app.run_on_main_thread(move || {
-        platform::clipboard::request_text(which, move |text| {
-            let _ = tx.send(text);
-        });
+        ask(Box::new(move |found| {
+            let _ = tx.send(found);
+        }));
     })
     .map_err(|e| AppError::Unavailable(format!("the clipboard is unavailable: {e}")))?;
-    let text = rx
-        .recv_timeout(READ_TIMEOUT)
-        .map_err(|_| AppError::Unavailable("the clipboard did not answer in time".into()))?;
-    // The same limit as for writing (F-T-M2-08-06): a runaway clipboard is not pasted into a terminal.
+    rx.recv_timeout(timeout)
+        .map_err(|_| AppError::Unavailable("the clipboard did not answer in time".into()))
+}
+
+/// The clipboard's picture as PNG. Not on the main thread.
+pub fn picture(app: &AppHandle) -> AppResult<Option<Vec<u8>>> {
+    request(app, PICTURE_TIMEOUT, platform::clipboard::request_picture)
+}
+
+/// None when it holds no text.
+#[tauri::command(async)]
+pub fn clipboard_read(app: AppHandle, which: Selection) -> AppResult<Option<String>> {
+    let text: Option<String> = request(&app, READ_TIMEOUT, move |done| {
+        platform::clipboard::request_text(which, done)
+    })?;
     if text.as_ref().is_some_and(|t| t.len() > MAX_TEXT_BYTES) {
         return Err(AppError::Invalid(format!(
             "the clipboard text is larger than {} MiB",
@@ -67,13 +66,8 @@ pub fn clipboard_read<R: Runtime>(
     Ok(text)
 }
 
-/// Puts `text` into the clipboard or primary selection.
 #[tauri::command(async)]
-pub fn clipboard_write<R: Runtime>(
-    app: AppHandle<R>,
-    which: Selection,
-    text: String,
-) -> AppResult<()> {
+pub fn clipboard_write(app: AppHandle, which: Selection, text: String) -> AppResult<()> {
     if text.len() > MAX_TEXT_BYTES {
         return Err(AppError::Invalid(format!(
             "the selection is larger than {} MiB",

@@ -1,12 +1,7 @@
-//! Creating the AI workspace (T-M5-04, REQ-AIW-05, AC-M5-04): only by the user's explicit action ("Create",
-//! `aiws_create`), never as a side effect of opening a project or changing the setting.
-//!
-//! Only a `missing` AI workspace is created; every other state is refused with it (an unconfirmed path is not
-//! looked at, D-112). Inside the root the folders are created one by one through the path guard (as the worklog's
-//! folders are, [`crate::worklog::ensure_dirs`]); outside it with `mkdir` per missing level, which never follows a
-//! link in the name's place: a link (also a dangling one) at any missing level is refused, never written through.
-//! The path must still lead where its confirmation was checked afterwards (D-127 (7)). Then the owner marker is
-//! written (D-117, [`super::marker::ensure`]).
+//! Creating the AI workspace, only by the user's explicit action and only when it is `missing`.
+//! Inside the root the folders are made through the path guard; outside it with `mkdir` per missing
+//! level, which refuses a link in the name's place. Afterwards the path must still lead where its
+//! confirmation was checked.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -14,9 +9,8 @@ use std::path::{Path, PathBuf};
 use super::resolve::State;
 use super::AiwsStatus;
 use crate::error::{AppError, AppResult};
-use kodare_core::platform::os::Canonical;
 
-/// Why `status` cannot be created; None when it is `missing`.
+/// None when it is `missing`.
 fn refusal(status: &AiwsStatus) -> Option<AppError> {
     let path = &status.path;
     Some(match status.state {
@@ -40,9 +34,9 @@ fn refusal(status: &AiwsStatus) -> Option<AppError> {
     })
 }
 
-/// Creates the missing levels of `abs` (absolute, outside the root): the nearest existing ancestor must be a folder
-/// (links up to it are followed: the confirmation is bound to where they lead); each missing level is created with
-/// `mkdir`, and one created meanwhile is taken only when it is a real folder.
+/// `abs` is outside the root. Links up to the nearest existing ancestor are followed, as the
+/// confirmation is bound to where they lead; a level created meanwhile is taken only when it is a
+/// real folder.
 fn create_outside(abs: &Path) -> AppResult<()> {
     let mut missing: Vec<PathBuf> = Vec::new();
     let mut at = abs.to_owned();
@@ -59,7 +53,7 @@ fn create_outside(abs: &Path) -> AppResult<()> {
         };
     }
     if missing.is_empty() {
-        // Something is at the path itself although its state was `missing`: a link to nothing.
+        // Something is at the path itself although it was `missing`: a link to nothing.
         return Err(AppError::NotADirectory(format!(
             "{}: a link to a missing target is in the way; it is not followed",
             abs.display()
@@ -100,8 +94,7 @@ fn create_outside(abs: &Path) -> AppResult<()> {
     Ok(())
 }
 
-/// Creates the AI workspace `status` describes for the project at `root` (canonical): see the module documentation.
-/// Writes nothing but the folders (and, through the caller, the owner marker).
+/// Writes nothing but the folders.
 pub fn create(status: &AiwsStatus, root: &Path) -> AppResult<()> {
     if let Some(refused) = refusal(status) {
         return Err(refused);
@@ -111,15 +104,9 @@ pub fn create(status: &AiwsStatus, root: &Path) -> AppResult<()> {
             .abs
             .strip_prefix(root)
             .map_err(|_| AppError::OutsideRoot(status.path.clone()))?;
-        crate::worklog::ensure_dirs(root, rel)?;
+        crate::fs::ops::ensure_dirs(root, rel)?;
     } else {
         create_outside(&status.abs)?;
     }
-    match status.abs.canonical() {
-        Ok(c) if c == status.canonical => Ok(()),
-        _ => Err(AppError::Unavailable(format!(
-            "the AI workspace {} changed while it was created; look at it, then try again",
-            status.path
-        ))),
-    }
+    status.still_there()
 }

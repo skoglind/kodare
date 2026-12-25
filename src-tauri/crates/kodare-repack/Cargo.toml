@@ -4,15 +4,14 @@ version = "0.1.0"
 description = "Release tool: renames a file inside the .deb and .rpm the Tauri bundler builds"
 authors = ["Fredrik Skoglind <info@kodare.app>"]
 edition = "2021"
-rust-version = "1.85"
-# MIT with the Commons Clause (no selling), D-067: not an SPDX expression, so the file is named.
+rust-version.workspace = true
+# MIT with the Commons Clause (no selling) is no SPDX expression, so the file is named.
 license-file = "../../../LICENSE"
 publish = false
 
-# A build tool, never shipped (TASK-000125): build/release.sh runs it on the packages the Tauri bundler wrote, to install
-# the desktop entry as app.kodare.Kodare.desktop (the bundler names it after productName, with no setting to change
-# that). Not reachable from the `kodare` package, so build/thirdPartyLicenses.ts does not list its crates. The crates
-# are the ones the bundler itself writes the packages with (rpm, ar, tar, flate2).
+# A build tool, never shipped and not reachable from the `kodare` package, so
+# build/thirdPartyLicenses.ts does not list its crates. They are the ones the bundler itself writes
+# the packages with.
 [[bin]]
 name = "kodare-repack"
 path = "src/main.rs"
@@ -23,5 +22,5 @@ flate2 = "1"
 rpm = { version = "0.30", default-features = false, features = ["payload", "gzip-compression"] }
 tar = "0.4"
 
-[dev-dependencies]
-tempfile = "3"
+[lints]
+workspace = true

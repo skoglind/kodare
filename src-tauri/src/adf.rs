@@ -1,25 +1,17 @@
-//! Atlassian Document Format → a restricted Markdown (REQ-JIRA-03, AC-M11-07, ADR-0013, T-M11-03).
-//!
-//! Jira descriptions are untrusted. Every text is escaped (Markdown and HTML control characters), so only the
-//! structure Kodare writes becomes Markdown; links are kept only for `https:`, `http:` and `mailto:`; media become a
-//! placeholder without any URL (nothing is fetched); an unknown node becomes a visible placeholder. The result is
-//! shown by the M3 Markdown preview (raw HTML off, then sanitized). Depth and size are bounded.
-//!
-//! T-INV-41 (WA-41): checklists (`taskList`) become task-list items (read-only checkboxes in the preview), decisions
-//! a marked list, `expand` sections their title in bold and their blocks quoted, layout columns one after the other,
-//! `date` an ISO date; an ordered list keeps its start number, and a `|` inside code in a table cell is escaped.
-//!
-//! TASK-000060 (F-M11-Q-06): a table cell is one line — a hard break in it is a space (not a literal `\`), a code
-//! block in it a code span — and a cut at [`MAX_OUTPUT`] inside a code block closes its fence before the note.
+//! Atlassian Document Format to a restricted Markdown. Jira's texts are untrusted: every text is
+//! escaped, so only the structure Kodare writes becomes Markdown; links stay only for `https:`,
+//! `http:` and `mailto:`; media become a placeholder without a URL, so nothing is fetched; an
+//! unknown node becomes a visible placeholder. Depth and size are bounded.
 
+use kodare_core::text;
 use serde_json::Value;
 
-/// Deepest nesting converted; deeper content becomes a placeholder.
+/// Deeper content becomes a placeholder.
 pub const MAX_DEPTH: usize = 32;
-/// Longest Markdown produced (bytes); the rest is cut with a note.
+/// In bytes; the rest is cut with a note.
 pub const MAX_OUTPUT: usize = 1024 * 1024;
 
-/// The Markdown of ADF document `doc` (a `{"type":"doc", …}`; anything else gives a placeholder).
+/// Anything but a `{"type":"doc", …}` gives a placeholder.
 pub fn to_markdown(doc: &Value) -> String {
     let mut out = String::new();
     if doc["type"] != "doc" {
@@ -42,10 +34,10 @@ pub fn to_markdown(doc: &Value) -> String {
     out.trim_end().to_owned()
 }
 
-/// The fence of a code block `md` leaves open at its end, if any. Only a fence at the start of a line counts: one in
-/// a quote or a list item ends with its container when the unindented note follows. Kodare's fences are longer than
-/// any backtick run in their code, and a code span has its closing backticks on the same line, so a line that opens a
-/// fence is backticks followed by text without one.
+/// The fence of a code block `md` leaves open at its end. Only one at the start of a line counts: a
+/// quote's or a list item's ends with its container. Kodare's fences are longer than any backtick
+/// run in their code, and a code span closes on its own line, so an opening line is backticks
+/// followed by text without one.
 fn open_fence(md: &str) -> Option<String> {
     let mut open: Option<usize> = None;
     for line in md.split('\n') {
@@ -59,10 +51,10 @@ fn open_fence(md: &str) -> Option<String> {
     open.map(|n| "`".repeat(n))
 }
 
-/// Escapes text so it is shown as written: Markdown punctuation with `\`, HTML's `<`, `>` and `&` as entities.
+/// Markdown punctuation with `\`, HTML's `<`, `>` and `&` as entities.
 pub fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    for (c, hidden) in text::marked(text) {
         match c {
             '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '(' | ')' | '#' | '+' | '-' | '.'
             | '!' | '|' | '~' | '"' | '\'' | '=' | ':' => {
@@ -72,20 +64,14 @@ pub fn escape(text: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '&' => out.push_str("&amp;"),
-            // Control characters other than the line breaks, direction overrides and invisible characters would hide
-            // or disguise text (F-M11-S-05).
-            c if (c.is_control() && c != '\n' && c != '\t')
-                || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}') =>
-            {
-                out.push('\u{fffd}')
-            }
+            _ if hidden => out.push('\u{fffd}'),
             c => out.push(c),
         }
     }
     out
 }
 
-/// A link target that may be shown: http(s) or mailto, without spaces or angle brackets.
+/// Only http(s) and mailto, without spaces or angle brackets.
 fn safe_href(href: &str) -> Option<String> {
     let lower = href.trim().to_ascii_lowercase();
     let ok = lower.starts_with("https://")
@@ -105,7 +91,7 @@ fn placeholder(what: &str) -> String {
     format!("*\\[{}\\]*", escape(what))
 }
 
-/// Writes the block children of `node`, each line prefixed with `prefix` (quotes, list indentation).
+/// Each line of `node`'s blocks after `prefix` (quotes, list indentation).
 fn blocks(out: &mut String, node: &Value, depth: usize, prefix: &str) {
     for child in children(node) {
         if out.len() > MAX_OUTPUT {
@@ -122,7 +108,6 @@ fn blocks(out: &mut String, node: &Value, depth: usize, prefix: &str) {
     }
 }
 
-/// The Markdown of one block node.
 fn block(node: &Value, depth: usize) -> String {
     if depth > MAX_DEPTH {
         return placeholder("nested too deeply");
@@ -148,7 +133,7 @@ fn block(node: &Value, depth: usize) -> String {
             blocks(&mut inner, node, depth, "> ");
             inner.trim_end().to_owned()
         }
-        // Columns one after the other (a document pane has no room for them side by side).
+        // One after the other: a pane has no room for them side by side.
         "layoutSection" | "layoutColumn" => {
             let mut inner = String::new();
             blocks(&mut inner, node, depth, "");
@@ -182,7 +167,7 @@ fn block(node: &Value, depth: usize) -> String {
 
 fn list(node: &Value, depth: usize, ordered: bool) -> String {
     let mut out = String::new();
-    // An ordered list may start at another number (`attrs.order`); Markdown takes it from the first item.
+    // Markdown takes the start number from the first item.
     let start = node["attrs"]["order"]
         .as_u64()
         .unwrap_or(1)
@@ -212,7 +197,6 @@ fn list(node: &Value, depth: usize, ordered: bool) -> String {
     out.trim_end().to_owned()
 }
 
-/// A checklist: `- [x]` for a done item, `- [ ]` otherwise (read-only checkboxes in the preview).
 fn task_list(node: &Value, depth: usize) -> String {
     marked_items(node, depth, "taskList", |item| {
         if item["attrs"]["state"].as_str() == Some("DONE") {
@@ -223,7 +207,6 @@ fn task_list(node: &Value, depth: usize) -> String {
     })
 }
 
-/// Decisions: a list item each, marked as decided or not.
 fn decision_list(node: &Value, depth: usize) -> String {
     marked_items(node, depth, "decisionList", |item| {
         if item["attrs"]["state"].as_str() == Some("DECIDED") {
@@ -234,8 +217,8 @@ fn decision_list(node: &Value, depth: usize) -> String {
     })
 }
 
-/// The items of a task or decision list (inline content each) after `marker`; a nested list of the same `kind`
-/// indented under the item before it.
+/// Each item's inline content after `marker`; a nested list of the same `kind` is indented under
+/// the item before it.
 fn marked_items(
     node: &Value,
     depth: usize,
@@ -270,7 +253,7 @@ fn marked_items(
     out.trim_end().to_owned()
 }
 
-/// The code of a code block, its line breaks as `\n` (a `\r` is one for the preview too).
+/// Its line breaks as `\n`: a `\r` is one for the preview too.
 fn code_text(node: &Value) -> String {
     let text: String = children(node)
         .iter()
@@ -279,18 +262,17 @@ fn code_text(node: &Value) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// `text` as a code span: backticks longer than any run inside, on one line.
+/// With backticks longer than any run inside, on one line.
 fn code_span(text: &str) -> String {
     let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let tick = "`".repeat(longest + 1);
-    // Inside code spans nothing is interpreted; HTML characters still as entities would show literally, so
-    // they stay; markdown-it escapes them in code.
+    // Not escaped: nothing is interpreted inside a code span, and markdown-it escapes HTML there.
     format!("{tick} {} {tick}", text.replace(['\r', '\n'], " "))
 }
 
 fn code_block(node: &Value) -> String {
     let text = code_text(node);
-    // A fence longer than any backtick run inside, so the code cannot end it.
+    // Longer than any backtick run inside, so the code cannot end it.
     let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat((longest + 1).max(3));
     let lang: String = node["attrs"]["language"]
@@ -300,7 +282,7 @@ fn code_block(node: &Value) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '#'))
         .take(30)
         .collect();
-    // Diagrams written by others are not run through Mermaid: shown as code (F-M11-S-04).
+    // Others' diagrams are never run through Mermaid.
     let lang = if lang.eq_ignore_ascii_case("mermaid") {
         String::new()
     } else {
@@ -309,12 +291,22 @@ fn code_block(node: &Value) -> String {
     format!("{fence}{lang}\n{}\n{fence}", text.trim_end_matches('\n'))
 }
 
+/// Columns and rows; the rest is cut with a note, as rows are padded to the widest one.
+const MAX_TABLE_COLUMNS: usize = 100;
+const MAX_TABLE_ROWS: usize = 1000;
+
 fn table(node: &Value, depth: usize) -> String {
+    let cut = children(node).len() > MAX_TABLE_ROWS
+        || children(node)
+            .iter()
+            .any(|r| children(r).len() > MAX_TABLE_COLUMNS);
     let rows: Vec<Vec<String>> = children(node)
         .iter()
+        .take(MAX_TABLE_ROWS)
         .map(|row| {
             children(row)
                 .iter()
+                .take(MAX_TABLE_COLUMNS)
                 .map(|cell| escape_cell_pipes(&cell_line(cell, depth)))
                 .collect()
         })
@@ -347,11 +339,14 @@ fn table(node: &Value, depth: usize) -> String {
     for r in rest {
         out.push(line(r));
     }
+    if cut {
+        out.push(String::new());
+        out.push("*[The table is longer than Kodare shows.]*".into());
+    }
     out.join("\n")
 }
 
-/// A cell's blocks on one line (a table row is one line): a code block as a code span, a hard break as a space
-/// (F-M11-Q-06).
+/// On one line, as a table row is: a code block becomes a code span, a hard break a space.
 fn cell_line(cell: &Value, depth: usize) -> String {
     children(cell)
         .iter()
@@ -366,7 +361,7 @@ fn cell_line(cell: &Value, depth: usize) -> String {
         .join(" ")
 }
 
-/// `md` with its line breaks as spaces; a hard break (a `\` before the break, not itself escaped) loses its `\`.
+/// Its line breaks as spaces; a hard break (an unescaped `\` before the break) loses its `\`.
 fn one_line(md: &str) -> String {
     let mut out = String::with_capacity(md.len());
     let mut backslashes = 0usize;
@@ -385,13 +380,13 @@ fn one_line(md: &str) -> String {
     out
 }
 
-/// A table cell's Markdown with every `|` that would end the cell escaped (WA-41): escaped text already has `\|`;
-/// code spans and link targets have theirs raw.
+/// Every `|` that would end the cell: escaped text has `\|` already, code spans and link targets
+/// have theirs raw.
 fn escape_cell_pipes(cell: &str) -> String {
     let mut out = String::with_capacity(cell.len());
     let mut backslashes = 0usize;
     for c in cell.chars() {
-        if c == '|' && backslashes % 2 == 0 {
+        if c == '|' && backslashes.is_multiple_of(2) {
             out.push('\\');
         }
         backslashes = if c == '\\' { backslashes + 1 } else { 0 };
@@ -400,7 +395,6 @@ fn escape_cell_pipes(cell: &str) -> String {
     out
 }
 
-/// The inline content of `node` as one Markdown string.
 fn inline(node: &Value, depth: usize) -> String {
     let mut out = String::new();
     for child in children(node) {
@@ -438,7 +432,7 @@ fn inline(node: &Value, depth: usize) -> String {
                 out.push_str(&format!("**{}**", escape(t)));
             }
             "date" => {
-                // Milliseconds since the epoch, as a string (or a number): the UTC date (WA-41).
+                // Milliseconds since the epoch, as a string or a number.
                 let ts = &child["attrs"]["timestamp"];
                 let ms = ts
                     .as_str()
@@ -456,7 +450,6 @@ fn inline(node: &Value, depth: usize) -> String {
     out
 }
 
-/// A text node with its marks.
 fn marked(node: &Value) -> String {
     let raw = node["text"].as_str().unwrap_or("");
     let marks = node["marks"].as_array().map(Vec::as_slice).unwrap_or(&[]);

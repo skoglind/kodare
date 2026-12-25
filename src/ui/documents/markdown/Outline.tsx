@@ -1,8 +1,7 @@
-// The outline of a Markdown preview (T-INV-66, DOC-21), one component for the read-only and the editable preview:
-// a toggle button and a navigation list of the headings, nested by level (a `##` under the `#` before it).
 import { useId, useState, type ReactNode } from "react";
+import { Button } from "../../common/Button";
 
-export interface OutlineEntry {
+interface OutlineEntry {
   level: number;
   text: string;
 }
@@ -13,9 +12,8 @@ interface Branch {
   children: Branch[];
 }
 
-/** The headings as a tree: each heading holds the deeper ones that follow it. A document that skips a level (`#`
- * then `###`) nests one step, not two. */
-export function outlineTree(entries: readonly OutlineEntry[]): Branch[] {
+/** A document that skips a level (`#` then `###`) nests one step, not two. */
+function outlineTree(entries: readonly OutlineEntry[]): Branch[] {
   const roots: Branch[] = [];
   const stack: Branch[] = [];
   entries.forEach((entry, index) => {
@@ -27,7 +25,7 @@ export function outlineTree(entries: readonly OutlineEntry[]): Branch[] {
   return roots;
 }
 
-/** The outline's open state, its toggle and its list; `jump(index)` shows heading `index` (in document order). */
+/** `jump(index)` shows heading `index` (in document order). */
 export function useOutline(
   entries: readonly OutlineEntry[],
   jump: (index: number) => void,
@@ -39,7 +37,7 @@ export function useOutline(
     <ul>
       {branches.map((b) => (
         <li key={b.index}>
-          <button type="button" onClick={() => jump(b.index)}>
+          <button type="button" className="md-preview__heading-link" onClick={() => jump(b.index)}>
             {b.entry.text}
           </button>
           {b.children.length > 0 && list(b.children)}
@@ -49,15 +47,15 @@ export function useOutline(
   );
   return {
     toggle: (
-      <button
-        type="button"
+      <Button
+        kind="quiet"
         className="md-preview__outline-toggle"
         aria-expanded={open}
         aria-controls={open ? id : undefined}
         onClick={() => setOpen((o) => !o)}
       >
         Outline
-      </button>
+      </Button>
     ),
     nav: open ? (
       <nav id={id} className="md-preview__outline" aria-label="Outline">

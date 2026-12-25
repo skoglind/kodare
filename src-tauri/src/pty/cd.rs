@@ -1,52 +1,41 @@
-//! "Open in terminal" (AC-M3-37, REQ-EXP-17, D-039): types `cd -- '<absolute folder>'` + Enter into the project's
-//! lower (Personal) terminal — only when its shell is idle, and never for a path the terminal would interpret before
-//! the shell sees the quotes (control characters: a folder named `x\x03touch pwned\r` would otherwise run a command).
-//! The upper terminal is never used: it normally runs Claude Code.
+//! Types `cd -- '<absolute folder>'` and Enter into the project's lower terminal ("Open in terminal"), only when its
+//! shell is idle. The upper one normally runs Claude Code.
 //!
-//! Quoting is POSIX (`'…'`, `'` as `'\''`), which sh, bash, dash, ksh, mksh, zsh and fish all read the same way as
-//! long as the path has no backslash (fish treats `\'` and `\\` inside single quotes as escapes): paths with a
-//! backslash are refused, and other shells (tcsh, nushell, …) are not typed into at all (F-T-M3-06-01). Before the
-//! command, Ctrl+E Ctrl+U clear whatever is on the command line (a half-typed command, a reverse search), so the `cd`
-//! is never appended to it (F-T-M3-06-02); a line editor in vi command mode is a documented limitation (D-039).
+//! A path the terminal would interpret before the shell sees the quotes is refused: a folder named `x\x03touch
+//! pwned\r` would run a command. POSIX shells, zsh and fish read the quotes the same way unless the path has a
+//! backslash, which fish takes for an escape: refused too. Other shells are not typed into. What is on the command
+//! line is cleared first, so `cd` is never appended to it; a line editor in vi command mode is a known limit.
 //!
-//! Windows (TASK-000132): the shell is PowerShell (DEC-000056), and its paths have backslashes. For `pwsh.exe` and
-//! `powershell.exe` the typed line is `Set-Location -LiteralPath '<dir>'` + Enter, quoted PowerShell's way (`'` and
-//! the typographic single quotes doubled: [`super::claude::ps_quote`]); before it Ctrl+End Ctrl+Home (PSReadLine's
-//! Windows edit mode, the default there: delete to the end, then to the start) clear the command line. Other shells
-//! on Windows (Git Bash, cmd) get the POSIX line, which refuses a path with a backslash, so in practice nothing is
-//! typed and the user is told why.
+//! PowerShell on Windows gets `Set-Location -LiteralPath '<dir>'` instead, whose quotes take backslashes.
 
 use std::path::Path;
 
 use tauri::State;
 
-use super::manager::{Foreground, PtyManager, Role};
+use super::manager::{Foreground, Role};
 use crate::error::{AppError, AppResult};
 use crate::fs::guard::{resolve_in_root, shown};
 use crate::fs::relpath;
 use crate::project::registry::Registry;
+use crate::terminals::Terminals;
 
-/// Ctrl+E (end of line) then Ctrl+U (kill to the start): an empty command line in emacs and vi-insert modes of bash,
-/// zsh, ksh and fish.
+/// Ctrl+E, Ctrl+U: an empty command line in emacs and vi-insert modes of bash, zsh, ksh and fish.
 pub const CLEAR_LINE: &str = "\x05\x15";
 
-/// Shells whose quoting `cd_command` matches.
 pub const SHELLS: &[&str] = &["sh", "bash", "dash", "ksh", "mksh", "zsh", "fish"];
 
-/// Windows (TASK-000132): PowerShell, by the shell's file name without `.exe` (compared without case).
+/// By the file name without `.exe`, compared without case.
 pub const POWERSHELLS: &[&str] = &["pwsh", "powershell"];
 
-/// Windows: Ctrl+End then Ctrl+Home as the console's key sequences — PSReadLine's ForwardDeleteInput and
-/// BackwardDeleteInput in its Windows edit mode: an empty command line.
+/// Ctrl+End, Ctrl+Home: the same in PSReadLine's Windows edit mode.
 pub const PS_CLEAR_LINE: &str = "\x1b[1;5F\x1b[1;5H";
 
-/// The bytes typed for `dir` (absolute) into PowerShell: `Set-Location -LiteralPath '<dir>'` + CR (no wildcards, `'`
-/// doubled). Refused like [`cd_command`]: not UTF-8, or a control character.
+/// What is typed for `dir` (absolute) into PowerShell; refused as in [`cd_command`].
 pub fn powershell_cd_command(dir: &Path) -> AppResult<String> {
     let text = typeable(dir)?;
     Ok(format!(
         "{PS_CLEAR_LINE}Set-Location -LiteralPath {}\r",
-        super::claude::ps_quote(text)
+        super::shell::ps_quote(text)
     ))
 }
 
@@ -66,8 +55,7 @@ fn typeable(dir: &Path) -> AppResult<&str> {
     Ok(text)
 }
 
-/// The bytes typed for `dir` (absolute): `cd -- '<dir>'` + CR, with `'` written as `'\''`. Refused: not UTF-8, or any
-/// C0 control, DEL or C1 control character.
+/// What is typed for `dir` (absolute). Refused: not UTF-8, or any C0 control, DEL or C1 control character.
 pub fn cd_command(dir: &Path) -> AppResult<String> {
     let text = typeable(dir)?;
     if text.contains('\\') {
@@ -76,14 +64,14 @@ pub fn cd_command(dir: &Path) -> AppResult<String> {
         ));
     }
     Ok(format!(
-        "{CLEAR_LINE}cd -- '{}'\r",
-        text.replace('\'', "'\\''")
+        "{CLEAR_LINE}cd -- {}\r",
+        kodare_core::shell::quote(text)
     ))
 }
 
 /// Types the `cd` for directory `rel` of `root` into project `project`'s lower terminal, if its shell is idle.
 pub fn cd_in_terminal(
-    manager: &PtyManager,
+    manager: &Terminals,
     root: &Path,
     project: &str,
     rel: &Path,
@@ -91,10 +79,6 @@ pub fn cd_in_terminal(
     let dir = resolve_in_root(root, rel)?;
     if !dir.is_dir() {
         return Err(AppError::NotADirectory(shown(rel)));
-    }
-    // A path the POSIX line refuses is refused before the terminal is looked at (on Windows the shell decides).
-    if !cfg!(windows) {
-        cd_command(&dir)?;
     }
     let session = manager
         .session_of(project, Role::Personal)
@@ -117,32 +101,43 @@ pub fn cd_in_terminal(
     }
 }
 
-/// The shell's name as [`SHELLS`] and [`POWERSHELLS`] list it: its file name, on Windows without `.exe` and in lower
-/// case (`pwsh.exe`, `bash.exe`).
-pub fn shell_name(program: &str) -> String {
-    if cfg!(windows) {
-        let lower = program.to_ascii_lowercase();
-        lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialect {
+    Posix,
+    PowerShell,
+}
+
+/// By its file name, whatever the operating system; None for a shell whose quoting is not known.
+pub fn dialect_of(program: &str) -> Option<Dialect> {
+    let lower = program.to_ascii_lowercase();
+    let name = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if POWERSHELLS.contains(&name) {
+        Some(Dialect::PowerShell)
+    } else if SHELLS.contains(&name) {
+        Some(Dialect::Posix)
     } else {
-        program.to_owned()
+        None
     }
 }
 
-/// The line typed into shell `program` (its file name) for `dir`: [`powershell_cd_command`] for PowerShell on
-/// Windows, [`cd_command`] for the shells of [`SHELLS`]; None for any other shell. A path the command refuses is an
-/// error.
+pub fn line_for(dialect: Dialect, dir: &Path) -> AppResult<String> {
+    match dialect {
+        Dialect::Posix => cd_command(dir),
+        Dialect::PowerShell => powershell_cd_command(dir),
+    }
+}
+
+/// The line typed into shell `program` for `dir`; None for a shell that is not typed into. PowerShell's clear-line keys
+/// are PSReadLine's Windows edit mode, which is only its default on Windows: elsewhere PowerShell is not typed into.
 pub fn command_for(program: &str, dir: &Path) -> AppResult<Option<String>> {
-    let name = shell_name(program);
-    if cfg!(windows) && POWERSHELLS.contains(&name.as_str()) {
-        powershell_cd_command(dir).map(Some)
-    } else if SHELLS.contains(&name.as_str()) {
-        cd_command(dir).map(Some)
-    } else {
-        Ok(None)
+    match dialect_of(program) {
+        Some(Dialect::PowerShell) if !cfg!(windows) => Ok(None),
+        Some(d) => line_for(d, dir).map(Some),
+        None => Ok(None),
     }
 }
 
-/// The shells [`command_for`] types into, for a message.
+/// For a message.
 pub fn supported() -> &'static str {
     if cfg!(windows) {
         "PowerShell, sh, bash, ksh, zsh and fish"
@@ -155,7 +150,7 @@ pub fn supported() -> &'static str {
 #[tauri::command(async)]
 pub fn terminal_cd(
     registry: State<'_, Registry>,
-    manager: State<'_, PtyManager>,
+    manager: State<'_, Terminals>,
     id: String,
     path: String,
 ) -> AppResult<()> {
@@ -168,41 +163,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn powershell_gets_a_literal_path_with_its_quotes_doubled() {
-        assert_eq!(
-            powershell_cd_command(Path::new(r"C:\Users\u\it's [x] $here")).unwrap(),
-            "\x1b[1;5F\x1b[1;5HSet-Location -LiteralPath 'C:\\Users\\u\\it''s [x] $here'\r"
-        );
-        assert_eq!(
-            powershell_cd_command(Path::new("C:\\a\u{2019}b")).unwrap(),
-            "\x1b[1;5F\x1b[1;5HSet-Location -LiteralPath 'C:\\a\u{2019}\u{2019}b'\r"
-        );
-        for bad in ["C:\\a\rb", "C:\\a\x1bb", "C:\\a\u{9b}b"] {
-            assert_eq!(
-                powershell_cd_command(Path::new(bad)).unwrap_err().kind(),
-                "Invalid",
-                "{bad:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_shell_is_chosen_by_its_file_name() {
-        let dir = Path::new("/home/u/p");
-        assert_eq!(
-            command_for("bash", dir).unwrap().as_deref(),
-            Some("\x05\x15cd -- '/home/u/p'\r")
-        );
-        assert_eq!(command_for("tcsh", dir).unwrap(), None);
-        if cfg!(windows) {
-            assert_eq!(shell_name("PWSH.EXE"), "pwsh");
-            assert!(command_for("powershell.exe", dir)
-                .unwrap()
-                .unwrap()
-                .contains("Set-Location -LiteralPath '/home/u/p'"));
-        } else {
-            assert_eq!(shell_name("pwsh.exe"), "pwsh.exe");
-            assert_eq!(command_for("pwsh", dir).unwrap(), None);
+    fn each_dialect_quotes_and_refuses_its_own_way() {
+        let ps = "\x1b[1;5F\x1b[1;5HSet-Location -LiteralPath";
+        let posix = "\x05\x15cd --";
+        for (dialect, dir, want) in [
+            (Dialect::Posix, "/a b", Some(format!("{posix} '/a b'\r"))),
+            (
+                Dialect::Posix,
+                "/it's",
+                Some(format!("{posix} '/it'\\''s'\r")),
+            ),
+            (Dialect::Posix, "/a\\b", None),
+            (Dialect::Posix, "/a\u{3}b", None),
+            (Dialect::Posix, "/a\u{9b}b", None),
+            (
+                Dialect::PowerShell,
+                "C:\\a b",
+                Some(format!("{ps} 'C:\\a b'\r")),
+            ),
+            (
+                Dialect::PowerShell,
+                "C:\\it's",
+                Some(format!("{ps} 'C:\\it''s'\r")),
+            ),
+            (
+                Dialect::PowerShell,
+                "C:\\a\u{2019}b",
+                Some(format!("{ps} 'C:\\a\u{2019}\u{2019}b'\r")),
+            ),
+            (Dialect::PowerShell, "C:\\a\rb", None),
+            (Dialect::PowerShell, "C:\\a\x1bb", None),
+        ] {
+            match (line_for(dialect, Path::new(dir)), want) {
+                (Ok(line), Some(w)) => assert_eq!(line, w, "{dialect:?} {dir:?}"),
+                (Err(e), None) => assert_eq!(e.kind(), "Invalid", "{dialect:?} {dir:?}"),
+                (got, want) => panic!("{dialect:?} {dir:?}: {got:?} vs {want:?}"),
+            }
         }
     }
 }

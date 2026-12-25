@@ -1,5 +1,4 @@
-// The Documents panel rendered with fake services, for the panel's tests split by view (T-INV-68, DOC-26): `setup`
-// opens a panel over an in-memory disk; the helpers find its tabs and the active document's editor.
+import type { FileWrite } from "../../ipc/commands";
 import { act, render, screen, within } from "@testing-library/react";
 import { vi } from "vitest";
 import type {
@@ -21,6 +20,8 @@ import { DocumentsPanel } from "./DocumentsPanel";
 import type { DocumentsServices } from "./DocumentsHost";
 import { TrustNotice } from "./TrustNotice";
 import { DraftRecovery } from "./DraftRecovery";
+import { CLOSED_GATE } from "../../state/terminalGate";
+import { NO_TRUST } from "../../test/gates";
 
 export const base = (n: number): Baseline => ({ mtimeNs: String(n), size: n, sha256: `h${n}` });
 export const dir = (path: string): DirEntry => ({
@@ -30,23 +31,12 @@ export const dir = (path: string): DirEntry => ({
   symlink: false,
   outsideRoot: false,
   broken: false,
-  excluded: false,
-});
-
-/** A file that cannot be edited here: its Markdown preview is the read-only one. */
-export const ro = (text: string): FileContent => ({
-  kind: "text",
-  text,
-  editable: false,
-  baseline: base(text.length),
 });
 
 export function setup(
   files: Record<string, FileContent | string> = {},
   folder = "",
   extra: Partial<DocumentsServices> = {},
-  /** The main window's panel, or the Documents window's (TASK-000090). */
-  place: "panel" | "window" = "panel",
 ) {
   const disk: Record<string, FileContent | string> = {
     "a.txt": "alpha",
@@ -68,7 +58,7 @@ export function setup(
         _id: string,
         path: string,
         content: string,
-        expected: Baseline | null,
+        { expected }: FileWrite,
       ): Promise<WriteOutcome> => {
         if (expected === null && disk[path] !== undefined)
           return { kind: "conflict", current: base(1) };
@@ -98,7 +88,7 @@ export function setup(
             ]
           : [],
       ),
-      pageToken: vi.fn(async () => "tok"),
+      pageToken: vi.fn(async () => "kodare-page://localhost/tok"),
       pageOpenExternal: vi.fn(async () => undefined),
       revealInFileManager: vi.fn(async () => undefined),
       gitDiff: vi.fn(async (): Promise<FileDiff> => ({
@@ -134,29 +124,26 @@ export function setup(
       ),
     },
     notify: vi.fn(),
-    formatJs: vi.fn(async (t: string) =>
-      t.includes("@@")
-        ? { ok: false as const, message: "Unexpected token", line: 1 }
-        : { ok: true as const, text: t.replace(/;/g, ";\n") },
-    ),
     explorerFolder: () => folder,
     editorsFor: () => editors,
+    trust: NO_TRUST,
+    gate: CLOSED_GATE,
     ...extra,
   };
   const store = createDocumentsStore("p1", ipc, vi.fn());
   current = store;
   const editors: EditorCache = new Map();
-  // The project's questions in the notice strip (ProjectView renders them there, TASK-000085): beside the panel here.
+  // ProjectView renders these in the notice strip: beside the panel here.
   const drafts = services.drafts?.("p1");
   const panel = () => (
     <>
-      {services.trust && <TrustNotice projectId="p1" trust={services.trust} />}
+      <TrustNotice projectId="p1" trust={services.trust} gate={services.gate} />
       {drafts && <DraftRecovery drafts={drafts} />}
-      <DocumentsPanel projectId="p1" store={store} services={services} place={place} />
+      <DocumentsPanel projectId="p1" store={store} services={services} place="panel" />
     </>
   );
   const view = render(panel());
-  /** Hides and shows the panel again (as toggling Documents does: it unmounts). */
+  /** As toggling Documents does: it unmounts. */
   const remount = () => {
     view.unmount();
     render(panel());
@@ -164,7 +151,6 @@ export function setup(
   return { store, ipc, disk, services, remount };
 }
 
-/** The documents' tab row (not the panel's "Documents | Settings" tabs, D-095). */
 export const docTabs = () =>
   screen.queryByRole("tablist", { name: "Open documents" })
     ? within(screen.getByRole("tablist", { name: "Open documents" })).queryAllByRole("tab")
@@ -175,7 +161,6 @@ export const activeTitle = () => {
   const s = current.getState();
   return s.docs.find((d) => d.id === s.activeId)!.title;
 };
-/** The active document's editor surface (CodeMirror). */
 export const editor = () => editorOf(activeTitle());
 export const text = () => textOf(activeTitle());
 export const type = (value: string) => act(() => typeText(activeTitle(), value));

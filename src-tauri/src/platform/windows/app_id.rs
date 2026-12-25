@@ -1,12 +1,10 @@
-//! The application id on Windows (TASK-000132): the process's explicit AppUserModelID
-//! (`SetCurrentProcessExplicitAppUserModelID`), by which the taskbar groups Kodare's windows, pins them and matches
-//! them to the Start menu shortcut the installer makes (which carries the same id), and by which toast notifications
-//! are shown as Kodare's (`platform::notify`). Call before any window exists.
+//! The process's AppUserModelID: the taskbar groups the windows by it and matches them to the Start
+//! menu shortcut, which carries the same id, and toasts are shown under it.
 
 use super::win::{hresult, wide};
 
-/// Sets the id; call before the first window (before Tauri, and before a native dialog). A failure is printed (the
-/// taskbar then groups the windows by the executable's path instead).
+/// Call before the first window: before Tauri, and before a native dialog. On a failure the taskbar
+/// groups by the executable's path.
 pub fn set(id: &str) {
     let id = wide(id);
     // SAFETY: a NUL-terminated wide string that lives for the call (the system copies it).

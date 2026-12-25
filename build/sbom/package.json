@@ -1,0 +1,8 @@
+{
+  "name": "kodare-sbom",
+  "private": true,
+  "description": "The bill-of-materials tool of the release (release.yml, job sbom), locked apart from the app's own packages.",
+  "dependencies": {
+    "@cyclonedx/cyclonedx-npm": "7.0.1"
+  }
+}

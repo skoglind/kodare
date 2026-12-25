@@ -1,76 +1,101 @@
-// Setting a project up for Kodare (TASK-000065, D-326): when a project opens whose AI workspace does not exist, or a
-// Kodare-layout project (`.kodare/` is its AI workspace, TASK-000078) whose AI workspace is not set up yet (no
-// `decisions/` and no `tasks/` — a folder new to Kodare, empty or not), the project's view asks in a dialog whether
-// to create it with all its folders and files: the AI workspace (Create when missing), Initialize structure (the
-// folders, INDEX.md files and protocols), and KODARE.md / the CLAUDE.md block where they do not exist. "Not now" asks
-// again at the next start. Framework-free apart from the store.
+// Offered when the AI workspace does not exist, or when `.kodare/` has neither `decisions/` nor
+// `tasks/`.
 import { createStore, type StoreApi } from "zustand/vanilla";
 import type { AiwsStatus } from "../../ipc/types";
-import type { ManagedFileServices } from "../integration/ClaudeMdSection";
-import { createIfMissing } from "../integration/integration";
+import type { ByAgent, FileNames } from "../integration/agentFiles";
+import type { ManagedFileServices } from "../integration/ManagedFileStep";
+import { createIfMissing, filePart } from "../integration/integration";
+import { isKodareLayout, shownAiwsPath } from "../../state/aiwsView";
+import type { NoticeAction } from "../../state/notices";
+import { keep, oneOf, readKept } from "../../state/keptView";
+import { agentInfo, agentOf } from "../../state/agents";
+import { chosenAgent, type ProjectSettingsStore } from "../../state/projectSettingsStore";
+import { without } from "../../state/perProject";
 
-/** Why a project is offered the set-up. */
 export type SetupOffer =
   { kind: "new"; path: string } | { kind: "missing"; path: string; shown: string };
 
-/** Whether the project with AI workspace `aiws` is offered the set-up; `entries` lists the AI workspace's top folder
- * (only asked for when it exists). */
+/** `entries` names what of `decisions` and `tasks` it has (only asked for when it exists). */
 export function setupOffer(aiws: AiwsStatus, entries: readonly string[] | null): SetupOffer | null {
   if (aiws.state === "missing")
     return {
       kind: "missing",
       path: aiws.path,
-      shown: aiws.insideRoot ? (aiws.wirePath ?? aiws.path) : (aiws.homePath ?? aiws.path),
+      shown: shownAiwsPath(aiws),
     };
-  const layout = aiws.insideRoot && aiws.wirePath === ".kodare";
-  if (!layout || aiws.state !== "ok" || entries === null) return null;
+  if (!isKodareLayout(aiws) || aiws.state !== "ok" || entries === null) return null;
   const setUp = entries.includes("decisions") || entries.includes("tasks");
   return setUp ? null : { kind: "new", path: aiws.path };
 }
 
-export interface SetupOffersState {
-  byProject: Readonly<Record<string, SetupOffer>>;
-  offer(projectId: string, offer: SetupOffer): void;
-  /** Answered ("Set up" done, or "Not now"): not asked again in this session. */
+interface SetupOffersState {
+  /** Null: nothing to ask. Absent: not known yet. */
+  byProject: Readonly<Record<string, SetupOffer | null>>;
+  offer(projectId: string, offer: SetupOffer | null): void;
+  /** Not asked again in this session. */
   dismiss(projectId: string): void;
+  /** Nor after a restart: Settings › Project still offers it. */
+  later(projectId: string): void;
+  /** A reopened project has a new id. */
+  forget(projectId: string): void;
 }
 
 export type SetupOffersStore = StoreApi<SetupOffersState>;
 
+const LATER = "setupLater";
+const isKind = oneOf<SetupOffer["kind"]>("new", "missing");
+
+/**
+ * Asked in a trusted project only. Claude Code waits for the answer: it reads what the set-up makes as it starts,
+ * and its own question about trust would stand beside this one.
+ */
+export const setupAnswered = (s: SetupOffersState, projectId: string): boolean =>
+  s.byProject[projectId] === null;
+
 export function createSetupOffers(): SetupOffersStore {
   const answered = new Set<string>();
-  return createStore<SetupOffersState>()((set) => ({
+  return createStore<SetupOffersState>()((set, get) => ({
     byProject: {},
     offer: (projectId, offer) => {
       if (answered.has(projectId)) return;
-      set((s) => ({ byProject: { ...s.byProject, [projectId]: offer } }));
+      const asks = offer && readKept(projectId, LATER, isKind) !== offer.kind ? offer : null;
+      set((s) => ({ byProject: { ...s.byProject, [projectId]: asks } }));
+    },
+    later: (projectId) => {
+      const offer = get().byProject[projectId];
+      if (offer) keep(projectId, LATER, offer.kind);
+      get().dismiss(projectId);
     },
     dismiss: (projectId) => {
       answered.add(projectId);
-      set((s) => {
-        const { [projectId]: _gone, ...rest } = s.byProject;
-        return { byProject: rest };
-      });
+      set((s) => ({ byProject: { ...s.byProject, [projectId]: null } }));
+    },
+    forget: (projectId) => {
+      answered.delete(projectId);
+      set((s) => ({ byProject: without(s.byProject, projectId) }));
     },
   }));
 }
 
-/** What the set-up does, through the app's own commands. */
 export interface SetupServices {
   offers: SetupOffersStore;
   aiwsCreate(projectId: string, path: string): Promise<unknown>;
   aiwsInitStructure(projectId: string, path: string): Promise<unknown>;
   kodareMd: ManagedFileServices;
-  claudeMd: ManagedFileServices;
-  /** Where the files are for the project. */
-  names(projectId: string): Promise<{ kodareMd: string; claudeMd: string }>;
-  /** The settings and widgets read again after it (the AI workspace changed). */
+  agentMd: ByAgent<ManagedFileServices>;
+  names(projectId: string): Promise<FileNames>;
+  /** They say which agent the project has. */
+  projectSettings: ProjectSettingsStore;
+  /** The settings and widgets are read again (the AI workspace changed). */
   refresh(projectId: string): Promise<void>;
-  /** Says what was done (an info notice). */
-  notify(text: string): void;
+  notify(text: string, action?: NoticeAction): void;
+  /** Shows where the agent is asked to fill the AI workspace in. */
+  fillIn(projectId: string): void;
+  /** In the project's upper terminal: it has read its instructions already. */
+  claudeRuns?(projectId: string): boolean;
 }
 
-/** Runs the set-up for `offer`; returns what was created, in a sentence. Nothing existing is changed. */
+/** Returns what was created, in a sentence. Nothing existing is changed. */
 export async function runSetup(
   projectId: string,
   offer: SetupOffer,
@@ -81,9 +106,20 @@ export async function runSetup(
   const names = await s.names(projectId);
   const made: string[] = [];
   if (await createIfMissing(projectId, s.kodareMd)) made.push(names.kodareMd);
-  if (await createIfMissing(projectId, s.claudeMd)) made.push(names.claudeMd);
+  const agent = chosenAgent(s.projectSettings.getState(), projectId);
+  const [file, name] = [s.agentMd[agent], names.agentMd[agent]];
+  if (file && name && (await createIfMissing(projectId, file))) made.push(name);
   await s.refresh(projectId);
-  return made.length > 0
-    ? `The AI workspace is set up; ${made.join(" and ")} created.`
-    : "The AI workspace is set up.";
+  const all =
+    made.length > 0
+      ? `The AI workspace is set up; ${made.join(" and ")} created.`
+      : "The AI workspace is set up.";
+  const lacks = file && name && (await filePart(projectId, file));
+  const done =
+    lacks && lacks.kind === "block" && lacks.exists && lacks.state.kind === "notInstalled"
+      ? `${all} ${name} is your own: add Kodare's part to it in Settings › Project › Kodare in this project, or ${agentInfo(agent).name} does not read KODARE.md.`
+      : all;
+  return s.claudeRuns?.(projectId)
+    ? `${done} ${agentOf(projectId).name} reads it when it is started again.`
+    : done;
 }

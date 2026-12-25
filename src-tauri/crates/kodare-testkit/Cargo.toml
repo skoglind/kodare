@@ -1,0 +1,18 @@
+[package]
+name = "kodare-testkit"
+version = "0.1.0"
+description = "Test support shared by the integration tests of the CLIs"
+authors = ["Fredrik Skoglind <info@kodare.app>"]
+edition = "2021"
+rust-version.workspace = true
+# MIT with the Commons Clause (no selling) is no SPDX expression, so the file is named.
+license-file = "../../../LICENSE"
+publish = false
+
+# Only a dev-dependency of the other crates. It has no dependencies, so it never enters a normal
+# dependency tree.
+[lib]
+path = "src/lib.rs"
+
+[lints]
+workspace = true

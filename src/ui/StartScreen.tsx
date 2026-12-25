@@ -1,32 +1,26 @@
-// The start screen: what the window shows with no folder open (AC-M1-12) — Open folder, the recent folders that are not
-// open (T-INV-57, UX-03; a missing one says so and can be removed from the list), Settings (the global ones, T-INV-76,
-// SET-06) and links to the manual and the issue tracker (UX-04).
+import { useAgent } from "../state/agents";
+import { ariaKeys } from "../state/shortcuts";
 import { useEffect, useId, useRef } from "react";
+import { Button } from "./common/Button";
 import logoUrl from "../../assets/brand/kodare-paths.svg";
 import type { RecentFolder } from "../state/recentFolders";
 import { ExternalLink, ISSUES_URL, MANUAL_URL } from "./ExternalLink";
 
-export interface StartScreenProps {
-  /** The keys of "Open folder" in force (empty when unbound). */
+interface StartScreenProps {
   openKeys: string;
   onOpenFolder(): void;
-  /** Recent folders not open now, newest first. */
   recent: readonly RecentFolder[];
   onOpenRecent(root: string): void;
   onForgetRecent(root: string): void;
-  /** Asks the backend again which recent folders exist (when the screen is shown). */
   onShown?(): void;
-  /** Opens a web page in the system browser; without it the addresses are text. */
-  openUrl?(url: string): Promise<void>;
-  /** Shows the global settings (SET-06); without it there is no Settings button. */
+  openUrl(url: string): Promise<void>;
   onSettings?(): void;
-  /** The keys of Settings in force (empty when unbound). */
   settingsKeys?: string;
-  /** Runs the setup guide (TASK-000087); without it there is no "Set up Kodare" link. */
   onGuide?(): void;
 }
 
 export function StartScreen(p: StartScreenProps) {
+  const agent = useAgent(null).name;
   const titleId = useId();
   const openButton = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLUListElement>(null);
@@ -35,7 +29,7 @@ export function StartScreen(p: StartScreenProps) {
     onShown?.();
   }, [onShown]);
 
-  /** After a row is removed the focus stays in the list: on the next row, else the previous one, else Open folder. */
+  /** The focus stays in the list: the next row, else the previous one, else Open folder. */
   const forget = (root: string, row: HTMLElement | null) => {
     const next = row?.nextElementSibling ?? row?.previousElementSibling ?? null;
     const rootOfNext = next instanceof HTMLElement ? next.dataset.recentRoot : undefined;
@@ -54,17 +48,18 @@ export function StartScreen(p: StartScreenProps) {
   return (
     <div className="empty">
       <img className="empty__logo" src={logoUrl} alt="" width={48} height={48} />
-      <p className="empty__text">No folder is open.</p>
-      <button
+      <Button
+        kind="primary"
         ref={openButton}
-        type="button"
-        className="empty__open"
-        aria-keyshortcuts={p.openKeys ? p.openKeys.replace(/\bCtrl\b/g, "Control") : undefined}
+        aria-keyshortcuts={ariaKeys(p.openKeys)}
         onClick={p.onOpenFolder}
       >
         Open folder
-      </button>
+      </Button>
       {p.openKeys && <p className="empty__hint">{p.openKeys}</p>}
+      {p.recent.length === 0 && (
+        <p className="empty__text">Open a project&apos;s folder to work in it with {agent}.</p>
+      )}
       {p.recent.length > 0 && (
         <section className="recent" aria-labelledby={titleId}>
           <h2 id={titleId} className="recent__title">
@@ -95,16 +90,15 @@ export function StartScreen(p: StartScreenProps) {
                       <span className="recent__path">{f.parent}</span>
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className="recent__remove"
+                  <Button
+                    kind="icon"
                     aria-label={`Remove ${f.name} (${f.parent}) from the list`}
                     aria-describedby={missing ? missingId : undefined}
                     title="Remove from the list"
                     onClick={(e) => forget(f.root, e.currentTarget.closest("li"))}
                   >
                     ×
-                  </button>
+                  </Button>
                 </li>
               );
             })}
@@ -118,9 +112,7 @@ export function StartScreen(p: StartScreenProps) {
             className="empty__link"
             data-start-settings=""
             title={p.settingsKeys ? `Settings (${p.settingsKeys})` : "Settings"}
-            aria-keyshortcuts={
-              p.settingsKeys ? p.settingsKeys.replace(/\bCtrl\b/g, "Control") : undefined
-            }
+            aria-keyshortcuts={ariaKeys(p.settingsKeys)}
             onClick={p.onSettings}
           >
             Settings
@@ -128,7 +120,7 @@ export function StartScreen(p: StartScreenProps) {
         )}
         {p.onGuide && (
           <button type="button" className="empty__link" onClick={p.onGuide}>
-            Set up Kodare
+            Guide
           </button>
         )}
         <ExternalLink href={MANUAL_URL} openUrl={p.openUrl}>

@@ -1,0 +1,294 @@
+.statusbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  height: 22px;
+  padding: 0 10px;
+  border-top: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: var(--size-s);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.statusbar__field {
+  flex: none;
+  padding: 0 12px;
+}
+
+/* A separator before every shown field after the first shown one. */
+.statusbar__field:not([data-dropped]) ~ .statusbar__field:not([data-dropped]) {
+  border-left: 1px solid var(--border);
+}
+
+/* Fields are dropped whole, in the order of `statusbarFit.ts`. */
+.statusbar [data-dropped] {
+  display: none;
+}
+
+/* Never dropped: when even these do not fit, they shorten. */
+.statusbar__git,
+.statusbar__waits,
+.statusbar__back {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.statusbar__asks {
+  display: inline-block;
+  max-width: 16em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}
+
+.statusbar__button {
+  height: 100%;
+  margin: 0;
+  border-radius: 0;
+  white-space: nowrap;
+}
+
+.statusbar__button:hover {
+  background: var(--hover);
+}
+
+.statusbar__button:focus-visible {
+  outline-offset: -2px;
+}
+
+/* The spacer on the left is as wide as the version, so the fields between stay centred. */
+.statusbar__spacer,
+.statusbar__build {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.statusbar__build {
+  padding: 0 2px 0 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: right;
+  color: var(--muted);
+}
+
+.statusbar__git {
+  font-family: var(--font-mono);
+  color: var(--text);
+}
+
+/* Possibly outdated: a failed refresh, or a usage window reset since. */
+.statusbar__field--stale {
+  font-style: italic;
+  color: var(--muted);
+}
+
+.statusbar__usage--near,
+.statusbar__usage--asks,
+.statusbar__waits--stops,
+.statusbar__dirty {
+  color: var(--warning);
+}
+
+.statusbar__usage--full {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.statusbar__computer--short {
+  color: var(--warning);
+}
+
+.statusbar__computer--critical {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.status-box {
+  position: fixed;
+  z-index: var(--layer-popup);
+  box-sizing: border-box;
+  width: 320px;
+  padding: 12px 14px;
+  overflow: hidden auto;
+}
+
+.status-box .usage__quotas {
+  margin: 0;
+  gap: 6px 10px;
+}
+
+.status-box .usage__resets {
+  margin: 8px 0 0;
+}
+
+.status-box__facts {
+  gap: 6px 14px;
+}
+
+.status-box__more,
+.status-box__note {
+  color: var(--muted);
+}
+
+/* The bar's own text does not wrap. */
+.status-box__facts dd,
+.status-box .usage__in-force,
+.status-box__note {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.status-box__more {
+  display: block;
+  font-size: var(--size-s);
+}
+
+.status-box__warning {
+  color: var(--warning);
+}
+
+.status-box__note {
+  margin: 8px 0 0;
+  font-size: var(--size-s);
+}
+
+.status-box__note:first-child {
+  margin-top: 0;
+}
+
+.status-box__actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+
+.computer__bar {
+  display: flex;
+  height: 8px;
+  overflow: hidden;
+  background: var(--button-fill);
+  border-radius: var(--radius);
+}
+
+.computer__key::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 5px;
+  border-radius: var(--radius-s);
+  background: var(--button-fill-active);
+}
+
+.computer__part--kodare,
+.computer__key--kodare::before {
+  background: var(--info);
+}
+
+.computer__part--other,
+.computer__key--other::before {
+  background: var(--muted);
+}
+
+.computer__shortage {
+  max-width: 420px;
+  margin: 0 0 10px;
+}
+
+.computer__legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  margin: 8px 0 10px;
+  padding: 0;
+  list-style: none;
+  color: var(--muted);
+  font-size: var(--size-s);
+}
+
+.computer__table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.computer__table :is(th, td) {
+  padding: 3px 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: right;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.computer__table :is(th, td):not(:first-child) {
+  width: 64px;
+}
+
+.computer__table th:first-child {
+  text-align: left;
+}
+
+.computer__table thead,
+.computer__terminal {
+  color: var(--muted);
+  font-size: var(--size-s);
+}
+
+.computer__table .computer__terminal th {
+  padding-left: 14px;
+}
+
+.computer__agents {
+  display: block;
+  white-space: normal;
+}
+
+.computer__project {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.computer__project:hover {
+  text-decoration: underline;
+}
+
+.computer__project:focus-visible {
+  outline-offset: -2px;
+}
+
+.waits {
+  margin: 0 -8px;
+  padding: 0;
+  list-style: none;
+}
+
+.waits__row {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.waits__row:hover {
+  background: var(--hover);
+}
+
+.waits__row--stops .waits__title {
+  color: var(--warning);
+}

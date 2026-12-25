@@ -1,0 +1,271 @@
+.jira__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.jira__row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 3px 4px;
+  margin: 0 -4px;
+  border-radius: var(--radius-m);
+  transition: background-color 0.4s;
+}
+
+.jira__row--moved {
+  background: color-mix(in srgb, var(--success) 18%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .jira__row {
+    transition: none;
+  }
+}
+
+.jira__open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  color: var(--text);
+  text-align: left;
+}
+
+.jira__open:hover {
+  color: var(--accent-2);
+}
+
+.jira__summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.jira__key {
+  font-family: var(--font-mono);
+  color: var(--muted);
+}
+
+.jira__open .jira__key {
+  font-size: var(--size-xs);
+}
+
+/* The type and the priority give way first. */
+.jira__line {
+  display: flex;
+  align-items: baseline;
+  overflow: hidden;
+  white-space: pre;
+  font-size: var(--size-xs);
+  color: var(--muted);
+}
+
+.jira__line > * {
+  flex: none;
+}
+
+.jira__line > .jira__facts {
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.jira__status,
+.jira-issue__label,
+.pr__state,
+.pr__verdict,
+.pr__tag,
+.pr__check {
+  padding: 0 6px;
+  border-radius: var(--radius-m);
+  font-size: var(--size-xs);
+  background: var(--border);
+  color: var(--text);
+}
+
+.jira__status {
+  flex: none;
+}
+
+.jira__status--button {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.jira__status--button:hover {
+  filter: brightness(1.1);
+}
+
+.jira__caret {
+  font-size: var(--size-3xs);
+  opacity: 0.8;
+}
+
+.jira__status--new {
+  background: var(--border);
+}
+
+.jira__status--indeterminate {
+  background: var(--info);
+  color: var(--on-fill);
+}
+
+.jira__status--done {
+  background: var(--success);
+  color: var(--on-fill);
+}
+
+.jira-issue {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+
+.jira-issue__head {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.jira-issue__title {
+  margin: 0 0 4px;
+  font-size: var(--size-xl);
+  user-select: text;
+}
+
+.jira-issue__details {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.jira-issue__details dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 3px 12px;
+  margin: 0;
+}
+
+.jira-issue__detail {
+  display: contents;
+}
+
+.jira-issue__detail dt {
+  color: var(--muted);
+}
+
+.jira-issue__detail dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.jira-issue__labels {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.jira-issue__refs {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.jira-issue__ref + .jira-issue__ref {
+  margin-top: 2px;
+}
+
+.jira-issue__relation {
+  color: var(--muted);
+}
+
+.jira-steps {
+  display: grid;
+  gap: 6px;
+  margin: 4px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.jira-step {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.jira-step--current {
+  border-color: var(--accent);
+}
+
+.jira-step__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.jira-step__n {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 1.5em;
+  height: 1.5em;
+  border: 1px solid var(--control-border);
+  border-radius: 50%;
+  font-size: 0.85em;
+  color: var(--muted);
+}
+
+.jira-step--current .jira-step__n {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.jira-step--checked .jira-step__n {
+  border-color: var(--success);
+  color: var(--success);
+}
+
+.jira-step__title {
+  flex: none;
+  font-weight: 600;
+}
+
+.jira-step__summary {
+  flex: 1 1 10em;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.jira-step--locked .jira-step__title {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.jira-step__change {
+  flex: none;
+  margin-left: auto;
+}
+
+.jira-step__body {
+  margin-top: 4px;
+}
+
+.jira-step__body > .settings__note:first-child {
+  margin-top: 0;
+}
+
+.jira-step ::placeholder {
+  font-style: italic;
+}

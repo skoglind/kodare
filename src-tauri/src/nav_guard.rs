@@ -1,44 +1,52 @@
-//! The app window never navigates away from Kodare (REQ-SEC-06; F-T-M3-09-01). Links in a Markdown preview open
-//! through `open_url` on click; anything that would still navigate the webview (WebKit's own "Open Link", a dropped
-//! link, a sanitizer miss) is refused here.
+//! The app window never navigates away from Kodare. A preview's links open through `open_url` on a
+//! click; whatever would still navigate the webview (WebKit's own "Open Link", a dropped link, a
+//! sanitizer miss) is refused here.
 
+use crate::platform::origins::{origins, Origins};
 use tauri::plugin::{Builder, TauriPlugin};
-use tauri::{Manager, Runtime, Url};
+use tauri::{Manager, Url};
 
-/// Whether the webview may load `url`: the app's own pages, the HTML view's project pages (in its sandboxed frame;
-/// WebKit asks for frame navigations too), and in development the dev server.
+/// The app's own pages, the HTML view's (WebKit asks for frame navigations too), and in development
+/// the dev server.
 pub fn allowed(url: &Url, dev_url: Option<&Url>) -> bool {
-    // The app is served as `tauri://localhost` on Linux and macOS; `http(s)://tauri.localhost` (Windows' form) would
-    // be any local web server there (F-M3-S-06; macOS too, TASK-000023), and WebView2 serves nothing as `tauri:`
-    // (TASK-000132). No explicit port either way.
-    let app = url.port().is_none()
-        && match url.scheme() {
-            "tauri" => !cfg!(windows) && url.host_str() == Some("localhost"),
-            "http" | "https" => cfg!(windows) && url.host_str() == Some("tauri.localhost"),
-            _ => false,
-        };
-    app || is_page(url) || dev_url.is_some_and(|dev| dev.origin() == url.origin())
+    allowed_for(&origins(), url, dev_url)
 }
 
-/// Whether `url` is one of the rendered HTML view's pages (T-M4-12), served by the project-scoped protocol:
-/// `kodare-page://localhost/…`, or on Windows `http://kodare-page.localhost/…` (WebView2's form of a custom protocol,
-/// [`crate::page::ORIGIN`]; TASK-000132). No explicit port.
-pub fn is_page(url: &Url) -> bool {
-    let (scheme, host) = if cfg!(windows) {
-        ("http", "kodare-page.localhost")
-    } else {
-        (crate::page::SCHEME, "localhost")
+/// For a given table. The app's origin has no explicit port, and where it is an http one, https is
+/// the same host; the pages' scheme is exact.
+pub fn allowed_for(origins: &Origins, url: &Url, dev_url: Option<&Url>) -> bool {
+    is_app_origin(origins, url)
+        || is_page_for(origins, url)
+        || dev_url.is_some_and(|dev| dev.origin() == url.origin())
+}
+
+fn is_app_origin(origins: &Origins, url: &Url) -> bool {
+    let Ok(app) = Url::parse(origins.app) else {
+        return false;
     };
-    url.scheme() == scheme && url.host_str() == Some(host) && url.port().is_none()
+    let scheme =
+        url.scheme() == app.scheme() || (app.scheme() == "http" && url.scheme() == "https");
+    scheme && url.host_str() == app.host_str() && url.port().is_none()
 }
 
-/// Whether `url` is Kodare's own page (the app, or the dev server in development) — not the HTML view's project pages.
+/// One of the HTML view's pages; no explicit port.
+pub fn is_page_for(origins: &Origins, url: &Url) -> bool {
+    Url::parse(origins.page).is_ok_and(|page| {
+        url.scheme() == page.scheme() && url.host_str() == page.host_str() && url.port().is_none()
+    })
+}
+
+/// Kodare's own page or the dev server, not the HTML view's pages.
 pub fn is_app(url: &Url, dev_url: Option<&Url>) -> bool {
-    allowed(url, dev_url) && !is_page(url)
+    is_app_for(&origins(), url, dev_url)
 }
 
-/// The dev server's address in a development build, else None.
-pub fn dev_url<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<Url> {
+pub fn is_app_for(origins: &Origins, url: &Url, dev_url: Option<&Url>) -> bool {
+    allowed_for(origins, url, dev_url) && !is_page_for(origins, url)
+}
+
+/// None but in a development build.
+pub fn dev_url(app: &tauri::AppHandle) -> Option<Url> {
     if tauri::is_dev() {
         app.config().build.dev_url.clone()
     } else {
@@ -46,22 +54,26 @@ pub fn dev_url<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<Url> {
     }
 }
 
-/// Where Kodare's own page is: the dev server in development, else the app protocol.
-pub fn app_url<R: Runtime>(app: &tauri::AppHandle<R>) -> Url {
-    // WebView2 serves the app protocol as `http://tauri.localhost` (Windows, TASK-000132).
-    let own = if cfg!(windows) {
-        "http://tauri.localhost/"
-    } else {
-        "tauri://localhost/"
-    };
-    dev_url(app).unwrap_or_else(|| Url::parse(own).expect("a valid URL"))
+/// The dev server in development, else the app protocol.
+pub fn app_url(app: &tauri::AppHandle) -> Url {
+    dev_url(app).unwrap_or_else(|| Url::parse(&format!("{}/", origins().app)).expect("a valid URL"))
 }
 
-/// Wraps the command handler: a command is carried out only for Kodare's own page. A project page that ever ended up in
-/// the main frame would get Tauri's invoke key; it still reaches none of Kodare's commands (F-T-M4-12-01).
-pub fn app_only<R: Runtime>(
-    commands: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
-) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+/// Where window `label` goes back to when it leaves Kodare's page: `base` with the window's own
+/// `?mode=`, or `base` for the main window.
+pub fn home_of(label: &str, base: &Url) -> Url {
+    let mut url = base.clone();
+    if let Some(side) = crate::side_window::of(label) {
+        url.set_query(side.url.split_once('?').map(|(_, q)| q));
+    }
+    url
+}
+
+/// Wraps the command handler: only Kodare's own page may run a command. A project page that ever
+/// ended up in the main frame would get Tauri's invoke key, but none of Kodare's commands.
+pub fn app_only(
+    commands: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
     move |invoke| {
         let webview = invoke.message.webview_ref();
         let dev = dev_url(webview.app_handle());
@@ -76,8 +88,8 @@ pub fn app_only<R: Runtime>(
     }
 }
 
-/// The guard as a plugin, applied to every webview.
-pub fn init<R: Runtime>() -> TauriPlugin<R> {
+/// The guard as a plugin, for every webview.
+pub fn init() -> TauriPlugin<tauri::Wry> {
     Builder::new("kodare-nav-guard")
         .on_navigation(|webview, url| {
             let config = webview.app_handle().config();

@@ -1,48 +1,35 @@
-// The comparison of a document with the file on disk (T-INV-65, DOC-17): shown in place of the document, from the
-// conflict banner's "Compare", the tab menu's "Compare with disk", and after a draft is restored over a file that
-// changed since. Removed lines are the disk's, added lines the tab's; a line opens the tab's text there.
 import { useMemo } from "react";
+import { Button } from "../common/Button";
 import { DiffLines, cutNote, MAX_DIFF_LINES } from "./DiffView";
 import { comparison } from "./compare";
 
-export interface CompareViewProps {
+interface CompareViewProps {
   title: string;
-  /** The file on disk (a conflict's disk version, else what the tab was read or saved as). */
+  /** A conflict's disk version, else what the tab was read or saved as. */
   disk: string;
-  /** The tab's text. */
   mine: string;
-  /** Whether the disk version is a conflict's (it changed on disk since the tab read it). */
-  conflict: boolean;
-  /** Opens the tab's text at a line (1-based), ending the comparison. */
+  /** 1-based; ends the comparison. */
   onOpenLine(line: number): void;
   onClose(): void;
 }
 
-export function CompareView({
-  title,
-  disk,
-  mine,
-  conflict,
-  onOpenLine,
-  onClose,
-}: CompareViewProps) {
+export function CompareView({ title, disk, mine, onOpenLine, onClose }: CompareViewProps) {
   const result = useMemo(() => comparison(disk, mine), [disk, mine]);
   const lines = result.kind === "diff" ? result.lines : [];
   return (
-    <div className="diff compare" role="region" aria-label={`Comparison of ${title}`}>
+    <div
+      className="diff compare"
+      data-view-scrolls
+      role="region"
+      aria-label={`Comparison of ${title}`}
+    >
       <div className="documents__format compare__bar">
-        <span className="documents__format-note">
-          {conflict ? "The file on disk now" : "The file on disk"} (−) against your unsaved version
-          (+).
-        </span>
-        <button type="button" onClick={onClose}>
-          Close comparison
-        </button>
+        <span className="documents__format-note">− on disk, + yours</span>
+        <Button onClick={onClose}>Close comparison</Button>
       </div>
       {result.kind === "tooLarge" ? (
         <p className="documents__note" role="status">
-          Too many differences to compare here. Save as… keeps your version in another file, to
-          compare the two with Git or another tool.
+          Too many differences to show. Save yours as another file to compare them elsewhere.
         </p>
       ) : (
         <>
@@ -52,7 +39,7 @@ export function CompareView({
           <DiffLines
             lines={lines}
             label={`Differences between ${title} on disk and your version`}
-            empty="No differences: your text is the same as the file on disk."
+            empty="No differences"
             onOpenLine={onOpenLine}
           />
         </>

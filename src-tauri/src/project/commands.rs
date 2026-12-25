@@ -1,29 +1,43 @@
-//! Tauri commands for project lifecycle. Thin wrappers over [`Registry`]. `async` so file I/O runs off the
-//! main (UI) thread.
+//! Tauri commands for a project's life. `async` so file I/O runs off the main (UI) thread.
 
 use std::path::PathBuf;
 
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use super::registry::{OpenResult, Registry};
 use super::state::ProjectState;
 use crate::error::AppResult;
 
-/// Opens a project. A newly opened one also gets its AI workspace's owner marker where D-117 says so, and the notice
-/// for a moved project, a shared AI workspace or an unusable owner record (T-M5-03).
-/// Its AI workspace's decisions and tasks folders are watched by the backend from here until it closes (T-DEC-06,
-/// T-TASK-c), and its decisions and tasks states kept (T-M6-06, T-TASK-c).
+/// What the rest of the app does with a project as it opens and, in order, once the registry has
+/// let it go. `lib.rs` fills it in, so that a project does not depend on what is kept for it.
+pub struct Lifecycle {
+    pub opened: fn(&AppHandle, &str),
+    pub closed: &'static [fn(&AppHandle, &Closed)],
+}
+
+/// Its session id and, when the registry knew them, its own and its folder.
+pub struct Closed {
+    pub id: String,
+    pub project: Option<uuid::Uuid>,
+    pub root: Option<std::path::PathBuf>,
+}
+
+/// The backend watches the AI workspace's decisions and tasks folders from here until the project
+/// closes.
 #[tauri::command(async)]
 pub fn project_open(
+    app: AppHandle,
     registry: State<'_, Registry>,
-    watches: State<'_, crate::fs::watch::Watches>,
-    decisions: State<'_, crate::decisions::Decisions>,
-    tasks: State<'_, crate::tasks::Tasks>,
+    lifecycle: State<'_, Lifecycle>,
     path: String,
 ) -> AppResult<OpenResult> {
-    let mut result = registry.open(&PathBuf::from(path))?;
+    let config = crate::paths::config_dir();
+    let mut result = registry.open_with(&PathBuf::from(path), |project, root| {
+        kodare_core::project_trust::is_trusted(config.as_deref(), project, root)
+            || crate::terminal_gate::is_known(config.as_deref(), root)
+    })?;
     if !result.already_open {
-        // Changes another computer makes on a network file system are not seen by inotify (BL-12, gap M4-09).
+        // inotify does not see changes another computer makes on a network file system.
         if let Some(kind) = crate::platform::filesystem::network_fs(&PathBuf::from(&result.root)) {
             result.notices.push(format!(
                 "{} is on a network file system ({kind}): changes made on another computer may not show in Kodare \
@@ -31,14 +45,10 @@ pub fn project_open(
                 result.root
             ));
         }
-        result.notices.extend(crate::aiws::on_open(
-            &PathBuf::from(&result.root),
-            &result.project_id,
-        ));
+        let at = crate::aiws::At::here(&result.root, result.project_id);
+        result.notices.extend(crate::aiws::open_at(&at));
     }
-    watches.sync_decisions(&registry, &result.id);
-    decisions.open(&registry, &watches, &result.id);
-    tasks.open(&registry, &watches, &result.id);
+    (lifecycle.opened)(&app, &result.id);
     Ok(result)
 }
 
@@ -51,32 +61,20 @@ pub fn project_save(
     registry.save(&id, state)
 }
 
-/// Releases the project (and its AI workspace's lock) and kills exactly its terminals (AC-M2-06).
+/// Kills exactly the project's terminals.
 #[tauri::command(async)]
-#[allow(clippy::too_many_arguments)]
 pub fn project_close(
+    app: AppHandle,
     registry: State<'_, Registry>,
-    terminals: State<'_, crate::pty::manager::PtyManager>,
-    searches: State<'_, crate::search::commands::Searches>,
-    watches: State<'_, crate::fs::watch::Watches>,
-    pages: State<'_, crate::page::PageTokens>,
-    decisions: State<'_, crate::decisions::Decisions>,
-    tasks: State<'_, crate::tasks::Tasks>,
+    lifecycle: State<'_, Lifecycle>,
     id: String,
 ) -> AppResult<()> {
-    // Settings kept for this project's file are not brought back when it opens again (F-T-M4-05-07).
-    if let Ok(root) = registry.root(&id) {
-        crate::settings::forget(&crate::settings::project_settings_path(&root));
-        crate::settings::forget(&crate::settings::shared_config_path(&root));
-        // Its AI workspace is free for another project again (H9, T-M5-06).
-        crate::aiws::lock::Locks::global().release(&root);
-    }
+    let project = registry.project_id(&id).ok();
+    let root = registry.root(&id).ok();
     let result = registry.close(&id);
-    terminals.kill_project(&id);
-    searches.cancel_project(&id);
-    watches.remove_project(&id);
-    decisions.close(&id);
-    tasks.close(&id);
-    pages.forget(&id);
+    let closed = Closed { id, project, root };
+    for after in lifecycle.closed {
+        after(&app, &closed);
+    }
     result
 }

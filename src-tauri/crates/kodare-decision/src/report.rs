@@ -1,75 +1,50 @@
-//! Problems as text (`file:line:col: code: path: message`) and the exit codes.
+//! Problems as text, and the exit codes.
 
-use std::process::ExitCode;
-
+pub use kodare_core::cli::report::{json_text, printable, problem_line, OK, PROBLEMS};
+use kodare_core::decisions::gate::Writable;
 use kodare_core::decisions::status::{FileReason, FileState, FileStatus};
-use kodare_core::decisions::validate::Problem;
+use kodare_core::records::check::Problem;
+use kodare_core::records::create::CreateError;
 
-/// 0: done, nothing wrong.
-pub const OK: u8 = 0;
-/// 1: problems found (invalid files, an invalid draft) or the command refused (the gate, a closed decision, …).
-pub const PROBLEMS: u8 = 1;
-/// 2: a usage error (unknown command or option, a missing argument, no decisions folder found).
-pub const USAGE: u8 = 2;
-/// 3: `wait` only — the decision was still not answered when `--timeout` ran out (T-DEC-07).
+/// `wait` only: not answered when `--timeout` ran out.
 pub const TIMED_OUT: u8 = 3;
 
-pub fn exit(code: u8) -> ExitCode {
-    ExitCode::from(code)
-}
-
-/// `text` for a terminal (SEC-17): every control character but newline and tab — C0, DEL, C1 (8-bit CSI U+009B,
-/// OSC U+009D, …) — as an escape (`\u{9b}`), so a decision file or a folder name cannot send the terminal a sequence.
-pub fn printable(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_control() && c != '\n' && c != '\t' {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// Pretty JSON for a terminal (SEC-17): serde_json leaves DEL and C1 controls raw inside strings; they are written as
-/// `\u00XX` escapes (the same JSON value; every such character is inside a string).
-pub fn json_text(value: &serde_json::Value) -> String {
-    let json = serde_json::to_string_pretty(value).unwrap_or_default();
-    let mut out = String::with_capacity(json.len());
-    for c in json.chars() {
-        if c.is_control() && c != '\n' {
-            out.push_str(&format!("\\u{:04x}", u32::from(c)));
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// Prints `kodare-decision: <why>` on stderr and answers [`PROBLEMS`].
+/// On stderr; answers [`PROBLEMS`].
 pub fn refuse(why: &str) -> u8 {
-    eprintln!("kodare-decision: {}", printable(why));
-    PROBLEMS
+    crate::PROGRAM.refuse(why)
 }
 
-/// One problem of `file`: `file:line:col: code: path: message` (no position when there is none, no path for the whole
-/// file).
-pub fn problem_line(file: &str, p: &Problem) -> String {
-    let mut out = file.to_owned();
-    if let (Some(line), Some(column)) = (p.line, p.column) {
-        out.push_str(&format!(":{line}:{column}"));
+/// Exclusively through the write gate, once `validated` holds. `noun` names the record in "the
+/// closure would not be valid", `meanwhile` the event in "<id> was closed meanwhile", and `done`
+/// starts the line printed with the file's path.
+pub fn write_record<T>(
+    w: &Writable,
+    name: &str,
+    bytes: &str,
+    validated: Result<T, Vec<Problem>>,
+    (id, noun, meanwhile): (&str, &str, &str),
+    done: &str,
+) -> u8 {
+    if let Err(problems) = validated {
+        let why = format!("the {noun} would not be valid; nothing was written");
+        return crate::PROGRAM.refuse_file(name, &problems, &why);
     }
-    out.push_str(&format!(": {}: ", p.code.as_str()));
-    if !p.path.is_empty() {
-        out.push_str(&p.path);
-        out.push_str(": ");
+    match w.create(std::ffi::OsStr::new(name), bytes.as_bytes()) {
+        Ok(()) => {
+            println!(
+                "{done} {}",
+                printable(&w.path().join(name).display().to_string())
+            );
+            OK
+        }
+        Err(CreateError::Exists(_)) => refuse(&format!(
+            "{id} was {meanwhile} meanwhile ({name} exists); nothing was written"
+        )),
+        Err(e) => refuse(&e.to_string()),
     }
-    out.push_str(&p.message);
-    out
 }
 
-/// A file's reason beside its own problems, as `code` and a sentence.
+/// As `code` and a sentence.
 pub fn reason(r: FileReason) -> (&'static str, &'static str) {
     match r {
         FileReason::NotRegular => ("not_regular", "not a regular file"),
@@ -91,12 +66,12 @@ pub fn reason(r: FileReason) -> (&'static str, &'static str) {
     }
 }
 
-/// Whether a file counts as a problem: `invalid` or an orphan.
+/// `invalid` or an orphan.
 pub fn is_bad(f: &FileState) -> bool {
     matches!(f.status, FileStatus::Invalid | FileStatus::Orphan)
 }
 
-/// Every line for one file's problems and reasons, `shown` as its name.
+/// `shown` is the file's name in them.
 pub fn file_lines(shown: &str, f: &FileState) -> Vec<String> {
     let mut out: Vec<String> = f.problems.iter().map(|p| problem_line(shown, p)).collect();
     for r in &f.reasons {
@@ -105,15 +80,15 @@ pub fn file_lines(shown: &str, f: &FileState) -> Vec<String> {
             (FileReason::Unreadable, Some(d)) => format!("{text} ({d})"),
             _ => text.to_owned(),
         };
-        out.push(format!("{shown}: {code}: {detail}"));
+        out.push(printable(&format!("{shown}: {code}: {detail}")));
     }
     if out.is_empty() && f.status == FileStatus::Orphan {
-        out.push(format!(
+        out.push(printable(&format!(
             "{shown}: no_decision: there is no decision file for its ID"
-        ));
+        )));
     }
     if out.is_empty() {
-        out.push(format!("{shown}: invalid"));
+        out.push(printable(&format!("{shown}: invalid")));
     }
     out
 }

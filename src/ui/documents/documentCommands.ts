@@ -1,32 +1,27 @@
-// The document-tab commands (T-INV-64, DOC-09, D-197): what Ctrl+S, Ctrl+Alt+S, Ctrl+Shift+S, Ctrl+W, Ctrl+Shift+W,
-// Ctrl+PageDown / PageUp and Ctrl+Shift+E do — from the keys while Documents has the focus (DocumentsPanel), or from
-// the command palette on the active project's documents (App → bootstrap).
 import * as D from "../../state/documents";
 import type { DocumentsStoreApi } from "../../state/documentsStore";
-import type { DocumentAction } from "../shortcuts";
+import type { DocumentAction } from "../../state/shortcuts";
 
 /**
- * "Save all" (D-066): writes the dirty file tabs of `tabs` one after another (a failed one says so and the rest are
- * still saved); then the first dirty untitled one opens the save dialog, as Ctrl+S on it does.
+ * A failed save says so and the rest are still saved; then the first dirty untitled tab opens the
+ * save dialog.
  */
 export async function saveAll(store: DocumentsStoreApi, tabs: readonly D.Doc[]): Promise<void> {
-  // The close questions' rules (saveMany, F-M4-A-05).
   const results = await store.getState().saveMany(tabs.map((d) => d.id));
   const untitled = tabs.find((d) => results.get(d.id) === "needsPath");
   if (untitled) await store.getState().save(untitled.id);
 }
 
 /**
- * Runs `action` on the active document of `store`. Returns the tab a tab switch went to (the caller moves the focus
- * there), else null. With Settings shown (the right panel's own tab) only Save all, Reopen and the tab switches act:
- * there is no document to save, close or switch the mode of.
+ * Returns the tab a tab switch went to (the caller moves the focus there), else null. With Settings
+ * shown only Save all and the tab switches act.
  */
 export function runDocumentCommand(
   store: DocumentsStoreApi,
   action: DocumentAction,
 ): string | null {
   const s = store.getState();
-  // A question or the save dialog is open: it answers first (the keys would act behind it).
+  // A question or the save dialog is open: the keys would act behind it.
   if (s.pendingClose !== null || s.saveAs !== null || s.backupFailed !== null) return null;
   const active = s.docs.find((d) => d.id === s.activeId) ?? null;
   const doc = active && !D.isSettings(active) ? active : null;
@@ -42,9 +37,6 @@ export function runDocumentCommand(
       return null;
     case "closeDocument":
       if (doc) void s.requestClose([doc.id]);
-      return null;
-    case "reopenDocument":
-      s.reopenClosed();
       return null;
     case "nextDocument":
     case "previousDocument": {

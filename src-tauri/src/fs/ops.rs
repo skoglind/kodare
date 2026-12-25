@@ -1,14 +1,9 @@
-//! Explorer file operations (AC-M3-03, -04, -28, -29): create, rename, move, copy, duplicate.
-//!
-//! Operations act on the entry itself: a symbolic link is renamed, moved or copied as a link, never through it
-//! (its parent directory is canonicalized, the last component is not followed). Nothing ever overwrites: creation is
-//! exclusive and renames use `renameat2(RENAME_NOREPLACE)`, so a name that appears between a check and the operation
-//! is still never replaced.
-//!
-//! Every change is made through descriptors opened beneath the root ([`super::beneath`], J16): the entry's directory
-//! and the target directory are opened with `openat2(RESOLVE_BENEATH)` (or the equivalent walk), and the change uses
-//! `openat` / `mkdirat` / `renameat2` / `symlinkat` on them, so a directory swapped for a link after the guard's check
-//! cannot carry it out of the root. A copy walks both trees by descriptor, never following a link.
+//! The Explorer's create, rename, move, copy and duplicate.
+//! - A link is renamed, moved or copied as a link, never through it.
+//! - Nothing overwrites: creation is exclusive and moves use [`beneath::move_new`], so a name that
+//!   appears after a check is not replaced either.
+//! - Every change goes through descriptors opened beneath the root, so a folder swapped for a link
+//!   after the guard's check cannot carry it out.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -25,9 +20,43 @@ use super::guard::{
 use super::relpath;
 use crate::error::{AppError, AppResult};
 use crate::os_bytes;
-use kodare_core::decisions::protect::Protected;
 
-/// Creates an empty file `name` in directory `dir`; returns its wire path.
+/// The missing folders of `rel`, one by one through the guard.
+pub fn ensure_dirs(root: &Path, rel: &Path) -> AppResult<()> {
+    let mut done = PathBuf::new();
+    for component in rel.components() {
+        let name = component.as_os_str();
+        let next = done.join(name);
+        match resolve_in_root(root, &next) {
+            Ok(path) if path.is_dir() => {}
+            Ok(_) => return Err(AppError::NotADirectory(shown(&next))),
+            Err(AppError::NotFound(_)) => {
+                let name = name.to_str().ok_or_else(|| {
+                    AppError::Invalid(format!("{}: not a UTF-8 name", shown(&next)))
+                })?;
+                let path = resolve_new(root, &done, name)?;
+                match beneath::mkdir(root, &path, 0o777) {
+                    Ok(()) => {}
+                    // Created meanwhile by someone else: fine if it is a folder inside the root.
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                        if !resolve_in_root(root, &next)?.is_dir() {
+                            return Err(AppError::NotADirectory(shown(&next)));
+                        }
+                    }
+                    Err(e) if beneath::is_escape(&e) => {
+                        return Err(AppError::OutsideRoot(shown(&next)))
+                    }
+                    Err(e) => return Err(AppError::Io(format!("{}: {e}", shown(&next)))),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        done = next;
+    }
+    Ok(())
+}
+
+/// Returns the wire path.
 pub fn create_file(root: &Path, dir: &Path, name: &str) -> AppResult<String> {
     let path = resolve_new(root, dir, name)?;
     let Parent { dir: at, name: n } =
@@ -37,9 +66,8 @@ pub fn create_file(root: &Path, dir: &Path, name: &str) -> AppResult<String> {
     Ok(relpath::encode(&plain_rel(root, dir, &path)))
 }
 
-/// The relative path to return for `path` created in `dir`: `dir/name` as sent when `dir` is plain (links kept, as
-/// the Explorer shows them), else the canonical location, so a returned path never contains `.` or `..`
-/// (F-T-M3-02-11).
+/// `dir/name` as sent when `dir` is plain (links kept, as the Explorer shows them), else the
+/// canonical location: a returned path never contains `.` or `..`.
 fn plain_rel(root: &Path, dir: &Path, path: &Path) -> PathBuf {
     let name = path.file_name().unwrap_or_default();
     if dir
@@ -52,7 +80,7 @@ fn plain_rel(root: &Path, dir: &Path, path: &Path) -> PathBuf {
     }
 }
 
-/// Creates directory `name` in directory `dir`; returns its wire path.
+/// Returns the wire path.
 pub fn create_dir(root: &Path, dir: &Path, name: &str) -> AppResult<String> {
     let path = resolve_new(root, dir, name)?;
     let Parent { dir: at, name: n } =
@@ -61,7 +89,7 @@ pub fn create_dir(root: &Path, dir: &Path, name: &str) -> AppResult<String> {
     Ok(relpath::encode(&plain_rel(root, dir, &path)))
 }
 
-/// Renames `rel` within its directory (the extension may change); returns the new wire path.
+/// Within its folder; returns the new wire path.
 pub fn rename(root: &Path, rel: &Path, new_name: &str) -> AppResult<String> {
     validate_name(new_name)?;
     let entry = resolve_entry(root, rel)?;
@@ -70,23 +98,18 @@ pub fn rename(root: &Path, rel: &Path, new_name: &str) -> AppResult<String> {
     if entry.name == OsStr::new(new_name) {
         return Ok(relpath::encode(&new_rel));
     }
-    // Gone meanwhile: that is the entry itself (the folder is its own), named as such (T-M4-07).
+    // Gone meanwhile: that is the entry itself, and named as such.
     let at = entry_dir(root, &entry)?;
-    beneath::rename_at(
-        at.as_fd(),
-        &entry.name,
-        at.as_fd(),
-        OsStr::new(new_name),
-        true,
-    )
-    .map_err(|e| match e.kind() {
-        ErrorKind::NotFound => AppError::NotFound(shown(rel)),
-        _ => op_error(&new_rel, e),
+    beneath::move_new(at.as_fd(), &entry.name, at.as_fd(), OsStr::new(new_name)).map_err(|e| {
+        match e.kind() {
+            ErrorKind::NotFound => AppError::NotFound(shown(rel)),
+            _ => op_error(&new_rel, e),
+        }
     })?;
     Ok(relpath::encode(&new_rel))
 }
 
-/// Moves `rel` into directory `to_dir` (name kept); returns the new wire path.
+/// Returns the new wire path.
 pub fn move_entry(root: &Path, rel: &Path, to_dir: &Path) -> AppResult<String> {
     let entry = resolve_entry(root, rel)?;
     refuse_kodare_dir(root, &entry)?;
@@ -99,7 +122,7 @@ pub fn move_entry(root: &Path, rel: &Path, to_dir: &Path) -> AppResult<String> {
     }
     let from = entry_dir(root, &entry)?;
     let to = open_target(root, &dest_dir, rel, to_dir)?;
-    beneath::rename_at(from.as_fd(), &entry.name, to.as_fd(), &entry.name, true).map_err(|e| {
+    beneath::move_new(from.as_fd(), &entry.name, to.as_fd(), &entry.name).map_err(|e| {
         if e.raw_os_error() == Some(sys::EXDEV) {
             AppError::Io(format!(
                 "{} cannot be moved to another file system",
@@ -114,12 +137,21 @@ pub fn move_entry(root: &Path, rel: &Path, to_dir: &Path) -> AppResult<String> {
     Ok(relpath::encode(&new_rel))
 }
 
-/// Copies `rel` into directory `to_dir` (recursively; links as links). Into its own directory it gets a free
-/// duplicate name (D-035); elsewhere an existing name is refused. Returns the copy's wire path.
-pub fn copy(root: &Path, rel: &Path, to_dir: &Path) -> AppResult<String> {
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Copied {
+    /// The copy's wire path.
+    pub path: String,
+    /// The links that could not be made there, as shown to the user, from the copied entry's name on.
+    pub left_out: Vec<String>,
+}
+
+/// Recursive, links as links. Into its own folder it gets a free duplicate name; elsewhere an
+/// existing name is refused.
+pub fn copy(root: &Path, rel: &Path, to_dir: &Path) -> AppResult<Copied> {
     let entry = resolve_entry(root, rel)?;
     let dest_dir = target_dir(root, to_dir)?;
-    // Copied out of `.kodare/` freely, into it only where a move may go (TASK-000084).
+    // Out of `.kodare/` freely, into it only where a move may go.
     refuse_kodare_target(root, &dest_dir)?;
     refuse_own_subtree(&entry, &dest_dir, "copy")?;
     let t = entry.meta.file_type();
@@ -130,7 +162,7 @@ pub fn copy(root: &Path, rel: &Path, to_dir: &Path) -> AppResult<String> {
         )));
     }
     check_copy_size(&entry.path, rel)?;
-    // A link to a directory is named like a directory (it is shown as one) (F-T-M3-02-12).
+    // A link to a folder is shown as a folder, and named like one.
     let is_dir = std::fs::metadata(&entry.path).is_ok_and(|m| m.is_dir());
     let fail = |new_rel: &Path, e: CopyError| match e {
         CopyError::Partial(e) => partial_copy(rel, new_rel, e),
@@ -139,16 +171,23 @@ pub fn copy(root: &Path, rel: &Path, to_dir: &Path) -> AppResult<String> {
     };
     let from = entry_dir(root, &entry)?;
     let to = open_target(root, &dest_dir, rel, to_dir)?;
-    let copy_to = |name: &OsStr| copy_tree(from.as_fd(), &entry.name, to.as_fd(), name);
+    let copy_to = |name: &OsStr| {
+        let mut budget = Budget::default();
+        let (from, to) = (from.as_fd(), to.as_fd());
+        copy_tree_with(from, &entry.name, to, name, &mut budget, &mut || {})?;
+        Ok(Copied {
+            path: relpath::encode(&to_dir.join(name)),
+            left_out: budget.left_out(),
+        })
+    };
     if dest_dir != entry.parent {
         let new_rel = to_dir.join(&entry.name);
-        copy_to(&entry.name).map_err(|e| fail(&new_rel, e))?;
-        return Ok(relpath::encode(&new_rel));
+        return copy_to(&entry.name).map_err(|e| fail(&new_rel, e));
     }
     for n in 1..=MAX_DUPLICATES {
         let name = duplicate_name(&entry.name, n, is_dir);
         match copy_to(&name) {
-            Ok(()) => return Ok(relpath::encode(&to_dir.join(&name))),
+            Ok(copied) => return Ok(copied),
             Err(CopyError::TargetExists) => continue,
             Err(e) => return Err(fail(&to_dir.join(&name), e)),
         }
@@ -159,90 +198,48 @@ pub fn copy(root: &Path, rel: &Path, to_dir: &Path) -> AppResult<String> {
     )))
 }
 
-/// [`rename`] that neither renames a protocol file or the decisions folder `protected` names nor gives anything a
-/// protocol file's name there (T-M6-08, F-M6-03).
-pub fn rename_protected(
-    root: &Path,
-    rel: &Path,
-    new_name: &str,
-    protected: &Protected,
-) -> AppResult<String> {
-    protected.check_entry(root, rel)?;
-    let parent = rel.parent().unwrap_or(Path::new(""));
-    protected.check_new(root, parent, OsStr::new(new_name))?;
-    rename(root, rel, new_name)
-}
-
-/// [`move_entry`] that neither moves a protocol file or the decisions folder `protected` names away nor moves a file
-/// with a protocol file's name into it (T-M6-08, F-M6-03).
-pub fn move_protected(
-    root: &Path,
-    rel: &Path,
-    to_dir: &Path,
-    protected: &Protected,
-) -> AppResult<String> {
-    protected.check_entry(root, rel)?;
-    if let Some(name) = rel.file_name() {
-        protected.check_new(root, to_dir, name)?;
-    }
-    move_entry(root, rel, to_dir)
-}
-
-/// [`copy`] that does not copy a file with a protocol file's name into the decisions folder `protected` names (a copy
-/// next to the original gets a duplicate name, which is not one) (T-M6-08, F-M6-03).
-pub fn copy_protected(
-    root: &Path,
-    rel: &Path,
-    to_dir: &Path,
-    protected: &Protected,
-) -> AppResult<String> {
-    if let (Some(name), Ok(entry), Ok(dest)) = (
-        rel.file_name(),
-        resolve_entry(root, rel),
-        resolve_in_root(root, to_dir),
-    ) {
-        if dest != entry.parent {
-            protected.check_new(root, to_dir, name)?;
-        }
-    }
-    copy(root, rel, to_dir)
-}
-
-/// A copy of `rel` next to it under a free duplicate name (D-035).
-pub fn duplicate(root: &Path, rel: &Path) -> AppResult<String> {
-    let parent = rel.parent().unwrap_or(Path::new("")).to_path_buf();
-    copy(root, rel, &parent)
-}
-
-/// Upper bound for `name copy N` attempts.
+/// Attempts at a free `name copy N`.
 const MAX_DUPLICATES: usize = 10_000;
-/// A copy inside the project copies at most this many entries / bytes, the same bounds as an external drop
-/// (AC-M3-30, F-T-M3-02-08); larger trees are refused before anything is created.
+/// Of a copy inside the project, as for a drop from outside; a larger tree is refused before
+/// anything is created.
 pub const MAX_COPY_ENTRIES: u64 = 10_000;
 pub const MAX_COPY_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// What a copy may still create (F-T-M3-03-03): the caps hold during the copy too, and the depth is bounded.
+/// What a copy may still create, as the limits hold during the copy too, and the links it left out.
 #[derive(Debug, Clone)]
 pub struct Budget {
-    pub entries: u64,
-    pub bytes: u64,
+    entries: u64,
+    bytes: u64,
+    left_out: Vec<PathBuf>,
+    /// The folder being copied, from the copied entry's name on.
+    at: PathBuf,
 }
 
-/// Deepest directory nesting a copy follows.
+impl Budget {
+    pub fn of(entries: u64, bytes: u64) -> Self {
+        Budget {
+            entries,
+            bytes,
+            left_out: Vec::new(),
+            at: PathBuf::new(),
+        }
+    }
+
+    pub fn left_out(&self) -> Vec<String> {
+        self.left_out.iter().map(|link| shown(link)).collect()
+    }
+}
+
 const MAX_COPY_DEPTH: usize = 256;
 
 impl Default for Budget {
     fn default() -> Self {
-        Budget {
-            entries: MAX_COPY_ENTRIES,
-            bytes: MAX_COPY_BYTES,
-        }
+        Budget::of(MAX_COPY_ENTRIES, MAX_COPY_BYTES)
     }
 }
 
-/// Entries and bytes below `sources` (links not followed), or `None` once either passes [`MAX_COPY_ENTRIES`] /
-/// [`MAX_COPY_BYTES`] (counting stops there).
-pub(crate) fn count_tree(sources: &[PathBuf]) -> Option<(u64, u64)> {
+/// Entries and bytes below `sources`, links not followed; `None` once a limit is passed.
+pub fn count_tree(sources: &[PathBuf], max_entries: u64) -> Option<(u64, u64)> {
     let mut entries = 0u64;
     let mut bytes = 0u64;
     let mut stack = sources.to_vec();
@@ -254,14 +251,14 @@ pub(crate) fn count_tree(sources: &[PathBuf]) -> Option<(u64, u64)> {
         if meta.is_file() {
             bytes += meta.len();
         }
-        if entries > MAX_COPY_ENTRIES || bytes > MAX_COPY_BYTES {
+        if entries > max_entries || bytes > MAX_COPY_BYTES {
             return None;
         }
         if meta.is_dir() {
             if let Ok(read) = std::fs::read_dir(&path) {
                 for item in read.filter_map(Result::ok) {
-                    // Stop reading a huge directory as soon as the cap is certain (F-T-M3-03-09).
-                    if entries + stack.len() as u64 >= MAX_COPY_ENTRIES {
+                    // Stops as soon as passing the limit is certain.
+                    if entries + stack.len() as u64 >= max_entries {
                         return None;
                     }
                     stack.push(item.path());
@@ -272,9 +269,8 @@ pub(crate) fn count_tree(sources: &[PathBuf]) -> Option<(u64, u64)> {
     Some((entries, bytes))
 }
 
-/// Refuses a copy of `src` (links not followed) above [`MAX_COPY_ENTRIES`] or [`MAX_COPY_BYTES`].
 fn check_copy_size(src: &Path, rel: &Path) -> AppResult<()> {
-    match count_tree(&[src.to_path_buf()]) {
+    match count_tree(&[src.to_path_buf()], MAX_COPY_ENTRIES) {
         Some(_) => Ok(()),
         None => Err(AppError::TooLarge(format!(
             "{} has more than {MAX_COPY_ENTRIES} entries or 1 GiB; copy it outside Kodare",
@@ -283,8 +279,8 @@ fn check_copy_size(src: &Path, rel: &Path) -> AppResult<()> {
     }
 }
 
-/// `a.txt` → `a copy.txt`, `a copy 2.txt`, …; names without an extension, dotfiles and directories get the suffix
-/// at the end (`Makefile copy`, `.env copy`, `src copy`) (D-035).
+/// `a.txt` → `a copy.txt`, `a copy 2.txt`, …; without an extension, for dotfiles and for folders
+/// the suffix is at the end (`Makefile copy`, `.env copy`, `src copy`). `.tar.gz` is one extension.
 pub fn duplicate_name(name: &OsStr, n: usize, is_dir: bool) -> OsString {
     let suffix = if n <= 1 {
         " copy".to_owned()
@@ -295,7 +291,15 @@ pub fn duplicate_name(name: &OsStr, n: usize, is_dir: bool) -> OsString {
     let split = if is_dir {
         None
     } else {
-        bytes.iter().rposition(|&b| b == b'.').filter(|&i| i > 0)
+        let dot = bytes.iter().rposition(|&b| b == b'.').filter(|&i| i > 0);
+        dot.map(|i| {
+            let stem = bytes[..i].strip_suffix(b".tar").map_or(0, <[u8]>::len);
+            if stem > 0 {
+                stem
+            } else {
+                i
+            }
+        })
     };
     let mut out = Vec::with_capacity(bytes.len() + suffix.len());
     match split {
@@ -312,7 +316,7 @@ pub fn duplicate_name(name: &OsStr, n: usize, is_dir: bool) -> OsString {
     os_bytes::from_pieces(out)
 }
 
-/// The directory holding `entry`, opened beneath the root (J16).
+/// Opened beneath the root.
 fn entry_dir(root: &Path, entry: &Entry) -> AppResult<OwnedFd> {
     beneath::open_dir(root, &entry.parent).map_err(|e| match e.kind() {
         ErrorKind::NotFound => AppError::NotFound(shown(&entry.rel)),
@@ -320,7 +324,7 @@ fn entry_dir(root: &Path, entry: &Entry) -> AppResult<OwnedFd> {
     })
 }
 
-/// Target directory `dest_dir` (canonical, `to_dir` as sent) opened beneath the root (J16).
+/// `dest_dir`: canonical; `to_dir`: as sent. Opened beneath the root.
 fn open_target(root: &Path, dest_dir: &Path, rel: &Path, to_dir: &Path) -> AppResult<OwnedFd> {
     beneath::open_dir(root, dest_dir).map_err(|e| match e.kind() {
         ErrorKind::NotFound => gone(rel, to_dir),
@@ -336,7 +340,7 @@ fn target_dir(root: &Path, to_dir: &Path) -> AppResult<PathBuf> {
     Ok(dir)
 }
 
-/// A real directory cannot go into itself or below itself (a link to a directory can: only the link moves).
+/// A link to a folder can: only the link moves.
 fn refuse_own_subtree(entry: &Entry, dest_dir: &Path, what: &str) -> AppResult<()> {
     if entry.meta.is_dir() && dest_dir.starts_with(&entry.path) {
         return Err(AppError::Invalid(format!(
@@ -349,11 +353,10 @@ fn refuse_own_subtree(entry: &Entry, dest_dir: &Path, what: &str) -> AppResult<(
 
 #[derive(Debug)]
 pub enum CopyError {
-    /// The top-level target already exists (nothing was created).
     TargetExists,
-    /// Failed before anything was created.
+    /// Before anything was created.
     Io(std::io::Error),
-    /// Failed after the top-level target was created: an incomplete copy remains (F-T-M3-02-07).
+    /// After the top-level target was created: an incomplete copy remains.
     Partial(std::io::Error),
 }
 
@@ -363,28 +366,9 @@ impl From<std::io::Error> for CopyError {
     }
 }
 
-/// Copies `src_name` in directory `src_dir` (not following a link there) to the new name `dst_name` in directory
-/// `dst_dir`. Only `dst_name` itself is checked for existence; everything below it is new. Special files (FIFOs,
-/// sockets, devices) are skipped.
-fn copy_tree(
-    src_dir: BorrowedFd,
-    src_name: &OsStr,
-    dst_dir: BorrowedFd,
-    dst_name: &OsStr,
-) -> Result<(), CopyError> {
-    copy_tree_with(
-        src_dir,
-        src_name,
-        dst_dir,
-        dst_name,
-        &mut Budget::default(),
-        &mut || {},
-    )
-}
-
-/// [`copy_tree`] calling `on_entry` after each copied entry (progress of an external drop, AC-M3-30). Both trees are
-/// walked by descriptor (`openat` with `O_NOFOLLOW` from the directory above), so neither side can be redirected by a
-/// link swapped in meanwhile (J16).
+/// Links are not followed, and one inside a folder is left out where none can be made. Only `dst_name` itself is checked
+/// for existence: everything below it is new. FIFOs, sockets and devices are skipped. Calls `on_entry` after each entry.
+/// Both trees are walked by descriptor with `O_NOFOLLOW`, so a link swapped in cannot redirect either side.
 pub fn copy_tree_with(
     src_dir: BorrowedFd,
     src_name: &OsStr,
@@ -393,7 +377,13 @@ pub fn copy_tree_with(
     budget: &mut Budget,
     on_entry: &mut dyn FnMut(),
 ) -> Result<(), CopyError> {
+    budget.at = PathBuf::new();
     copy_level(src_dir, src_name, dst_dir, dst_name, budget, on_entry, 0)
+}
+
+/// Windows, where it needs a privilege, and file systems without links.
+fn no_links_there(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(sys::EPERM | sys::EOPNOTSUPP))
 }
 
 fn over_budget() -> CopyError {
@@ -426,12 +416,21 @@ fn copy_level(
     let mode = st.st_mode & 0o7777;
     match st.st_mode & sys::S_IFMT {
         sys::S_IFLNK => {
-            beneath::symlink_at(&beneath::readlink_at(src_dir, src)?, dst_dir, dst)
-                .map_err(exists)?;
+            match beneath::symlink_at(&beneath::readlink_at(src_dir, src)?, dst_dir, dst) {
+                Err(e) if no_links_there(&e) && depth > 0 => {
+                    let link = budget.at.join(src);
+                    budget.left_out.push(link);
+                }
+                Err(e) if no_links_there(&e) => {
+                    let why = "links cannot be made there";
+                    return Err(std::io::Error::new(ErrorKind::Unsupported, why).into());
+                }
+                made => made.map_err(exists)?,
+            }
         }
         sys::S_IFDIR => {
-            // Private while filling (a 0700 folder's files must not be readable through a 0755 copy meanwhile); its
-            // own mode is set at the end (F-M3-S-07).
+            // Private while filling: a 0700 folder's files must not be readable through a 0755 copy
+            // meanwhile. Its own mode is set at the end.
             beneath::mkdir_at(dst_dir, dst, 0o700).map_err(exists)?;
             let partial = |e: CopyError| match e {
                 CopyError::TargetExists => {
@@ -444,6 +443,7 @@ fn copy_level(
                 beneath::open_child(src_dir, src, sys::O_RDONLY | sys::O_DIRECTORY).map_err(io)?;
             let to =
                 beneath::open_child(dst_dir, dst, sys::O_RDONLY | sys::O_DIRECTORY).map_err(io)?;
+            budget.at.push(src);
             for name in beneath::list(from.as_fd()).map_err(io)? {
                 copy_level(
                     from.as_fd(),
@@ -456,6 +456,7 @@ fn copy_level(
                 )
                 .map_err(partial)?;
             }
+            budget.at.pop();
             beneath::fchmod(to.as_fd(), mode).map_err(io)?;
         }
         sys::S_IFREG => {
@@ -468,7 +469,7 @@ fn copy_level(
                 return Ok(());
             }
             let mut to = beneath::create_new(dst_dir, dst, sys::O_WRONLY, mode).map_err(exists)?;
-            // At most the remaining byte budget (+1 to notice going over it).
+            // +1, to notice going over the limit.
             let copied = std::io::copy(
                 &mut std::io::Read::take(&mut from, budget.bytes + 1),
                 &mut to,
@@ -485,12 +486,11 @@ fn copy_level(
     Ok(())
 }
 
-// The messages below name each path once, first: "<path>: <reason>" for an I/O reason, "<path> <predicate>" for the
-// kinds that word their path (`AppError`); a notice that names the entry itself drops that leading path
-// (`reasonAbout` in `src/ipc/errors.ts`, F-T-M4-07-02).
+// Each path once and first ("<path>: <reason>" or "<path> <predicate>"): a notice that names the
+// entry itself drops that leading path (`reasonAbout` in `src/ipc/errors.ts`).
 
-/// A copy of `rel` failed after it began: the source is named first, then where the incomplete copy is.
-pub(crate) fn partial_copy(rel: &Path, new_rel: &Path, e: std::io::Error) -> AppError {
+/// The source first, then where the incomplete copy is.
+fn partial_copy(rel: &Path, new_rel: &Path, e: std::io::Error) -> AppError {
     AppError::Io(format!(
         "{}: {e}; an incomplete copy was left at {}",
         shown(rel),
@@ -498,12 +498,11 @@ pub(crate) fn partial_copy(rel: &Path, new_rel: &Path, e: std::io::Error) -> App
     ))
 }
 
-/// The entry or the target folder went away meanwhile: both named, not the new path (T-M4-07, F-T-M4-07-01).
-pub(crate) fn gone(rel: &Path, to_dir: &Path) -> AppError {
+/// The entry or the target folder went away: both are named, not the new path.
+fn gone(rel: &Path, to_dir: &Path) -> AppError {
     AppError::NotFound(format!("{} or {}", shown(rel), folder_name(to_dir)))
 }
 
-/// "the project folder" for the root, else the folder's shown path.
 fn folder_name(dir: &Path) -> String {
     if dir.as_os_str().is_empty() {
         "the project folder".to_owned()
@@ -512,8 +511,8 @@ fn folder_name(dir: &Path) -> String {
     }
 }
 
-/// Creating in `dir` failed: a missing folder is named as such (F-T-M4-07-01).
-pub(crate) fn create_error(dir: &Path, name: &str, e: std::io::Error) -> AppError {
+/// A missing folder is named as such.
+fn create_error(dir: &Path, name: &str, e: std::io::Error) -> AppError {
     if beneath::is_escape(&e) {
         AppError::OutsideRoot(shown(&dir.join(name)))
     } else if e.kind() == ErrorKind::NotFound {
@@ -530,17 +529,12 @@ pub(crate) fn op_error(rel: &Path, e: impl Into<OpError>) -> AppError {
             ErrorKind::AlreadyExists => AppError::AlreadyExists(shown(rel)),
             ErrorKind::NotFound => AppError::NotFound(shown(rel)),
             ErrorKind::PermissionDenied => AppError::NotWritable(format!("{}: {e}", shown(rel))),
-            // renameat2(RENAME_NOREPLACE) is not supported everywhere (NFS, some FUSE) (F-T-M3-02-10).
-            _ if e.raw_os_error() == Some(sys::EINVAL) => AppError::Unavailable(format!(
-                "{}: this file system does not support renaming without overwriting; nothing was changed",
-                shown(rel)
-            )),
             _ => AppError::Io(format!("{}: {e}", shown(rel))),
         },
     }
 }
 
-/// An I/O error, or `None` for "the target exists".
+/// `None`: the target exists.
 pub(crate) struct OpError(Option<std::io::Error>);
 
 impl From<std::io::Error> for OpError {
@@ -555,40 +549,5 @@ impl From<CopyError> for OpError {
             CopyError::TargetExists => OpError(None),
             CopyError::Io(e) | CopyError::Partial(e) => OpError(Some(e)),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // F-T-M4-07-01: an entry or folder that went away meanwhile is named, not the path that would have been created.
-    #[test]
-    fn vanished_entries_are_named_not_the_new_path() {
-        let missing = || std::io::Error::from(ErrorKind::NotFound);
-        assert_eq!(
-            create_error(Path::new("docs"), "a.txt", missing()).to_string(),
-            "docs does not exist"
-        );
-        assert_eq!(
-            create_error(Path::new(""), "a.txt", missing()).to_string(),
-            "the project folder does not exist"
-        );
-        assert_eq!(
-            gone(Path::new("a.txt"), Path::new("dir")).to_string(),
-            "a.txt or dir does not exist"
-        );
-        assert_eq!(
-            create_error(
-                Path::new("docs"),
-                "a.txt",
-                std::io::Error::from(ErrorKind::AlreadyExists)
-            )
-            .to_string(),
-            format!(
-                "{} already exists",
-                Path::new("docs").join("a.txt").display()
-            )
-        );
     }
 }

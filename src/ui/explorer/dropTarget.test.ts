@@ -1,4 +1,3 @@
-// AC-M3-30 — the folder a drop lands in.
 import { describe, expect, it } from "vitest";
 import { dropFolderAt } from "./dropTarget";
 

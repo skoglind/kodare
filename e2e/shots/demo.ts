@@ -1,19 +1,15 @@
-// Demo projects for the website and manual screenshots (T-PUB-09, TASK-000133): "aurora", a small Rust weather
-// forecaster with a short Git history (one commit not pushed to its demo remote), a staged and an unstaged change (for
-// the Git widget and the diff), a Markdown spec, a PDF report, a CSV of observations and an AI workspace with a
-// worklog, tasks for both assignees in every status and decisions (one blocking a task, normal ones, one for the run
-// to answer in Kodare); "nimbus" (a pending decision of its own) and "cirrus", so the project tabs show more than one.
-// Everything is made up; the Git identity is an example.com one. The tasks and decisions are made with the app's own
-// `kodare-task` and `kodare-decision`, as Claude Code makes them.
+// Demo projects for the website and manual screenshots: "aurora" (Git history, changes, documents,
+// an AI workspace with tasks and decisions), "nimbus" and "cirrus". Everything is made up. The
+// tasks and decisions are made with the app's own CLIs, as Claude Code makes them.
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-/** The folder of the demo remotes, beside the projects (build/site-screenshots.sh removes it with them). */
-export const DEMO_REMOTES = ".remotes";
-/** Everything the demo makes in its folder (the marker file aside). */
+/** Beside the projects; build/site-screenshots.sh removes it with them. */
+const DEMO_REMOTES = ".remotes";
+/** The marker file aside. */
 export const DEMO_ENTRIES = ["aurora", "nimbus", "cirrus", DEMO_REMOTES];
-/** The tasks README Kodare writes into a tasks folder that has none (this checkout's template). */
+/** This checkout's template. */
 const TASKS_README = join(import.meta.dirname, "../../src-tauri/templates/tasks-README.md");
 
 const README = `# Aurora
@@ -243,8 +239,8 @@ const STATIONS = [
   { name: "Umeå", lat: 63.83, lon: 20.26, elev: 14, mean: -1.2, rain: 47.9 },
 ];
 
-/** 30 observations: five stations, six days. Made up, but plausible for late November. */
-export function observations(): string {
+/** Five stations, six days; plausible for late November. */
+function observations(): string {
   const skies = ["clear", "partly cloudy", "overcast", "light rain", "snow showers", "fog"];
   const lines = ["date,station,temp_c,wind_ms,gust_ms,rain_mm,humidity_pct,pressure_hpa,sky"];
   for (let d = 0; d < 6; d++) {
@@ -278,14 +274,11 @@ export function observations(): string {
   return `${lines.join("\n")}\n`;
 }
 
-/** A PDF string literal: the bytes are WinAnsi (Latin-1 for these characters), with ( ) \ escaped. */
+/** WinAnsi (Latin-1 for these characters), with ( ) \ escaped. */
 const pdfText = (s: string) => `(${s.replace(/[\\()]/g, (c) => `\\${c}`)})`;
 
-/**
- * A small, valid PDF (one A4 page, the standard Helvetica fonts, no tool needed): Aurora's November station report,
- * with a heading, a paragraph, a table of the stations and a bar chart of their mean temperatures.
- */
-export function stationReportPdf(): Buffer {
+/** One A4 page in the standard Helvetica fonts, written by hand: no tool needed. */
+function stationReportPdf(): Buffer {
   const ops: string[] = [];
   const text = (x: number, y: number, size: number, s: string, bold = false) =>
     ops.push(`BT /${bold ? "F2" : "F1"} ${size} Tf ${x} ${y} Td ${pdfText(s)} Tj ET`);
@@ -377,16 +370,15 @@ export function stationReportPdf(): Buffer {
   return Buffer.from(out, "latin1");
 }
 
-/** A task the demo creates with `kodare-task new`, and what happens to it afterwards (the CLI's own commands). */
 interface DemoTask {
   title: string;
   labels: string[];
   assignee?: "claude" | "user" | "none";
-  /** Who creates and moves it (`--as`): Claude Code unless the user. */
+  /** Claude Code when absent. */
   by?: "user";
   description: string;
   doneWhen: string[];
-  /** Commands run after `new`, `<id>` replaced by the task's ID. */
+  /** After `new`; `<id>` is replaced by the task's ID. */
   then?: string[][];
 }
 
@@ -484,12 +476,12 @@ const TASKS: DemoTask[] = [
   },
 ];
 
-/** Claude Code's one task in progress (the worklog names it), started after the others. */
+/** The worklog names it. */
 const IN_PROGRESS = "Retry a failed forecast request once";
 
-/** Decision drafts for `kodare-decision new`, in the order they are created (DEC-000001 …). */
+/** In the order they are created (DEC-000001 …). */
 const AURORA_DECISIONS = [
-  // DEC-000001: blocking, with option previews, a yes/no question and Claude's recommendation.
+  // Blocking, with option previews, a yes/no question and a recommendation.
   `schema_version: 1
 title: Default units for temperatures and wind speeds
 category: interface
@@ -546,7 +538,7 @@ recommendation:
     option_ids: ["yes"]
     rationale: Scripts can pin the units whatever the locale.
 `,
-  // DEC-000002: normal; Claude Code goes on with its recommendation meanwhile.
+  // Claude Code goes on with its recommendation meanwhile.
   `schema_version: 1
 title: Where the forecast cache lives
 category: persistence
@@ -578,7 +570,7 @@ recommendation:
     option_ids: [xdg]
     rationale: Desktop cleaners and backups know the XDG cache folder.
 `,
-  // DEC-000003: normal; the screenshot run answers it in Kodare (and corrects the answer), for the history.
+  // The run answers it in Kodare and corrects the answer, for the history.
   `schema_version: 1
 title: How often to retry a failed forecast request
 category: architecture
@@ -607,7 +599,7 @@ recommendation:
     option_ids: [once]
     rationale: Enough for a dropped request; a dead network still shows within seconds.
 `,
-  // DEC-000004: normal, but only the user may answer it.
+  // Only the user may answer it.
   `schema_version: 1
 title: Licence for the first public release
 category: product
@@ -724,20 +716,19 @@ function git(cwd: string, ...args: string[]) {
   if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed in ${cwd}: ${r.stderr}`);
 }
 
-/** The app's own CLIs, as Claude Code runs them next to Kodare. */
-export interface DemoClis {
+interface DemoClis {
   decision: string;
   task: string;
 }
 
-/** Runs one of the CLIs; `input` goes to its standard input (a draft given as `-`). */
+/** `input` is the draft given as `-`. */
 function cli(program: string, args: string[], input?: string): string {
   const r = spawnSync(program, args, { encoding: "utf8", input });
   if (r.status !== 0) throw new Error(`${program} ${args.join(" ")} failed: ${r.stderr}`);
   return r.stdout;
 }
 
-/** A task draft as `kodare-task new` reads it (the tasks README's "A draft for `new`"). */
+/** The tasks README's "A draft for `new`". */
 function taskDraft(t: DemoTask): string {
   return [
     "---",
@@ -757,7 +748,6 @@ function taskDraft(t: DemoTask): string {
   ].join("\n");
 }
 
-/** Creates the tasks with `kodare-task` and moves them through their statuses, as Claude Code and the user would. */
 function makeTasks(dir: string, program: string) {
   const ids: string[] = [];
   for (const t of TASKS) {
@@ -772,13 +762,11 @@ function makeTasks(dir: string, program: string) {
   cli(program, ["--dir", dir, "start", ids[TASKS.findIndex((t) => t.title === IN_PROGRESS)]!]);
 }
 
-/** Creates the decisions with `kodare-decision new`, as Claude Code does. */
 function makeDecisions(dir: string, program: string, drafts: string[]) {
   mkdirSync(dir, { recursive: true });
   for (const d of drafts) cli(program, ["--dir", dir, "new", "-"], d);
 }
 
-/** Creates the demo projects in `dir` (aurora, nimbus and cirrus) and returns their folders. */
 export function makeDemoProjects(
   dir: string,
   clis: DemoClis,
@@ -803,19 +791,19 @@ export function makeDemoProjects(
   });
   git(aurora, "add", "-A");
   git(aurora, "commit", "-q", "-m", "Cache forecasts for 30 minutes");
-  // Kodare writes worklog/README.md when it is missing: committed here, so `git status` shows only the changes below.
+  // Kodare writes it when it is missing: committed, so `git status` shows only the changes below.
   write(aurora, {
-    "workspace/worklog/worklog.md": WORKLOG,
-    "workspace/worklog/README.md":
+    ".kodare/worklog/worklog.md": WORKLOG,
+    ".kodare/worklog/README.md":
       "# Worklog\n\nThe rolling log of this project's work with Claude Code.\n",
   });
-  makeTasks(join(aurora, "workspace/tasks"), clis.task);
-  // Kodare writes tasks/README.md when it is missing (its template): committed too, so it is not an untracked file.
-  write(aurora, { "workspace/tasks/README.md": readFileSync(TASKS_README, "utf8") });
-  makeDecisions(join(aurora, "workspace/decisions"), clis.decision, AURORA_DECISIONS);
+  makeTasks(join(aurora, ".kodare/tasks"), clis.task);
+  // Likewise.
+  write(aurora, { ".kodare/tasks/README.md": readFileSync(TASKS_README, "utf8") });
+  makeDecisions(join(aurora, ".kodare/decisions"), clis.decision, AURORA_DECISIONS);
   git(aurora, "add", "-A");
   git(aurora, "commit", "-q", "-m", "Add the AI workspace");
-  // A demo remote (beside the projects, removed with them) with everything so far: the next commit is not pushed.
+  // With everything so far: the next commit is not pushed.
   const remote = join(dir, DEMO_REMOTES, "aurora.git");
   mkdirSync(remote, { recursive: true });
   git(remote, "init", "-q", "--bare", "-b", "main");
@@ -828,7 +816,7 @@ export function makeDemoProjects(
   writeFileSync(join(aurora, "docs/station-report.pdf"), stationReportPdf());
   git(aurora, "add", "-A");
   git(aurora, "commit", "-q", "-m", "Add the units spec, the observations and the station report");
-  // A staged change and an unstaged one (the retry) for the Git widget and the diff.
+  // One staged, one not.
   write(aurora, {
     "docs/architecture.md": `${ARCHITECTURE}\nA failed request is retried once before the cache answers (TASK-000003).\n`,
   });
@@ -840,7 +828,7 @@ export function makeDemoProjects(
     "package.json": `{\n  "name": "nimbus",\n  "version": "0.1.0",\n  "scripts": { "start": "node server.js", "test": "node --test" }\n}\n`,
     "server.js": `import { createServer } from "node:http";\n\ncreateServer((_req, res) => res.end("Nimbus")).listen(8080);\n`,
   });
-  makeDecisions(join(nimbus, "workspace/decisions"), clis.decision, [NIMBUS_DECISION]);
+  makeDecisions(join(nimbus, ".kodare/decisions"), clis.decision, [NIMBUS_DECISION]);
   git(nimbus, "init", "-q", "-b", "main");
   git(nimbus, "add", "-A");
   git(nimbus, "commit", "-q", "-m", "Dashboard skeleton");

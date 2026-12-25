@@ -1,54 +1,120 @@
-//! The state of a `tasks/` folder (T-TASK-a, D-200): every task file read and checked, the backlog's order applied,
-//! deterministic — for the app (the Tasks tab, widget and window) and `kodare-task` alike.
-//!
-//! - [`derive`] opens the folder beneath the AI workspace ([`crate::fs::beneath`]: a `tasks` link is followed only
-//!   while it stays inside it) and calls [`derive_dir`]; within the folder no link is followed (a task file that is a
-//!   link is `unreadable`). Only regular files are read, at most [`MAX_FILE_BYTES`] + 1 bytes each and
-//!   [`MAX_FOLDER_BYTES`] in all; a FIFO never blocks the read.
-//! - [`derive_entries`] works on what was read and touches no file: the valid tasks in board order — the backlog's
-//!   order of the open tasks ([`super::backlog::arrange`]), then the done tasks newest first — and every task file
-//!   with a problem.
-//! - A task file that is invalid and younger than [`INCOMPLETE_WINDOW`] is `incomplete` (being written by hand):
-//!   [`Board::recheck_after_ms`] says when to derive again.
+//! The state of a `tasks/` folder, deterministic, for the app and `kodare-task` alike. Untrusted:
+//! opened beneath the AI workspace, no link followed within it, only regular files read and those
+//! bounded. A file that is invalid but young is `incomplete`, probably being written by hand.
 
 use crate::platform::sys;
 use crate::platform::sys::{AsFd, BorrowedFd};
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 
 use super::backlog;
-use super::file::{validate_task, MAX_FILE_BYTES};
-use super::model::{claimed_id, Assignee, Status, Task, BACKLOG_FILE};
-use crate::decisions::create::is_temp_name;
-use crate::decisions::status::instant;
-use crate::decisions::validate::{sha256_hex, Problem};
+use super::file::{read_task, two_tasks};
+use super::model::{
+    claimed_id, file_name, id_of, Assignee, Status, Task, BACKLOG_FILE, MAX_NUMBER,
+};
 use crate::fs::beneath;
+use crate::hex::sha256_hex;
+use crate::records::check::Problem;
+use crate::records::create::is_temp_name;
+use crate::records::folder::young_left;
+use crate::records::folder::{mtime, read_open};
+use crate::sync::lock;
+use crate::time::instant;
+use crate::time::ms;
 
-/// A task file that fails validation and is younger than this is `incomplete`, not invalid.
-pub const INCOMPLETE_WINDOW: Duration = Duration::from_secs(2);
-/// The most task-file bytes one derivation reads; the files past it are listed as `unreadable`.
-pub const MAX_FOLDER_BYTES: u64 = 64 * 1024 * 1024;
+/// For one derivation; the files past it are listed as `unreadable`.
+pub use crate::records::folder::MAX_FOLDER_BYTES;
 
-/// A file's bytes as read.
 #[derive(Debug, Clone)]
 pub struct FileBytes {
     pub bytes: Vec<u8>,
     pub mtime: SystemTime,
+    stamp: Stamp,
 }
 
-/// One task file (or `backlog.yaml`) of the folder as read; `read` is `Err` with the sentence why not.
+/// `read` is `Err` with the sentence why not.
 #[derive(Debug, Clone)]
-pub struct RawEntry {
-    pub name: OsString,
-    pub read: Result<FileBytes, String>,
+pub struct Entry {
+    pub name: String,
+    pub read: Result<Arc<Parsed>, String>,
 }
 
-/// A valid task with its file's name and SHA-256 (the version a change is checked against).
+/// A file as it was understood, whatever the time is.
+#[derive(Debug)]
+pub struct Parsed {
+    mtime: SystemTime,
+    size: u64,
+    content: Content,
+}
+
+#[derive(Debug)]
+enum Content {
+    Backlog(backlog::Order),
+    Task {
+        sha256: String,
+        /// See [`read_task`].
+        task: Result<(Box<Task>, Vec<Problem>), Vec<Problem>>,
+    },
+}
+
+impl Parsed {
+    pub fn of(name: &str, bytes: &[u8], mtime: SystemTime) -> Self {
+        let content = if name == BACKLOG_FILE {
+            Content::Backlog(backlog::parse(bytes))
+        } else {
+            Content::Task {
+                sha256: sha256_hex(bytes),
+                task: read_task(name, bytes).map(|(task, unwritable)| (Box::new(task), unwritable)),
+            }
+        };
+        Parsed {
+            mtime,
+            size: bytes.len() as u64,
+            content,
+        }
+    }
+}
+
+/// While it is the same the file is: which file, its size, and when it was written and changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    file: u64,
+    size: i64,
+    written: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    #[allow(clippy::unnecessary_cast, clippy::useless_conversion)] // The fields' types differ by system.
+    fn of(st: &sys::stat) -> Self {
+        Stamp {
+            file: st.st_ino as u64,
+            size: st.st_size as i64,
+            written: (st.st_mtime as i64, st.st_mtime_nsec as i64),
+            changed: sys::changed(st),
+        }
+    }
+
+    /// Whether the file can be written again within the same tick of a coarse clock (2 s on FAT).
+    fn is_settled(&self, now: SystemTime) -> bool {
+        self.written.0.max(self.changed.0) + 2 < ms(now) / 1000
+    }
+}
+
+/// What was read of a folder, by name.
+type Kept = HashMap<OsString, (Stamp, Arc<Parsed>)>;
+
+/// By folder (device and file). Emptied when a further one would be too many.
+static KEPT: LazyLock<Mutex<HashMap<(u64, u64), Kept>>> = LazyLock::new(Mutex::default);
+const MAX_KEPT: usize = 16;
+
+/// The SHA-256 of its file is the version a change is checked against.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskState {
@@ -56,20 +122,21 @@ pub struct TaskState {
     pub sha256: String,
     #[serde(flatten)]
     pub task: Task,
+    /// See [`read_task`].
+    #[serde(skip)]
+    pub unwritable: Vec<Problem>,
 }
 
-/// What is wrong with a task file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileStatus {
     Invalid,
-    /// Invalid, but younger than [`INCOMPLETE_WINDOW`]: probably being written.
+    /// Invalid, but young: probably being written.
     Incomplete,
     /// Not a regular file, a link, unreadable, or past the folder's budget.
     Unreadable,
 }
 
-/// A task file that is not a valid task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileProblem {
@@ -80,22 +147,30 @@ pub struct FileProblem {
     pub detail: Option<String>,
 }
 
-/// The derived state of a `tasks/` folder.
+/// Derived.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Board {
-    /// The valid tasks: the open ones in the backlog's order, then the done ones newest first (`updated_at`).
+    /// The open ones in the backlog's order, then the done ones newest first.
     pub tasks: Vec<TaskState>,
-    /// The open tasks' IDs in order (what `backlog.yaml` says, completed).
+    /// What `backlog.yaml` says, completed.
     pub order: Vec<String>,
-    /// Task files with a problem, by name.
+    /// By name.
     pub files: Vec<FileProblem>,
-    /// Problems of `backlog.yaml` (its usable entries still count).
+    /// Of `backlog.yaml`, whose usable entries still count.
     pub backlog_problems: Vec<Problem>,
-    /// Whether `backlog.yaml` exists.
     pub has_backlog: bool,
+    /// Listed in `backlog.yaml`, but the task file has a problem: the order cannot be rewritten
+    /// without losing them.
+    #[serde(skip)]
+    pub listed_broken: Vec<String>,
     /// Set when a file is `incomplete`: derive again after this many milliseconds.
     pub recheck_after_ms: Option<u64>,
+}
+
+/// `agents`: [`super::agents_of`].
+pub fn is_one_of(agent: &str, agents: &[String]) -> bool {
+    agents.iter().any(|a| a == agent)
 }
 
 impl Board {
@@ -103,19 +178,29 @@ impl Board {
         self.tasks.iter().find(|t| t.task.id == id)
     }
 
-    /// The next task: the top todo task of the backlog.
+    /// The top todo task of the backlog.
     pub fn next(&self) -> Option<&TaskState> {
         self.tasks.iter().find(|t| t.task.status == Status::Todo)
     }
 
-    /// The tasks in progress assigned to `who` (WIP 1 per agent).
     pub fn in_progress_of(&self, who: Assignee) -> impl Iterator<Item = &TaskState> {
         self.tasks
             .iter()
             .filter(move |t| t.task.status == Status::InProgress && t.task.assignee == who)
     }
 
-    /// The highest task number among the valid tasks and the task-file names with a problem.
+    /// Claude Code's in progress that count for `agent`, or for the main session (None), which also has those of an agent
+    /// that is not among `agents` any more.
+    pub fn in_progress_for<'a>(
+        &'a self,
+        agent: Option<&'a str>,
+        agents: &'a [String],
+    ) -> impl Iterator<Item = &'a TaskState> {
+        self.in_progress_of(Assignee::Claude)
+            .filter(move |t| t.task.agent().filter(|a| is_one_of(a, agents)) == agent)
+    }
+
+    /// Among the valid tasks and the names of task files with a problem.
     pub fn highest_number(&self) -> u32 {
         self.tasks
             .iter()
@@ -126,7 +211,7 @@ impl Board {
             .unwrap_or(0)
     }
 
-    /// Whether any task file has a problem (incomplete files do not count).
+    /// Incomplete files do not count.
     pub fn has_invalid(&self) -> bool {
         self.files
             .iter()
@@ -134,7 +219,7 @@ impl Board {
     }
 }
 
-/// Reads one file of `dir` without following a link, when its size fits in `left` (of the folder's `budget`).
+/// Without following a link, when its size fits in `left` (of the folder's `budget`).
 pub(crate) fn read_file(
     dir: BorrowedFd,
     name: &OsString,
@@ -146,133 +231,172 @@ pub(crate) fn read_file(
             Some(sys::ELOOP) => "a link is not followed in the tasks folder".to_owned(),
             _ => e.to_string(),
         })?;
-    let st = beneath::fstat(fd.as_fd()).map_err(|e| e.to_string())?;
-    if st.st_mode & sys::S_IFMT != sys::S_IFREG {
-        return Err("not a regular file".into());
-    }
-    let size = u64::try_from(st.st_size)
-        .unwrap_or(0)
-        .min(MAX_FILE_BYTES as u64 + 1);
-    if size > left {
-        return Err(format!(
-            "not read: the tasks folder holds more than {} MiB of task files",
-            budget >> 20
-        ));
-    }
-    let mtime = UNIX_EPOCH
-        + Duration::new(
-            u64::try_from(st.st_mtime).unwrap_or(0),
-            u32::try_from(st.st_mtime_nsec).unwrap_or(0),
-        );
-    let mut bytes = Vec::new();
-    std::fs::File::from(fd)
-        .take((MAX_FILE_BYTES as u64 + 1).min(left))
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    Ok(FileBytes { bytes, mtime })
+    let (bytes, st) = read_open(fd, left, budget, ("tasks", "task")).map_err(|e| e.to_string())?;
+    Ok(FileBytes {
+        bytes,
+        mtime: mtime(&st),
+        stamp: Stamp::of(&st),
+    })
 }
 
-/// Whether a folder entry is read: a task file's name, or `backlog.yaml`.
+/// A task file's name, or `backlog.yaml`.
 fn wanted(name: &str) -> bool {
     !is_temp_name(name) && (name == BACKLOG_FILE || claimed_id(name).is_some())
 }
 
-/// Reads the task files and `backlog.yaml` of the open folder `dir` (in name order, so the same files are read each
-/// time the budget runs out).
-pub fn read_dir(dir: BorrowedFd) -> io::Result<Vec<RawEntry>> {
+/// In name order, so the same files are read each time the budget runs out. A file that is as `kept` has it is not read;
+/// `kept` is then what was found.
+fn read_dir(dir: BorrowedFd, kept: &mut Kept, now: SystemTime) -> io::Result<Vec<Entry>> {
     let mut names: Vec<OsString> = beneath::list(dir)?
         .into_iter()
         .filter(|n| n.to_str().is_some_and(wanted))
         .collect();
     names.sort();
     let mut left = MAX_FOLDER_BYTES;
+    let mut before = std::mem::take(kept);
     Ok(names
         .into_iter()
-        .map(|name| {
-            let read = read_file(dir, &name, left, MAX_FOLDER_BYTES);
-            if let Ok(f) = &read {
-                left = left.saturating_sub(f.bytes.len() as u64);
-            }
-            RawEntry { name, read }
+        .map(|file| {
+            let name = file.to_string_lossy().into_owned();
+            let same = before.remove(&file).filter(|(stamp, parsed)| {
+                parsed.size <= left
+                    && beneath::lstat_at(dir, &file).is_ok_and(|st| Stamp::of(&st) == *stamp)
+            });
+            let read = match same {
+                Some(same) => Ok(same),
+                None => read_file(dir, &file, left, MAX_FOLDER_BYTES)
+                    .map(|f| (f.stamp, Arc::new(Parsed::of(&name, &f.bytes, f.mtime)))),
+            };
+            let read = read.map(|(stamp, parsed)| {
+                left = left.saturating_sub(parsed.size);
+                if stamp.is_settled(now) {
+                    kept.insert(file, (stamp, Arc::clone(&parsed)));
+                }
+                parsed
+            });
+            Entry { name, read }
         })
         .collect())
 }
 
-/// [`read_dir`] then [`derive_entries`] for the open folder `dir`.
+/// Reads every file: for a change, which is checked against what is on disk.
 pub fn derive_dir(dir: BorrowedFd, now: SystemTime) -> io::Result<Board> {
-    Ok(derive_entries(read_dir(dir)?, now))
+    derive_kept(dir, now, &mut Kept::new())
 }
 
-/// The state of the `tasks/` folder `rel` (relative to `root`, the AI workspace) at `now`.
+fn derive_kept(dir: BorrowedFd, now: SystemTime, kept: &mut Kept) -> io::Result<Board> {
+    let mut board = derive_entries(read_dir(dir, kept, now)?, now);
+    name_free_numbers(dir, &mut board);
+    Ok(board)
+}
+
+/// Each task file that holds two tasks says which number one of them can get.
+fn name_free_numbers(dir: BorrowedFd, board: &mut Board) {
+    let unnamed = two_tasks(None);
+    let mut two: Vec<&mut Problem> = Vec::new();
+    let highest = board.highest_number();
+    for file in &mut board.files {
+        two.extend(file.problems.iter_mut().filter(|p| p.message == unnamed));
+    }
+    if two.is_empty() {
+        return;
+    }
+    let Ok(retired) = super::archive::retired_highest(dir) else {
+        return;
+    };
+    for (p, number) in two.into_iter().zip(highest.max(retired) + 1..=MAX_NUMBER) {
+        p.message = two_tasks(Some(&id_of(number)));
+    }
+}
+
+/// To show: reads only the files that have changed since the last time. `rel` is relative to `root`, the AI workspace.
 pub fn derive(root: &Path, rel: &Path, now: SystemTime) -> io::Result<Board> {
     let root_fd = beneath::open_root(root)?;
     let dir = beneath::open_at(root_fd.as_fd(), rel, sys::O_RDONLY | sys::O_DIRECTORY, 0)?;
-    derive_dir(dir.as_fd(), now)
+    let st = beneath::fstat(dir.as_fd())?;
+    #[allow(clippy::unnecessary_cast)] // The fields' types differ by system.
+    let folder = (st.st_dev as u64, st.st_ino as u64);
+    // Not held while reading: another reader meanwhile reads everything.
+    let mut kept = lock(&KEPT).remove(&folder).unwrap_or_default();
+    let board = derive_kept(dir.as_fd(), now, &mut kept)?;
+    let mut all = lock(&KEPT);
+    if all.len() >= MAX_KEPT {
+        all.clear();
+    }
+    all.insert(folder, kept);
+    Ok(board)
 }
 
-fn young_left(mtime: SystemTime, now: SystemTime) -> Option<Duration> {
-    let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
-    INCOMPLETE_WINDOW.checked_sub(age).filter(|d| !d.is_zero())
-}
-
-/// The state of what was read, at `now`.
-pub fn derive_entries(entries: Vec<RawEntry>, now: SystemTime) -> Board {
+pub fn derive_entries(entries: Vec<Entry>, now: SystemTime) -> Board {
     let mut board = Board::default();
     let mut tasks: Vec<TaskState> = Vec::new();
     let mut listed: Vec<String> = Vec::new();
     let mut recheck: Option<Duration> = None;
-    for entry in entries {
-        let name = entry.name.to_string_lossy().into_owned();
-        if name == BACKLOG_FILE {
-            board.has_backlog = true;
-            match entry.read {
-                Ok(f) => {
-                    let order = backlog::parse(&f.bytes);
-                    listed = order.ids;
-                    board.backlog_problems = order.problems;
-                }
-                Err(detail) => board.backlog_problems.push(Problem {
-                    code: crate::decisions::validate::Code::WrongType,
+    for Entry { name, read } in entries {
+        let parsed = match read {
+            Ok(parsed) => parsed,
+            Err(detail) if name == BACKLOG_FILE => {
+                board.has_backlog = true;
+                board.backlog_problems.push(Problem {
+                    code: crate::records::check::Code::WrongType,
                     path: String::new(),
                     message: format!("{BACKLOG_FILE} cannot be read: {detail}"),
                     line: None,
                     column: None,
-                }),
+                });
+                continue;
             }
-            continue;
-        }
-        match entry.read {
-            Err(detail) => board.files.push(FileProblem {
-                name,
-                status: FileStatus::Unreadable,
-                problems: Vec::new(),
-                detail: Some(detail),
+            Err(detail) => {
+                board.files.push(FileProblem {
+                    name,
+                    status: FileStatus::Unreadable,
+                    problems: Vec::new(),
+                    detail: Some(detail),
+                });
+                continue;
+            }
+        };
+        match &parsed.content {
+            Content::Backlog(order) => {
+                board.has_backlog = true;
+                listed.clone_from(&order.ids);
+                board.backlog_problems.clone_from(&order.problems);
+            }
+            Content::Task {
+                sha256,
+                task: Ok((task, unwritable)),
+            } => tasks.push(TaskState {
+                file: name,
+                sha256: sha256.clone(),
+                task: Task::clone(task),
+                unwritable: unwritable.clone(),
             }),
-            Ok(f) => match validate_task(&name, &f.bytes) {
-                Ok(task) => tasks.push(TaskState {
-                    file: name,
-                    sha256: sha256_hex(&f.bytes),
-                    task,
-                }),
-                Err(problems) => {
-                    let young = young_left(f.mtime, now);
-                    if let Some(left) = young {
-                        recheck = Some(recheck.map_or(left, |r| r.min(left)));
-                    }
-                    board.files.push(FileProblem {
-                        name,
-                        status: if young.is_some() {
-                            FileStatus::Incomplete
-                        } else {
-                            FileStatus::Invalid
-                        },
-                        problems,
-                        detail: None,
-                    });
+            Content::Task {
+                task: Err(problems),
+                ..
+            } => {
+                let young = young_left(parsed.mtime, now);
+                if let Some(left) = young {
+                    recheck = Some(recheck.map_or(left, |r| r.min(left)));
                 }
-            },
+                board.files.push(FileProblem {
+                    name,
+                    status: if young.is_some() {
+                        FileStatus::Incomplete
+                    } else {
+                        FileStatus::Invalid
+                    },
+                    problems: problems.clone(),
+                    detail: None,
+                });
+            }
         }
     }
+    board.listed_broken = listed
+        .iter()
+        .filter(|id| board.files.iter().any(|f| f.name == file_name(id)))
+        .cloned()
+        .collect();
     board.order = backlog::arrange(tasks.iter().map(|t| &t.task), &listed);
     let rank: HashMap<&str, usize> = board
         .order
@@ -302,119 +426,54 @@ pub fn derive_entries(entries: Vec<RawEntry>, now: SystemTime) -> Board {
 mod tests {
     use super::*;
 
-    fn file(id: &str, status: &str, created: &str, updated: &str) -> String {
-        let reason = if status == "blocked" { "waits" } else { "null" };
+    const T: &str = "2026-11-29T10:00:00+01:00";
+
+    fn file(n: u32, status: &str, created: &str) -> String {
         format!(
-            "---\nschema_version: 1\nid: {id}\ntitle: T {id}\nstatus: {status}\ncreated_at: {created}\n\
-             updated_at: {updated}\ncreated_by: user\nassignee: claude\nlabels: []\nblocked_reason: {reason}\n\
-             refs: []\n---\n\n## Description\n\n## Done when\n\n## Log\n"
+            "---\nschema_version: 1\nid: {}\ntitle: T\nstatus: {status}\ncreated_at: {created}\n\
+             updated_at: {T}\ncreated_by: user\nassignee: claude\nlabels: []\nblocked_reason: null\n\
+             refs: []\n---\n\n## Description\n\n## Done when\n\n## Log\n",
+            id_of(n)
         )
     }
 
-    fn entry(name: &str, text: &str, mtime: SystemTime) -> RawEntry {
-        RawEntry {
-            name: name.into(),
-            read: Ok(FileBytes {
-                bytes: text.as_bytes().to_vec(),
-                mtime,
-            }),
-        }
+    fn ids(board: &Board) -> Vec<&str> {
+        board.tasks.iter().map(|t| t.task.id.as_str()).collect()
     }
 
+    /// What was read before is kept, by the size and the time of the file.
     #[test]
-    fn a_folder_derived() {
-        let old = UNIX_EPOCH + Duration::from_secs(1_000);
-        let now = UNIX_EPOCH + Duration::from_secs(2_000);
-        let t = "2026-11-29T10:00:00+01:00";
-        let entries = vec![
-            entry(
-                "TASK-000001.md",
-                &file("TASK-000001", "todo", "2026-11-29T09:00:00+01:00", t),
-                old,
-            ),
-            entry(
-                "TASK-000002.md",
-                &file("TASK-000002", "done", t, "2026-11-29T11:00:00+01:00"),
-                old,
-            ),
-            entry(
-                "TASK-000003.md",
-                &file("TASK-000003", "done", t, "2026-11-29T12:00:00+01:00"),
-                old,
-            ),
-            entry(
-                "TASK-000004.md",
-                &file("TASK-000004", "in_progress", t, t),
-                old,
-            ),
-            entry("TASK-000005.md", "---\nnot: valid\n---\n", old),
-            entry("TASK-000006.md", "---\nbeing: written\n", now),
-            RawEntry {
-                name: "TASK-000007.md".into(),
-                read: Err("not a regular file".into()),
-            },
-            entry(
-                BACKLOG_FILE,
-                "order: [TASK-000004, TASK-000003, TASK-000099]\n",
-                old,
-            ),
-        ];
-        let board = derive_entries(entries, now);
-        let ids: Vec<&str> = board.tasks.iter().map(|t| t.task.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            ["TASK-000004", "TASK-000001", "TASK-000003", "TASK-000002"]
-        );
-        assert_eq!(board.order, ["TASK-000004", "TASK-000001"]);
-        assert_eq!(board.next().unwrap().task.id, "TASK-000001");
-        assert_eq!(board.in_progress_of(Assignee::Claude).count(), 1);
-        assert_eq!(board.in_progress_of(Assignee::User).count(), 0);
-        let statuses: Vec<(&str, FileStatus)> = board
-            .files
-            .iter()
-            .map(|f| (f.name.as_str(), f.status))
-            .collect();
-        assert_eq!(
-            statuses,
-            [
-                ("TASK-000005.md", FileStatus::Invalid),
-                ("TASK-000006.md", FileStatus::Incomplete),
-                ("TASK-000007.md", FileStatus::Unreadable),
-            ]
-        );
-        assert_eq!(board.recheck_after_ms, Some(2_000));
-        assert_eq!(board.highest_number(), 7);
-        assert!(board.has_backlog);
-        assert!(board.has_invalid());
-        assert_eq!(board.tasks[0].sha256.len(), 64);
-    }
-
-    #[test]
-    fn read_from_disk_without_following_links() {
+    fn a_kept_file_that_changed_went_or_became_a_link_is_seen() {
         let tmp = tempfile::tempdir().unwrap();
-        let aiws = crate::platform::os::canonicalize(tmp.path()).unwrap();
-        let dir = aiws.join("tasks");
-        std::fs::create_dir(&dir).unwrap();
-        let t = "2026-11-29T10:00:00+01:00";
-        std::fs::write(
-            dir.join("TASK-000001.md"),
-            file("TASK-000001", "todo", t, t),
-        )
-        .unwrap();
-        std::fs::write(dir.join("README.md"), "# not a task").unwrap();
-        std::fs::write(dir.join("notes.txt"), "ignored").unwrap();
-        std::fs::write(aiws.join("outside.md"), file("TASK-000002", "todo", t, t)).unwrap();
-        crate::platform::os::symlink(aiws.join("outside.md"), dir.join("TASK-000002.md")).unwrap();
-        let board = derive(&aiws, Path::new("tasks"), SystemTime::now()).unwrap();
-        assert_eq!(board.tasks.len(), 1);
-        assert_eq!(board.files.len(), 1);
+        let path = |n: u32| tmp.path().join(format!("{}.md", id_of(n)));
+        for n in 1..=4 {
+            std::fs::write(path(n), file(n, "todo", T)).unwrap();
+        }
+        let dir = beneath::open_root(tmp.path()).unwrap();
+        let mut kept = Kept::new();
+        // Just written: it can be written again without a sign of it.
+        derive_kept(dir.as_fd(), SystemTime::now(), &mut kept).unwrap();
+        assert!(kept.is_empty());
+        let later = SystemTime::now() + Duration::from_secs(10);
+        derive_kept(dir.as_fd(), later, &mut kept).unwrap();
+        let before = kept.clone();
+
+        // Of the same size, and a moment later.
+        let was = std::fs::metadata(path(1)).unwrap().modified().unwrap();
+        std::fs::write(path(1), file(1, "done", T)).unwrap();
+        let changed = std::fs::File::options().write(true).open(path(1)).unwrap();
+        changed
+            .set_modified(was + Duration::from_millis(1))
+            .unwrap();
+        std::fs::remove_file(path(2)).unwrap();
+        std::fs::rename(path(3), tmp.path().join("outside.md")).unwrap();
+        crate::platform::os::symlink("outside.md", path(3)).unwrap();
+        let board = derive_kept(dir.as_fd(), later, &mut kept).unwrap();
+        assert_eq!(ids(&board), [id_of(4), id_of(1)]);
         assert_eq!(board.files[0].status, FileStatus::Unreadable);
-        assert!(!board.has_backlog);
-        assert_eq!(
-            derive(&aiws, Path::new("none"), SystemTime::now())
-                .unwrap_err()
-                .raw_os_error(),
-            Some(sys::ENOENT)
-        );
+        assert_eq!(board, derive_dir(dir.as_fd(), later).unwrap());
+        // The one that did not change was not read again.
+        let name = path(4).file_name().unwrap().to_owned();
+        assert!(Arc::ptr_eq(&kept[&name].1, &before[&name].1));
     }
 }

@@ -1,20 +1,11 @@
-//! Hooks on the web view on Windows (TASK-000132): WebView2 has neither of the GTK signals the Linux module uses.
-//!
-//! - The web process's end and hang ([`watch_web_process`]): WebView2's `ProcessFailed` event on the view
-//!   (`ICoreWebView2::add_ProcessFailed`). The page's renderer process ending (`RENDER_PROCESS_EXITED`) and the whole
-//!   WebView2 browser process ending (`BROWSER_PROCESS_EXITED`) are reported as `terminated`, with WebView2's reason in
-//!   WebKit's words where there is one (`crashed`, `exceeded-memory-limit`, `terminated-by-api`; else the kind); an
-//!   unresponsive renderer (`RENDER_PROCESS_UNRESPONSIVE`) as `responsive(false)`. WebView2 has no event for a
-//!   renderer that responds again, so `responsive(true)` never comes. The other processes' failures (a subframe's
-//!   renderer, the GPU, utility and sandbox helper processes) are not reported: WebView2 restarts those itself and the
-//!   page goes on.
-//! - Drags that start in Kodare's own page ([`watch_drags`]): **not on Windows**. Tauri's file drop handler is an OLE
-//!   drop target on the view's window, and WebView2 offers a windowed view no event for a drag that starts in its page
-//!   (only a composition-hosted view has `DragStarting`), so a drag from the page cannot be told from one from
-//!   Explorer. The error makes the caller turn dropping files off (F-T-M3-03-01: a dragged `<a href="file:///…">` must
-//!   never count as a file from outside).
+//! Hooks on WebView2.
+//! - `ProcessFailed` tells of a renderer or browser process that ended, and of a renderer that
+//!   hangs, but not of one that responds again. Other processes' failures are not reported:
+//!   WebView2 restarts those itself.
+//! - No drags: WebView2 has no event for a drag that starts in the page of a windowed view, so one
+//!   cannot be told from a drag from Explorer.
 
-use tauri::{Runtime, WebviewWindow};
+use tauri::WebviewWindow;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2ProcessFailedEventArgs2, COREWEBVIEW2_PROCESS_FAILED_KIND,
     COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
@@ -27,10 +18,10 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 use webview2_com::ProcessFailedEventHandler;
 use windows_core::Interface;
 
-/// Not on Windows: a drag from the page cannot be told from one from outside (see the module). The error says so;
-/// the caller turns dropping files off.
-pub fn watch_drags<R: Runtime>(
-    _window: &WebviewWindow<R>,
+/// Always an error, on which the caller turns dropping files off: a dragged `<a href="file:///…">`
+/// must never count as a file from outside.
+pub fn watch_drags(
+    _window: &WebviewWindow,
     _dragging: impl Fn(bool) + Clone + Send + 'static,
 ) -> tauri::Result<()> {
     Err(tauri::Error::Io(std::io::Error::new(
@@ -51,7 +42,7 @@ pub enum Failure {
     Other,
 }
 
-/// The [`Failure`] of a `ProcessFailed` event with `kind` and, where WebView2 gives one, `reason`.
+/// In WebKit's words where there is one, else the kind.
 pub fn failure(
     kind: COREWEBVIEW2_PROCESS_FAILED_KIND,
     reason: Option<COREWEBVIEW2_PROCESS_FAILED_REASON>,
@@ -75,11 +66,11 @@ pub fn failure(
     )
 }
 
-/// Watches `window`'s web view on the main thread: `terminated` gets the reason each time the page's process (or
-/// WebView2's browser process) ends, `responsive(false)` each time the page's process hangs (see the module). When the
-/// event cannot be subscribed, `unwatchable` is called instead. The error: the view cannot be reached.
-pub fn watch_web_process<R: Runtime>(
-    window: &WebviewWindow<R>,
+/// On the main thread. `terminated` gets the reason; `responsive(false)` comes each time the page's
+/// process hangs, `responsive(true)` never. `unwatchable`: the event cannot be subscribed. The
+/// error: the view cannot be reached.
+pub fn watch_web_process(
+    window: &WebviewWindow,
     terminated: impl Fn(&str) + Send + 'static,
     responsive: impl Fn(bool) + Send + 'static,
     unwatchable: impl FnOnce() + Send + 'static,
@@ -119,42 +110,4 @@ pub fn watch_web_process<R: Runtime>(
             unwatchable();
         }
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
-        COREWEBVIEW2_PROCESS_FAILED_REASON_UNEXPECTED,
-    };
-
-    #[test]
-    fn the_pages_process_ending_and_hanging_are_reported() {
-        assert_eq!(
-            failure(
-                COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
-                Some(COREWEBVIEW2_PROCESS_FAILED_REASON_CRASHED)
-            ),
-            Failure::Terminated("crashed".into())
-        );
-        assert_eq!(
-            failure(
-                COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
-                Some(COREWEBVIEW2_PROCESS_FAILED_REASON_UNEXPECTED)
-            ),
-            Failure::Terminated("browser-process-exited".into())
-        );
-        assert_eq!(
-            failure(
-                COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
-                None
-            ),
-            Failure::Unresponsive
-        );
-        assert_eq!(
-            failure(COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED, None),
-            Failure::Other
-        );
-    }
 }

@@ -1,5 +1,3 @@
-// Decision fixtures for the decision view and history tests (T-M7-03): the protocol's worked example (§9, DEC-000012)
-// and variations — pending, blocking, answered, corrected, auto-answered, withdrawn, superseded, invalid, incomplete.
 import { vi } from "vitest";
 import type {
   AnswerVersion,
@@ -215,7 +213,6 @@ export const detailOf = (extra: Partial<DecisionDetail> = {}): DecisionDetail =>
   };
 };
 
-/** The summary entry matching a detail. */
 export const entryOf = (d: DecisionDetail, extra: Partial<DecisionEntry> = {}): DecisionEntry => ({
   id: d.id,
   status: d.status,
@@ -225,16 +222,13 @@ export const entryOf = (d: DecisionDetail, extra: Partial<DecisionEntry> = {}): 
   category: d.category,
   priority: d.priority,
   createdAt: d.createdAt,
-  requiresHuman: d.requiresHuman,
   blockedTasks: d.blockedTasks,
   unansweredRequired: d.unansweredRequired,
   activeVersion: d.activeVersion,
   versions: d.answers.length,
   answeredBy: d.answers.find((a) => a.state === "active")?.answeredBy ?? null,
   provenance: d.provenance.find((p) => p.version === d.activeVersion)?.provenance ?? null,
-  proposal: d.proposal?.state ?? null,
   editedAfterSeen: d.editedAfterSeen,
-  firstSeen: d.firstSeen,
   lastEventAt: d.lastEventAt,
   reasons: d.reasons.map((r) => r.code),
   warnings: d.warnings.length,
@@ -264,14 +258,18 @@ export const summaryOf = (
   entries,
 });
 
-/** A store over fixed details: `entries` (default: one per detail) as the summary of project "p1". */
 export function storeWith(
   details: DecisionDetail[],
   entries: DecisionEntry[] = details.map((d) => entryOf(d)),
   unavailable: DecisionsSummary["unavailable"] = null,
-  /** Archived decisions (T-INV-50): counted in the summary, listed by `archived`, shown by `show`. */
   archived: DecisionDetail[] = [],
-): { store: DecisionsStore; show: ReturnType<typeof vi.fn> } {
+): {
+  store: DecisionsStore;
+  show: ReturnType<typeof vi.fn>;
+  /** A newer list from the backend. */
+  push(details: DecisionDetail[]): void;
+} {
+  let onUpdate: ((u: DecisionsUpdate) => void) | null = null;
   const show = vi.fn(async (_p: string, id: string) => {
     const d = details.find((x) => x.id === id) ?? archived.find((x) => x.id === id);
     if (!d) throw new IpcError("NotFound", `${id} does not exist`);
@@ -282,11 +280,20 @@ export function storeWith(
     counts: { ...s.counts, archived: archived.length },
   });
   const store = createDecisionsStore({
-    listen: async (_cb: (u: DecisionsUpdate) => void) => undefined,
+    listen: async (cb: (u: DecisionsUpdate) => void) => {
+      onUpdate = cb;
+    },
     list: async () => withArchived(summaryOf(entries, unavailable)),
     show,
     archived: async () => withArchived(summaryOf(archived.map((d) => entryOf(d)))),
   });
   store.getState().track("p1");
-  return { store, show };
+  void store.getState().start();
+  let revision = 1;
+  const push = (now: DecisionDetail[]) =>
+    onUpdate?.({
+      id: "p1",
+      summary: { ...withArchived(summaryOf(now.map((d) => entryOf(d)))), revision: ++revision },
+    });
+  return { store, show, push };
 }

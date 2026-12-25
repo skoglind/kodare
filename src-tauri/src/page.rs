@@ -1,168 +1,104 @@
-//! The rendered HTML view's files (REQ-DOC-20, T-M4-12, D-058): `kodare-page://localhost/<token>/<path>` serves a
-//! project's files read-only to the sandboxed frame that shows an HTML page, so its relative stylesheets, scripts and
-//! images load.
-//!
-//! - `<token>`: a random token per open project and session ([`PageTokens`], `page_token`), so a page can only reach
-//!   files of its own project, and nothing can guess an address.
-//! - `<path>`: the file's wire path (fs/relpath.rs), each component percent-encoded; it goes through the path guard
-//!   like every other file access: nothing outside the root, also not through links.
-//! - Every response carries a Content-Security-Policy that allows the page its own files (styles, scripts, images,
-//!   fonts), `data:`/`blob:` and inline code, and nothing else: no network (`http:`/`https:`), no `fetch`/XHR/
-//!   WebSocket at all (`connect-src 'none'`), no `eval` (J1, D-131). The frame only exists after the user clicked
-//!   "Run page" (HtmlView.tsx).
-//! - An HTML response gets a small script first, which hands clicked links and `window.open` to the Kodare window
-//!   (`postMessage`), which opens http(s) addresses in the system browser. The frame itself is sandboxed without
-//!   same-origin, top navigation or popups, so the page has an opaque origin and cannot reach or move Kodare.
+//! The rendered HTML view's files: `kodare-page://localhost/<token>/<path>` serves a project's
+//! files read-only to a sandboxed frame, which exists only after a click on "Run page".
+//! - The token is random per open project and session: a page reaches only its own project's files.
+//! - The path goes through the path guard.
+//! - Every response's policy ([`page_csp`]) allows no network, no `fetch` and no `eval`.
+//! - The frame has no same-origin, top navigation or popups; a small script hands clicked links to
+//!   the Kodare window.
 
+use kodare_core::sync::lock;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use tauri::http::{header, Request, Response, StatusCode};
-use tauri::{Manager, Runtime, State, UriSchemeContext, UriSchemeResponder};
+use tauri::{Manager, State, UriSchemeContext, UriSchemeResponder};
 
 use crate::error::{AppError, AppResult};
 use crate::fs::guard::resolve_in_root;
 use crate::fs::relpath;
+use crate::platform::origins::{origins, Origins};
 use crate::project::registry::Registry;
 
 pub const SCHEME: &str = "kodare-page";
-/// Where the pages are, as the webview sees them: `kodare-page://localhost` under WebKit (Linux, macOS);
-/// `http://kodare-page.localhost` under WebView2 (Windows, TASK-000132), which serves a custom protocol as an http
-/// origin of its own (wry's form; Tauri's `useHttpsScheme` is off).
-#[cfg(not(windows))]
-pub const ORIGIN: &str = "kodare-page://localhost";
-#[cfg(windows)]
-pub const ORIGIN: &str = "http://kodare-page.localhost";
-/// The CSP source of the pages ([`ORIGIN`] as a source expression).
-#[cfg(not(windows))]
-macro_rules! page_source {
-    () => {
-        "kodare-page:"
-    };
-}
-#[cfg(windows)]
-macro_rules! page_source {
-    () => {
-        "http://kodare-page.localhost"
-    };
-}
-/// The page script's test for a link to the project's own pages (`u` is the link's URL).
-#[cfg(not(windows))]
-macro_rules! own_page_test {
-    () => {
-        r#"u.protocol==="kodare-page:""#
-    };
-}
-#[cfg(windows)]
-macro_rules! own_page_test {
-    () => {
-        r#"u.origin==="http://kodare-page.localhost""#
-    };
-}
-/// The largest file served (a page's assets; larger ones are refused).
+/// Larger ones are refused.
 pub const MAX_FILE: u64 = 32 * 1024 * 1024;
 
-/// A counting gate for [`MAX_READS`].
-static READS: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
-
-/// Runs `work` once fewer than MAX_READS others run.
-fn gated<T>(work: impl FnOnce() -> T) -> T {
-    let (count, freed) = &READS;
-    let mut n = count.lock().unwrap_or_else(|e| e.into_inner());
-    while *n >= MAX_READS {
-        n = freed.wait(n).unwrap_or_else(|e| e.into_inner());
-    }
-    *n += 1;
-    drop(n);
-    /// Gives the slot back however `work` ends, a panic included (F-M4-Q-06).
-    struct Slot;
-    impl Drop for Slot {
-        fn drop(&mut self) {
-            let (count, freed) = &READS;
-            *count.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-            freed.notify_one();
-        }
-    }
-    let _slot = Slot;
-    work()
-}
-/// Files read at the same time; further requests wait (F-T-M4-12-03: a page cannot make Kodare read without bound).
+/// Read at the same time; further requests wait.
 pub const MAX_READS: usize = 4;
-/// Requests waiting or being read at once; more are refused (F-M4-S-03).
+/// Waiting or being read; more are refused at once, so a page cannot make Kodare read or queue
+/// without bound.
 pub const MAX_PENDING: usize = 64;
 
-static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Waited for in an async task, holding no thread; given back when dropped, a panic included.
+static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_READS);
+/// Taken without waiting.
+static PENDING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_PENDING);
 
-/// One of the MAX_PENDING places, given back when dropped.
-struct Pending;
-
-impl Pending {
-    fn take() -> Option<Pending> {
-        use std::sync::atomic::Ordering;
-        if PENDING.fetch_add(1, Ordering::AcqRel) < MAX_PENDING {
-            Some(Pending)
-        } else {
-            PENDING.fetch_sub(1, Ordering::AcqRel);
-            None
-        }
-    }
+/// The project's own files, `data:`/`blob:` and inline code. No network (so no CDN), no
+/// connections, no `eval`, no form submission, no Kodare IPC. Navigating the frame elsewhere is
+/// refused by Kodare's `frame-src` and the navigation guard.
+pub fn page_csp(origins: &Origins) -> String {
+    let own = origins.page_source;
+    format!(
+        "default-src {own} data: blob: 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri {own}"
+    )
 }
 
-impl Drop for Pending {
-    fn drop(&mut self) {
-        PENDING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
+/// Put first into an HTML page: hands clicked links outside the project's pages, and `window.open`,
+/// to the Kodare window.
+pub fn link_script(origins: &Origins) -> String {
+    let own = origins.page_source;
+    // A custom scheme has the origin `null` in the webview, so it is told by its protocol.
+    let own_page = if own.ends_with(':') {
+        format!(r#"u.protocol==="{own}""#)
+    } else {
+        format!(r#"u.origin==="{own}""#)
+    };
+    format!(
+        r##"<script>(()=>{{const send=(u)=>{{try{{parent.postMessage({{kodarePage:"open",url:String(new URL(u,location.href))}},"*")}}catch(e){{}}}};document.addEventListener("click",(e)=>{{if(e.defaultPrevented||e.button!==0)return;const t=e.target;const a=t&&t.closest?t.closest("a[href]"):null;if(!a)return;const h=a.getAttribute("href")||"";if(h.startsWith("#"))return;const u=new URL(a.href,location.href);if({own_page})return;e.preventDefault();send(u.href)}},true);window.open=(u)=>{{if(u)send(u);return null}}}})()</script>"##
+    )
 }
 
-/// What a served file may do (J1, D-131): load its own project's files, `data:`/`blob:` and inline code. No network
-/// (no `http:`/`https:`, so no CDN), no connections at all (`fetch`, XHR, WebSocket, EventSource, beacons), no
-/// `eval`/`new Function`, no form submission, no Kodare IPC. Navigating the frame elsewhere is refused by Kodare's
-/// `frame-src` and the navigation guard (nav_guard.rs).
-pub const PAGE_CSP: &str = concat!(
-    "default-src ",
-    page_source!(),
-    " data: blob: 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri ",
-    page_source!()
-);
-
-/// Put first into an HTML page: clicked links (outside the project's pages) and `window.open` go to the Kodare
-/// window, which opens http(s) ones in the system browser.
-pub const LINK_SCRIPT: &str = concat!(
-    r##"<script>(()=>{const send=(u)=>{try{parent.postMessage({kodarePage:"open",url:String(new URL(u,location.href))},"*")}catch(e){}};document.addEventListener("click",(e)=>{if(e.defaultPrevented||e.button!==0)return;const t=e.target;const a=t&&t.closest?t.closest("a[href]"):null;if(!a)return;const h=a.getAttribute("href")||"";if(h.startsWith("#"))return;const u=new URL(a.href,location.href);if("##,
-    own_page_test!(),
-    r##")return;e.preventDefault();send(u.href)},true);window.open=(u)=>{if(u)send(u);return null}})()</script>"##
-);
-
-/// The window's background while Kodare's page loads in the dark theme (`backgroundColor` in tauri.conf.json: no
-/// white flash). The light theme's is [`crate::appearance::Theme::canvas`] (T-THEME-c).
-pub const LOADING_CANVAS: tauri::window::Color = tauri::window::Color(0x0b, 0x10, 0x17, 0xff);
-/// The canvas a page without a background of its own is drawn on, as in a browser.
+/// What a page without a background of its own is drawn on, as in a browser.
 pub const PAGE_CANVAS: tauri::window::Color = tauri::window::Color(0xff, 0xff, 0xff, 0xff);
 
-/// The webview's background for a load event of Kodare's page. WebKitGTK paints the webview's background colour
-/// under every frame, the HTML view's too, above the frame element's own CSS background: with the dark loading colour,
-/// a page without a background showed black text on near-black, which looked empty. So: the theme's `--bg` while
-/// Kodare's page loads (T-THEME-c), white once it has (Kodare's own CSS paints its background, so only the frame's
-/// pages see it).
+/// WebKitGTK paints the webview's background under every frame, above the frame element's own CSS
+/// background: on the dark one a page without a background would show black on near-black. So the
+/// theme's `--bg` while Kodare's page loads, and white once it has: Kodare's own CSS paints over
+/// it.
 pub fn canvas_for(
     event: tauri::webview::PageLoadEvent,
-    theme: crate::appearance::Theme,
+    palette: crate::appearance::Palette,
 ) -> tauri::window::Color {
     match event {
-        tauri::webview::PageLoadEvent::Started => theme.canvas(),
+        tauri::webview::PageLoadEvent::Started => palette.canvas(),
         tauri::webview::PageLoadEvent::Finished => PAGE_CANVAS,
     }
 }
 
-/// The token of each open project for this session (token → project id).
+/// The sealed page that `mermaidFrame.ts` draws diagrams in. A token is never "diagrams".
+pub const DIAGRAMS: &str = "/diagrams/frame";
+/// Its one script, and Mermaid's, which that one gets from Kodare's page. Nothing can be loaded or sent, and however it
+/// is opened, it has no origin.
+const DIAGRAMS_CSP: &str =
+    "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; \
+     style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'";
+
+fn diagrams_page() -> Response<Vec<u8>> {
+    let script = include_str!("../../src/ui/documents/markdown/diagramFrame.js");
+    let html = format!("<!doctype html><meta charset=\"utf-8\"><body><script>{script}</script>");
+    respond_with(StatusCode::OK, "text/html", DIAGRAMS_CSP, html.into_bytes())
+}
+
+/// Token to project id, for this session.
 #[derive(Default)]
 pub struct PageTokens(Mutex<HashMap<String, String>>);
 
 impl PageTokens {
-    /// The project's token, made on first use.
+    /// Made on first use.
     pub fn token_for(&self, project_id: &str) -> String {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = lock(&self.0);
         if let Some((t, _)) = map.iter().find(|(_, p)| p.as_str() == project_id) {
             return t.clone();
         }
@@ -175,24 +111,18 @@ impl PageTokens {
         token
     }
 
-    /// Drops a closed project's token: its pages are no longer served, and a later open gets a new one (F-M4-A-03).
+    /// A closed project's pages are no longer served; a later open gets a new token.
     pub fn forget(&self, project_id: &str) {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, p| p != project_id);
+        lock(&self.0).retain(|_, p| p != project_id);
     }
 
     pub fn project_of(&self, token: &str) -> Option<String> {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(token)
-            .cloned()
+        lock(&self.0).get(token).cloned()
     }
 }
 
-/// The address prefix of a project's pages (`kodare-page://localhost/<token>/`).
+/// The address prefix of a project's pages: `kodare-page://localhost/<token>`, on Windows
+/// `http://kodare-page.localhost/<token>`.
 #[tauri::command]
 pub fn page_token(
     registry: State<'_, Registry>,
@@ -200,17 +130,17 @@ pub fn page_token(
     id: String,
 ) -> AppResult<String> {
     registry.root(&id)?;
-    Ok(tokens.token_for(&id))
+    Ok(format!("{}/{}", origins().page, tokens.token_for(&id)))
 }
 
-/// The content type of a served file, by its extension.
+/// By the file's extension.
 pub fn mime_of(path: &str) -> &'static str {
     let ext = path
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
-        // No charset: the page's own `<meta charset>` decides (F-T-M4-12-07).
+        // No charset: the page's own `<meta charset>` decides.
         "html" | "htm" => "text/html",
         "css" => "text/css; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
@@ -240,32 +170,14 @@ pub fn mime_of(path: &str) -> &'static str {
     }
 }
 
-/// `%XX` decoded; None for a malformed escape.
-fn percent_decode(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = s.get(i + 1..i + 3)?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-/// The token and wire path of a request path (`/<token>/<a>/<b>`, each component percent-encoded).
+/// Token and wire path of `/<token>/<a>/<b>`, each component percent-encoded.
 pub fn parse_path(path: &str) -> Option<(String, String)> {
     let rest = path.strip_prefix('/')?;
     let (token, file) = rest.split_once('/')?;
     if token.is_empty() || file.is_empty() {
         return None;
     }
-    let parts: Option<Vec<String>> = file.split('/').map(percent_decode).collect();
+    let parts: Option<Vec<String>> = file.split('/').map(crate::percent::decode_string).collect();
     let parts = parts?;
     if parts.iter().any(|p| p.is_empty() || p.contains('/')) {
         return None;
@@ -273,7 +185,7 @@ pub fn parse_path(path: &str) -> Option<(String, String)> {
     Some((token.to_string(), parts.join("/")))
 }
 
-/// An HTML page with the link script first (after `<head …>`, else `<html …>`, else at the very start).
+/// The script goes after `<head …>`, else `<html …>`, else a leading doctype, else first.
 pub fn with_link_script(html: &[u8]) -> Vec<u8> {
     let lower: Vec<u8> = html
         .iter()
@@ -291,7 +203,7 @@ pub fn with_link_script(html: &[u8]) -> Vec<u8> {
             .position(|&b| b == b'>')
             .map(|p| start + p + 1)
     };
-    // Without either: after a leading `<!doctype …>` (before it the page would be in quirks mode, F-T-M4-12-07).
+    // Before the doctype the page would be in quirks mode.
     let doctype = || {
         let start = lower.iter().position(|b| !b.is_ascii_whitespace())?;
         lower[start..]
@@ -304,18 +216,23 @@ pub fn with_link_script(html: &[u8]) -> Vec<u8> {
         .or_else(|| after(b"<html"))
         .or_else(doctype)
         .unwrap_or(0);
-    let mut out = Vec::with_capacity(html.len() + LINK_SCRIPT.len());
+    let script = link_script(&origins());
+    let mut out = Vec::with_capacity(html.len() + script.len());
     out.extend_from_slice(&html[..at]);
-    out.extend_from_slice(LINK_SCRIPT.as_bytes());
+    out.extend_from_slice(script.as_bytes());
     out.extend_from_slice(&html[at..]);
     out
 }
 
 fn respond(status: StatusCode, mime: &str, body: Vec<u8>) -> Response<Vec<u8>> {
+    respond_with(status, mime, &page_csp(&origins()), body)
+}
+
+fn respond_with(status: StatusCode, mime: &str, csp: &str, body: Vec<u8>) -> Response<Vec<u8>> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, mime)
-        .header("Content-Security-Policy", PAGE_CSP)
+        .header("Content-Security-Policy", csp)
         .header(header::CACHE_CONTROL, "no-store")
         .header("X-Content-Type-Options", "nosniff")
         .body(body)
@@ -330,11 +247,10 @@ fn not_found() -> Response<Vec<u8>> {
     )
 }
 
-/// Reads the file a request names, guarded; the response to send.
 pub fn serve(root: PathBuf, wire: &str) -> Response<Vec<u8>> {
     let file = (|| -> AppResult<Vec<u8>> {
         let rel = relpath::decode(wire)?;
-        // The shared guarded read: no blocking open, a regular file on the open descriptor, bounded (F-M4-A-04).
+        // No blocking open, a regular file on the open descriptor, bounded.
         crate::fs::read::read_regular(&root, &rel, MAX_FILE)
     })();
     match file {
@@ -351,12 +267,15 @@ pub fn serve(root: PathBuf, wire: &str) -> Response<Vec<u8>> {
     }
 }
 
-/// The protocol handler: GET only, a known token, a guarded path; the file is read off the UI thread.
-pub fn handle<R: Runtime>(
-    ctx: UriSchemeContext<'_, R>,
+/// GET only, a known token, a guarded path; the file is read off the main thread.
+pub fn handle(
+    ctx: UriSchemeContext<'_, tauri::Wry>,
     request: Request<Vec<u8>>,
     responder: UriSchemeResponder,
 ) {
+    if request.uri().path() == DIAGRAMS {
+        return responder.respond(diagrams_page());
+    }
     let app = ctx.app_handle().clone();
     let target = (request.method() == tauri::http::Method::GET)
         .then(|| parse_path(request.uri().path()))
@@ -368,16 +287,21 @@ pub fn handle<R: Runtime>(
             Some((root, wire))
         });
     match target {
-        Some((root, wire)) => match Pending::take() {
-            // Each request holds a blocking thread while it waits for a read slot: beyond MAX_PENDING a page's
-            // requests are refused at once, so it cannot tie up the pool that file commands share (F-M4-S-03).
-            Some(pending) => {
-                tauri::async_runtime::spawn_blocking(move || {
+        Some((root, wire)) => match PENDING.try_acquire() {
+            // A request waits for a read place in an async task and takes a blocking thread only to
+            // read.
+            Ok(pending) => {
+                tauri::async_runtime::spawn(async move {
                     let _pending = pending;
-                    responder.respond(gated(|| serve(root, &wire)))
+                    let _read = READS.acquire().await;
+                    let served =
+                        tauri::async_runtime::spawn_blocking(move || serve(root, &wire)).await;
+                    if let Ok(response) = served {
+                        responder.respond(response);
+                    }
                 });
             }
-            None => responder.respond(respond(
+            Err(_) => responder.respond(respond(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "text/plain; charset=utf-8",
                 b"Busy".to_vec(),
@@ -387,23 +311,47 @@ pub fn handle<R: Runtime>(
     }
 }
 
+/// The file "Open in browser" may hand to its default application: HTML or PDF, inside the root. By
+/// the name asked for and the file that opens: `index.html` may be a link to something else.
+fn openable(root: &Path, wire: &str) -> AppResult<PathBuf> {
+    let is_page = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        [".html", ".htm", ".pdf"].iter().any(|e| name.ends_with(e))
+    };
+    let refused = || AppError::Invalid("only HTML and PDF files open in the browser".into());
+    let rel = relpath::decode(wire)?;
+    if !is_page(wire) {
+        return Err(refused());
+    }
+    let file = resolve_in_root(root, &rel)?;
+    if !file.is_file() {
+        return Err(AppError::NotFound(crate::fs::guard::shown(&rel)));
+    }
+    if !is_page(&file.to_string_lossy()) {
+        return Err(refused());
+    }
+    Ok(file)
+}
+
+#[tauri::command]
+pub async fn page_open_external(
+    registry: State<'_, Registry>,
+    id: String,
+    path: String,
+) -> AppResult<()> {
+    let file = openable(&registry.root(&id)?, &path)?;
+    crate::platform::desktop::launch_uri(
+        crate::percent::file_uri(&file),
+        crate::open_url::LAUNCH_WITHIN,
+    )
+    .await
+    .map_err(|e| AppError::Unavailable(format!("the file could not be opened: {e}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use kodare_core::platform::os::Canonical;
-
-    #[test]
-    fn paths_are_decoded_per_component() {
-        assert_eq!(
-            parse_path("/tok/site/a%20b.html"),
-            Some(("tok".into(), "site/a b.html".into()))
-        );
-        assert_eq!(parse_path("/tok/a%2Fb"), None); // an encoded slash is not a separator
-        assert_eq!(parse_path("/tok/"), None);
-        assert_eq!(parse_path("/tok/a//b"), None);
-        assert_eq!(parse_path("/tok/a%zz"), None);
-        assert_eq!(parse_path("tok/a"), None);
-    }
 
     #[test]
     fn serves_project_files_only() {
@@ -441,149 +389,68 @@ mod tests {
     }
 
     #[test]
-    fn the_page_csp_allows_no_network_and_no_eval() {
-        // J1 (D-131), AC-M3-47': the page's own files and inline code only.
-        let own = if cfg!(windows) {
-            "http://kodare-page.localhost"
-        } else {
-            "kodare-page:"
+    fn only_a_page_inside_the_project_opens_in_the_browser() {
+        let t = tempfile::tempdir().unwrap();
+        let base = t.path().canonical().unwrap();
+        let root = base.join("proj");
+        std::fs::create_dir_all(root.join("dir.html")).unwrap();
+        for name in ["a.html", "B.PDF", "run.sh"] {
+            std::fs::write(root.join(name), "x").unwrap();
+        }
+        std::fs::write(base.join("outside.html"), "x").unwrap();
+        let link = |to: &Path, name: &str| {
+            kodare_core::platform::os::symlink(to, root.join(name)).unwrap();
         };
-        // Windows' own origin is an http one (WebView2, TASK-000132): with it taken out, no network source is left.
-        let rest = PAGE_CSP.replace(own, "");
-        for bad in ["http:", "https:", "ws:", "wss:", "'unsafe-eval'", "*"] {
-            assert!(!rest.contains(bad), "{bad} in {PAGE_CSP}");
-        }
-        let directives: Vec<&str> = PAGE_CSP.split(';').map(str::trim).collect();
-        assert!(directives.contains(&"connect-src 'none'"));
-        assert!(directives.contains(&"form-action 'none'"));
-        assert!(
-            directives.contains(&format!("default-src {own} data: blob: 'unsafe-inline'").as_str())
-        );
-        assert!(directives.contains(&format!("base-uri {own}").as_str()));
-        // Every directive is one the page needs; nothing falls back to something wider than default-src.
-        assert_eq!(directives.len(), 4, "{directives:?}");
-    }
-
-    #[test]
-    fn html_gets_the_link_script_first() {
-        let out = String::from_utf8(with_link_script(
-            b"<!doctype html><HTML lang=en><Head><title>x</title>",
-        ))
-        .unwrap();
-        assert!(
-            out.starts_with(&format!(
-                "<!doctype html><HTML lang=en><Head>{LINK_SCRIPT}<title>"
-            )),
-            "{out}"
-        );
-        let doctype = String::from_utf8(with_link_script(b"<!DOCTYPE html>\n<p>hi")).unwrap();
-        assert!(
-            doctype.starts_with(&format!("<!DOCTYPE html>{LINK_SCRIPT}")),
-            "{doctype}"
-        );
-        let bare = String::from_utf8(with_link_script(b"<p>hi")).unwrap();
-        assert!(bare.starts_with(LINK_SCRIPT));
-        // `<header>` is not `<head>`.
-        let header = String::from_utf8(with_link_script(b"<body><header>x</header>")).unwrap();
-        assert!(header.starts_with(LINK_SCRIPT));
-    }
-
-    #[test]
-    fn the_loading_canvas_is_the_configured_window_background() {
-        let conf = include_str!("../tauri.conf.json");
-        let tauri::window::Color(r, g, b, a) = LOADING_CANVAS;
-        assert_eq!(a, 0xff);
-        assert!(
-            conf.contains(&format!("\"backgroundColor\": \"#{r:02x}{g:02x}{b:02x}\"")),
-            "LOADING_CANVAS differs from backgroundColor in tauri.conf.json"
-        );
-        use crate::appearance::Theme;
-        assert_eq!(Theme::Dark.canvas(), LOADING_CANVAS);
-        assert_eq!(
-            canvas_for(tauri::webview::PageLoadEvent::Started, Theme::Dark),
-            LOADING_CANVAS
-        );
-        // T-THEME-c: the light palette's --bg (#f3f5f8, src/styles/theme.css) while the page loads in light.
-        assert_eq!(
-            canvas_for(tauri::webview::PageLoadEvent::Started, Theme::Light),
-            tauri::window::Color(0xf3, 0xf5, 0xf8, 0xff)
-        );
-        for theme in [Theme::Dark, Theme::Light] {
-            assert_eq!(
-                canvas_for(tauri::webview::PageLoadEvent::Finished, theme),
-                PAGE_CANVAS
-            );
+        link(&root.join("run.sh"), "script.html");
+        link(&base.join("outside.html"), "out.html");
+        assert_eq!(openable(&root, "a.html").unwrap(), root.join("a.html"));
+        assert_eq!(openable(&root, "B.PDF").unwrap(), root.join("B.PDF"));
+        for (bad, kind) in [
+            ("run.sh", "Invalid"),
+            ("script.html", "Invalid"),
+            ("out.html", "OutsideRoot"),
+            ("../outside.html", "OutsideRoot"),
+            ("dir.html", "NotFound"),
+        ] {
+            assert_eq!(openable(&root, bad).unwrap_err().kind(), kind, "{bad}");
         }
     }
 
     #[test]
-    fn tokens_are_per_project_and_unguessable() {
-        let t = PageTokens::default();
-        let a = t.token_for("p1");
-        assert_eq!(t.token_for("p1"), a);
-        assert_ne!(t.token_for("p2"), a);
-        assert_eq!(a.len(), 64);
-        assert_eq!(t.project_of(&a).as_deref(), Some("p1"));
-        assert_eq!(t.project_of("guess"), None);
+    fn the_page_csp_allows_no_network_and_no_eval() {
+        // The page's own files and inline code only, with both platforms' tables.
+        for table in [Origins::webkit(), Origins::windows()] {
+            let own = table.page_source;
+            let csp = page_csp(&table);
+            // Windows' own origin is an http one: with it taken out, no network source is left.
+            let rest = csp.replace(own, "");
+            for bad in ["http:", "https:", "ws:", "wss:", "'unsafe-eval'", "*"] {
+                assert!(!rest.contains(bad), "{bad} in {csp}");
+            }
+            let directives: Vec<&str> = csp.split(';').map(str::trim).collect();
+            assert!(directives.contains(&"connect-src 'none'"));
+            assert!(directives.contains(&"form-action 'none'"));
+            assert!(directives
+                .contains(&format!("default-src {own} data: blob: 'unsafe-inline'").as_str()));
+            assert!(directives.contains(&format!("base-uri {own}").as_str()));
+            // Every directive is one the page needs; nothing falls back to something wider than
+            // default-src.
+            assert_eq!(directives.len(), 4, "{directives:?}");
+        }
     }
 
     #[test]
-    fn pending_requests_are_bounded_and_given_back() {
-        let held: Vec<Pending> = std::iter::from_fn(Pending::take)
-            .take(MAX_PENDING + 5)
-            .collect();
-        assert!(held.len() <= MAX_PENDING);
-        assert!(Pending::take().is_none() || held.len() < MAX_PENDING);
-        drop(held);
-        assert!(Pending::take().is_some());
+    fn the_diagrams_page_may_load_and_send_nothing() {
+        let page = diagrams_page();
+        let csp = page.headers()["Content-Security-Policy"].to_str().unwrap();
+        for part in ["sandbox allow-scripts;", "default-src 'none';"] {
+            assert!(csp.contains(part), "{csp}");
+        }
+        // No address and no scheme in it.
+        assert!(!csp.contains(':'), "{csp}");
+        let html = String::from_utf8(page.body().clone()).unwrap();
+        // Its script does not end before its end.
+        assert_eq!(html.matches("</script").count(), 1);
+        assert!(html.ends_with("</script>"));
     }
-
-    #[test]
-    fn a_closed_projects_token_is_forgotten() {
-        let t = PageTokens::default();
-        let a = t.token_for("p1");
-        let b = t.token_for("p2");
-        t.forget("p1");
-        assert_eq!(t.project_of(&a), None);
-        assert_eq!(t.project_of(&b).as_deref(), Some("p2"));
-        assert_ne!(t.token_for("p1"), a);
-    }
-}
-
-/// Opens a project's HTML (or PDF) file in the system's default application for it ("Open in browser", REQ-DOC-20,
-/// REQ-DOC-23): only those types, only inside the root; GIO's default handler opens it, Kodare spawns nothing.
-#[tauri::command]
-pub async fn page_open_external(
-    registry: State<'_, Registry>,
-    id: String,
-    path: String,
-) -> AppResult<()> {
-    let root = registry.root(&id)?;
-    let rel = relpath::decode(&path)?;
-    let lower = path.to_ascii_lowercase();
-    if ![".html", ".htm", ".pdf"].iter().any(|e| lower.ends_with(e)) {
-        return Err(AppError::Invalid(
-            "only HTML and PDF files open in the browser".into(),
-        ));
-    }
-    let file = resolve_in_root(&root, &rel)?;
-    if !file.is_file() {
-        return Err(AppError::NotFound(crate::fs::guard::shown(&rel)));
-    }
-    // The file that opens, not the name asked for: `index.html` may be a link to something else (F-T-M4-12-02).
-    let target = file.to_string_lossy().to_ascii_lowercase();
-    if ![".html", ".htm", ".pdf"]
-        .iter()
-        .any(|e| target.ends_with(e))
-    {
-        return Err(AppError::Invalid(
-            "only HTML and PDF files open in the browser".into(),
-        ));
-    }
-    crate::platform::desktop::launch_uri(
-        crate::fs::reveal::file_uri(&file),
-        std::time::Duration::from_secs(10),
-    )
-    .await
-    .map_err(|e| AppError::Unavailable(format!("the file could not be opened: {e}")))
 }

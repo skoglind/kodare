@@ -1,10 +1,9 @@
-//! Small helpers the Windows twins share (TASK-000132): wide strings, the user a process runs as, COM on a thread.
-//! Not used by `kodare-statusline` (its included files are self-contained).
+//! Small helpers the Windows twins share.
 
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
+pub use kodare_core::platform::handle::{owned, raw};
 use windows_sys::Win32::Foundation::{LocalFree, HANDLE};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
@@ -17,35 +16,18 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
-/// `s` as a NUL-terminated UTF-16 string.
+/// NUL-terminated.
 pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// The UTF-16 text in `buf` up to its first NUL (or all of it).
+/// Up to its first NUL, or all of it.
 pub fn from_wide(buf: &[u16]) -> OsString {
     let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
     OsString::from_wide(&buf[..end])
 }
 
-/// Owns `h` when it is a real handle (not null, not `INVALID_HANDLE_VALUE`).
-///
-/// # Safety
-/// `h` is null, `INVALID_HANDLE_VALUE`, or a handle the caller owns and hands over (nothing else closes it).
-pub unsafe fn owned(h: HANDLE) -> Option<OwnedHandle> {
-    if h.is_null() || h == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-        return None;
-    }
-    // SAFETY: the caller's contract.
-    Some(unsafe { OwnedHandle::from_raw_handle(h) })
-}
-
-/// The raw handle of `h` for a call.
-pub fn raw(h: &OwnedHandle) -> HANDLE {
-    h.as_raw_handle()
-}
-
-/// The user (SID, as bytes) of the process behind `process` (a handle with query access).
+/// Its SID, as bytes; `process` needs query access.
 fn token_user(process: HANDLE) -> Option<Vec<u8>> {
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: a process handle and a writable handle slot.
@@ -87,20 +69,20 @@ fn token_user(process: HANDLE) -> Option<Vec<u8>> {
     Some(unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), n) }.to_vec())
 }
 
-/// The user this process runs as (its SID's bytes).
+/// The SID's bytes.
 pub fn own_user() -> Option<Vec<u8>> {
     // SAFETY: the pseudo handle of this process; it needs no closing.
     token_user(unsafe { GetCurrentProcess() })
 }
 
-/// The user process `pid` runs as; None when it is gone or its token cannot be read (another user's).
+/// None when it is gone or its token cannot be read (another user's).
 pub fn user_of(pid: u32) -> Option<Vec<u8>> {
     // SAFETY: OpenProcess has no memory preconditions; its handle is fresh and ours.
     let h = unsafe { owned(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)) }?;
     token_user(raw(&h))
 }
 
-/// Whether process `pid` runs as this process's user.
+/// As this process's user.
 pub fn same_user(pid: u32) -> bool {
     match (own_user(), user_of(pid)) {
         (Some(me), Some(them)) => me == them,
@@ -108,7 +90,7 @@ pub fn same_user(pid: u32) -> bool {
     }
 }
 
-/// A SID's text form (`S-1-5-21-…`).
+/// `S-1-5-21-…`.
 pub fn sid_string(sid: &[u8]) -> Option<String> {
     let mut text: *mut u16 = std::ptr::null_mut();
     // SAFETY: `sid` holds a valid SID (from `token_user`); the call allocates `text`, freed below with LocalFree.
@@ -124,13 +106,13 @@ pub fn sid_string(sid: &[u8]) -> Option<String> {
     Some(out)
 }
 
-/// COM on this thread (single-threaded apartment, as the shell's calls want) for as long as it lives.
+/// A single-threaded apartment, as the shell's calls want, for as long as it lives.
 pub struct Com {
     owned: bool,
 }
 
 impl Com {
-    /// Initialises COM here; a thread already in another apartment keeps it (the shell calls work there too).
+    /// A thread already in another apartment keeps it: the shell calls work there too.
     pub fn init() -> Com {
         // SAFETY: CoInitializeEx with a null reserved pointer; balanced by CoUninitialize on drop when it succeeded.
         let hr = unsafe {
@@ -152,7 +134,7 @@ impl Drop for Com {
     }
 }
 
-/// An HRESULT as text (`0x80070002` and the system's message for it).
+/// `0x80070002` and the system's message for it.
 pub fn hresult(hr: i32) -> String {
     format!(
         "{} (0x{:08X})",
@@ -161,7 +143,6 @@ pub fn hresult(hr: i32) -> String {
     )
 }
 
-/// A registry hive.
 #[derive(Debug, Clone, Copy)]
 pub enum Hive {
     CurrentUser,
@@ -178,7 +159,7 @@ impl Hive {
     }
 }
 
-/// A `REG_DWORD` value of `subkey` under `root`; None when it is missing.
+/// A `REG_DWORD`; None when it is missing.
 pub fn reg_dword(root: Hive, subkey: &str, value: &str) -> Option<u32> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_DWORD};
     let (subkey, value) = (wide(subkey), wide(value));
@@ -199,7 +180,7 @@ pub fn reg_dword(root: Hive, subkey: &str, value: &str) -> Option<u32> {
     (rc == 0).then_some(data)
 }
 
-/// A `REG_SZ` value of `subkey` under `root`; None when it is missing.
+/// A `REG_SZ`; None when it is missing.
 pub fn reg_string(root: Hive, subkey: &str, value: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
     let (subkey, value) = (wide(subkey), wide(value));

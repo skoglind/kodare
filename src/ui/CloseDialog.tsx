@@ -1,8 +1,4 @@
-// The close questions (T-M4-06, AC-M4-09..11): unsaved documents (Save all / Discard / Cancel), running jobs
-// (Close anyway / Cancel) and, once the close is confirmed, Claude's status being saved (Close now / Cancel, T-M4-15)
-// — or, when that save timed out or could not be asked, why (T-SAFE-01, AC-M4-27). The flow and its answers are in
-// src/state/closeFlow.ts.
-import { useId, useRef } from "react";
+import { useId, useRef, useState } from "react";
 import { useStore } from "zustand";
 import type {
   CloseAnswer,
@@ -11,34 +7,104 @@ import type {
   SavingItem,
   UnsavedItem,
 } from "../state/closeFlow";
-import { SAVE_MAX_MS } from "../terminal/claudeWorklog";
-import { DialogButton, DialogCard } from "./common/DialogCard";
+import { agentOf, commonName } from "../state/agents";
+import { Button } from "./common/Button";
+import { ConfirmCard, DialogCard } from "./common/DialogCard";
+import { SaveQuestion } from "./common/SaveQuestion";
+import { afterLogout, ENDS_WITH_LOGOUT } from "./settings/OnCloseSection";
 
-const TERMINAL_NAMES = {
-  claude: "Claude Code terminal",
-  personal: "Personal terminal",
-  // TASK-000117: the shell at the bottom of the Documents window.
-  documents: "Documents window terminal",
-} as const;
+const terminalName = ({ projectId, role }: JobItem): string =>
+  `${role === "claude" ? agentOf(projectId).name : "Personal"} terminal`;
 
-/** What runs in a listed terminal; an idle Claude Code is listed for its unsent prompt text (PR-B-13). */
+/** An idle agent is listed for its unsent prompt text. */
 const jobText = (item: JobItem): string =>
   item.unsent
-    ? "Claude Code, unsent text in the prompt"
+    ? `${agentOf(item.projectId).name}, ${item.unsent === "maybe" ? "maybe " : ""}unsent text in the prompt`
     : item.claude
-      ? "Claude Code"
+      ? agentOf(item.projectId).name
       : "a running program";
 
-/** What happened to one project's status save. */
 function outcomeText(item: SavingItem): string {
   switch (item.outcome) {
     case "saved":
       return "saved";
-    case "timeout":
-      return `not saved: Claude Code did not finish within ${SAVE_MAX_MS / 60_000} minutes`;
+    case "notWritten":
+      return "asked, but the worklog was not written";
     default:
-      return `not asked: ${item.reason ?? "Claude Code could not be asked"}`;
+      return `not asked: ${item.reason ?? `${agentOf(item.projectId).name} could not be asked`}`;
   }
+}
+
+function Jobs({ items, named }: { items: readonly JobItem[]; named: boolean }) {
+  return (
+    <ul className="dialog__list" aria-label="Running jobs">
+      {items.map((item) => (
+        <li key={`${item.projectId}\0${item.role}`}>
+          {named && `${item.project}: `}
+          {terminalName(item)} ({jobText(item)})
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function GoOnQuestion({
+  titleId,
+  items,
+  projects,
+  remember: canRemember,
+  onAnswer,
+}: {
+  titleId: string;
+  items: readonly JobItem[];
+  projects: readonly string[];
+  remember: boolean;
+  onAnswer(answer: CloseAnswer, remember?: boolean): void;
+}) {
+  const [ticked, setTicked] = useState(false);
+  const remember = canRemember && ticked;
+  const cancel = () => onAnswer("cancel");
+  const agents = items.flatMap((i) => (i.claude ? [i.projectId] : []));
+  const claude = agents.length > 0;
+  const saves = agents.some((id) => agentOf(id).abilities.told);
+  const name = commonName(agents, "Each agent");
+  return (
+    <DialogCard
+      modal
+      titleId={titleId}
+      title="Keep the terminals running when Kodare closes?"
+      onEscape={cancel}
+      actions={
+        <>
+          <Button kind="primary" onClick={() => onAnswer("keep", remember)}>
+            Keep running
+          </Button>
+          <Button onClick={() => onAnswer("end", remember)}>
+            {saves ? "Save and end" : "End them"}
+          </Button>
+          <Button autoFocus onClick={cancel}>
+            Cancel
+          </Button>
+        </>
+      }
+    >
+      <Jobs items={items} named={projects.length > 1} />
+      <p>
+        {claude
+          ? `${name} goes on working and uses your quota${agents.some((id) => agentOf(id).abilities.usage) ? ", within your usage rules" : ""}. The icon beside the clock shows it and ends it.`
+          : "The programs run on without a window. The icon beside the clock shows them and ends them."}
+      </p>
+      <p className="dialog__note">
+        {claude ? `${ENDS_WITH_LOGOUT} ${afterLogout(name)}` : ENDS_WITH_LOGOUT}
+      </p>
+      {canRemember && (
+        <label className="dialog__choice">
+          <input type="checkbox" checked={ticked} onChange={(e) => setTicked(e.target.checked)} />
+          {projects.length > 1 ? "Remember for these projects" : "Remember for this project"}
+        </label>
+      )}
+    </DialogCard>
+  );
 }
 
 export function CloseDialog({ flow }: { flow: CloseFlowStoreApi }) {
@@ -46,14 +112,14 @@ export function CloseDialog({ flow }: { flow: CloseFlowStoreApi }) {
   const busy = useStore(flow, (s) => s.busy);
   const answer = useStore(flow, (s) => s.answer);
   const titleId = useId();
-  // Where the focus was before the questions: it goes back there when they are cancelled (F-T-M4-06-09).
   const before = useRef<HTMLElement | null>(null);
-  // Taken while rendering the opening question: the dialog's autofocus moves the focus before any effect runs.
+  // Taken while rendering: the dialog's autofocus moves the focus before any effect runs.
   if (question !== null && before.current === null && document.activeElement instanceof HTMLElement)
     before.current = document.activeElement;
   else if (question === null && !busy) before.current = null;
-  const reply = (a: CloseAnswer) => {
-    answer(a);
+  const reply = (a: CloseAnswer, remember?: boolean) => {
+    if (remember) answer(a, true);
+    else answer(a);
     if (a === "cancel") {
       const back = before.current;
       before.current = null;
@@ -65,30 +131,23 @@ export function CloseDialog({ flow }: { flow: CloseFlowStoreApi }) {
   if (!question) return null;
   const cancel = () => reply("cancel");
   const projects = new Set(question.items.map((i) => i.projectId));
-  // The project is named when the window closes, or always in the title when one project closes.
   const named = question.window && projects.size > 1;
   const project = question.items[0]?.project ?? "";
-  if (question.kind === "saving" && question.items.some((i) => i.outcome !== undefined)) {
+  if (
+    question.kind === "saving" &&
+    question.items.some((i) => i.outcome !== undefined && i.outcome !== "saved")
+  ) {
     return (
-      <DialogCard
+      <ConfirmCard
         modal
         tone="warning"
         titleId={titleId}
-        title="Claude's status was not saved"
-        onEscape={cancel}
-        actions={
-          <>
-            <DialogButton kind="danger" onClick={() => reply("close")}>
-              Close now
-            </DialogButton>
-            {/* The safe answer has the focus: Enter closes nothing. */}
-            <DialogButton autoFocus onClick={cancel}>
-              Cancel
-            </DialogButton>
-          </>
-        }
+        title="The worklog was not saved"
+        confirm="Close now"
+        onConfirm={() => reply("close")}
+        onCancel={cancel}
       >
-        <ul className="dialog__list" aria-label="Claude's status">
+        <ul className="dialog__list" aria-label="Worklogs">
           {question.items.map((item) => (
             <li key={item.projectId}>
               {item.project}: {outcomeText(item)}
@@ -96,85 +155,89 @@ export function CloseDialog({ flow }: { flow: CloseFlowStoreApi }) {
           ))}
         </ul>
         <p>
-          Nothing more is typed into Claude Code. Cancel keeps it running; closing ends it without
-          that save.
+          Closing now ends {commonName(question.items.map((i) => i.projectId))} without saving it.
         </p>
-      </DialogCard>
+      </ConfirmCard>
     );
   }
   if (question.kind === "saving") {
     return (
-      <DialogCard
+      <ConfirmCard
         modal
         tone="info"
         titleId={titleId}
-        title="Saving Claude's status…"
-        onEscape={cancel}
-        actions={
-          <>
-            <DialogButton kind="danger" onClick={() => reply("close")}>
-              Close now
-            </DialogButton>
-            {/* The safe answer has the focus: Enter closes nothing. */}
-            <DialogButton autoFocus onClick={cancel}>
-              Cancel
-            </DialogButton>
-          </>
-        }
+        title="Saving the worklog…"
+        confirm="Close now"
+        onConfirm={() => reply("close")}
+        onCancel={cancel}
       >
-        <p role="status">
-          Claude Code is bringing its worklog up to date before{" "}
-          {question.window ? "Kodare closes" : `${project} closes`}.
-        </p>
+        <p role="status">{question.window ? "Kodare" : project} closes when it is done.</p>
         {named && (
           <ul className="dialog__list" aria-label="Projects">
             {question.items.map((item) => (
-              <li key={item.projectId}>{item.project}</li>
+              <li key={item.projectId}>
+                {item.project}: {item.outcome ?? "saving…"}
+              </li>
             ))}
           </ul>
         )}
-      </DialogCard>
+      </ConfirmCard>
     );
   }
-  if (question.kind === "unsaved") {
+  if (question.kind === "unanswered") {
     return (
-      <DialogCard
+      <ConfirmCard
         modal
-        tone="warning"
+        tone="danger"
         titleId={titleId}
-        title={
-          question.window
-            ? "Save changes before closing?"
-            : `Save changes before closing ${project}?`
-        }
-        onEscape={() => !busy && cancel()}
-        actions={
-          <>
-            <DialogButton kind="accent" autoFocus disabled={busy} onClick={() => reply("save")}>
-              Save all
-            </DialogButton>
-            <DialogButton disabled={busy} onClick={() => reply("discard")}>
-              Discard
-            </DialogButton>
-            <DialogButton disabled={busy} onClick={cancel}>
-              Cancel
-            </DialogButton>
-          </>
-        }
+        title={`Close ${question.window ? "Kodare" : project} without the Documents window's changes?`}
+        confirm="Close anyway"
+        onConfirm={() => reply("close")}
+        onCancel={cancel}
       >
-        <p>Not saved yet:</p>
+        <p>The Documents window did not hand over its unsaved changes. They may be lost:</p>
         <ul className="dialog__list" aria-label="Unsaved documents">
-          {question.items.map((item: UnsavedItem) => (
+          {question.items.map((item) => (
             <li key={`${item.projectId}\0${item.id}`}>
               {item.title}
               {named && <span className="dialog__note"> — {item.project}</span>}
             </li>
           ))}
         </ul>
+      </ConfirmCard>
+    );
+  }
+  if (question.kind === "goOn")
+    return (
+      <GoOnQuestion
+        titleId={titleId}
+        items={question.items}
+        projects={[...new Set(question.items.map((i) => i.project))]}
+        remember={question.remember}
+        onAnswer={reply}
+      />
+    );
+  if (question.kind === "unsaved") {
+    const save = question.items.length > 1 ? "Save all" : "Save";
+    return (
+      <SaveQuestion
+        titleId={titleId}
+        title={`Save the changes before closing ${question.window ? "Kodare" : project}?`}
+        items={question.items.map((item: UnsavedItem) => ({
+          key: `${item.projectId}\0${item.id}`,
+          text: (
+            <>
+              {item.title}
+              {named && <span className="dialog__note"> — {item.project}</span>}
+            </>
+          ),
+        }))}
+        busy={busy}
+        onAnswer={reply}
+      >
         {question.items.some((i) => /^(decision|inbox)-answer:/.test(i.id)) && (
           <p className="dialog__note">
-            A decision&apos;s answer is saved only after its own confirmation: Save all shows it
-            instead of closing.
+            {save} shows a decision&apos;s answer to confirm it, and does not close.
           </p>
         )}
         {busy && (
@@ -182,53 +245,32 @@ export function CloseDialog({ flow }: { flow: CloseFlowStoreApi }) {
             Working…
           </p>
         )}
-      </DialogCard>
+      </SaveQuestion>
     );
   }
-  // What closes: Kodare, a project, or what the question names (the Documents window, TASK-000117).
-  const subject = question.subject ?? (question.window ? "Kodare" : project);
+  const subject = question.window ? "Kodare" : project;
   const title = `Close ${subject} and end running jobs?`;
   return (
-    <DialogCard
+    <ConfirmCard
       modal
       tone="danger"
       titleId={titleId}
       title={
         question.unknown !== undefined
-          ? `Close ${question.subject ?? (question.window ? "Kodare" : "the project")} without checking for running jobs?`
+          ? `Close ${question.window ? "Kodare" : "the project"} without checking for running jobs?`
           : title
       }
-      onEscape={cancel}
-      actions={
-        <>
-          <DialogButton kind="danger" onClick={() => reply("close")}>
-            Close anyway
-          </DialogButton>
-          {/* The safe answer has the focus: Enter ends nothing. */}
-          <DialogButton autoFocus onClick={cancel}>
-            Cancel
-          </DialogButton>
-        </>
-      }
+      confirm="Close anyway"
+      onConfirm={() => reply("close")}
+      onCancel={cancel}
     >
       {question.unknown !== undefined ? (
         <p>
-          Could not check the terminals for running jobs: {question.unknown}. Closing ends whatever
-          runs in them.
+          Could not check the terminals: {question.unknown}. Closing ends whatever runs in them.
         </p>
       ) : (
-        <>
-          <p>Closing ends what runs in:</p>
-          <ul className="dialog__list" aria-label="Running jobs">
-            {question.items.map((item: JobItem) => (
-              <li key={`${item.projectId}\0${item.role}`}>
-                {named && `${item.project}: `}
-                {TERMINAL_NAMES[item.role]} ({jobText(item)})
-              </li>
-            ))}
-          </ul>
-        </>
+        <Jobs items={question.items} named={named} />
       )}
-    </DialogCard>
+    </ConfirmCard>
   );
 }

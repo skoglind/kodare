@@ -1,7 +1,6 @@
-//! Native message dialogs before Tauri runs (STAB-13, STAB-22; moved here in T-INV-84): GTK through `rfd` (its `gtk3`
-//! feature, a Linux-only dependency), shown by a second start before Tauri and its dialog plugin exist.
+//! Native message dialogs for a start before Tauri and its dialog plugin exist.
 
-/// A warning with the buttons `accept` and `reject`; true when the user chose `accept`.
+/// True when the user chose `accept`.
 pub fn ask(title: &str, description: &str, accept: &str, reject: &str) -> bool {
     let answer = rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Warning)
@@ -19,7 +18,6 @@ pub fn ask(title: &str, description: &str, accept: &str, reject: &str) -> bool {
     }
 }
 
-/// A notice with an OK button.
 pub fn inform(title: &str, description: &str) {
     let _ = rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Info)

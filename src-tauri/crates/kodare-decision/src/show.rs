@@ -1,16 +1,13 @@
-//! `show <id> [--json]`: one decision — its fields, questions and options, Claude's recommendations (marked as
-//! such), the active answer and every other version with its provenance on this machine, the proposal and the
-//! closure. `answered_by` is printed as the file states it — a claim; the provenance is what this machine recorded
-//! (T-INV-49, SEC-12, [`crate::provenance`]; it replaces D-175's "no provenance in the CLI").
+//! `show`: one decision with its answers. `answered_by` is printed as the file states it, a claim;
+//! the provenance is what this machine recorded.
 
 use std::fmt::Write as _;
 
 use kodare_core::activity::Provenance;
-use kodare_core::decisions::auto::{self, Ineligible};
 use kodare_core::decisions::model::{Decision, Priority, Question, QuestionAnswer, QuestionKind};
 use kodare_core::decisions::status::{AnswerState, DecisionState, ProposalStatus, VersionStatus};
 
-use crate::folder::{Auto, Ctx};
+use crate::folder::Ctx;
 use crate::list;
 use crate::provenance::{self, Records};
 use crate::report::{self, OK};
@@ -20,7 +17,7 @@ pub fn run(ctx: &Ctx, id: &str, json: bool) -> u8 {
         Ok(i) => i,
         Err(why) => return report::refuse(&why),
     };
-    // An archived decision (T-INV-50) is read from the archive, with the folder for its references.
+    // Read from the archive, with the folder for its references.
     let inbox = if inbox.decision(id).is_none() && inbox.archived.iter().any(|a| a == id) {
         match ctx.derive_all() {
             Ok(i) => i,
@@ -32,32 +29,19 @@ pub fn run(ctx: &Ctx, id: &str, json: bool) -> u8 {
     let Some(d) = inbox.decision(id) else {
         return report::refuse(&ctx.no_decision(&inbox, id));
     };
-    let auto = ctx.auto();
-    let records = ctx.records(&auto);
-    let eligible = auto::eligible(auto.setting.level, d);
+    let records = ctx.records(&ctx.project());
     if json {
-        let mut a = auto.json();
-        if let Some(map) = a.as_object_mut() {
-            map.insert("eligible".into(), eligible.is_ok().into());
-            let (reason, message) = match &eligible {
-                Ok(()) => (None, None),
-                Err(e) => (Some(e.reason.as_str()), Some(e.message.clone())),
-            };
-            map.insert("notEligible".into(), message.into());
-            map.insert("notEligibleReason".into(), reason.into());
-        }
         let mut decision = serde_json::to_value(d).unwrap_or_default();
         records.annotate(&mut decision, d);
         let value = serde_json::json!({
             "decisionsFolder": ctx.decisions().display().to_string(),
-            "auto": a,
             "provenanceNote": records.note,
             "decision": decision,
         });
-        // No raw control character reaches the terminal (SEC-17).
+        // No raw control character reaches the terminal.
         println!("{}", report::json_text(&value));
     } else {
-        print!("{}", report::printable(&text(d, &auto, eligible, &records)));
+        print!("{}", report::printable(&text(d, &records)));
     }
     OK
 }
@@ -74,12 +58,7 @@ fn indent(text: &str, by: &str) -> String {
     out
 }
 
-pub fn text(
-    d: &DecisionState,
-    auto: &Auto,
-    eligible: Result<(), Ineligible>,
-    records: &Records,
-) -> String {
+pub fn text(d: &DecisionState, records: &Records) -> String {
     let mut o = String::new();
     let _ = writeln!(o, "{}", list::line(d, records));
     if let Some(file) = &d.file {
@@ -90,17 +69,6 @@ pub fn text(
             o,
             "archived: in decisions/archive/ (read-only; to reconsider it, create a new decision with supersedes)"
         );
-    }
-    match eligible {
-        Ok(()) => {
-            let _ = writeln!(o, "{}; Claude may propose an answer", auto.line());
-        }
-        Err(why) if d.status == kodare_core::decisions::status::Status::Pending => {
-            let _ = writeln!(o, "{}; no proposal: {why}", auto.line());
-        }
-        Err(_) => {
-            let _ = writeln!(o, "{}", auto.line());
-        }
     }
     if d.edited_after_seen {
         let _ = writeln!(
@@ -139,7 +107,7 @@ pub fn text(
     if let Some(p) = &d.proposal {
         let state = match p.state {
             ProposalStatus::Open => {
-                "open — Claude proposes this; not an answer until Kodare writes the answer file"
+                "open — the agent proposes this; not an answer until Kodare writes the answer file"
             }
             ProposalStatus::Accepted => "accepted",
             ProposalStatus::NotUsed => "not used",
@@ -221,7 +189,7 @@ fn decision(o: &mut String, d: &Decision) {
     }
     let _ = writeln!(o, "created_at: {}", d.created_at);
     if d.requires_human {
-        let _ = writeln!(o, "requires_human: true (never answered in auto mode)");
+        let _ = writeln!(o, "requires_human: true");
     }
     for (what, ids) in [("supersedes", &d.supersedes), ("related", &d.related)] {
         if !ids.is_empty() {
@@ -317,12 +285,12 @@ fn question(o: &mut String, d: &Decision, n: usize, q: &Question) {
             (None, Some(t)) => format!("{t:?}"),
             (None, None) => String::new(),
         };
-        let _ = writeln!(o, "     Claude's recommendation (not an answer): {what}");
+        let _ = writeln!(o, "     The agent's recommendation (not an answer): {what}");
         o.push_str(&indent(&r.rationale, "       "));
     }
 }
 
-/// The answer entries, with option labels when the decision is known.
+/// With option labels when the decision is known.
 fn entries(o: &mut String, d: Option<&Decision>, list: &[QuestionAnswer]) {
     for qa in list {
         let q = d.and_then(|d| d.question(&qa.question_id));
@@ -402,6 +370,12 @@ fn answers(o: &mut String, d: &DecisionState, records: &Records) {
             provenance::EXTERNAL_WHY
         );
     }
+    if records.active(d) == Some(Provenance::Chat) {
+        let _ = writeln!(
+            o,
+            "the active answer is the user's, given in the chat: act on it as on one given in Kodare"
+        );
+    }
     for a in ordered {
         let _ = writeln!(o, "{}", version_line(a, records.of(a)));
         if let Some(ans) = &a.answer {
@@ -409,6 +383,10 @@ fn answers(o: &mut String, d: &DecisionState, records: &Records) {
             if let Some(n) = &ans.note {
                 let _ = writeln!(o, "  note:");
                 o.push_str(&indent(n, "    "));
+            }
+            if let Some(s) = &ans.x_said_in_chat {
+                let _ = writeln!(o, "  said in the chat:");
+                o.push_str(&indent(s, "    "));
             }
         }
         for p in &a.problems {

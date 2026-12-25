@@ -1,23 +1,19 @@
-// PDF view (REQ-DOC-23, AC-M4-21, T-M4-14, D-061): pdf.js (pdfjs-dist, Apache-2.0), loaded only when a PDF is first
-// shown, its worker bundled with the app (no CDN). Continuous pages; only those near the visible area are rendered
-// (a canvas and a text layer for selection and copy); zoom fit-to-width / − / +; the page number follows the scroll.
-// The bytes come from the backend like an image's (fs_read_image, the path guard, 50 MB). No search (D-061).
-// Each document gets its own pdf.js worker (`workerSrc`), ended with it, so closing one PDF never disturbs another
-// (F-T-M4-14-01). Zoom and position are kept per tab while Kodare runs (F-T-M4-14-03); the position is also the tab's
-// saved place (its `scrollTop`: page index + fraction), so it comes back after a restart or a reopen (T-INV-67,
-// DOC-25). The page number is a field: Enter goes to the page. While the pages have the focus `+` / `-` zoom and `0`
-// fits the width, as Ctrl+wheel zooms (zoom.ts).
+// Each document gets its own pdf.js worker, bundled with the app and ended with it, so closing one
+// PDF never disturbs another. A place is the page index + fraction.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type * as Pdfjs from "pdfjs-dist";
+import { Button } from "../common/Button";
 import { toIpcError } from "../../ipc/errors";
 import { scrollReporter } from "./scrollReporter";
-import { tabView } from "./viewState";
-import { stepZoom, useCtrlWheelZoom, zoomKeyOf, ZOOM_MAX, ZOOM_MIN } from "./zoom";
+import { touchView } from "../../state/keptView";
+import { tabView } from "../../state/viewState";
+import { ZOOM_MAX, ZOOM_MIN } from "../../state/viewState";
+import { stepZoom, useCtrlWheelZoom, zoomKeyOf } from "./zoom";
+import { ErrorLine, Loading } from "../common/loadStates";
 
 type Lib = typeof Pdfjs;
 let lib: Promise<Lib> | null = null;
 
-/** pdf.js, once; its worker script is the bundled one. */
 function loadPdfjs(): Promise<Lib> {
   lib ??= import("pdfjs-dist").then((pdfjs) => {
     pdfjs.GlobalWorkerOptions.workerSrc = new URL(
@@ -29,12 +25,12 @@ function loadPdfjs(): Promise<Lib> {
   return lib;
 }
 
-/** A canvas never holds more pixels than this (16 M: 64 MB); beyond it the page is drawn coarser (F-T-M4-14-04). */
+/** 16 M pixels are 64 MB; beyond it the page is drawn coarser. */
 const MAX_CANVAS_PIXELS = 16 * 1024 * 1024;
 /** Pages within this distance of the visible area are rendered. */
 const RENDER_MARGIN = "800px 0px";
 const PAGE_GAP = 12;
-/** A width change (panel resize) re-fits the pages only after it settles (F-T-M4-14-09). */
+/** A panel resize re-fits the pages only after it settles. */
 const RESIZE_SETTLE_MS = 150;
 
 interface PageSize {
@@ -48,14 +44,14 @@ type Loaded =
   | { status: "error"; message: string }
   | { status: "ready"; doc: Pdfjs.PDFDocumentProxy; sizes: PageSize[] };
 
-/** The top of page `i` (0-based) at `scale`. */
+/** Of page `i` (0-based). */
 const topOf = (sizes: PageSize[], scale: number, i: number) => {
   let top = PAGE_GAP;
   for (let k = 0; k < i && k < sizes.length; k++) top += sizes[k]!.height * scale + PAGE_GAP;
   return top;
 };
 
-/** The page position (index + fraction into it) at scroll offset `y`. */
+/** Index + fraction into the page at scroll offset `y`. */
 function positionAt(sizes: PageSize[], scale: number, y: number): number {
   let top = PAGE_GAP;
   for (let i = 0; i < sizes.length; i++) {
@@ -78,18 +74,15 @@ export function PdfView({
   onPlace,
 }: {
   projectId: string;
-  /** The tab's editor key: its zoom and position are kept per tab (viewState.ts). */
   tabKey: string;
   path: string;
   title: string;
-  /** Changes when the file on disk changed: it is read again (F-T-M4-14-02). */
+  /** Changes when the file on disk changed: it is read again. */
   version: unknown;
-  /** The file's bytes (fs_read_image). */
   readBytes(id: string, path: string): Promise<ArrayBuffer>;
   openExternal(): void;
-  /** The tab's saved place (page index + fraction; its `scrollTop`), shown when this session kept none. */
+  /** Shown when this session kept none. */
   savedAt?: number;
-  /** The place, reported a moment after scrolling stops (scrollReporter.ts), for the tab to save. */
   onPlace?(at: number): void;
 }) {
   const place = tabView(projectId, tabKey);
@@ -98,14 +91,17 @@ export function PdfView({
   const [zoom, setZoom] = useState<number | null>(() => place.pdf?.zoom ?? null);
   const [width, setWidth] = useState(0);
   const [page, setPage] = useState(1);
-  /** The page field while the user types in it; null: it shows the current page. */
+  /** Null: the field shows the current page. */
   const [pageText, setPageText] = useState<string | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
-  /** The position to show after the next layout (restored, or kept across a zoom). */
+  /** The position to show after the next layout. */
   const pendingAt = useRef<number | null>(
     place.pdf?.at ?? (Number.isFinite(savedAt) && savedAt > 0 ? savedAt : null),
   );
-  /** A page just gone to: the page number says it, though a short last page may leave another in the middle. */
+  /**
+   * The page number says the page just gone to, though a short last page may leave another in the
+   * middle.
+   */
   const jumpedTo = useRef<number | null>(null);
   const latestOnPlace = useRef(onPlace);
   latestOnPlace.current = onPlace;
@@ -116,6 +112,7 @@ export function PdfView({
         (at) => latestOnPlace.current?.(at),
         savedAt,
       ),
+    // Rebuilt per place object; `savedAt` is only the first value and `onPlace` goes through a ref.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [place],
   );
@@ -155,17 +152,15 @@ export function PdfView({
       });
     return () => {
       live = false;
-      // Also a failed or abandoned load: its worker ends with it (F-T-M4-14-08).
+      // Also a failed or abandoned load: its worker ends with it.
       void task?.destroy();
     };
   }, [projectId, path, readBytes, version]);
 
-  // The available width, for fit-to-width; a resize applies once it settles.
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!el) return;
     setWidth(el.clientWidth);
-    if (typeof ResizeObserver === "undefined") return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const observer = new ResizeObserver(() => {
       clearTimeout(timer);
@@ -184,7 +179,7 @@ export function PdfView({
     width > 0 ? Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, (width - 2 * PAGE_GAP) / widest)) : 1;
   const scale = zoom ?? fit;
 
-  // The page number: the page whose box holds the middle of the visible area; the position is remembered.
+  // The page whose box holds the middle of the visible area.
   const onScroll = useCallback(() => {
     const el = scroller.current;
     if (!el || sizes.length === 0) return;
@@ -195,8 +190,7 @@ export function PdfView({
     place.pdf = { zoom, at: positionAt(sizes, scale, el.scrollTop) };
   }, [sizes, scale, place, zoom]);
 
-  // After a zoom, a resize or a (re)load: back to the same place in the document (F-T-M4-14-07) — the restored one,
-  // or the one shown before the scale changed (its scroll offset is the old scale's).
+  // Back to the same place in the document: the scroll offset is the old scale's.
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!el || sizes.length === 0) return;
@@ -207,6 +201,8 @@ export function PdfView({
       pendingAt.current = null;
     }
     onScroll();
+    // On a layout change only; `zoom`, `place` and the handlers must not move the scroll by
+    // themselves.
   }, [sizes, scale]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const changeZoom = (next: number | null) => {
@@ -214,11 +210,12 @@ export function PdfView({
     if (el && sizes.length > 0) pendingAt.current = positionAt(sizes, scale, el.scrollTop);
     setZoom(next);
     place.pdf = { zoom: next, at: pendingAt.current ?? 0 };
+    touchView(projectId);
   };
   const step = (direction: 1 | -1) => changeZoom(stepZoom(scale, direction));
   useCtrlWheelZoom(scroller, step, sizes.length > 0);
 
-  /** Shows page `n` (1-based, clamped) from its top. */
+  /** `n` is 1-based and clamped. */
   const goToPage = (n: number) => {
     const el = scroller.current;
     if (!el || sizes.length === 0 || !Number.isFinite(n)) return;
@@ -246,7 +243,6 @@ export function PdfView({
                 inputMode="numeric"
                 size={Math.max(2, String(loaded.doc.numPages).length)}
                 value={pageText ?? String(page)}
-                // The field: the page shown, or what is typed; Enter goes there, Escape gives up.
                 onFocus={(e) => e.currentTarget.select()}
                 onChange={(e) => setPageText(e.currentTarget.value)}
                 onBlur={() => setPageText(null)}
@@ -267,23 +263,23 @@ export function PdfView({
             of {loaded.doc.numPages}
           </span>
         )}
-        <button type="button" onClick={() => step(-1)} aria-label="Zoom out">
+        <Button kind="icon" onClick={() => step(-1)} aria-label="Zoom out">
           −
-        </button>
+        </Button>
         <span className="documents__pdf-zoom">{Math.round(scale * 100)}%</span>
-        <button type="button" onClick={() => step(1)} aria-label="Zoom in">
+        <Button kind="icon" onClick={() => step(1)} aria-label="Zoom in">
           +
-        </button>
-        <button type="button" aria-pressed={zoom === null} onClick={() => changeZoom(null)}>
+        </Button>
+        <Button kind="quiet" aria-pressed={zoom === null} onClick={() => changeZoom(null)}>
           Fit width
-        </button>
-        <button type="button" onClick={openExternal}>
-          Open in browser
-        </button>
+        </Button>
+        <Button onClick={openExternal}>Open in browser</Button>
       </div>
       <div
         ref={scroller}
         className="documents__pdf-pages"
+        data-view-place="keys"
+        role="region"
         tabIndex={0}
         aria-label={`Pages of ${title}`}
         onScroll={() => {
@@ -298,11 +294,11 @@ export function PdfView({
           else step(key);
         }}
       >
-        {loaded.status === "loading" && <p className="documents__note">Loading {title}…</p>}
+        {loaded.status === "loading" && <Loading className="documents__note" />}
         {loaded.status === "error" && (
-          <p className="documents__note" role="alert">
+          <ErrorLine className="documents__note">
             {title} cannot be shown: {loaded.message}.
-          </p>
+          </ErrorLine>
         )}
         {loaded.status === "ready" &&
           sizes.map((size, i) => (
@@ -320,11 +316,9 @@ export function PdfView({
   );
 }
 
-/** The device pixel ratio, updated when the screen scale changes (F-T-M4-14-09). */
 function useDevicePixelRatio(): number {
   const [ratio, setRatio] = useState(() => window.devicePixelRatio || 1);
   useEffect(() => {
-    if (typeof window.matchMedia !== "function") return;
     const query = window.matchMedia(`(resolution: ${ratio}dppx)`);
     const changed = () => setRatio(window.devicePixelRatio || 1);
     query.addEventListener?.("change", changed);
@@ -333,7 +327,6 @@ function useDevicePixelRatio(): number {
   return ratio;
 }
 
-/** One page: a placeholder of its size, rendered (canvas + text layer) while it is near the visible area. */
 function PdfPage({
   doc,
   number,
@@ -426,9 +419,7 @@ function PdfPage({
     >
       <div ref={host} className="documents__pdf-host" />
       {failed && (
-        <p className="documents__note" role="alert">
-          Page {number} could not be drawn.
-        </p>
+        <ErrorLine className="documents__note">Page {number} could not be drawn.</ErrorLine>
       )}
     </div>
   );

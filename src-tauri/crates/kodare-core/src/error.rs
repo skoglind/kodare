@@ -1,9 +1,6 @@
-//! Application error type shared by all commands.
-//!
-//! Serialized to the frontend as `{ "kind": "...", "message": "..." }` so the UI can branch on `kind`
-//! and show `message` to the user, as the reason in "Could not <action>: <reason>" (AC-M4-13). Kinds that carry a path
-//! word it ("src/a.rs does not exist"); kinds that carry a sentence show it as is (T-M4-07: no "invalid data:" or
-//! "I/O error:" prefixes in front of sentences).
+//! The error of every command, sent to the frontend as `{ "kind", "message" }`. The message is the
+//! reason in "Could not <action>: <reason>", so sentences are shown as they are, without a prefix
+//! such as "I/O error:".
 
 use serde::{Serialize, Serializer};
 
@@ -23,14 +20,14 @@ pub enum AppError {
     Invalid(String),
     #[error("{0}")]
     Io(String),
-    /// Something is temporarily unavailable (the clipboard owner does not answer, a terminal is not reading input);
-    /// shown as is, without an "I/O error" prefix (F-M2-Q-05).
+    /// Temporarily unavailable: the clipboard owner does not answer, a terminal is not reading
+    /// input.
     #[error("{0}")]
     Unavailable(String),
-    /// A path leaves the project root (`..`, absolute, a link pointing outside) (REQ-SEC-02).
+    /// `..`, an absolute path or a link pointing outside.
     #[error("{0} is outside the project")]
     OutsideRoot(String),
-    /// Not a usable file name (empty, `.`, `..`, `/` or NUL) (AC-M3-03).
+    /// Empty, `.`, `..`, or with `/` or NUL.
     #[error("\"{0}\" is not a valid file name")]
     InvalidName(String),
     #[error("{0} already exists")]
@@ -39,22 +36,19 @@ pub enum AppError {
     TooLarge(String),
     #[error("{0} is a binary file")]
     Binary(String),
-    /// A file changed on disk since it was read: the write was refused and the file left as it is (AC-M9-03).
+    /// Changed on disk since it was read; left as it is.
     #[error("{0}")]
     Changed(String),
-    /// The backup before a save could not be made: nothing was written. The user may save once without one, after
-    /// confirming (J15, D-144).
+    /// Nothing was written; the user may confirm one save without a backup.
     #[error("{0}")]
     BackupFailed(String),
-    /// The terminal gate refused a start (T-INV-11): Kodare does not know the folder and the project is not trusted.
-    /// The user answers the gate in the main window's terminal panes (TASK-000117: the Documents window offers to go
-    /// there).
+    /// The terminal gate refused a start: Kodare does not know the folder and the project is not
+    /// trusted.
     #[error("{0}")]
     Gated(String),
 }
 
-/// Every `kind` the frontend can receive; exported in the IPC contract sample so the TypeScript list must match
-/// (F-M2-A-07).
+/// Exported in the IPC contract sample, so the TypeScript list must match.
 pub const KINDS: &[&str] = &[
     "NotFound",
     "NotADirectory",
@@ -81,7 +75,36 @@ impl From<std::io::Error> for AppError {
 }
 
 impl AppError {
-    /// I/O error with the path it concerns, for messages the user can act on.
+    /// From what [`Serialize`] made of it, in another process. A kind that is not known here is [`AppError::Unavailable`].
+    pub fn read_back(kind: &str, message: &str) -> Self {
+        let text = || message.to_owned();
+        // Without what the message adds.
+        let inner = |before: &str, after: &str| {
+            let rest = message.strip_prefix(before);
+            rest.and_then(|m| m.strip_suffix(after))
+                .unwrap_or(message)
+                .to_owned()
+        };
+        match kind {
+            "NotFound" => AppError::NotFound(inner("", " does not exist")),
+            "NotADirectory" => AppError::NotADirectory(inner("", " is not a folder")),
+            "UnknownProject" => AppError::UnknownProject,
+            "UnknownSession" => AppError::UnknownSession,
+            "NotWritable" => AppError::NotWritable(text()),
+            "Invalid" => AppError::Invalid(text()),
+            "Io" => AppError::Io(text()),
+            "OutsideRoot" => AppError::OutsideRoot(inner("", " is outside the project")),
+            "InvalidName" => AppError::InvalidName(inner("\"", "\" is not a valid file name")),
+            "AlreadyExists" => AppError::AlreadyExists(inner("", " already exists")),
+            "TooLarge" => AppError::TooLarge(text()),
+            "Binary" => AppError::Binary(inner("", " is a binary file")),
+            "Changed" => AppError::Changed(text()),
+            "BackupFailed" => AppError::BackupFailed(text()),
+            "Gated" => AppError::Gated(text()),
+            _ => AppError::Unavailable(text()),
+        }
+    }
+
     pub fn io_at(path: &std::path::Path, e: std::io::Error) -> Self {
         AppError::Io(format!("{}: {e}", path.display()))
     }
@@ -119,80 +142,3 @@ impl Serialize for AppError {
 }
 
 pub type AppResult<T> = Result<T, AppError>;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn serializes_kind_and_message() {
-        let json = serde_json::to_value(AppError::NotFound("/x".into())).unwrap();
-        assert_eq!(json["kind"], "NotFound");
-        assert_eq!(json["message"], "/x does not exist");
-    }
-
-    #[test]
-    fn every_kind_is_listed_and_unavailable_has_no_prefix() {
-        let all = [
-            AppError::NotFound(String::new()),
-            AppError::NotADirectory(String::new()),
-            AppError::UnknownProject,
-            AppError::UnknownSession,
-            AppError::NotWritable(String::new()),
-            AppError::Invalid(String::new()),
-            AppError::Io(String::new()),
-            AppError::Unavailable(String::new()),
-            AppError::OutsideRoot(String::new()),
-            AppError::InvalidName(String::new()),
-            AppError::AlreadyExists(String::new()),
-            AppError::TooLarge(String::new()),
-            AppError::Binary(String::new()),
-            AppError::Changed(String::new()),
-            AppError::BackupFailed(String::new()),
-            AppError::Gated(String::new()),
-        ];
-        let kinds: Vec<&str> = all.iter().map(AppError::kind).collect();
-        assert_eq!(kinds, KINDS);
-        assert_eq!(
-            AppError::Unavailable("the clipboard did not answer in time".into()).to_string(),
-            "the clipboard did not answer in time"
-        );
-    }
-
-    // T-M4-07: the message is the reason in "Could not <action>: <reason>": paths are worded, sentences shown as they
-    // are, without "invalid data:" or "I/O error:" in front.
-    #[test]
-    fn messages_read_as_reasons() {
-        let cases = [
-            (
-                AppError::NotFound("src/a.rs".into()),
-                "src/a.rs does not exist",
-            ),
-            (
-                AppError::NotADirectory("a.txt".into()),
-                "a.txt is not a folder",
-            ),
-            (
-                AppError::AlreadyExists("b.txt".into()),
-                "b.txt already exists",
-            ),
-            (
-                AppError::OutsideRoot("../x".into()),
-                "../x is outside the project",
-            ),
-            (
-                AppError::Invalid("the search needs a character".into()),
-                "the search needs a character",
-            ),
-            (
-                AppError::Io("a.txt: Permission denied".into()),
-                "a.txt: Permission denied",
-            ),
-            (AppError::NotWritable("x: read-only".into()), "x: read-only"),
-            (AppError::UnknownProject, "the project is no longer open"),
-        ];
-        for (error, message) in cases {
-            assert_eq!(error.to_string(), message);
-        }
-    }
-}

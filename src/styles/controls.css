@@ -1,0 +1,567 @@
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: var(--control-height);
+  padding: 2px 12px;
+  border-radius: var(--radius);
+  background: var(--button-fill);
+  color: var(--text);
+  appearance: none;
+}
+
+.button:hover:not(:disabled, [aria-busy="true"]),
+.button[aria-expanded="true"] {
+  background: var(--button-fill-hover);
+}
+
+.button:active:not(:disabled, [aria-busy="true"]) {
+  background: var(--button-fill-active);
+}
+
+.button[aria-pressed="true"] {
+  background: var(--button-fill-hover);
+  box-shadow: inset 0 -2px var(--accent);
+  color: var(--text);
+}
+
+.button:is(:disabled, [aria-disabled="true"], [aria-busy="true"]) {
+  cursor: default;
+}
+
+/* What a busy one says is news. */
+.button:is(:disabled, [aria-disabled="true"]):not([aria-busy="true"]) {
+  opacity: 0.45;
+}
+
+.button--quiet,
+.button--icon {
+  background: transparent;
+  color: var(--muted);
+}
+
+:is(.button--quiet, .button--icon):is(
+  :hover:not(:disabled, [aria-busy="true"]),
+  [aria-expanded="true"]
+) {
+  color: var(--text);
+}
+
+/* With a fill, as its words alone would be read as part of the text. */
+.button--compact {
+  --control-height: 24px;
+  flex: none;
+  padding: 0 8px;
+  background: var(--button-fill);
+  white-space: nowrap;
+}
+
+.button--icon {
+  flex: none;
+  width: var(--control-height);
+  padding: 0;
+}
+
+.button--primary,
+.button--danger {
+  color: var(--on-fill);
+  font-weight: 600;
+}
+
+/* Away from the fill, so the ring is seen against the surface. */
+.button--primary:focus-visible,
+.button--danger:focus-visible {
+  outline-offset: 2px;
+}
+
+.button--primary {
+  background: var(--accent);
+}
+
+.button--primary:hover:not(:disabled, [aria-busy="true"]) {
+  background: color-mix(in srgb, var(--accent) 85%, var(--hover-mix));
+}
+
+.button--primary:active:not(:disabled, [aria-busy="true"]) {
+  background: color-mix(in srgb, var(--accent) 75%, var(--hover-mix));
+}
+
+.button--danger {
+  background: var(--danger);
+}
+
+.button--danger:hover:not(:disabled, [aria-busy="true"]) {
+  background: color-mix(in srgb, var(--danger) 85%, var(--hover-mix));
+}
+
+.button--danger:active:not(:disabled, [aria-busy="true"]) {
+  background: color-mix(in srgb, var(--danger) 75%, var(--hover-mix));
+}
+
+:is(
+  .cm-panels,
+  .crash-line,
+  .documents__format,
+  .documents__modes,
+  .documents__notice,
+  .documents__options,
+  .documents__pdf-bar,
+  .documents__sync,
+  .pr__where,
+  .terminal-find,
+  .terminal-resume__row,
+  .tree__bar
+) {
+  --control-height: 22px;
+}
+
+/* WebKitGTK 2.54 ends the page when a screen reader asks for the style at the end of a named group or a list row that is a flex box,
+   holds text and ends with a control. An empty last item, which gives its gap back, prevents it. The trial:
+   `node e2e/screenReader.ts walk`. A card with a row of its own inside needs its name on a plain box around it. */
+:is(
+  .ai-tool,
+  .ai-tool__item,
+  .claude__context,
+  .crash-card,
+  .decisions__item,
+  .documents__format,
+  .documents__options,
+  .documents__pdf-bar,
+  .documents__sync,
+  .git__path,
+  .github__row,
+  .inbox__empty,
+  .inbox__options,
+  .jira__row,
+  .notice,
+  .notice-strip__group,
+  .notices__group,
+  .picture-review,
+  .pr__check-row,
+  .pr__commit,
+  .recent__item,
+  .search-scope__option,
+  .settings-file,
+  .settings__ask,
+  .task-doc__comment,
+  .task-doc__form,
+  .tasks__add,
+  .terminal-resume__row
+)::after {
+  content: "";
+}
+
+:is(
+  .documents__options,
+  .documents__pdf-bar,
+  .notice,
+  .pr__check-row,
+  .pr__commit,
+  .settings__ask
+)::after {
+  margin-left: -8px;
+}
+
+:is(
+  .claude__context,
+  .documents__format,
+  .git__path,
+  .jira__row,
+  .picture-review,
+  .terminal-resume__row
+)::after {
+  margin-left: -6px;
+}
+
+.documents__sync::after {
+  margin-left: -10px;
+}
+
+.inbox__options::after {
+  margin-left: -14px;
+}
+
+:is(.github__row, .search-scope__option, .tasks__add)::after {
+  margin-left: -4px;
+}
+
+:is(
+  .ai-tool__item,
+  .inbox__empty,
+  .notice-strip__group,
+  .notices__group,
+  .task-doc__comment
+)::after {
+  margin-top: -6px;
+}
+
+.ai-tool::after {
+  margin-top: -10px;
+}
+
+.task-doc__form::after {
+  margin-top: -4px;
+}
+
+:is(.crash-line, .terminal-resume__row) > .button {
+  flex: none;
+}
+
+.dropdown {
+  justify-content: space-between;
+  min-width: 0;
+  max-width: 100%;
+  padding-right: 8px;
+  text-align: left;
+}
+
+.dropdown::after {
+  content: "";
+  flex: none;
+  width: 5px;
+  height: 5px;
+  margin: 0 2px 3px;
+  border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+
+.dropdown__value {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.dropdown__list,
+/* What opens over the page and closes at a press beside it. */
+.popup {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-box);
+  box-shadow: 0 6px 24px var(--shadow);
+  color: var(--text);
+  font: var(--size-m) var(--font-ui);
+}
+
+/* A small word in a border: a label, a kind, a state. */
+.tag {
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-m);
+  color: var(--muted);
+  font-size: var(--size-2xs);
+}
+
+/* It opens and closes what is below. */
+.twisty {
+  display: inline-block;
+  flex: none;
+  width: 10px;
+  height: 10px;
+  color: var(--muted);
+}
+
+.twisty > svg {
+  display: block;
+}
+
+/* Names and what they are, in two columns. */
+.facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 2px 12px;
+  margin: 0;
+}
+
+.facts dt {
+  color: var(--muted);
+}
+
+.facts dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.info__box {
+  position: fixed;
+  z-index: var(--layer-popup);
+  overflow: hidden auto;
+}
+
+.dropdown__list {
+  padding: 4px 0;
+  white-space: nowrap;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.dropdown__option {
+  display: flex;
+  gap: 6px;
+  padding: 5px 14px 5px 8px;
+  cursor: default;
+}
+
+.dropdown__option--active {
+  background: var(--accent);
+  color: var(--on-fill);
+}
+
+.dropdown__check {
+  flex: none;
+  width: 12px;
+}
+
+.dropdown__group {
+  padding: 5px 8px 2px;
+  color: var(--muted);
+  font-size: var(--size-xs);
+  font-weight: 600;
+}
+
+/* In a line of text: the button's height does not push the lines apart. */
+.info {
+  margin-block: -5px;
+  font-family: var(--font-ui);
+  vertical-align: middle;
+}
+
+.info__word {
+  white-space: nowrap;
+}
+
+.info__mark {
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  border: 1px solid currentcolor;
+  border-radius: 50%;
+  font-size: var(--size-2xs);
+  font-weight: 600;
+  line-height: 1;
+}
+
+.info__text {
+  display: block;
+  max-width: 300px;
+  padding: 8px 10px;
+  line-height: 1.45;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.item-link {
+  padding: 0;
+  background: none;
+  color: var(--link);
+  font: inherit;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.item-link:hover {
+  text-decoration-color: currentColor;
+}
+
+.choice-row {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.choice-row__choice {
+  --choice-tone: var(--accent);
+  min-height: var(--control-height);
+  padding: 2px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: var(--button-fill);
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.choice-row__choice:hover {
+  background: var(--button-fill-hover);
+}
+
+.choice-row__choice[aria-pressed="true"] {
+  border-color: var(--choice-tone);
+  background: color-mix(in srgb, var(--choice-tone) 20%, var(--panel));
+  font-weight: 600;
+}
+
+.choice-row__choice[aria-pressed="true"]::before {
+  content: "✓";
+  /* Not read out: "pressed" is. */
+  content: "✓" / "";
+  margin-right: 6px;
+  color: var(--choice-tone);
+}
+
+.choice-row__choice[aria-disabled="true"] {
+  cursor: progress;
+}
+
+.choice-row__swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 6px;
+  border-radius: 50%;
+}
+
+.choice-row__choice--info {
+  --choice-tone: var(--info);
+}
+
+.choice-row__choice--warning {
+  --choice-tone: var(--warning);
+}
+
+.choice-row__choice--review {
+  --choice-tone: var(--review);
+}
+
+.choice-row__choice--success {
+  --choice-tone: var(--success);
+}
+
+.choice-row__choice--quiet {
+  --choice-tone: var(--muted);
+}
+
+/* What went wrong. The tag makes its colour win over the colour of the note it stands as. */
+.error-line {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+:is(p, span).error-line {
+  color: var(--danger);
+}
+
+.menu {
+  position: fixed;
+  z-index: var(--layer-popup);
+  min-width: 180px;
+  padding: 4px 0;
+  outline: none;
+}
+
+.menu__item {
+  display: flex;
+  width: 100%;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 5px 12px;
+  color: var(--text);
+  text-align: left;
+  cursor: default;
+}
+
+.menu__item--focus:not(:disabled) {
+  background: var(--accent);
+  color: var(--on-fill);
+}
+
+.menu__item--danger:not(:disabled) {
+  color: var(--danger);
+}
+
+.menu__item--danger.menu__item--focus:not(:disabled) {
+  background: var(--danger);
+  color: var(--on-fill);
+}
+
+/* The filled item is the keyboard's place in a menu: no ring on top of it. */
+.menu__item:focus-visible {
+  outline: none;
+}
+
+.menu__item:disabled {
+  color: var(--muted);
+}
+
+.menu__mark {
+  flex: none;
+  width: 14px;
+}
+
+.menu__label {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.menu__icon {
+  display: block;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+}
+
+.menu__text {
+  display: flex;
+  flex-direction: column;
+}
+
+.menu__detail {
+  max-width: 280px;
+  font-size: var(--size-s);
+  white-space: normal;
+}
+
+.menu__heading {
+  max-width: 360px;
+  padding: 3px 12px 5px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  font-size: var(--size-s);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.folder-unavailable {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.folder-unavailable p {
+  margin: 0;
+}
+
+/* Over the colour of the note it may stand as. */
+.folder-unavailable.folder-unavailable--error {
+  color: var(--danger);
+}
+
+.folder-unavailable code,
+.decisions code {
+  font-family: var(--font-mono);
+}

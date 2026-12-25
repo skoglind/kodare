@@ -1,0 +1,9 @@
+{
+  "kodare": {
+    "SessionStart": [{ "type": "command", "command": "/bin/sh -c \"$KODARE_HOOK\"", "timeout": 2 }],
+    "PreInvocation": [
+      { "type": "command", "command": "/bin/sh -c \"$KODARE_HOOK\"", "timeout": 2 }
+    ],
+    "Stop": [{ "type": "command", "command": "/bin/sh -c \"$KODARE_HOOK\"", "timeout": 2 }]
+  }
+}

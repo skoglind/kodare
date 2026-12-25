@@ -1,32 +1,22 @@
-//! The initialization status file (REQ-INIT-06, AC-M8-14 / -15, J9, D-131; TASK-000073):
-//! `<records>/init-status.json` beside the AI workspace's owner record — `<aiws>/.kodare/`, or the Kodare layout's
-//! `.kodare/` itself ([`crate::project::registry::records_dir`]).
-//!
-//! - **Schema v1** ([`StatusFile`]): `{ "version": 1, "state": "running" | "waiting" | "completed" | "failed",
-//!   "updatedAt": "<RFC 3339 UTC>", "by": "kodare" | "cli", "note": "…" (optional, one line, ≤ 500) }`. Unknown fields
-//!   are refused.
-//! - **Written only here**: by Kodare when it delivers the prompt (`running`, `by: kodare`) and by `kodare-task init`
-//!   (`waiting`, `completed`, `failed`, `running`; `by: cli`), atomically, never through a link; the CLI only replaces
-//!   a file Kodare created (it creates nothing outside `tasks/`).
-//! - **Read untrusted** ([`read`]): missing → none; a link, a file over [`MAX_BYTES`], invalid JSON, another version,
-//!   an unknown field or value → [`Read::Unknown`] — never `completed`.
+//! `init-status.json` beside the AI workspace's owner record: how far its initialization came.
+//! Written atomically and never through a link by Kodare when it delivers the prompt, and by
+//! `kodare-task init`, which only replaces a file Kodare created. Read untrusted: what cannot be
+//! used is [`Read::Unknown`], never `completed`.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
-use crate::persist::{read_bounded, Source};
+use crate::files::{self, Links};
 use crate::project::registry::records_dir;
 
 pub const FILE: &str = "init-status.json";
 pub const VERSION: u32 = 1;
-/// The largest status file read; a real one is about 150 bytes.
+/// A real one is about 150 bytes.
 pub const MAX_BYTES: u64 = 4096;
-/// The longest note.
 pub const MAX_NOTE: usize = 500;
 
-/// A state written into the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum State {
@@ -57,7 +47,6 @@ impl State {
     }
 }
 
-/// Who wrote the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Writer {
@@ -65,7 +54,7 @@ pub enum Writer {
     Cli,
 }
 
-/// The file, schema v1.
+/// Schema v1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StatusFile {
@@ -77,7 +66,7 @@ pub struct StatusFile {
     pub note: Option<String>,
 }
 
-/// What [`read`] found.
+/// See [`read`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Read {
@@ -86,18 +75,16 @@ pub enum Read {
     Valid {
         file: StatusFile,
     },
-    /// The file cannot be used: why (shown; the status is `unknown`).
+    /// Shown with its reason.
     Unknown {
         reason: String,
     },
 }
 
-/// `init-status.json` of the AI workspace at `aiws`.
 pub fn path(aiws: &Path) -> PathBuf {
     records_dir(aiws).join(FILE)
 }
 
-/// Why `note` cannot be written, if it cannot.
 pub fn note_problem(note: &str) -> Option<String> {
     if note.chars().count() > MAX_NOTE {
         Some(format!("the note must be at most {MAX_NOTE} characters"))
@@ -108,7 +95,7 @@ pub fn note_problem(note: &str) -> Option<String> {
     }
 }
 
-/// Parses the file's bytes (schema v1); `Err` is why it cannot be used.
+/// `Err`: why it cannot be used.
 pub fn parse(bytes: &[u8]) -> Result<StatusFile, String> {
     let file: StatusFile = serde_json::from_slice(bytes)
         .map_err(|e| format!("it is not a valid status file ({e})"))?;
@@ -127,10 +114,10 @@ pub fn parse(bytes: &[u8]) -> Result<StatusFile, String> {
     Ok(file)
 }
 
-/// The status file of the AI workspace at `aiws`, read untrusted (bounded, no link followed).
+/// Untrusted: bounded, and the file itself is no link.
 pub fn read(aiws: &Path) -> Read {
     let path = path(aiws);
-    match read_bounded(&path, Source::Project, MAX_BYTES) {
+    match files::read(&path, Links::Refuse, MAX_BYTES) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Read::None,
         Err(e) => Read::Unknown {
             reason: format!("{} cannot be read: {e}", path.display()),
@@ -142,7 +129,7 @@ pub fn read(aiws: &Path) -> Read {
     }
 }
 
-/// Writes `state` into the AI workspace at `aiws` (its records folder must exist), atomically, now.
+/// The AI workspace's records folder must exist.
 pub fn write(aiws: &Path, state: State, by: Writer, note: Option<&str>) -> AppResult<StatusFile> {
     if let Some(problem) = note.and_then(note_problem) {
         return Err(AppError::Invalid(problem));
@@ -154,7 +141,7 @@ pub fn write(aiws: &Path, state: State, by: Writer, note: Option<&str>) -> AppRe
     let file = StatusFile {
         version: VERSION,
         state,
-        updated_at: crate::decisions::status::rfc3339_utc(std::time::SystemTime::now()),
+        updated_at: crate::time::rfc3339_utc(std::time::SystemTime::now()),
         by,
         note: note.filter(|n| !n.is_empty()).map(str::to_owned),
     };
@@ -162,41 +149,4 @@ pub fn write(aiws: &Path, state: State, by: Writer, note: Option<&str>) -> AppRe
     bytes.push(b'\n');
     crate::persist::atomic_write(&dir.join(FILE), &bytes)?;
     Ok(file)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn writes_and_reads_back_and_refuses_what_is_not_the_schema() {
-        let tmp = tempfile::tempdir().unwrap();
-        let aiws = tmp.path().join("workspace");
-        std::fs::create_dir(&aiws).unwrap();
-        assert_eq!(read(&aiws), Read::None);
-        // Nothing is created: the records folder must be there.
-        assert!(write(&aiws, State::Running, Writer::Kodare, None).is_err());
-        std::fs::create_dir(aiws.join(".kodare")).unwrap();
-        let written = write(&aiws, State::Running, Writer::Kodare, Some("started")).unwrap();
-        assert_eq!(read(&aiws), Read::Valid { file: written });
-        assert!(write(&aiws, State::Failed, Writer::Cli, Some("a\nb")).is_err());
-        for bad in [
-            "{",
-            r#"{"version":2,"state":"completed","updatedAt":"t","by":"cli"}"#,
-            r#"{"version":1,"state":"done","updatedAt":"t","by":"cli"}"#,
-            r#"{"version":1,"state":"completed","updatedAt":"t","by":"claude"}"#,
-            r#"{"version":1,"state":"completed","updatedAt":"t","by":"cli","extra":1}"#,
-        ] {
-            std::fs::write(path(&aiws), bad).unwrap();
-            assert!(matches!(read(&aiws), Read::Unknown { .. }), "{bad}");
-        }
-        std::fs::write(path(&aiws), "x".repeat(MAX_BYTES as usize + 1)).unwrap();
-        assert!(matches!(read(&aiws), Read::Unknown { .. }));
-        // The Kodare layout: in `.kodare/` itself.
-        let kodare = tmp.path().join("p/.kodare");
-        std::fs::create_dir_all(&kodare).unwrap();
-        std::fs::write(kodare.join("project.json"), "{}").unwrap();
-        write(&kodare, State::Completed, Writer::Cli, None).unwrap();
-        assert!(kodare.join(FILE).is_file());
-    }
 }

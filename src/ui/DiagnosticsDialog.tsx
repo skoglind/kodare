@@ -1,12 +1,12 @@
-// "Copy diagnostics" (REQ-DIAG-01, D-154): shows the exact text first — version, system and the newest entries of the
-// local error log, redacted by the backend — and copies it only on the user's click. Nothing is sent anywhere.
-import { useEffect, useId, useState } from "react";
-import { Dialog } from "./Dialog";
+import { useState } from "react";
+import { Button } from "./common/Button";
+import { errorText } from "../ipc/errors";
+import { useRead } from "./useRead";
+import { DialogCard } from "./common/DialogCard";
+import { LOADING_TEXT } from "../text/loading";
 
 export interface DiagnosticsServices {
-  /** The redacted report text. */
   report(): Promise<string>;
-  /** Puts the text on the clipboard. */
   copy(text: string): Promise<void>;
 }
 
@@ -20,21 +20,13 @@ export function DiagnosticsDialog({
   services: DiagnosticsServices;
   onClose(): void;
 }) {
-  const titleId = useId();
-  const [report, setReport] = useState<Report>({ status: "loading" });
+  const read = useRead(() => services.report(), []);
+  const report: Report = read.failed
+    ? { status: "error", message: errorText(read.error) }
+    : read.data === undefined
+      ? { status: "loading" }
+      : { status: "loaded", text: read.data };
   const [copied, setCopied] = useState<"no" | "yes" | "failed">("no");
-  useEffect(() => {
-    let live = true;
-    services.report().then(
-      (text) => live && setReport({ status: "loaded", text }),
-      (e: unknown) => live && setReport({ status: "error", message: String(e) }),
-    );
-    return () => {
-      live = false;
-    };
-    // Gathered once per opening.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
   const copy = (text: string) => {
     services.copy(text).then(
       () => setCopied("yes"),
@@ -42,43 +34,44 @@ export function DiagnosticsDialog({
     );
   };
   return (
-    <Dialog role="dialog" labelId={titleId} onEscape={onClose} className="dialog--about">
-      <p id={titleId} className="dialog__title">
-        Copy diagnostics
-      </p>
-      <p className="about__note">
-        This is exactly the text that will be copied: Kodare's version, your system and the newest
-        errors from Kodare's local log, with tokens and home folder paths removed. Nothing is sent
-        anywhere — paste it into a bug report yourself if you want to.
-      </p>
+    <DialogCard
+      modal
+      role="dialog"
+      title="Copy diagnostics"
+      onEscape={onClose}
+      className="dialog--about"
+      actions={
+        <>
+          <Button
+            kind="primary"
+            disabled={report.status !== "loaded"}
+            onClick={() => report.status === "loaded" && copy(report.text)}
+          >
+            Copy
+          </Button>
+          <Button autoFocus onClick={onClose}>
+            Close
+          </Button>
+        </>
+      }
+    >
+      <p className="about__note">Tokens and home folder paths are removed. Nothing is sent.</p>
       {report.status === "loaded" ? (
         <pre className="about__licences" tabIndex={0} aria-label="Diagnostics text">
           {report.text}
         </pre>
       ) : (
-        <p className="about__note">
+        <p className="about__licences">
           {report.status === "loading"
-            ? "Gathering diagnostics…"
-            : `Diagnostics could not be gathered: ${report.message}`}
+            ? LOADING_TEXT
+            : `Could not gather diagnostics: ${report.message}`}
         </p>
       )}
       {copied !== "no" && (
         <p className="about__note" role="status">
-          {copied === "yes" ? "Copied to the clipboard." : "Could not copy to the clipboard."}
+          {copied === "yes" ? "Copied" : "Could not copy"}
         </p>
       )}
-      <div className="dialog__buttons">
-        <button
-          type="button"
-          disabled={report.status !== "loaded"}
-          onClick={() => report.status === "loaded" && copy(report.text)}
-        >
-          Copy
-        </button>
-        <button type="button" autoFocus onClick={onClose}>
-          Close
-        </button>
-      </div>
-    </Dialog>
+    </DialogCard>
   );
 }

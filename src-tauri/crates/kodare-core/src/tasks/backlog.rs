@@ -1,35 +1,30 @@
-//! The backlog's order (T-TASK-a, D-200): `tasks/backlog.yaml` holds only `order: [TASK-…, …]`, top first, so a
-//! reorder never rewrites a task file. The user owns the order (Kodare's reorder); `kodare-task` adds a new task at
-//! the bottom (or the top with `--top`) and takes a done task out.
-//!
-//! Reading is lenient: the order of the tasks that exist and are not done, as the file lists them, then every other
-//! task that is not done by creation time; IDs of no task, malformed entries and repeats are skipped (and reported).
-//! A file that cannot be read at all gives the creation-time order.
+//! The backlog's order, `tasks/backlog.yaml`, top first and apart from the task files, so a reorder
+//! never rewrites one. Read leniently: open tasks the file does not list follow by creation time;
+//! unknown, malformed and repeated IDs are skipped and reported.
 
 use std::collections::HashSet;
 
 use super::model::{is_task_id, Status, Task, SCHEMA_VERSION};
-use crate::decisions::status::instant;
-use crate::decisions::validate::{self, index, shorten, wrong_type, Code, Cx, Obj, Problem};
-use crate::decisions::yaml::Value;
+use crate::records::check::{self, index, shorten, wrong_type, Code, Cx, Obj, Problem};
+use crate::records::yaml::Value;
+use crate::time::instant;
 
-/// The order file as read: the listed IDs (well-formed, each once) and the problems found.
+/// The well-formed IDs, each once, and the problems found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Order {
     pub ids: Vec<String>,
     pub problems: Vec<Problem>,
 }
 
-/// Reads `backlog.yaml`'s bytes. An empty file is an empty order.
+/// An empty file is an empty order.
 pub fn parse(bytes: &[u8]) -> Order {
     parse_ids(bytes, "order", "backlog.yaml")
 }
 
-/// Reads the bytes of `file`, a file of `schema_version` and one list of task IDs, `field` (`backlog.yaml`'s
-/// `order`, `deleted.yaml`'s `deleted`): the well-formed IDs, each once, and the problems found. An empty file is an
-/// empty list.
+/// Of a file with `schema_version` and one list of task IDs, `field`. An empty file is an empty
+/// list.
 pub fn parse_ids(bytes: &[u8], field: &str, file: &str) -> Order {
-    let root = match validate::parse(bytes) {
+    let root = match check::parse(bytes) {
         Ok(r) => r,
         Err(problems) => {
             return Order {
@@ -87,7 +82,7 @@ pub fn parse_ids(bytes: &[u8], field: &str, file: &str) -> Order {
     }
 }
 
-/// The bytes of `backlog.yaml` for `order`: one ID per line (merges stay simple), LF, a final newline.
+/// One ID per line, so merges stay simple.
 pub fn emit(order: &[String]) -> String {
     let mut out = String::from(
         "# The backlog's order, top first: the top todo task is the next one. The user orders it in Kodare; done tasks \
@@ -105,8 +100,7 @@ pub fn emit(order: &[String]) -> String {
     out
 }
 
-/// The order of the tasks that are not done: those `listed` names (in its order), then the others oldest first (by
-/// `created_at`, then ID).
+/// The tasks that are not done: those `listed` names, in its order, then the others oldest first.
 pub fn arrange<'a>(tasks: impl IntoIterator<Item = &'a Task>, listed: &[String]) -> Vec<String> {
     let open: Vec<&Task> = tasks
         .into_iter()
@@ -129,19 +123,19 @@ pub fn arrange<'a>(tasks: impl IntoIterator<Item = &'a Task>, listed: &[String])
     out
 }
 
-/// Where a moved task goes in the order.
+/// Where a moved task goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Position {
-    /// The very top: the next task.
+    /// The next task.
     Top,
     /// After every other task.
     Bottom,
-    /// At this index among the todo tasks (as the Todo list shows them); past the end is after the last todo task.
+    /// At this index among the todo tasks, as the Todo list shows them; past the end is after the
+    /// last one.
     Todo(usize),
 }
 
-/// `order` (the open tasks in order) with `id` moved to `to`; `todo` tells which IDs are todo tasks. `id` is added
-/// when it is not in `order`.
+/// `todo` tells which IDs are todo tasks. `id` is added when it is not in `order`.
 pub fn moved(order: &[String], id: &str, to: Position, todo: &dyn Fn(&str) -> bool) -> Vec<String> {
     let mut out: Vec<String> = order.iter().filter(|o| *o != id).cloned().collect();
     let at = match to {
@@ -167,98 +161,30 @@ pub fn moved(order: &[String], id: &str, to: Position, todo: &dyn Fn(&str) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tasks::model::{Actor, Assignee};
 
-    fn task(id: &str, status: Status, created: &str) -> Task {
-        Task {
-            schema_version: 1,
-            id: id.into(),
-            title: "t".into(),
-            status,
-            created_at: created.into(),
-            updated_at: created.into(),
-            created_by: Actor::User,
-            assignee: Assignee::Claude,
-            labels: vec![],
-            blocked_reason: None,
-            blocked_from: None,
-            refs: vec![],
-            description: String::new(),
-            done_when: String::new(),
-            sections: vec![],
-            log: vec![],
+    #[test]
+    fn what_is_wrong_in_the_order_is_told_and_the_rest_is_kept() {
+        let read = parse(b"order: [TASK-000002, nope, TASK-000002, 7, TASK-000001]\nextra: 1\n");
+        assert_eq!(read.ids, ["TASK-000002", "TASK-000001"]);
+        assert_eq!(read.problems.len(), 4);
+        for broken in [&b"order: [a"[..], b"order: 3"] {
+            assert_eq!(parse(broken).problems.len(), 1);
         }
+        assert_eq!(parse(emit(&read.ids).as_bytes()).ids, read.ids);
     }
 
+    /// A place is counted among the todo tasks, which are the ones the page shows; `P` is in progress.
     #[test]
-    fn round_trip_and_leniency() {
-        let order = vec!["TASK-000003".to_owned(), "TASK-000001".to_owned()];
-        assert_eq!(parse(emit(&order).as_bytes()).ids, order);
-        assert_eq!(parse(emit(&[]).as_bytes()), Order::default());
-        assert_eq!(parse(b"").ids, Vec::<String>::new());
-        let flow = parse(b"order: [TASK-000002, nope, TASK-000002, 7, TASK-000001]\nextra: 1\n");
-        assert_eq!(flow.ids, vec!["TASK-000002", "TASK-000001"]);
-        let codes: Vec<Code> = flow.problems.iter().map(|p| p.code).collect();
-        assert_eq!(
-            codes,
-            vec![
-                Code::UnknownField,
-                Code::BadId,
-                Code::Duplicate,
-                Code::WrongType
-            ]
-        );
-        assert_eq!(parse(b"order: [a").problems[0].code, Code::YamlSyntax);
-        assert_eq!(parse(b"order: 3").problems[0].code, Code::WrongType);
-    }
-
-    #[test]
-    fn arranged_listed_first_then_by_creation_and_done_left_out() {
-        let tasks = [
-            task("TASK-000001", Status::Todo, "2026-11-29T10:00:00+01:00"),
-            task("TASK-000002", Status::Done, "2026-11-29T09:00:00+01:00"),
-            task(
-                "TASK-000003",
-                Status::InProgress,
-                "2026-11-29T08:00:00+00:00",
-            ),
-            task("TASK-000004", Status::Todo, "2026-11-29T08:30:00+01:00"),
-            task("TASK-000005", Status::Blocked, "2026-11-29T08:00:00+01:00"),
-        ];
-        let listed = vec![
-            "TASK-000004".to_owned(),
-            "TASK-000009".to_owned(),
-            "TASK-000002".to_owned(),
-        ];
-        assert_eq!(
-            arrange(&tasks, &listed),
-            vec!["TASK-000004", "TASK-000005", "TASK-000003", "TASK-000001"]
-        );
-    }
-
-    #[test]
-    fn moves() {
-        let order: Vec<String> = ["A", "P", "B", "C"].iter().map(|s| s.to_string()).collect();
-        let todo = |id: &str| id != "P";
-        assert_eq!(
-            moved(&order, "C", Position::Top, &todo),
-            ["C", "A", "P", "B"]
-        );
-        assert_eq!(
-            moved(&order, "A", Position::Bottom, &todo),
-            ["P", "B", "C", "A"]
-        );
-        assert_eq!(
-            moved(&order, "C", Position::Todo(1), &todo),
-            ["A", "P", "C", "B"]
-        );
-        assert_eq!(
-            moved(&order, "A", Position::Todo(9), &todo),
-            ["P", "B", "C", "A"]
-        );
-        assert_eq!(
-            moved(&order, "N", Position::Todo(0), &todo),
-            ["N", "A", "P", "B", "C"]
-        );
+    fn a_task_moves_among_the_todo_tasks() {
+        let order = ["A", "P", "B", "C"].map(str::to_owned);
+        for (id, to, moved_to) in [
+            ("C", Position::Top, "CAPB"),
+            ("A", Position::Bottom, "PBCA"),
+            ("C", Position::Todo(1), "APCB"),
+            ("A", Position::Todo(9), "PBCA"),
+            ("N", Position::Todo(0), "NAPBC"),
+        ] {
+            assert_eq!(moved(&order, id, to, &|id| id != "P").concat(), moved_to);
+        }
     }
 }

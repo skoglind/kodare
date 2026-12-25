@@ -1,11 +1,5 @@
-//! `validate [<file>…]`: the library's verdicts (T-M6-01 / T-M6-02) as `file:line:col: code: path: message` lines.
-//!
-//! - Without files: every file of the decisions folder (a file still being written is named, not counted).
-//! - A protocol file (`DEC-NNNNNN.*.yaml`): its verdict in its own folder — a decision alone (and its ID unique), an
-//!   answer, proposal or closure against the decision there, an answer version in its chain.
-//! - Any other file: a draft for `new` (D-175): checked as the decision `new` would create, nothing created.
-//!
-//! Exit 1 on any problem.
+//! `validate`: protocol files, each against the decision in its own folder; any other file is
+//! checked as a draft for `new`. Exit 1 on any problem.
 
 use kodare_core::platform::os::Canonical;
 use std::path::{Path, PathBuf};
@@ -19,21 +13,25 @@ use crate::folder::{self, Ctx};
 use crate::new;
 use crate::report::{self, is_bad, OK, PROBLEMS};
 
-/// `validate` without files: the decisions folder.
+/// How far ahead of now a file is judged, so that one just written is never "incomplete"; that
+/// window is seconds.
+const JUDGED_AS_COMPLETE_AFTER: Duration = Duration::from_secs(3600);
+
+/// The whole decisions folder.
 pub fn run(ctx: &Ctx) -> u8 {
     folder_run(ctx)
 }
 
-/// `validate <file>…`: each file in its own folder (relative to `cwd`); no decisions folder is looked for.
+/// Each in its own folder, relative to `cwd`; no decisions folder is looked for.
 pub fn run_files(cwd: &Path, files: &[PathBuf]) -> u8 {
     let mut bad = 0usize;
     for path in files {
         let lines = match one(&cwd.join(path), path) {
             Ok(lines) => lines,
-            Err(why) => vec![format!("{}: {why}", path.display())],
+            Err(why) => vec![report::printable(&format!("{}: {why}", path.display()))],
         };
         if lines.is_empty() {
-            println!("{}: ok", path.display());
+            println!("{}", report::printable(&format!("{}: ok", path.display())));
         } else {
             bad += 1;
             for l in lines {
@@ -62,7 +60,12 @@ fn folder_run(ctx: &Ctx) -> u8 {
         match f.status {
             FileStatus::Ignored => {}
             FileStatus::Incomplete => {
-                println!("{shown}: incomplete (being written; validate again)");
+                println!(
+                    "{}",
+                    report::printable(&format!(
+                        "{shown}: incomplete (being written; validate again)"
+                    ))
+                );
             }
             _ if is_bad(f) => {
                 checked += 1;
@@ -75,18 +78,27 @@ fn folder_run(ctx: &Ctx) -> u8 {
         }
     }
     if bad == 0 {
-        println!("{checked} files checked in {}: no problems", dir.display());
+        println!(
+            "{}",
+            report::printable(&format!(
+                "{checked} files checked in {}: no problems",
+                dir.display()
+            ))
+        );
         OK
     } else {
         println!(
-            "{bad} of {checked} files in {} have problems",
-            dir.display()
+            "{}",
+            report::printable(&format!(
+                "{bad} of {checked} files in {} have problems",
+                dir.display()
+            ))
         );
         PROBLEMS
     }
 }
 
-/// The problems of the file at `path` (absolute), shown as `shown`; empty when it is valid.
+/// `path`: absolute; `shown` names it. Empty when it is valid.
 fn one(path: &Path, shown: &Path) -> Result<Vec<String>, String> {
     let name = path
         .file_name()
@@ -107,8 +119,8 @@ fn one(path: &Path, shown: &Path) -> Result<Vec<String>, String> {
         (Some(up), Some(dir)) => (up.to_path_buf(), PathBuf::from(dir)),
         _ => (parent.clone(), PathBuf::new()),
     };
-    // Explicitly asked for: a file just written is judged as it is, never "incomplete".
-    let later = SystemTime::now() + Duration::from_secs(3600);
+    // Explicitly asked for: a file just written is judged as it is.
+    let later = SystemTime::now() + JUDGED_AS_COMPLETE_AFTER;
     let inbox = folder::derive_at(&root, &rel, later, None)?;
     let f = inbox.file(name).ok_or_else(|| "no such file".to_owned())?;
     let shown = shown.display().to_string();

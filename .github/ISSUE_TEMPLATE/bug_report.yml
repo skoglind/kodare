@@ -1,4 +1,3 @@
-
 name: Bug report
 description: Report a bug or unexpected behavior in Kodare.
 title: "[Bug]: "
@@ -13,17 +12,12 @@ body:
         Please provide enough information to help us understand and reproduce the problem.
         For security vulnerabilities, please do not use this form — see SECURITY.md.
 
-  - type: dropdown
+  - type: input
     id: version
     attributes:
       label: Kodare version
-      description: Select the version shown in the status bar or About Kodare.
-      options:
-        - v26.4.1101
-        - v26.4.1090
-        - v26.4.881
-        - v26.4.373
-        - Other / Not sure
+      description: Shown at the far right of the status bar and in About Kodare.
+      placeholder: "e.g. v26.4.1101"
     validations:
       required: true
 

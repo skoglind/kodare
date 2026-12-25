@@ -1,10 +1,8 @@
-// The main window's composition root (loaded by main.tsx as its own chunk, T-INV-71, STAB-21): the stores and services
-// from bootstrap.ts, the error reporting, the heartbeat and the React tree.
-import { StrictMode, useEffect } from "react";
+import { StrictMode, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "../App";
 import { bootstrap } from "../bootstrap";
-import { installErrorReporting } from "../diagnostics";
+import { diagnosticsDialog, installErrorReporting } from "../diagnostics";
 import { startHeartbeat } from "../heartbeat";
 import { tauriIpc } from "../ipc/commands";
 import { pickDirectory, toggleFullscreen } from "../ipc/window";
@@ -13,31 +11,31 @@ import { DocumentsHost } from "../ui/documents/DocumentsHost";
 import { ExplorerHost } from "../ui/explorer/ExplorerHost";
 import { WorkspaceHost } from "../widgets/WorkspaceHost";
 import { CrashHost, WindowBoundary, type CrashServices } from "../ui/ErrorBoundary";
+import { followFocus } from "../ui/startFocus";
 import { logRenderError } from "./renderError";
 
-/** Calls `painted` once, after the first frame with the tree on screen (the effect runs after React's commit; the
- * timeout after the frame's paint). */
+/** The effect runs after React's commit; the timeout after the frame's paint. */
 function FirstPaint({ painted }: { painted(): void }) {
+  const latest = useRef(painted);
+  latest.current = painted;
   useEffect(() => {
-    requestAnimationFrame(() => setTimeout(painted, 0));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    requestAnimationFrame(() => setTimeout(() => latest.current(), 0));
   }, []);
   return null;
 }
 
 export function renderMain(container: HTMLElement) {
-  // All stores, services and start-up side effects are created in src/bootstrap.ts (tested there).
   const app = bootstrap(tauriIpc, { pickDirectory, toggleFullscreen });
-  // Unhandled errors go to the local diagnostics log, with a notice (REQ-DIAG-01).
   installErrorReporting(window, tauriIpc.diagnosticsLog, (text) =>
-    app.store.getState().notify(text, "error"),
+    app.store.getState().notify(text, "error", undefined, {
+      label: "Copy diagnostics",
+      run: () => diagnosticsDialog.setState({ open: true }),
+    }),
   );
-  // The backend forces a held close only after these stop (J2): extra ✕ presses never close a page that responds.
-  // The first beat comes after the first paint: the backend takes the start-up time from it (T-INV-71, STAB-21).
+  followFocus(app.store, app.ready);
+  // The backend takes the start-up time from the first beat, so it comes after the first paint.
   const beat = () => void startHeartbeat(tauriIpc);
 
-  // Error boundaries (T-INV-08, STAB-01): the panels, views, statusbar and widgets have their own; the window's one
-  // catches the rest.
   const crash: CrashServices = { log: logRenderError, diagnostics: app.services.diagnostics };
   createRoot(container).render(
     <StrictMode>
@@ -64,7 +62,7 @@ export function renderMain(container: HTMLElement) {
   );
 }
 
-/** `fn` the first time only (StrictMode runs an effect twice in development). */
+/** StrictMode runs an effect twice in development. */
 function once(fn: () => void): () => void {
   let done = false;
   return () => {

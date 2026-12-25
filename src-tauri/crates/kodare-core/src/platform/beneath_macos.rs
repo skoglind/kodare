@@ -1,32 +1,13 @@
-//! macOS's means for [`super::beneath`] (TASK-000023, PLAT-13): macOS has neither `openat2` nor `O_PATH`, so the
-//! component walk is its only resolver, and the walk's `O_PATH` opens are emulated here.
-//!
-//! - [`O_PATH`]: a flag bit of Kodare's own (one no macOS `open` flag uses) that callers pass exactly as they pass
-//!   Linux's `O_PATH`; it never reaches the kernel. [`open_path_like`] turns it into a real open by the entry's type,
-//!   looked at first with `fstatat(AT_SYMLINK_NOFOLLOW)` — an `O_PATH` open never runs a device's or a FIFO's open,
-//!   so neither may this one:
-//!   - a directory: `O_RDONLY | O_DIRECTORY` (`O_SEARCH` when it is searchable but not readable);
-//!   - a link (only reached with `O_NOFOLLOW`): `O_SYMLINK`, the link itself (read with `freadlink`);
-//!   - a regular file: `O_EVTONLY | O_NONBLOCK` first — an event-only descriptor, as close to `O_PATH` as macOS
-//!     has: no intent to read the data — then `O_RDONLY | O_NONBLOCK` should it be refused (TASK-000122; stage 1
-//!     had the order the other way). Whether an event-only open of a `chmod 000` file is allowed is to be confirmed
-//!     on a Mac (manual checklist § macOS); either way such a file was not opened for reading before either;
-//!   - a FIFO: `O_RDONLY | O_NONBLOCK`, which returns at once and reads nothing;
-//!   - a socket, a character or a block device: refused with `EOPNOTSUPP` — no descriptor without opening it. The
-//!     callers treat such an entry as one they cannot describe (the Explorer shows it as "other").
-//!   - always with `O_NOFOLLOW`; the descriptor's own `fstat` must name the entry that was looked at (same device and
-//!     inode, same type), else the entry was swapped meanwhile and is looked at again (a few times, then `EAGAIN`).
-//! - [`rename`]: `renameatx_np(RENAME_EXCL)` for no-replace; a file system without it answers `ENOTSUP`, given to the
-//!   callers as the `EINVAL` Linux's `renameat2` gives them.
-//! - [`errno`] is macOS's `__error()`.
+//! macOS's means for [`super::beneath`]: it has neither `openat2` nor `O_PATH`, so the walk is its
+//! only resolver and an `O_PATH` open is emulated. An `O_PATH` open never runs a device's or a
+//! FIFO's own open, so neither may this one: the entry's type is looked at first and decides the
+//! real flags, and the open must then name the same entry.
 
 use std::ffi::CStr;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
-/// Kodare's stand-in for Linux's `O_PATH` (see the module). The bit is unused by macOS's `open(2)` flags
-/// (`<sys/fcntl.h>`: `O_CLOFORK` is `0x0800_0000`, `O_NOFOLLOW_ANY` `0x2000_0000`, `O_EXEC` `0x4000_0000`) and is
-/// cleared before any call.
+/// Stand-in for Linux's `O_PATH`: a bit no `open(2)` flag of macOS uses, cleared before any call.
 pub const O_PATH: libc::c_int = 0x1000_0000;
 
 /// How often an entry that changed between the look and the open is looked at again.
@@ -61,8 +42,9 @@ fn raw_openat(dir: libc::c_int, name: &CStr, flags: libc::c_int) -> io::Result<O
     }
 }
 
-/// The real open flags for an entry of type `kind` (the `S_IFMT` bits); the second set is tried when the first is
-/// refused ([`fall_back`]). None: no descriptor can be had without opening the entry for real.
+/// By the entry's `S_IFMT` bits; the second set is tried when the first is refused. A regular file
+/// is first opened event-only, the closest to `O_PATH` macOS has. None: no descriptor can be had
+/// without opening the entry for real (a socket, a device).
 fn flags_for(kind: libc::mode_t) -> Option<(libc::c_int, libc::c_int)> {
     let base = libc::O_NOFOLLOW;
     match kind {
@@ -86,8 +68,8 @@ fn flags_for(kind: libc::mode_t) -> Option<(libc::c_int, libc::c_int)> {
     }
 }
 
-/// Whether a refused first open is tried again with the second flags: refused for its access (`EACCES`, `EPERM`) or
-/// for the flags themselves (`EINVAL`, `ENOTSUP`: a file system without event-only opens).
+/// Refused for its access (`EACCES`, `EPERM`), or for the flags themselves (`EINVAL`, `ENOTSUP`: a
+/// file system without event-only opens).
 fn fall_back(errno: Option<libc::c_int>) -> bool {
     matches!(
         errno,
@@ -95,9 +77,8 @@ fn fall_back(errno: Option<libc::c_int>) -> bool {
     )
 }
 
-/// The `O_PATH` open of `name` in `dir` (`AT_FDCWD` for a path of its own): see the module. `flags` are the caller's;
-/// of them only `O_DIRECTORY` (the entry must be a directory) and `O_NOFOLLOW` matter. Without `O_NOFOLLOW` a link
-/// at `name` is followed by the kernel (only [`super::beneath::open_path`] asks that, for a root path).
+/// Of the caller's `flags` only `O_DIRECTORY` and `O_NOFOLLOW` matter. Without `O_NOFOLLOW` the
+/// kernel follows a link at `name`; only [`super::beneath::open_path`] asks that, for a root path.
 pub fn open_path_like(dir: libc::c_int, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
     let nofollow = flags & libc::O_NOFOLLOW != 0;
     for _ in 0..MAX_SWAPS {
@@ -117,7 +98,7 @@ pub fn open_path_like(dir: libc::c_int, name: &CStr, flags: libc::c_int) -> io::
         let Some((first, second)) = flags_for(kind) else {
             return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
         };
-        // A link followed (no O_NOFOLLOW) is opened through: drop O_NOFOLLOW / O_SYMLINK for it.
+        // A link followed is opened through: drop O_NOFOLLOW / O_SYMLINK for it.
         let adjust = |f: libc::c_int| {
             if nofollow {
                 f
@@ -131,7 +112,8 @@ pub fn open_path_like(dir: libc::c_int, name: &CStr, flags: libc::c_int) -> io::
         };
         let fd = match opened {
             Ok(fd) => fd,
-            // Swapped for a link (ELOOP), a non-directory (ENOTDIR) or removed and made again: look again.
+            // Swapped for a link (ELOOP), a non-directory (ENOTDIR) or removed and made again: look
+            // again.
             Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => continue,
             Err(e) => return Err(e),
         };
@@ -147,8 +129,8 @@ pub fn open_path_like(dir: libc::c_int, name: &CStr, flags: libc::c_int) -> io::
     Err(io::Error::from_raw_os_error(libc::EAGAIN))
 }
 
-/// `renameatx_np`; with `noreplace` its `RENAME_EXCL` never replaces an existing `to`. `ENOTSUP` (a file system
-/// without it) becomes `EINVAL`, the answer the callers know from Linux's `renameat2`.
+/// `ENOTSUP` (a file system without `RENAME_EXCL`) becomes `EINVAL`, the answer the callers know
+/// from Linux's `renameat2`.
 pub fn rename(
     from_dir: BorrowedFd,
     from: &CStr,
@@ -176,14 +158,13 @@ pub fn rename(
     }
 }
 
-/// The text of the link `fd` was opened on (`O_SYMLINK`), into `buf`; the length read, as `readlinkat` gives it.
+/// Of the link `fd` was opened on (`O_SYMLINK`).
 pub fn freadlink(fd: BorrowedFd, buf: &mut [u8]) -> isize {
     // SAFETY: a valid descriptor and a buffer writable for its length.
     let n = unsafe { libc::freadlink(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
     n as isize
 }
 
-/// This thread's `errno`.
 pub fn errno() -> *mut libc::c_int {
     // SAFETY: `__error` has no preconditions; it returns this thread's errno location.
     unsafe { libc::__error() }

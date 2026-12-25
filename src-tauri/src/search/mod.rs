@@ -1,12 +1,6 @@
-//! Content search (AC-M3-31, REQ-SRCH-02/-03/-06, ADR-0015, D-040).
-//!
-//! The query is literal text except `*` (any run of characters within a line) and `?` (one character); matching is
-//! case-insensitive (Unicode) and per line. Files come from the breadth-first walk ([`crate::fs::walk`]) under the
-//! Explorer filter and Git's ignore rules ([`crate::fs::walk::Filter`]); binary files (as Documents judges them,
-//! [`crate::fs::read::bounded_text`]) and files over 5 MiB are skipped; text in another encoding is searched as
-//! Documents shows it, decoded (T-INV-63). One hit per matching line, at most [`MAX_HITS`]. Results are handed out in batches; a search stops when its cancel flag is
-//! set (a new search in the same project, or `search_cancel`). A search may be limited to one folder of the project,
-//! its scope ([`scope_in`], [`run_within`]; TASK-000102).
+//! Content search, line by line: a text or a regular expression.
+//! The files are the Explorer's: its filter and Git's ignore rules ([`crate::fs::walk`]); binary and large files are
+//! skipped, other encodings searched decoded, as Documents shows them. One hit per matching line, sent in batches.
 
 pub mod commands;
 
@@ -17,105 +11,151 @@ use std::time::{Duration, Instant};
 
 use kodare_core::platform::sys::{self, BorrowedFd};
 use regex::{Regex, RegexBuilder};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
+use crate::fs::exclude::Exclude;
 use crate::fs::read::{bounded_text, Bounded};
-use crate::fs::walk::{walk_within, Filter, Visit, MAX_FILES};
+use crate::fs::walk::{walk_within, Visit, MAX_FILES};
 use crate::fs::{guard, relpath};
 
-/// At most this many hits per search.
 pub const MAX_HITS: usize = 1_000;
-/// Files larger than this are not searched (REQ-SRCH-06: "5 MB", MiB as everywhere, D-028): the editable limit.
+/// Larger files are not searched: the editable limit.
 pub const MAX_FILE_BYTES: u64 = crate::fs::read::EDITABLE_MAX;
-/// Snippets are at most this many characters (Unicode scalar values).
+/// Unicode scalar values.
 pub const SNIPPET_CHARS: usize = 200;
-/// A batch is sent when it has this many hits or is this old.
+/// A batch is sent when it has this many hits, or when it is old enough.
 const BATCH_HITS: usize = 50;
 const BATCH_AGE: Duration = Duration::from_millis(50);
 
-/// One matching line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hit {
-    /// Wire path relative to the root.
+    /// A wire path relative to the root.
     pub path: String,
-    /// 1-based line number.
+    /// From 1.
     pub line: u32,
-    /// The first match's `[start, end)` within the line, in UTF-16 code units (CodeMirror's unit).
+    /// The first match's `[start, end)` in the line, in UTF-16 code units, CodeMirror's.
     pub column: [u32; 2],
-    /// At most [`SNIPPET_CHARS`] characters of the line around the first match.
+    /// At most [`SNIPPET_CHARS`] characters around the first match.
     pub snippet: String,
-    /// Every match within the snippet, `[start, end)` in UTF-16 code units of `snippet`.
+    /// Every match in the snippet, `[start, end)` in its UTF-16 code units.
     pub highlights: Vec<[u32; 2]>,
-    /// The snippet starts after / ends before the line's start / end.
+    /// The snippet starts after the line's start; `cut_end`: it ends before the line's end.
     pub cut_start: bool,
     pub cut_end: bool,
 }
 
-/// What a search sends over its channel: batches of hits, then `done` once.
+/// Batches of hits, then `done` once.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SearchMessage {
     Hits(Vec<Hit>),
     #[serde(rename_all = "camelCase")]
     Done {
-        /// Stopped at [`MAX_HITS`] hits or at the walk's file cap.
+        /// At [`MAX_HITS`], or at the walk's file cap.
         limited: bool,
-        /// Stopped by a newer search or `search_cancel`.
+        /// Text files over [`MAX_FILE_BYTES`], not searched.
+        too_large: usize,
+        /// Stopped, as the regular expression takes too long.
+        too_slow: bool,
+        /// By a newer search or `search_cancel`.
         cancelled: bool,
-        files_searched: u32,
     },
 }
 
-/// The regex for a query: every character literal except `*` and `?` (AC-M3-31).
-pub fn wildcard_regex(query: &str) -> String {
-    let mut out = String::with_capacity(query.len() * 2);
-    let mut buf = [0u8; 4];
-    for ch in query.chars() {
-        match ch {
-            '*' => out.push_str(".*?"),
-            '?' => out.push('.'),
-            c => out.push_str(&regex::escape(c.encode_utf8(&mut buf))),
-        }
-    }
-    out
+/// In characters.
+pub const MAX_QUERY_CHARS: usize = 200;
+/// Of a line, in bytes: how far a regular expression is matched. The slowest there are take seconds for this much, and
+/// cannot be stopped within it.
+pub const MAX_REGEX_LINE: usize = 64 * 1024;
+/// Of matching in all, without the reading; no other search comes near it.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Query {
+    pub text: String,
+    pub match_case: bool,
+    pub whole_word: bool,
+    pub regex: bool,
 }
 
-/// Longest accepted query (characters).
-pub const MAX_QUERY_CHARS: usize = 200;
+/// The text of a file that is open with unsaved changes, searched instead of the file.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct UnsavedText {
+    /// A wire path relative to the root.
+    pub path: String,
+    pub text: String,
+}
 
-/// The compiled, case-insensitive matcher. A query that can match an empty string (empty, or only `*`) is refused:
-/// it would report every line.
-pub fn compile(query: &str) -> AppResult<Regex> {
-    if query.chars().count() > MAX_QUERY_CHARS {
-        return Err(AppError::Invalid(format!(
-            "the search is longer than {MAX_QUERY_CHARS} characters"
-        )));
+#[derive(Debug)]
+pub struct Pattern {
+    re: Regex,
+    /// It may match a line break, so each line is searched by itself.
+    by_line: bool,
+    /// Shorter in the tests.
+    pub patience: Duration,
+}
+
+/// One that matches an empty string is refused: it would report every line.
+pub fn compile(query: &Query) -> AppResult<Pattern> {
+    let invalid = |text: String| Err(AppError::Invalid(text));
+    if query.text.is_empty() {
+        return invalid("the search is empty".into());
     }
-    let re = RegexBuilder::new(&wildcard_regex(query))
-        .case_insensitive(true)
-        .unicode(true)
-        // `.` (from `?` and `*`) never matches `\r` or `\n`: a match stays within one line, as CodeMirror splits them.
-        .crlf(true)
-        .size_limit(1 << 20)
-        .build()
-        .map_err(|e| AppError::Invalid(format!("the search cannot be used: {e}")))?;
-    if re.is_match("") {
-        return Err(AppError::Invalid(
-            "the search needs at least one character besides * ".into(),
+    if query.text.chars().count() > MAX_QUERY_CHARS {
+        return invalid(format!(
+            "the search is longer than {MAX_QUERY_CHARS} characters"
         ));
     }
-    Ok(re)
+    let build = |source: &str| {
+        RegexBuilder::new(source)
+            .case_insensitive(!query.match_case)
+            // `^` and `$` are a line's, with CodeMirror's line breaks, which `.` never matches.
+            .multi_line(true)
+            .crlf(true)
+            .build()
+            .map_err(|e| {
+                AppError::Invalid(match e {
+                    regex::Error::CompiledTooBig(_) => {
+                        "the regular expression is too large".to_owned()
+                    }
+                    e => {
+                        // Its last line; those before it draw where the fault is.
+                        let text = e.to_string();
+                        let why = text.lines().last().unwrap_or_default();
+                        let why = why.strip_prefix("error: ").unwrap_or(why);
+                        format!("not a regular expression: {why}")
+                    }
+                })
+            })
+    };
+    let source = if query.regex {
+        // By itself first: in the brackets below `a)(b` would be a whole one.
+        if build(&query.text)?.is_match("") {
+            return invalid("the regular expression matches every line".into());
+        }
+        query.text.clone()
+    } else {
+        regex::escape(&query.text)
+    };
+    Ok(Pattern {
+        re: build(&if query.whole_word {
+            format!(r"\b{{start-half}}(?:{source})\b{{end-half}}")
+        } else {
+            source
+        })?,
+        by_line: query.regex,
+        patience: PATIENCE,
+    })
 }
 
-/// Matching is done over chunks of about this size, cut at line breaks; cancellation is checked between chunks
-/// and between hits (F-T-M3-04-01).
+/// Cut at line breaks; cancellation is checked between chunks and between hits.
 const CHUNK_BYTES: usize = 256 * 1024;
 
-/// The search scope (TASK-000102): the folder wire path `wire` names (empty = the whole root), as a relative path of
-/// plain names. The guard checks it: no `..` or absolute path, and an existing folder inside `root` (canonical)
-/// reached through real folders only, as the walk enters no link (so a scope is always inside the project).
+/// The folder `wire` names, empty for the whole root: an existing one inside `root`, reached
+/// through real folders only, as the walk enters no link.
 pub fn scope_in(root: &Path, wire: &str) -> AppResult<PathBuf> {
     let rel = relpath::decode(wire)?;
     let mut scope = PathBuf::new();
@@ -142,100 +182,158 @@ pub fn scope_in(root: &Path, wire: &str) -> AppResult<PathBuf> {
     Ok(scope)
 }
 
-/// Runs a search over `root` (canonical) and sends batches to `send`; returns when done or cancelled.
-pub fn run(
-    root: &Path,
-    re: &Regex,
-    filter: Filter<'_>,
-    cancel: &AtomicBool,
-    send: &mut dyn FnMut(SearchMessage),
-) {
-    run_within(root, Path::new(""), re, filter, cancel, send);
+/// The hits on their way to the page.
+struct Hits<'a> {
+    pattern: &'a Pattern,
+    cancel: &'a AtomicBool,
+    send: &'a mut dyn FnMut(SearchMessage),
+    batch: Vec<Hit>,
+    batch_started: Instant,
+    total: usize,
+    capped: bool,
+    spent: Duration,
 }
 
-/// [`run`] over the files under `scope` only (from [`scope_in`]; empty = the whole root): hits, the hit cap and
-/// `files_searched` count that folder's files, chosen as a search of the whole root would (TASK-000102).
-pub fn run_within(
-    root: &Path,
-    scope: &Path,
-    re: &Regex,
-    filter: Filter<'_>,
-    cancel: &AtomicBool,
-    send: &mut dyn FnMut(SearchMessage),
-) {
-    let stop = || cancel.load(Ordering::Relaxed);
-    let mut batch: Vec<Hit> = Vec::new();
-    let mut batch_started = Instant::now();
-    let mut total = 0usize;
-    let mut files = 0u32;
-    let mut hit_cap = false;
-    // Sends the pending batch when it is full or old enough (also while files are skipped, F-T-M3-04-04).
-    let mut flush = |batch: &mut Vec<Hit>, started: Instant, force: bool| {
-        if !batch.is_empty()
-            && (force || batch.len() >= BATCH_HITS || started.elapsed() >= BATCH_AGE)
+impl Hits<'_> {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// When the batch is full or old enough, or by `force`.
+    fn flush(&mut self, force: bool) {
+        if !self.batch.is_empty()
+            && (force
+                || self.batch.len() >= BATCH_HITS
+                || self.batch_started.elapsed() >= BATCH_AGE)
         {
-            send(SearchMessage::Hits(std::mem::take(batch)));
+            (self.send)(SearchMessage::Hits(std::mem::take(&mut self.batch)));
         }
-    };
-    let walk_limited = walk_within(root, scope, filter, MAX_FILES, &stop, &mut |found| {
-        flush(&mut batch, batch_started, false);
-        // Links are listed for Ctrl+P but not searched: their targets inside the root are searched themselves.
-        if found.link {
-            return Visit::Continue;
-        }
-        let Some(text) = searchable_text(found.dir, found.name) else {
-            return Visit::Continue;
-        };
-        files += 1;
-        let path = relpath::encode(found.rel);
-        let mut lines = LineCounter::new(&text);
-        let mut last_line = usize::MAX;
-        for (offset, chunk) in chunks(&text, CHUNK_BYTES) {
-            if stop() {
-                return Visit::Stop;
-            }
-            for m in re.find_iter(chunk) {
-                let start = offset + m.start();
-                let index = lines.line_of(start);
-                if index == last_line {
-                    continue; // one hit per line: the first match
-                }
-                last_line = index;
-                if total == MAX_HITS {
-                    hit_cap = true;
+    }
+
+    fn too_slow(&self) -> bool {
+        self.spent >= self.pattern.patience
+    }
+
+    fn search(&mut self, path: &str, text: &str) -> Visit {
+        let (started, before) = (Instant::now(), self.spent);
+        self.search_lines(path, text, &mut |hits| {
+            hits.spent = before + started.elapsed();
+            hits.cancelled() || hits.too_slow()
+        })
+    }
+
+    fn search_lines(
+        &mut self,
+        path: &str,
+        text: &str,
+        stop: &mut dyn FnMut(&mut Self) -> bool,
+    ) -> Visit {
+        let mut lines = LineCounter::new(text);
+        for (offset, chunk) in chunks(text, CHUNK_BYTES) {
+            let mut at = 0;
+            while at < chunk.len() {
+                if stop(self) {
                     return Visit::Stop;
                 }
-                let (line_start, line_end) = line_bounds(&text, start);
-                let line = &text[line_start..line_end];
-                let Some(hit) = hit_in_line(re, &path, index, line) else {
+                if !self.pattern.by_line {
+                    match self.pattern.re.find_at(chunk, at) {
+                        Some(m) => at = m.start(),
+                        None => break,
+                    }
+                }
+                let (start, end) = line_bounds(text, offset + at);
+                at = end + 1 - offset;
+                let line = &text[start..end];
+                let read = if self.pattern.by_line {
+                    line.floor_char_boundary(MAX_REGEX_LINE)
+                } else {
+                    line.len()
+                };
+                let Some(mut hit) = hit_in_line(&self.pattern.re, path, line, read) else {
                     continue;
                 };
-                total += 1;
-                if batch.is_empty() {
-                    batch_started = Instant::now();
-                }
-                batch.push(hit);
-                flush(&mut batch, batch_started, false);
-                if stop() {
+                if self.total == MAX_HITS {
+                    self.capped = true;
                     return Visit::Stop;
                 }
+                self.total += 1;
+                hit.line = lines.line_of(start) as u32 + 1;
+                if self.batch.is_empty() {
+                    self.batch_started = Instant::now();
+                }
+                self.batch.push(hit);
+                self.flush(false);
             }
         }
         Visit::Continue
-    });
-    let cancelled = stop();
-    if !cancelled {
-        flush(&mut batch, batch_started, true);
     }
+}
+
+/// Only the files under `scope` (from [`scope_in`]; empty: all), chosen as a search of the whole root would. Those in
+/// `unsaved` are searched in that text, first. `root`: canonical. Returns when done or cancelled.
+pub fn run(
+    root: &Path,
+    scope: &Path,
+    pattern: &Pattern,
+    exclude: &Exclude,
+    unsaved: &[UnsavedText],
+    cancel: &AtomicBool,
+    send: &mut dyn FnMut(SearchMessage),
+) {
+    let mut hits = Hits {
+        pattern,
+        cancel,
+        send,
+        batch: Vec::new(),
+        batch_started: Instant::now(),
+        total: 0,
+        capped: false,
+        spent: Duration::ZERO,
+    };
+    let mut too_large = 0usize;
+    for file in unsaved {
+        if matches!(hits.search(&file.path, &file.text), Visit::Stop) {
+            break;
+        }
+    }
+    let stop = || cancel.load(Ordering::Relaxed);
+    let walk_limited = !hits.capped
+        && !hits.too_slow()
+        && walk_within(root, scope, exclude, MAX_FILES, &stop, &mut |found| {
+            hits.flush(false);
+            // Links are listed for Ctrl+P but not searched: their targets inside the root are searched
+            // themselves.
+            if found.link {
+                return Visit::Continue;
+            }
+            let path = relpath::encode(found.rel);
+            if unsaved.iter().any(|u| u.path == path) {
+                return Visit::Continue;
+            }
+            match searchable_text(found.dir, found.name) {
+                Searchable::Text(text) => hits.search(&path, &text),
+                Searchable::TooLarge => {
+                    too_large += 1;
+                    Visit::Continue
+                }
+                Searchable::No => Visit::Continue,
+            }
+        });
+    let cancelled = hits.cancelled();
+    if !cancelled {
+        hits.flush(true);
+    }
+    let limited = hits.capped || walk_limited;
+    let too_slow = hits.too_slow();
     send(SearchMessage::Done {
-        limited: hit_cap || walk_limited,
+        limited,
+        too_large,
+        too_slow,
         cancelled,
-        files_searched: files,
     });
 }
 
-/// `text` in pieces of about `size` bytes, each ending at a line break (or the end), with their offsets. A match never
-/// spans lines, so none is cut.
+/// Pieces of about `size` bytes, each ending at a line break or the end, with their offsets.
 fn chunks(text: &str, size: usize) -> impl Iterator<Item = (usize, &str)> {
     let mut start = 0;
     std::iter::from_fn(move || {
@@ -255,8 +353,7 @@ fn chunks(text: &str, size: usize) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
-/// Line numbers by byte offset, with CodeMirror's line breaks: `\r\n`, `\r` and `\n` (F-T-M3-04-09). Offsets must
-/// be asked for in increasing order.
+/// By byte offset, with CodeMirror's line breaks (`\r\n`, `\r`, `\n`). Ask in increasing order.
 struct LineCounter<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -285,7 +382,7 @@ impl<'a> LineCounter<'a> {
     }
 }
 
-/// The line around byte `at`: from after the previous line break to before the next one.
+/// The line around byte `at`, without its breaks.
 fn line_bounds(text: &str, at: usize) -> (usize, usize) {
     let bytes = text.as_bytes();
     let is_break = |b: &u8| *b == b'\n' || *b == b'\r';
@@ -297,29 +394,46 @@ fn line_bounds(text: &str, at: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// The file's text, or `None` when it is not searched (not a regular file, too large, binary, unreadable). The same
-/// bounded read as Documents (`fs::read::bounded_text`): the first 8 KiB decide "binary" before the rest is read
-/// (F-T-M3-04-03, F-M3-A-07). Opened as `name` in the walk's directory descriptor (beneath the root, J16, D-146),
-/// never through a link, so a directory swapped meanwhile cannot hand search a file from outside the root.
-fn searchable_text(dir: BorrowedFd, name: &OsStr) -> Option<String> {
-    let mut file = std::fs::File::from(
-        crate::fs::beneath::open_child(dir, name, sys::O_RDONLY | sys::O_NONBLOCK).ok()?,
-    );
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-        return None;
-    }
-    match bounded_text(&mut file, MAX_FILE_BYTES).ok()? {
-        Bounded::Text(text) | Bounded::Decoded { text, .. } => Some(text),
-        Bounded::Binary | Bounded::TooLarge => None,
-    }
+enum Searchable {
+    Text(String),
+    TooLarge,
+    /// Not a regular file, binary or unreadable.
+    No,
+}
+
+/// Opened as `name` in the walk's own directory descriptor, never through a link, so a folder
+/// swapped meanwhile cannot hand search a file from outside the root.
+fn searchable_text(dir: BorrowedFd, name: &OsStr) -> Searchable {
+    let read = || -> std::io::Result<Searchable> {
+        let mut file = std::fs::File::from(crate::fs::beneath::open_child(
+            dir,
+            name,
+            sys::O_RDONLY | sys::O_NONBLOCK,
+        )?);
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Ok(Searchable::No);
+        }
+        // Of a large file only the start is read.
+        let max = if meta.len() > MAX_FILE_BYTES {
+            0
+        } else {
+            MAX_FILE_BYTES
+        };
+        Ok(match bounded_text(&mut file, max)? {
+            Bounded::Text(text) | Bounded::Decoded { text, .. } => Searchable::Text(text),
+            Bounded::TooLarge => Searchable::TooLarge,
+            Bounded::Binary => Searchable::No,
+        })
+    };
+    read().unwrap_or(Searchable::No)
 }
 
 fn utf16_len(s: &str) -> u32 {
     s.encode_utf16().count() as u32
 }
 
-/// Byte offset `n` characters before `at` in `s` (or 0), and how many characters that was.
+/// The byte offset `n` characters before `at` (or 0), and how many characters that was.
 fn back_chars(s: &str, at: usize, n: usize) -> (usize, usize) {
     let mut taken = 0;
     let mut pos = at;
@@ -333,7 +447,7 @@ fn back_chars(s: &str, at: usize, n: usize) -> (usize, usize) {
     (pos, taken)
 }
 
-/// Byte offset `n` characters after `at` in `s` (or its end), and how many characters that was.
+/// The byte offset `n` characters after `at` (or the end), and how many characters that was.
 fn forward_chars(s: &str, at: usize, n: usize) -> (usize, usize) {
     let mut taken = 0;
     let mut end = at;
@@ -347,10 +461,10 @@ fn forward_chars(s: &str, at: usize, n: usize) -> (usize, usize) {
     (end, taken)
 }
 
-/// The hit for `line` (0-based `index`), if the query matches it. Only the snippet window is examined beyond the
-/// first match, so a long line costs little (F-T-M3-04-01).
-pub fn hit_in_line(re: &Regex, path: &str, index: usize, line: &str) -> Option<Hit> {
-    let first = re.find(line)?;
+/// Without the line's number; the match is looked for in its first `read` bytes. Only the snippet is examined beyond
+/// the first match, so a long line costs little.
+fn hit_in_line(re: &Regex, path: &str, line: &str, read: usize) -> Option<Hit> {
+    let first = re.find(&line[..read])?;
     let column = [
         utf16_len(&line[..first.start()]),
         utf16_len(&line[..first.end()]),
@@ -375,19 +489,21 @@ pub fn hit_in_line(re: &Regex, path: &str, index: usize, line: &str) -> Option<H
         )
     };
     let snippet = &line[from..to];
-    let highlights = re
-        .find_iter(snippet)
-        .filter(|m| m.start() < m.end())
-        .map(|m| {
-            [
-                utf16_len(&snippet[..m.start()]),
-                utf16_len(&snippet[..m.end()]),
-            ]
-        })
-        .collect();
+    // From the line's start, so that a cut does not count as one; `$` may be the cut.
+    let shown = &line[..to];
+    let whole = line.len() == to;
+    let mut highlights = Vec::new();
+    let mut next = Some((first.start(), first.end().min(to)));
+    while let Some((start, end)) = next {
+        highlights.push([utf16_len(&line[from..start]), utf16_len(&line[from..end])]);
+        next = re
+            .find_at(shown, end)
+            .filter(|m| m.start() < m.end() && (whole || m.end() < to))
+            .map(|m| (m.start(), m.end()));
+    }
     Some(Hit {
         path: path.to_owned(),
-        line: index as u32 + 1,
+        line: 0,
         column,
         snippet: snippet.to_owned(),
         highlights,

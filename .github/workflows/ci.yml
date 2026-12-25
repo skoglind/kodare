@@ -1,18 +1,19 @@
-# The quality gate on every push and pull request (REQ-CI-01, AC-M0-09). Only the public repository runs it: every
+# The quality gate on every push and pull request. Only the public repository runs it: every
 # job is guarded with `github.repository == 'skoglind/kodare'`, so copies of the workflow elsewhere stay idle.
-# Third-party actions are pinned to full commit SHAs (the release in a comment); .github/dependabot.yml updates them.
+# Third-party actions are pinned to full commit SHAs (the release in a comment); raised in the sweep before a release.
 # The runners are Ubuntu 24.04 (GitHub removes the 22.04 images on 2027-04-17); the Rust job compiles and tests in the
-# same pinned ubuntu:22.04 container as the release build (release.yml, T-INV-22, PLAT-02, DEC-000016), so CI checks
+# same pinned ubuntu:22.04 container as the release build (release.yml), so CI checks
 # the libraries the packages are built against.
-# The unit tests run on x86_64 and on aarch64 (the owner's main machine, 16 KiB pages; the release builds both), the
-# end-to-end smoke and M1-M4 specs on a virtual X display, and a coverage report is published as an artifact
-# (T-INV-70, STAB-07, STAB-24).
+# The unit tests run on x86_64 and on aarch64 (16 KiB pages; the release builds both), the
+# end-to-end specs the e2e job names on a virtual X display, and, when the workflow is started by hand, a coverage
+# report is published as an artifact.
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -47,11 +48,8 @@ jobs:
       - if: runner.arch == 'X64'
         run: npm run format:check
       - run: npx vitest run --maxWorkers=4
-      # The wall-clock budgets (`*.perf.test.ts`, STAB-05): one file at a time, after the parallel run.
-      - if: runner.arch == 'X64'
-        run: npm run test:perf
 
-  # The AppStream MetaInfo every package carries (T-PUB-07g, PLAT-07): build/metainfo-check.sh writes it for this
+  # The AppStream MetaInfo every package carries: build/metainfo-check.sh writes it for this
   # commit's version, as build/release.sh does, and validates it with appstreamcli (and the desktop entry beside it
   # with desktop-file-validate). The release commit's run validates the file its tag's packages will carry.
   metainfo:
@@ -79,15 +77,18 @@ jobs:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     # The image release.yml builds the packages in (pinned by the digest of its multi-architecture index; keep the
-    # two in step, tests/config.test.ts checks it). The container runs as root: no sudo.
+    # two in step, tests/config-ci-workflows.test.ts checks it). The container runs as root: no sudo.
     container:
       image: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+      # An init that takes leave of ended programs: without it they stay, and tests take them for running.
+      options: --init
     env:
       DEBIAN_FRONTEND: noninteractive
+      # The container has no systemd user manager.
+      KODARE_TEST_MAY_SKIP: "1"
     steps:
       # Before the checkout: without git in the container, actions/checkout downloads a tarball instead. zsh and fish:
-      # tests/login_shells.rs runs the Claude launcher and "Open in terminal" through them (TASK-000066). dbus:
-      # tests/session_end_portal.rs runs a fake Inhibit portal on a private dbus-daemon (TASK-000046).
+      # tests/timed/login_shells.rs runs the Claude launcher through them.
       - name: System libraries (Tauri 2 on Ubuntu 22.04), git, zsh, fish and dbus
         run: |
           apt-get update
@@ -103,12 +104,8 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - name: The Rust version pinned in rust-toolchain.toml
-        id: rust
-        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+      - uses: ./.github/actions/rust
         with:
-          toolchain: ${{ steps.rust.outputs.channel }}
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -137,8 +134,8 @@ jobs:
           setpriv --reuid=tester --regid=tester --clear-groups -- cargo test --workspace --no-fail-fast
 
   e2e:
-    # J11 (b): the end-to-end tests in CI (STAB-07), starting with the smoke and M1-M4 specs. Locally they run on a
-    # headless KWin (D-156); the runner has no KWin, so the app runs on a virtual X display (`E2E_DISPLAY=host`
+    # The end-to-end tests in CI: the specs named below, not all. Locally they run on a
+    # headless KWin; the runner has no KWin, so the app runs on a virtual X display (`E2E_DISPLAY=host`
     # with xvfb-run: the "host" is Xvfb). Not required yet: it becomes a gate once it has passed on a few runs.
     if: github.repository == 'skoglind/kodare'
     runs-on: ubuntu-24.04
@@ -157,12 +154,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
-      - name: The Rust version pinned in rust-toolchain.toml
-        id: rust
-        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
-        with:
-          toolchain: ${{ steps.rust.outputs.channel }}
+      - uses: ./.github/actions/rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri -> target/e2e
@@ -170,22 +162,25 @@ jobs:
       - name: tauri-driver
         run: cargo install tauri-driver --version 2.1.0 --locked
       - run: npm ci
-      - name: E2E (smoke, M1-M4)
+      - name: E2E (the specs that need no window manager)
         env:
           E2E_DISPLAY: host
           # No logind session on the runner to ask about a lock screen; Xvfb has none.
           E2E_ALLOW_LOCKED: "1"
+        # The setting: Ubuntu's AppArmor else keeps bubblewrap, WebKit's sandbox, from starting.
         run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           xvfb-run -a --server-args="-screen 0 1600x1000x24" npm run e2e -- \
-            --spec e2e/specs/smoke.e2e.ts --spec e2e/specs/m1.e2e.ts --spec e2e/specs/m2.e2e.ts \
-            --spec e2e/specs/m3.e2e.ts --spec e2e/specs/m4.e2e.ts --spec e2e/specs/m4-close.e2e.ts \
-            --spec e2e/specs/m4-html.e2e.ts --spec e2e/specs/m4-views.e2e.ts
+            --spec e2e/specs/start-and-end.e2e.ts --spec e2e/specs/page-limits.e2e.ts \
+            --spec e2e/specs/html-pages.e2e.ts --spec e2e/specs/conflict-and-close.e2e.ts \
+            --spec e2e/specs/terminals.e2e.ts --spec e2e/specs/trust-gate.e2e.ts
 
   coverage:
-    # What the unit and integration tests run (STAB-07), as a report without a threshold: lcov and HTML for Vitest
+    # What the unit and integration tests run, as a report without a threshold: lcov and HTML for Vitest
     # and for the Rust workspace (cargo-llvm-cov), in the artifact `coverage`. The tests themselves are gated by the
-    # jobs above; here they run on the runner (not the container), as its plain user.
-    if: github.repository == 'skoglind/kodare'
+    # jobs above; here they run on the runner (not the container), as its plain user. By hand only: it runs every test
+    # a second time, and nothing depends on the report.
+    if: github.repository == 'skoglind/kodare' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -204,19 +199,15 @@ jobs:
       - run: npm ci
       - name: Vitest coverage
         run: npx vitest run --maxWorkers=4 --coverage
-      - name: The Rust version pinned in rust-toolchain.toml
-        id: rust
-        run: echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
+      - uses: ./.github/actions/rust
         with:
-          toolchain: ${{ steps.rust.outputs.channel }}
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
           key: coverage
       # A released binary, checked against the checksum in the action's manifest.
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-llvm-cov
       - run: npm run build

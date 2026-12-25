@@ -1,57 +1,54 @@
-// A small context menu (terminal panes now, Explorer in M3). Opens at a point, keeps inside the window, closes on
-// Escape, Tab, a click outside, blur or after choosing an item. Arrow keys move, Enter chooses. Keyboard focus is
-// always on the highlighted item (roving tabindex), so what a screen reader announces is what Enter runs. A menu may
-// carry a first line naming what it is for (`heading`, not an item) and may be filled after it opened (`busy` while
-// it waits; the first enabled item takes the focus when the items arrive, T-INV-42). An item may be an on/off one
-// (`checked`: a menuitemcheckbox with a ✓, T-INV-48's Inbox window options), carry an icon before its label and a
-// second, dimmed line saying what it does (`detail`: the Workspace's + Add widget, TASK-000109).
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+// Keyboard focus is always on the highlighted item, so what a screen reader announces is what Enter
+// runs.
+import { ariaKeys } from "../state/shortcuts";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent as RowMouseEvent,
+} from "react";
+import { BinIcon } from "./common/BinIcon";
+import { isTyping, typedMatch } from "./common/rowKeys";
 
 export interface MenuItem {
   label: string;
   onSelect(): void;
   disabled?: boolean;
-  /** Shown right-aligned, e.g. "Ctrl+Shift+C". */
   hint?: string;
-  /** An on/off item (`menuitemcheckbox`, a ✓ when on); absent for a plain item. */
+  /** Present: an on/off item (`menuitemcheckbox`). */
   checked?: boolean;
-  /** An icon before the label (decorative: the label says what the item does). */
   icon?: "remove";
-  /** A second, dimmed line under the label: what the item does or shows (part of its accessible name). */
   detail?: string;
+  /** Deletes for good. */
+  danger?: boolean;
 }
 
-/** The menu's icons: small strokes in the text colour (no emoji, which ignore the theme). */
-function MenuIcon({ icon }: { icon: NonNullable<MenuItem["icon"]> }) {
-  switch (icon) {
-    case "remove":
-      // A bin.
-      return (
-        <svg className="menu__icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
-          <path
-            d="M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.8 6.5v4.5M9.2 6.5v4.5"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
-      );
-  }
+/** What gets the focus back; a function where the row may have been made anew. */
+type Back = HTMLElement | null | (() => HTMLElement | null | undefined);
+
+/** Not when the user has put the focus somewhere else. */
+function focusBack(back: Back, menu: HTMLElement | null): void {
+  const active = document.activeElement;
+  if (active !== null && active !== document.body && !menu?.contains(active)) return;
+  const to = typeof back === "function" ? back() : back;
+  if (to?.isConnected) to.focus();
 }
 
-export interface ContextMenuProps {
+interface ContextMenuProps {
   x: number;
   y: number;
-  items: MenuItem[];
+  items: readonly MenuItem[];
   onClose(): void;
+  /** null: the opener places the focus itself, in `onClose`. */
+  back: Back;
+  /** The button that opens and closes it: a press there is left to the button. */
+  toggle?: HTMLElement | null;
   label?: string;
-  /** A first line naming what the menu is for (the label says it to screen readers). */
   heading?: string;
-  /** The items are still being fetched (`aria-busy`). */
   busy?: boolean;
-  /** `y` is the menu's bottom edge (a menu opened upwards from the bottom bar, T-INV-57); else its top edge. */
+  /** `y` is the menu's bottom edge, not its top. */
   above?: boolean;
 }
 
@@ -60,6 +57,8 @@ export function ContextMenu({
   y,
   items,
   onClose,
+  back,
+  toggle = null,
   label = "Context menu",
   heading,
   busy = false,
@@ -69,6 +68,9 @@ export function ContextMenu({
   const [pos, setPos] = useState({ x, y });
   const enabled = items.map((it, i) => (it.disabled ? -1 : i)).filter((i) => i >= 0);
   const [focus, setFocus] = useState(enabled[0] ?? -1);
+  /** One column for the check and the icon, so that the labels start in line. */
+  const marked = items.some((it) => it.checked !== undefined || it.icon);
+  const typed = useRef({ text: "", at: 0 });
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   useLayoutEffect(() => {
@@ -81,51 +83,79 @@ export function ContextMenu({
       y: Math.max(0, Math.min(top, window.innerHeight - r.height)),
     });
     if (!el.contains(document.activeElement)) el.focus();
-    // Again when the items change (a menu filled after it opened is taller).
+    // Again when the items change: a menu filled after it opened is taller.
   }, [x, y, items.length, above]);
 
-  // Items that arrived after the menu opened (or a highlighted one that became unavailable): the first enabled one.
+  // Items that arrived after the menu opened, or a highlighted one that became unavailable.
   const firstEnabled = enabled[0] ?? -1;
   const focusGone = !enabled.includes(focus);
   useEffect(() => {
     if (focusGone) setFocus(firstEnabled);
   }, [focusGone, firstEnabled]);
 
-  useEffect(() => {
+  // A layout effect: one that ran later could take the focus back after a quick click has closed the menu.
+  useLayoutEffect(() => {
     itemRefs.current[focus]?.focus();
   }, [focus]);
 
   useEffect(() => {
+    // After the press, which places the focus itself.
+    const close = () => {
+      onClose();
+      setTimeout(() => focusBack(back, null), 0);
+    };
     const outside = (e: MouseEvent) => {
-      if (!ref.current?.contains(e.target as Node)) onClose();
+      const at = e.target as Node;
+      if (!ref.current?.contains(at) && !toggle?.contains(at)) close();
     };
     window.addEventListener("mousedown", outside, true);
-    window.addEventListener("blur", onClose);
+    window.addEventListener("blur", close);
     return () => {
       window.removeEventListener("mousedown", outside, true);
-      window.removeEventListener("blur", onClose);
+      window.removeEventListener("blur", close);
     };
-  }, [onClose]);
+  }, [onClose, back, toggle]);
+
+  /** The focus first: a dialog that the item opens remembers who had it. */
+  const closeHere = () => {
+    focusBack(back, ref.current);
+    onClose();
+  };
 
   const choose = (i: number) => {
     const item = items[i];
     if (!item || item.disabled) return;
-    onClose();
+    closeHere();
     item.onSelect();
   };
 
   const onKeyDown = (e: React.KeyboardEvent) => {
     const at = enabled.indexOf(focus);
+    const modified = e.ctrlKey || e.altKey || e.metaKey;
+    if (e.key.length === 1 && !modified && (e.key !== " " || isTyping(typed.current))) {
+      const labels = enabled.map((i) => items[i]!.label);
+      const to = enabled[typedMatch(typed.current, e.key, labels, at)];
+      if (to !== undefined) setFocus(to);
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     switch (e.key) {
       case "Escape":
       case "Tab":
-        onClose();
+        closeHere();
         break;
       case "ArrowDown":
         setFocus(enabled[(at + 1) % enabled.length] ?? -1);
         break;
       case "ArrowUp":
         setFocus(enabled[(at - 1 + enabled.length) % enabled.length] ?? -1);
+        break;
+      case "Home":
+        setFocus(firstEnabled);
+        break;
+      case "End":
+        setFocus(enabled[enabled.length - 1] ?? -1);
         break;
       case "Enter":
       case " ":
@@ -141,7 +171,7 @@ export function ContextMenu({
   return (
     <div
       ref={ref}
-      className="menu"
+      className="menu popup"
       role="menu"
       aria-label={label}
       aria-busy={busy || undefined}
@@ -164,23 +194,23 @@ export function ContextMenu({
           type="button"
           role={it.checked === undefined ? "menuitem" : "menuitemcheckbox"}
           aria-checked={it.checked}
-          // The second line is read after a pause, not run into the label.
+          // The comma: the second line is read after a pause, not run into the label.
           aria-label={it.detail ? `${it.label}, ${it.detail}` : undefined}
           tabIndex={i === focus ? 0 : -1}
-          className={`menu__item${i === focus ? " menu__item--focus" : ""}`}
+          className={`menu__item${i === focus ? " menu__item--focus" : ""}${it.danger ? " menu__item--danger" : ""}`}
           disabled={it.disabled}
-          // The hint is announced as the item's keys, not as part of its name.
-          aria-keyshortcuts={it.hint?.replace(/\bCtrl\b/g, "Control")}
+          // Announced as the item's keys, not as part of its name.
+          aria-keyshortcuts={ariaKeys(it.hint)}
           onMouseEnter={() => !it.disabled && setFocus(i)}
           onClick={() => choose(i)}
         >
           <span className="menu__label">
-            {it.checked !== undefined && (
-              <span className="menu__check" aria-hidden="true">
-                {it.checked ? "✓" : ""}
+            {marked && (
+              <span className="menu__mark" aria-hidden="true">
+                {it.checked && "✓"}
+                {it.icon === "remove" && <BinIcon className="menu__icon" />}
               </span>
             )}
-            {it.icon && <MenuIcon icon={it.icon} />}
             {it.detail ? (
               <span className="menu__text">
                 {it.label}
@@ -199,4 +229,46 @@ export function ContextMenu({
       ))}
     </div>
   );
+}
+
+export const isMenuKey = (e: Pick<KeyboardEvent, "key" | "shiftKey">): boolean =>
+  e.key === "ContextMenu" || (e.shiftKey && e.key === "F10");
+
+/** `menu.back` is for the menu's `back`. */
+export function useRowMenu<T>() {
+  const [menu, setMenu] = useState<{
+    x: number;
+    y: number;
+    item: T;
+    back: HTMLElement | null;
+  } | null>(null);
+  const open = (item: T, x: number, y: number, back: HTMLElement | null) =>
+    setMenu({ x, y, item, back });
+  const close = () => setMenu(null);
+  return { menu, open, close };
+}
+
+/**
+ * The ways to open a row's menu: a right click, at the pointer, and the menu keys, below the row. The focus goes
+ * back to the row's button.
+ */
+export function rowMenuEvents(show: (x: number, y: number, back: HTMLElement | null) => void) {
+  const below = (row: HTMLElement) => {
+    const r = row.getBoundingClientRect();
+    show(r.left, r.bottom, row.querySelector("button") ?? row);
+  };
+  return {
+    onContextMenu(e: RowMouseEvent<HTMLElement>) {
+      e.preventDefault();
+      // A menu key's click event has no position.
+      if (e.clientX === 0 && e.clientY === 0) below(e.currentTarget);
+      else show(e.clientX, e.clientY, e.currentTarget.querySelector("button") ?? e.currentTarget);
+    },
+    onKeyDown(e: KeyboardEvent<HTMLElement>) {
+      if (!isMenuKey(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      below(e.currentTarget);
+    },
+  };
 }

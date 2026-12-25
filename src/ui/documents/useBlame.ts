@@ -1,16 +1,12 @@
-// The inline blame's data for one document (D-097): read when the editor shows the file's lines, again when the file
-// is saved or reloaded (its version) and when Git changes; not while the editor has unsaved changes (the blame is of
-// the file on disk; the editor moves the last one along with its edits).
 import { useEffect, useRef, useState } from "react";
 import type { FileBlame } from "../../ipc/types";
 import type { BlameData } from "./blame";
 
-export interface BlameOptions {
+interface BlameOptions {
   projectId: string;
   path: string | null;
-  /** The editor shows the file's own lines (Edit, Raw). */
   enabled: boolean;
-  /** Changes when the file on disk changes (saved, reloaded). */
+  /** Changes when the file on disk changes. */
   version: string;
   text: string;
   dirty: boolean;
@@ -36,7 +32,7 @@ export function useBlame(o: BlameOptions): BlameData | null {
       setBlame(null);
       return;
     }
-    // Unsaved changes: the file on disk is not the text; keep the blame the editor moves along.
+    // The file on disk is not the text: keep the blame the editor moves along.
     if (latest.current.dirty) return;
     const text = latest.current.text.replace(/\r\n?/g, "\n");
     let current = true;

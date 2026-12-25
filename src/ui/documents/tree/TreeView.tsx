@@ -1,8 +1,6 @@
-// The tree view of a structured file (REQ-DOC-19, -21; AC-M4-17, -19): collapsible rows with typed values and sizes,
-// expand / collapse all, a filter keeping matches and their parents, Copy value / Copy path, and for CSS a click on a
-// declaration opens Edit at its line. Rows are virtualised with a fixed height (like the CSV table), so a large array
-// stays fast; the expanded nodes and the first row are the tab's (`TreeState`), kept across tab switches and restarts.
-// Keyboard: the tree pattern (arrows, Home / End, Page Up / Down, Enter, Ctrl+C, the context-menu key).
+import { Twisty } from "../../common/Twisty";
+import { Button } from "../../common/Button";
+import { keyText } from "../../../state/shortcuts";
 import {
   memo,
   useDeferredValue,
@@ -13,7 +11,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { ContextMenu, type MenuItem } from "../../ContextMenu";
+import { ContextMenu, isMenuKey, type MenuItem } from "../../ContextMenu";
 import { isCustomProperty } from "./css";
 import {
   copyValue,
@@ -27,24 +25,23 @@ import {
   type TreeNode,
   type TreeState,
 } from "./model";
+import { treeStep } from "../../common/treeKeys";
+import { ROW_HEIGHT, rowsOfPage, scrollRowIntoView, useRowWindow } from "../../common/useRowWindow";
 import { scrollReporter } from "../scrollReporter";
 
-/** Row height in px; must match `.tree__row` in shell.css. */
-export const TREE_ROW_HEIGHT = 22;
+/** px; must match `.tree__row` in documents.css. */
 const OVERSCAN = 30;
 /** Rows rendered before the view is measured. */
-export const UNMEASURED = 200;
+const UNMEASURED = 200;
 const SHOWN = 300;
 const TITLE = 2000;
 
-export interface TreeViewProps {
+interface TreeViewProps {
   name: string;
   tree: Tree;
-  /** The text the tree was parsed from (Copy value of a CSS rule). */
   source: string;
   state: TreeState;
   onState(next: TreeState): void;
-  /** Opens the file in Edit at a line (CSS: a click on a declaration). */
   onOpenLine(line: number): void;
   onCopy(text: string, what: string): void;
 }
@@ -122,7 +119,7 @@ const rowDomId = (base: string, i: number) => `${base}-r${i}`;
 function TreeViewImpl({ name, tree, source, state, onState, onOpenLine, onCopy }: TreeViewProps) {
   const [filter, setFilter] = useState("");
   const deferred = useDeferredValue(filter);
-  // Not on `state.top`: a scroll stop must not rebuild the rows (F-T-M4-11-09).
+  // Not on `state.top`: a scroll stop must not rebuild the rows.
   const { all, flip } = state;
   const rows = useMemo(
     () => visibleRows(tree, { all, flip }, deferred),
@@ -144,13 +141,18 @@ function TreeViewImpl({ name, tree, source, state, onState, onOpenLine, onCopy }
   latest.current = { state, onState, filtering };
 
   const scroller = useRef<HTMLDivElement>(null);
-  const [view, setView] = useState({ top: 0, height: 0 });
-  // Back to the saved first row.
+  // Without a measured height a bounded window from the saved first row: a large tree is never
+  // rendered whole. The spacers keep the full height, so the scroll position can be restored.
+  const unmeasuredFrom = filtering ? 0 : Math.min(state.top, Math.max(0, rows.length - UNMEASURED));
+  const { first, last, measure } = useRowWindow(scroller, ROW_HEIGHT, rows.length, OVERSCAN, {
+    unmeasured: [unmeasuredFrom, Math.min(rows.length, unmeasuredFrom + UNMEASURED)],
+  });
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!el) return;
-    if (state.top > 0) el.scrollTop = state.top * TREE_ROW_HEIGHT;
-    setView({ top: el.scrollTop, height: el.clientHeight });
+    if (state.top > 0) el.scrollTop = state.top * ROW_HEIGHT;
+    measure();
+    // Once on mount: later scrolling is the user's.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const reporter = useMemo(
@@ -158,45 +160,37 @@ function TreeViewImpl({ name, tree, source, state, onState, onOpenLine, onCopy }
       scrollReporter(
         () => {
           const el = scroller.current;
-          return el ? Math.floor(el.scrollTop / TREE_ROW_HEIGHT) : null;
+          return el ? Math.floor(el.scrollTop / ROW_HEIGHT) : null;
         },
         (top) => {
           const { state: s, onState: set, filtering: f } = latest.current;
-          // The saved first row is a row of the whole tree, not of the filtered list (F-T-M4-11-08).
+          // The saved first row is a row of the whole tree, not of the filtered list.
           if (!f && s.top !== top) set({ ...s, top });
         },
         state.top,
       ),
+    // Built once; it reads the latest props through `latest`, and `state.top` is only the first
+    // value.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
   useEffect(() => () => reporter.dispose(), [reporter]);
-  // The filter cleared: back to where the whole tree was.
   const wasFiltering = useRef(false);
   useLayoutEffect(() => {
     const el = scroller.current;
     if (wasFiltering.current && !filtering && el) {
-      el.scrollTop = latest.current.state.top * TREE_ROW_HEIGHT;
-      setView({ top: el.scrollTop, height: el.clientHeight });
+      el.scrollTop = latest.current.state.top * ROW_HEIGHT;
+      measure();
     }
     wasFiltering.current = filtering;
-  }, [filtering]);
-  useLayoutEffect(() => {
-    const el = scroller.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() =>
-      setView({ top: el.scrollTop, height: el.clientHeight }),
-    );
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
+  }, [filtering, measure]);
 
-  // A parent the filter shows open stays open: toggling it would only change its hidden state (F-T-M4-11-02).
+  // A parent the filter shows open stays open: toggling it would only change its hidden state.
   const toggle = (row: Row) => {
     if (!row.forced) onState(toggled(state, row.id));
   };
   const open = (row: Row, value: boolean) => onState(setOpen(state, row.id, value));
-  /** CSS: a declaration (or an at-rule without a block) opens Edit at its line. */
+  /** A CSS declaration, or an at-rule without a block. */
   const goesToLine = (row: Row) =>
     tree.kind === "css" && !isContainer(row.node) && row.node.line !== undefined;
 
@@ -204,19 +198,14 @@ function TreeViewImpl({ name, tree, source, state, onState, onOpenLine, onCopy }
     const row = rows[Math.max(0, Math.min(rows.length - 1, i))];
     if (!row) return;
     setActiveId(row.id);
-    const el = scroller.current;
-    if (!el) return;
-    const at = rows.indexOf(row) * TREE_ROW_HEIGHT;
-    if (at < el.scrollTop) el.scrollTop = at;
-    else if (at + TREE_ROW_HEIGHT > el.scrollTop + el.clientHeight)
-      el.scrollTop = at + TREE_ROW_HEIGHT - el.clientHeight;
+    if (scroller.current) scrollRowIntoView(scroller.current, rows.indexOf(row));
   };
 
   const menuItems = (row: Row): MenuItem[] => {
     const items: MenuItem[] = [
       {
         label: "Copy value",
-        hint: "Ctrl+C",
+        hint: keyText("Mod+C"),
         onSelect: () => onCopy(copyValue(row.node, tree.kind, source), "value"),
       },
       { label: "Copy path", onSelect: () => onCopy(row.path, "path") },
@@ -233,36 +222,21 @@ function TreeViewImpl({ name, tree, source, state, onState, onOpenLine, onCopy }
 
   const onKeyDown = (e: React.KeyboardEvent) => {
     const row = rows[activeIndex];
-    const page = Math.max(
-      1,
-      Math.floor((scroller.current?.clientHeight ?? 0) / TREE_ROW_HEIGHT) - 1,
-    );
-    const key = e.key;
-    if (key === "ArrowDown") activate(activeIndex + 1);
-    else if (key === "ArrowUp") activate(activeIndex - 1);
-    else if (key === "Home") activate(0);
-    else if (key === "End") activate(rows.length - 1);
-    else if (key === "PageDown") activate(activeIndex + page);
-    else if (key === "PageUp") activate(activeIndex - page);
-    else if (!row) return;
-    else if (key === "ArrowRight") {
-      if (isContainer(row.node) && !row.expanded) open(row, true);
-      else if (row.expanded) activate(activeIndex + 1);
-    } else if (key === "ArrowLeft") {
-      if (row.expanded && !row.forced) open(row, false);
-      else {
-        for (let i = activeIndex - 1; i >= 0; i--)
-          if (rows[i]!.level < row.level) {
-            activate(i);
-            break;
-          }
-      }
-    } else if (key === "Enter") {
-      if (goesToLine(row)) onOpenLine(row.node.line!);
-      else if (isContainer(row.node)) toggle(row);
-    } else if ((e.ctrlKey || e.metaKey) && key.toLowerCase() === "c") {
+    if (!row) return;
+    const all = rows.map((r) => ({
+      depth: r.level,
+      expandable: isContainer(r.node),
+      expanded: r.expanded,
+      staysOpen: r.forced,
+      opens: goesToLine(r),
+    }));
+    const step = treeStep(all, activeIndex, e.key, rowsOfPage(scroller.current));
+    if (step?.kind === "select") activate(step.at);
+    else if (step?.kind === "open") onOpenLine(row.node.line!);
+    else if (step) open(row, step.kind === "expand");
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
       onCopy(copyValue(row.node, tree.kind, source), "value");
-    } else if (key === "ContextMenu" || (e.shiftKey && key === "F10")) {
+    } else if (isMenuKey(e)) {
       const el = document.getElementById(rowDomId(base, activeIndex));
       const r = el?.getBoundingClientRect();
       setMenu({ x: r ? r.left + 24 : 0, y: r ? r.bottom : 0, row });
@@ -270,16 +244,6 @@ function TreeViewImpl({ name, tree, source, state, onState, onOpenLine, onCopy }
     e.preventDefault();
   };
 
-  // Without a measured height (not laid out yet, tests) a bounded window from the saved first row: a large tree is
-  // never rendered whole (F-T-M4-11-01); the spacers keep the full height, so the scroll position can be restored.
-  const unmeasuredFrom = filtering ? 0 : Math.min(state.top, Math.max(0, rows.length - UNMEASURED));
-  const [first, last] =
-    view.height > 0
-      ? [
-          Math.max(0, Math.floor(view.top / TREE_ROW_HEIGHT) - OVERSCAN),
-          Math.min(rows.length, Math.ceil((view.top + view.height) / TREE_ROW_HEIGHT) + OVERSCAN),
-        ]
-      : [unmeasuredFrom, Math.min(rows.length, unmeasuredFrom + UNMEASURED)];
   const activeShown = activeIndex >= first && activeIndex < last;
   const empty = tree.root.children!.length === 0;
 
@@ -305,12 +269,10 @@ function TreeViewImpl({ name, tree, source, state, onState, onOpenLine, onCopy }
             }
           }}
         />
-        <button type="button" onClick={() => onState({ all: true, flip: [], top: state.top })}>
-          Expand all
-        </button>
-        <button type="button" onClick={() => onState({ all: false, flip: [], top: state.top })}>
+        <Button onClick={() => onState({ all: true, flip: [], top: state.top })}>Expand all</Button>
+        <Button onClick={() => onState({ all: false, flip: [], top: state.top })}>
           Collapse all
-        </button>
+        </Button>
         {filtering && (
           <span className="tree__count" role="status">
             {matchCount === 1 ? "1 match" : `${matchCount} matches`}
@@ -320,19 +282,20 @@ function TreeViewImpl({ name, tree, source, state, onState, onOpenLine, onCopy }
       <div
         ref={scroller}
         className="tree__rows"
+        data-view-place="keys"
         role="tree"
         aria-label={`Tree of ${name}`}
         tabIndex={0}
-        // Only a rendered row can be named (F-T-M4-11-10).
+        // Only a rendered row can be named.
         aria-activedescendant={activeShown ? rowDomId(base, activeIndex) : undefined}
         onKeyDown={onKeyDown}
-        onScroll={(e) => {
-          setView({ top: e.currentTarget.scrollTop, height: e.currentTarget.clientHeight });
+        onScroll={() => {
+          measure();
           reporter.onScroll();
         }}
       >
         {empty && <p className="documents__note">{name} is empty.</p>}
-        {first > 0 && <div role="none" style={{ height: first * TREE_ROW_HEIGHT }} />}
+        {first > 0 && <div role="group" style={{ height: first * ROW_HEIGHT }} />}
         {rows.slice(first, last).map((row, k) => {
           const i = first + k;
           const container = isContainer(row.node);
@@ -374,16 +337,14 @@ function TreeViewImpl({ name, tree, source, state, onState, onOpenLine, onCopy }
                 setMenu({ x: e.clientX, y: e.clientY, row });
               }}
             >
-              <span className="tree__twisty" aria-hidden="true">
-                {container ? (row.expanded ? "▾" : "▸") : ""}
-              </span>
+              <Twisty open={container ? row.expanded : null} />
               <Key node={row.node} kind={tree.kind} />
               <Value node={row.node} />
             </div>
           );
         })}
         {last < rows.length && (
-          <div role="none" style={{ height: (rows.length - last) * TREE_ROW_HEIGHT }} />
+          <div role="group" style={{ height: (rows.length - last) * ROW_HEIGHT }} />
         )}
       </div>
       {menu && (
@@ -392,10 +353,8 @@ function TreeViewImpl({ name, tree, source, state, onState, onOpenLine, onCopy }
           y={menu.y}
           items={menuItems(menu.row)}
           label={`${String(menu.row.node.key)} actions`}
-          onClose={() => {
-            setMenu(null);
-            scroller.current?.focus();
-          }}
+          back={() => scroller.current}
+          onClose={() => setMenu(null)}
         />
       )}
     </div>

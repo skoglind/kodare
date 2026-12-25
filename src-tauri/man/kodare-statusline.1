@@ -1,17 +1,17 @@
 .TH KODARE\-STATUSLINE 1 "" "Kodare" "User Commands"
 .SH NAME
-kodare\-statusline \- Kodare's statusline and hook helper for Claude Code
+kodare\-statusline \- Kodare's statusline and hook helper for the agents it starts
 .SH SYNOPSIS
 .nf
-kodare\-statusline [hook]
+kodare\-statusline [hook [antigravity | codex | copilot | room | wait]]
 .fi
 .SH DESCRIPTION
 The text of \fBkodare\-statusline \-\-help\fR:
 .PP
 .nf
-usage: kodare\-statusline [hook]
+usage: kodare\-statusline [hook [antigravity | codex | copilot | room | wait]]
 
-Kodare's helper for Claude Code; Claude Code runs it, you do not.
+Kodare's helper for Claude Code, Antigravity CLI, Codex and Copilot CLI; they run it, you do not.
 
 Without arguments it is Claude Code's statusline command: it reads the status Claude Code pipes to it, keeps the
 usage and limits for Kodare's statusbar, and runs the statusline command you had before with the same input (its
@@ -19,13 +19,16 @@ output is the statusline; without one it prints nothing). Kodare puts it into Cl
 Install under Claude usage in Kodare's Settings, and takes it out again with Remove.
 
 kodare\-statusline hook is the command hook Kodare registers for the Claude Code sessions it starts: it tells Kodare
-what Claude Code is doing (working, waiting for you, done).
+what Claude Code is doing (working, waiting for you, done), and Claude Code what Kodare has to tell it. With wait it
+runs in the background until there is something to tell an idle session. With room a command known to use much memory
+waits, for at most five minutes, until the computer has room for it. With antigravity, codex or copilot it is the
+same hook for the sessions of that agent that Kodare starts.
 
 options:
   \-h, \-\-help     this text
   \-V, \-\-version  the version
 .fi
 .SH SEE ALSO
-kodare(1), kodare\-decision(1), kodare\-task(1)
+kodare(1), kodare\-decision(1), kodare\-task(1), kodare\-service(1)
 .PP
 The manual: https://kodare.app/manual

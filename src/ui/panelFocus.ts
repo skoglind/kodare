@@ -1,13 +1,36 @@
-// Moving the keyboard focus between a project's panels (T-INV-56, UX-01, D-198): F6 / Shift+F6 cycle Explorer →
-// Claude terminal → Personal terminal → Documents, skipping what is hidden (a closed panel, the terminal a zoom hides);
-// the one-panel actions go straight to one. A panel gets back the element that last had the focus in it (a document's
-// editor, an Explorer row); one never focused gets its entry point: the selected tab, or the terminal's input.
 import { focusTerminal } from "./focusReturn";
 
 export type PanelId = "explorer" | "claude" | "personal" | "documents";
 
-/** The cycle's order: left to right, top to bottom. */
-export const PANEL_ORDER: readonly PanelId[] = ["explorer", "claude", "personal", "documents"];
+const PANEL_ORDER: readonly PanelId[] = ["explorer", "claude", "personal", "documents"];
+
+/**
+ * Where F6 stops, as the window is laid out. The bottom bar is a Shift+Tab before the statusbar:
+ * one stop for both keeps the round short.
+ */
+type Stop = PanelId | "strip" | "claudeBar" | "personalBar" | "notices" | "bars";
+const STOPS: readonly Stop[] = [
+  "strip",
+  "explorer",
+  "claude",
+  "claudeBar",
+  "personal",
+  "personalBar",
+  "documents",
+  "notices",
+  "bars",
+];
+
+const AROUND = {
+  strip: ".notice-strip",
+  notices: ".notices",
+  bars: ".bottombar, .statusbar",
+} as const;
+const BAR = ".terminal-resume";
+
+/** In a stop of its own: the message at the top, or the bar over a terminal. */
+export const holdsPanelStop = (el: Element): boolean =>
+  el.closest(`${AROUND.strip}, ${BAR}`) !== null;
 
 const SELECTOR: Readonly<Record<PanelId, string>> = {
   explorer: ".panel--explorer",
@@ -17,7 +40,6 @@ const SELECTOR: Readonly<Record<PanelId, string>> = {
 };
 
 const SELECTED_TAB = '[role="tab"][aria-selected="true"]';
-/** Where a panel never focused before takes the focus, the first found: its selected tab (an open document's first). */
 const ENTRY: Readonly<Record<"explorer" | "documents", readonly string[]>> = {
   explorer: [SELECTED_TAB],
   documents: [`.documents__tabs ${SELECTED_TAB}`, SELECTED_TAB],
@@ -26,36 +48,23 @@ const ENTRY: Readonly<Record<"explorer" | "documents", readonly string[]>> = {
 const FOCUSABLE =
   'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
 
-/** The last element focused inside each panel element (gone with the element when a panel closes). */
+/** By panel, left tab, and what is around the panels. */
 const lastFocused = new WeakMap<Element, HTMLElement>();
+/** In either row of the stop `bars`. */
+let lastInBars: HTMLElement | null = null;
 
-function projectElement(projectId: string, doc: Document): HTMLElement | null {
-  return doc.querySelector<HTMLElement>(`[data-project-id="${CSS.escape(projectId)}"]`);
+function projectElement(projectId: string): HTMLElement | null {
+  return document.querySelector<HTMLElement>(`[data-project-id="${CSS.escape(projectId)}"]`);
 }
 
-/** The panel's element in the project, when it is shown. */
-export function panelElement(
-  projectId: string,
-  panel: PanelId,
-  doc: Document = document,
-): HTMLElement | null {
-  const el = projectElement(projectId, doc)?.querySelector<HTMLElement>(SELECTOR[panel]);
+export function panelElement(projectId: string, panel: PanelId): HTMLElement | null {
+  const el = projectElement(projectId)?.querySelector<HTMLElement>(SELECTOR[panel]);
   return el && !el.closest("[hidden]") ? el : null;
 }
 
-/** The project's shown panels, in the cycle's order. */
-export function shownPanels(projectId: string, doc: Document = document): PanelId[] {
-  return PANEL_ORDER.filter((p) => panelElement(projectId, p, doc) !== null);
-}
-
-/** The panel holding `el` in the project, or null (the project tabs, the statusbar, the page). */
-export function panelOf(
-  projectId: string,
-  el: Element | null,
-  doc: Document = document,
-): PanelId | null {
+export function panelOf(projectId: string, el: Element | null): PanelId | null {
   if (!el) return null;
-  return PANEL_ORDER.find((p) => panelElement(projectId, p, doc)?.contains(el) ?? false) ?? null;
+  return PANEL_ORDER.find((p) => panelElement(projectId, p)?.contains(el) ?? false) ?? null;
 }
 
 const visible = (el: HTMLElement) => el.isConnected && !el.closest("[hidden]");
@@ -66,12 +75,11 @@ function tryFocus(el: HTMLElement | null | undefined): boolean {
   return el.ownerDocument.activeElement === el;
 }
 
-/** Gives the panel the focus; false when it is not shown or nothing in it can take the focus. */
-export function focusPanel(projectId: string, panel: PanelId, doc: Document = document): boolean {
-  const el = panelElement(projectId, panel, doc);
+export function focusPanel(projectId: string, panel: PanelId): boolean {
+  const el = panelElement(projectId, panel);
   if (!el) return false;
   if (panel === "claude" || panel === "personal") {
-    // The terminal's input; without one yet (starting), the pane itself.
+    // Without an input yet (starting), the pane itself.
     return focusTerminal(projectId, panel) || tryFocus(el);
   }
   const last = lastFocused.get(el);
@@ -79,37 +87,112 @@ export function focusPanel(projectId: string, panel: PanelId, doc: Document = do
   return [...ENTRY[panel], FOCUSABLE].some((s) => tryFocus(el.querySelector<HTMLElement>(s)));
 }
 
-/**
- * Moves the focus to the next (`by` 1) or previous (-1) shown panel from the one holding `from`; from outside every
- * panel, to the first (or the last). A panel that cannot take the focus is passed over. Returns the panel focused.
- */
-export function cyclePanel(
-  projectId: string,
-  by: 1 | -1,
-  from: Element | null = document.activeElement,
-  doc: Document = document,
-): PanelId | null {
-  const shown = shownPanels(projectId, doc);
-  const current = panelOf(projectId, from, doc);
-  const at = current ? shown.indexOf(current) : -1;
-  let i = at >= 0 ? at : by === 1 ? -1 : 0;
-  for (let n = 0; n < shown.length; n++) {
-    i = (i + by + shown.length) % shown.length;
-    // Back at the panel that has the focus: it keeps it.
-    if (shown[i] === current) return current;
-    if (focusPanel(projectId, shown[i]!, doc)) return shown[i]!;
+const isPanel = (stop: Stop): stop is PanelId => (PANEL_ORDER as readonly Stop[]).includes(stop);
+
+/** The parts of a stop that is not a panel. */
+function partsOf(projectId: string, stop: Exclude<Stop, PanelId>): HTMLElement[] {
+  const all =
+    stop === "claudeBar" || stop === "personalBar"
+      ? panelElement(
+          projectId,
+          stop === "claudeBar" ? "claude" : "personal",
+        )?.querySelectorAll<HTMLElement>(BAR)
+      : document.querySelectorAll<HTMLElement>(AROUND[stop]);
+  return [...(all ?? [])];
+}
+
+function stopOf(projectId: string, el: Element | null): Stop | null {
+  const outside = STOPS.find(
+    (s) => !isPanel(s) && partsOf(projectId, s).some((p) => p.contains(el)),
+  );
+  return outside ?? panelOf(projectId, el);
+}
+
+const focusFirst = (within: Element): boolean =>
+  [...within.querySelectorAll<HTMLElement>(FOCUSABLE)].some(tryFocus);
+
+function focusStop(projectId: string, stop: Stop): boolean {
+  if (isPanel(stop)) return focusPanel(projectId, stop);
+  const parts = partsOf(projectId, stop);
+  if (tryFocus(stop === "bars" ? lastInBars : parts[0] && lastFocused.get(parts[0]))) return true;
+  // The statusbar first.
+  if (stop === "bars") parts.reverse();
+  return parts.some(focusFirst);
+}
+
+/** From outside every stop: the first (or the last). Returns the stop that has the focus. */
+export function cyclePanel(projectId: string, by: 1 | -1): Stop | null {
+  const current = stopOf(projectId, document.activeElement);
+  let i = current ? STOPS.indexOf(current) : by === 1 ? -1 : 0;
+  for (let n = 0; n < STOPS.length; n++) {
+    i = (i + by + STOPS.length) % STOPS.length;
+    if (STOPS[i] === current) return current;
+    if (focusStop(projectId, STOPS[i]!)) return STOPS[i]!;
   }
   return null;
 }
 
-/** Records the element focused inside a panel, so the panel gets it back. Returns the removal. */
-export function installPanelFocusMemory(doc: Document = document): () => void {
-  const all = PANEL_ORDER.map((p) => SELECTOR[p]).join(", ");
-  const onFocusIn = (e: FocusEvent) => {
-    if (!(e.target instanceof HTMLElement)) return;
-    const panel = e.target.closest(all);
-    if (panel) lastFocused.set(panel, e.target);
+/** The list of a left tab that shows: its current row, what last had the focus in it, else the tab. */
+export function focusLeftTab(projectId: string, tab: string): void {
+  const panel = document.getElementById(`left-panel-${projectId}-${tab}`);
+  const list = panel?.querySelector<HTMLElement>(
+    '[data-task-row][tabindex="0"], [data-decision-row][tabindex="0"], [role="tree"]',
+  );
+  const last = panel ? lastFocused.get(panel) : undefined;
+  if (tryFocus(list) || tryFocus(last)) return;
+  tryFocus(document.getElementById(`left-tab-${projectId}-${tab}`));
+}
+
+/** They come and go, and with them what had the focus. */
+const PASSING = `${AROUND.strip}, ${AROUND.notices}, ${BAR}`;
+
+export function installPanelFocusMemory(): () => void {
+  const all = [...PANEL_ORDER.map((p) => SELECTOR[p]), ...Object.values(AROUND)].join(", ");
+  /** Outside what passes: where the focus goes back to. */
+  let before: HTMLElement | null = null;
+  let watched: MutationObserver | null = null;
+  let held = false;
+
+  const giveBack = (passing: Element) => {
+    watched?.disconnect();
+    watched = null;
+    const act = () => {
+      if (document.activeElement !== null && document.activeElement !== document.body) return;
+      if (!(passing.isConnected && focusFirst(passing))) tryFocus(before);
+    };
+    // A held Enter would go on there: in a terminal it answers Claude Code's question.
+    if (held) document.addEventListener("keyup", act, { once: true });
+    else act();
   };
-  doc.addEventListener("focusin", onFocusIn);
-  return () => doc.removeEventListener("focusin", onFocusIn);
+
+  const onFocusIn = (e: FocusEvent) => {
+    const el = e.target;
+    if (!(el instanceof HTMLElement)) return;
+    for (const part of [el.closest(all), el.closest('[role="tabpanel"]')])
+      if (part) lastFocused.set(part, el);
+    if (el.closest(AROUND.bars)) lastInBars = el;
+    watched?.disconnect();
+    watched = null;
+    const passing = el.closest(PASSING);
+    if (!passing) {
+      before = el;
+      return;
+    }
+    watched = new MutationObserver(() => {
+      if (!el.isConnected) giveBack(passing);
+    });
+    watched.observe(passing, { childList: true, subtree: true });
+    if (passing.parentElement) watched.observe(passing.parentElement, { childList: true });
+  };
+  const onKeyDown = () => (held = true);
+  const onKeyUp = () => (held = false);
+  document.addEventListener("focusin", onFocusIn);
+  document.addEventListener("keydown", onKeyDown, { capture: true });
+  document.addEventListener("keyup", onKeyUp, { capture: true });
+  return () => {
+    watched?.disconnect();
+    document.removeEventListener("focusin", onFocusIn);
+    document.removeEventListener("keydown", onKeyDown, { capture: true });
+    document.removeEventListener("keyup", onKeyUp, { capture: true });
+  };
 }

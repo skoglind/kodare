@@ -1,16 +1,19 @@
-# Installs an unsigned Kodare with its NSIS installer, starts it and reports what came up (TASK-000132, the Windows
-# study):
+# Installs an unsigned Kodare with its NSIS installer, starts it and reports what came up:
 #
 #   powershell -File build/windows-smoke.ps1 -Setup <setup.exe> -Out <dir> [-Project <folder>] [-Seconds 45] [-Signed]
 #
-# The Windows workflow runs it on the runner's desktop session. No WebDriver run here (E2E on Windows is a later step),
-# so it checks from outside, with the project trusted first so its terminals start: the installer ran silently (per
-# user, no administrator), Kodare still runs after -Seconds with a visible main window, its terminals' shells run as its
-# descendants (and Claude Code, when `claude` is on the PATH), and it leaves in -Out a screenshot (screen.png), the
-# process tree (processes.txt), the installed files (installed.txt), its window titles and its log.
+# Only where CI is set: it installs over the Kodare that is there, uninstalls it, and replaces the account's list of
+# trusted projects.
+# It checks from outside, without WebDriver, with the project trusted first so its terminals start: the installer ran
+# silently (per user, no administrator), Kodare still runs after -Seconds with a visible main window, its terminals'
+# shells run as its descendants (and Claude Code, when `claude` is on the PATH), and it leaves in -Out a screenshot
+# (screen.png), the process tree (processes.txt), the installed files (installed.txt), its window titles and its log.
+# Then it installs once more, as an update, and uninstalls, both while a `kodare-decision wait` runs from the installed
+# folder, and nothing of that folder may be left.
 # With -Signed the installer, the uninstaller and the installed programs must carry a signature Windows accepts
 # (Get-AuthenticodeSignature: Valid), listed in signatures.txt.
-# Exits 1 when the installer failed, Kodare ended early, showed no window or started no shell.
+# Exits 1 when the installer failed, Kodare ended early, showed no window or started no shell, or an update or the
+# uninstaller failed.
 param(
   [Parameter(Mandatory = $true)][string]$Setup,
   [Parameter(Mandatory = $true)][string]$Out,
@@ -19,12 +22,13 @@ param(
   [switch]$Signed
 )
 $ErrorActionPreference = "Stop"
+if (-not $env:CI) { Write-Output "only on a CI runner: it replaces your Kodare and your list of trusted projects"; exit 2 }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $status = 0
-# Kodare's folders are the same dot folders as on Linux, under the user's profile (kodare_core::xdg::home).
+# The same dot folders as on Linux, under the user's profile (kodare_core::xdg::home).
 $homeDir = if ($env:HOME) { $env:HOME } else { $env:USERPROFILE }
 
-# The installer, silently: NSIS's /S. Per-user mode installs into %LOCALAPPDATA%\Kodare.
+# NSIS's /S. Per-user mode installs into %LOCALAPPDATA%\Kodare.
 $p = Start-Process -FilePath $Setup -ArgumentList "/S" -Wait -PassThru
 if ($p.ExitCode -ne 0) { Write-Output "::error::the installer exited with $($p.ExitCode)"; exit 1 }
 $dir = Join-Path $env:LOCALAPPDATA "Kodare"
@@ -37,7 +41,7 @@ if (-not (Test-Path $exe)) {
 Get-ChildItem -Recurse $dir | Select-Object FullName, Length | Format-Table -AutoSize | Out-String -Width 300 |
   Set-Content (Join-Path $Out "installed.txt")
 Get-Content (Join-Path $Out "installed.txt")
-foreach ($helper in "kodare-statusline.exe", "kodare-decision.exe", "kodare-task.exe") {
+foreach ($helper in "kodare-statusline.exe", "kodare-service.exe", "kodare-decision.exe", "kodare-task.exe") {
   if (-not (Test-Path (Join-Path $dir $helper))) { Write-Output "::error::the installer left out $helper"; $status = 1 }
 }
 & $exe --version | Tee-Object -FilePath (Join-Path $Out "version.txt")
@@ -54,8 +58,8 @@ if ($Signed) {
   }
 }
 
-# Kodare's own trust record for the project, as its "Trust and start" writes it (project-trust.json: the project's UUID
-# at its canonical root), so the terminals start; the UUID is the project's .kodare/project.json, written when missing.
+# Kodare's own trust record, as its "Trust" writes it (the project's UUID at its canonical
+# root), so the terminals start. The UUID is in .kodare/project.json, written here when missing.
 if ($Project) {
   $root = (Resolve-Path $Project).Path
   $kodareDir = Join-Path $root ".kodare"
@@ -84,14 +88,13 @@ $running = Get-Process -Id $kodare.Id -ErrorAction SilentlyContinue
 if ($running) { Write-Output "Kodare (pid $($kodare.Id)) still runs after $Seconds s" }
 else { Write-Output "::error::Kodare ended within $Seconds s (exit $($kodare.ExitCode))"; $status = 1 }
 
-# Its windows: a main window with a title (the WebView2 page loaded far enough to set it).
+# A main window with a title: the WebView2 page loaded far enough to set it.
 $windows = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.ProcessName -like "kodare*" } |
   Select-Object Id, ProcessName, MainWindowTitle
 $windows | Format-Table -AutoSize | Out-String | Set-Content (Join-Path $Out "windows.txt")
 Get-Content (Join-Path $Out "windows.txt")
 if ($running -and -not $windows) { Write-Output "::error::Kodare shows no window"; $status = 1 }
 
-# The screen.
 try {
   Add-Type -AssemblyName System.Windows.Forms, System.Drawing
   $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -101,7 +104,7 @@ try {
   $bitmap.Save((Join-Path $Out "screen.png"), [System.Drawing.Imaging.ImageFormat]::Png)
 } catch { Write-Output "::warning::no screenshot ($_)" }
 
-# Kodare and everything it started (pid, ppid, command line), from one snapshot of the process table.
+# From one snapshot of the process table.
 $all = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, CommandLine
 $keep = @{ [uint32]$kodare.Id = $true }
 do {
@@ -131,4 +134,61 @@ if ($running) {
 }
 $log = Join-Path $homeDir ".local\state\kodare\kodare.log"
 if (Test-Path $log) { Copy-Item $log (Join-Path $Out "kodare.log") }
+
+# An update and an uninstall while one of the commands waits, as it does for an answer in a terminal.
+$asked = Join-Path $Out "asked"
+New-Item -ItemType Directory -Force -Path $asked | Out-Null
+$cli = Join-Path $dir "kodare-decision.exe"
+$draft = Join-Path $Out "draft.yaml"
+@"
+schema_version: 1
+category: other
+title: Which one?
+priority: normal
+blocking: []
+context:
+  description: The smoke test asks.
+  why_human_input: Nobody answers.
+  impact: None.
+questions:
+  - id: which
+    header: Which
+    prompt: Which one?
+    type: single
+    options:
+      - id: a
+        label: A
+        description: The first.
+      - id: b
+        label: B
+        description: The second.
+recommendation:
+  - question_id: which
+    option_ids: [a]
+    rationale: The first.
+"@ | Set-Content -Encoding ascii $draft
+$new = & $cli --dir $asked new $draft
+Write-Output $new
+$id = [regex]::Match("$new", "DEC-\d{6}").Value
+$waitArgs = "--dir `"$asked`" wait $id"
+function Start-Waiting {
+  $w = Start-Process -FilePath $cli -ArgumentList $waitArgs -PassThru -WindowStyle Hidden
+  Start-Sleep -Seconds 3
+  if ($w.HasExited) { Write-Output "::error::kodare-decision wait did not wait (exit $($w.ExitCode))"; $script:status = 1 }
+}
+Start-Waiting
+$p = Start-Process -FilePath $Setup -ArgumentList "/S" -Wait -PassThru
+if ($p.ExitCode -ne 0) { Write-Output "::error::the update exited with $($p.ExitCode)"; $status = 1 }
+if (Get-Process -Name kodare-decision -ErrorAction SilentlyContinue) {
+  Write-Output "::error::the update left kodare-decision running"; $status = 1
+}
+& $exe --version
+Start-Waiting
+# It copies itself away and goes on from there, so -Wait would not wait for it; _?= keeps it here, and then it cannot
+# remove itself.
+$p = Start-Process -FilePath (Join-Path $dir "uninstall.exe") -ArgumentList "/S _?=$dir" -Wait -PassThru
+if ($p.ExitCode -ne 0) { Write-Output "::error::the uninstaller exited with $($p.ExitCode)"; $status = 1 }
+$left = @(Get-ChildItem -Recurse -Force $dir -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne "uninstall.exe" })
+if ($left) { Write-Output "::error::the uninstaller left $($left.FullName -join ', ')"; $status = 1 }
+else { Write-Output "Updated and uninstalled while kodare-decision waited" }
 exit $status

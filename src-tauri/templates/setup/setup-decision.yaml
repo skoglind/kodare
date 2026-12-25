@@ -1,7 +1,7 @@
-# Kodare template setup-decision v1. The base decision Kodare creates once when a project's AI workspace is initialized
-# (TASK-000081); Claude adds the project's own questions in a decision of its own.
+# Kodare template setup-decision v3. The base decision Kodare creates once when a project's AI workspace is
+# initialized; Claude adds the project's own questions in a decision of its own.
 schema_version: 1
-title: "Project setup: language, Definition of Done and Ready, code, tests, Git, review"
+title: "Project setup: language, when a task is ready and done, code, tests, Git, review"
 category: requirements
 priority: normal
 blocking: []
@@ -38,7 +38,7 @@ questions:
         label: Swedish
   - id: done
     header: Done
-    prompt: When is a task done (Definition of Done)?
+    prompt: When is a task done?
     type: multiple
     min_select: 1
     options:
@@ -54,7 +54,7 @@ questions:
         label: The worklog and the task say what was done and how it was tested
   - id: ready
     header: Ready
-    prompt: When may a task be started (Definition of Ready)?
+    prompt: When may a task be started?
     type: multiple
     min_select: 0
     options:

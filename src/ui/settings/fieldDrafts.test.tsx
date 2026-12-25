@@ -1,9 +1,12 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Field } from "./GeneralSettings";
+import { useState } from "react";
+import { createDocumentsStore } from "../../state/documentsStore";
+import { runDocumentCommand } from "../documents/documentCommands";
+import { leaveSettingsField } from "../focusReturn";
+import { Field } from "./fields";
 import { fieldDrafts, fieldDraftsOf } from "./fieldDrafts";
 
-// T-INV-05, BL-08: a Settings field typed into but not saved is known to the close question.
 describe("Settings field drafts", () => {
   afterEach(() => fieldDrafts.setState({ drafts: {} }));
 
@@ -18,33 +21,69 @@ describe("Settings field drafts", () => {
     return { onSave, view, input: screen.getByRole("textbox", { name: "Agents shown at most" }) };
   }
 
-  it("a changed, unsaved value is listed for its project and tab; Save commits it", () => {
-    const { onSave, input } = setup();
-    expect(fieldDraftsOf("p1")).toEqual([]);
-    fireEvent.change(input, { target: { value: "25" } });
-    const [[, draft]] = fieldDraftsOf("p1") as [[string, ReturnType<typeof fieldDraftsOf>[0][1]]];
-    expect(draft).toMatchObject({ projectId: "p1", tab: "project", label: "Agents shown at most" });
-    expect(fieldDraftsOf("p2")).toEqual([]);
-    act(() => draft.commit());
-    expect(onSave).toHaveBeenCalledWith("25");
+  it.each(["another tab", "a new document", "closing"])(
+    "a value typed is saved when the keyboard leaves its tab by %s",
+    (way) => {
+      const docs = createDocumentsStore("p1", {} as never, vi.fn(), {
+        leaving: leaveSettingsField,
+      });
+      docs.getState().newUntitled();
+      docs.getState().openView("settings");
+      const { onSave, input } = setup();
+      act(() => input.focus());
+      fireEvent.change(input, { target: { value: "25" } });
+      act(() => {
+        if (way === "another tab") runDocumentCommand(docs, "nextDocument");
+        else if (way === "a new document") docs.getState().newUntitled();
+        else void docs.getState().requestClose([docs.getState().activeId!]);
+      });
+      expect(onSave).toHaveBeenCalledOnce();
+      expect(onSave).toHaveBeenCalledWith("25");
+    },
+  );
+
+  it("commit tells whether the write was kept: false when it was refused", async () => {
+    const refused = setup(vi.fn(() => Promise.resolve({ kind: "failed" as const, message: "no" })));
+    fireEvent.change(refused.input, { target: { value: "25" } });
+    let kept: boolean | undefined;
+    await act(async () => {
+      kept = await fieldDraftsOf("p1")[0]![1].commit();
+    });
+    expect(kept).toBe(false);
+    refused.view.unmount();
+    const saved = setup(vi.fn(() => Promise.resolve({ kind: "saved" as const })));
+    fireEvent.change(saved.input, { target: { value: "25" } });
+    await act(async () => {
+      kept = await fieldDraftsOf("p1")[0]![1].commit();
+    });
+    expect(kept).toBe(true);
   });
 
-  it("is no longer listed when put back, saved by Enter, or unmounted", () => {
-    const { input, view } = setup();
+  it("text typed while a save runs stays when the saved value arrives", async () => {
+    let done!: () => void;
+    function Host() {
+      const [value, setValue] = useState("10");
+      return (
+        <Field
+          label="Agents shown at most"
+          value={value}
+          onSave={(v) =>
+            new Promise<{ kind: "saved" }>((resolve) => {
+              done = () => {
+                setValue(v);
+                resolve({ kind: "saved" });
+              };
+            })
+          }
+        />
+      );
+    }
+    render(<Host />);
+    const input = screen.getByRole("textbox", { name: "Agents shown at most" });
     fireEvent.change(input, { target: { value: "25" } });
-    fireEvent.keyDown(input, { key: "Escape" });
-    expect(fieldDraftsOf("p1")).toEqual([]);
-    fireEvent.change(input, { target: { value: "30" } });
-    expect(fieldDraftsOf("p1")).toHaveLength(1);
-    view.unmount();
-    expect(fieldDraftsOf("p1")).toEqual([]);
-  });
-
-  it("Show focuses the field", () => {
-    const { input } = setup();
-    fireEvent.change(input, { target: { value: "25" } });
-    (document.activeElement as HTMLElement | null)?.blur();
-    act(() => fieldDraftsOf("p1")[0]![1].focus());
-    expect(input).toHaveFocus();
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.change(input, { target: { value: "250" } });
+    await act(async () => done());
+    expect(input).toHaveValue("250");
   });
 });

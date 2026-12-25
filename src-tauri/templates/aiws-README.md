@@ -1,4 +1,4 @@
-<!-- Kodare template aiws-README v2. Kodare creates this file when it is missing and never changes it. -->
+<!-- Kodare template aiws-README v4. Kodare creates this file when it is missing and never changes it. -->
 
 # AI workspace
 
@@ -16,13 +16,13 @@ Kodare's Claude terminal) read and write them alike.
 | `requirements/`                     | the requirements, each with an identifier                          |
 | `requirements/acceptance-criteria/` | acceptance criteria, grouped by milestone                          |
 | `requirements/sources/`             | the original briefs and source material, verbatim                  |
-| `planning/`                         | the roadmap: milestones and task status                            |
-| `planning/tasks/`                   | one file per task: objective, scope, requirements, verification    |
+| `planning/`                         | the roadmap: milestones, and specs too large for a task            |
 | `quality/`                          | test strategy, review process, manual checks                       |
 | `quality/findings/`                 | review findings                                                    |
 | `worklog/`                          | the rolling worklog; its `README.md` holds the rules for AI agents |
 | `changelog/`                        | user-facing changes                                                |
 | `decisions/`                        | questions for the user and their answers; its `README.md` explains |
+| `tasks/`                            | the work as tasks, in the user's order; its `README.md` explains   |
 
 ## Working method
 
@@ -35,5 +35,5 @@ Kodare's Claude terminal) read and write them alike.
 
 ## About this file
 
-Kodare creates this file and the folders above when they are missing ("Initialize structure") and never changes or
+Kodare creates this file and the folders above when they are missing ("Create folders" in its Settings) and never changes or
 deletes them afterwards: edit this file freely. Kodare reports when a newer version of it is bundled.

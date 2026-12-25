@@ -1,36 +1,32 @@
-//! Which Jira site a project may use (J4, D-131, RV-01, T-SAFE-06). A project's `.kodare/settings.json` is untrusted
-//! (ADR-0002): a cloned repository could name any host and so steer the user's API token there. A site that only a
-//! project's file names (its host differs from the global file's) is used only after the user confirmed that host
-//! once for that project; until then no request is made, no token is stored, read or deleted for it, and every Jira
-//! command answers `unconfirmed { host }`.
-//!
-//! A trusted project (D-135, [`crate::project_trust`]) needs no confirmation: its file's site is accepted. A host
-//! confirmed here before keeps counting for an untrusted project.
-//!
-//! Confirmations live in Kodare's own `$XDG_CONFIG_HOME/kodare/jira-trust.json`, keyed by the project's UUID **and**
-//! its canonical root (a repository carrying another project's UUID does not inherit them, RV-05) and the host.
-//! Versioned app state ([`crate::persist`]): written atomically; an unusable file is moved aside and nothing counts as
-//! confirmed. A site the user types in Kodare's Settings counts as confirmed in the same step
-//! ([`confirm_typed`]).
+//! Which Jira site a project may use. A project's `.kodare/settings.json` is untrusted: a cloned
+//! repository could name any host and so steer the user's API token there. A site only the
+//! project's file names is used after the user confirmed it, or trusts the project; until then no
+//! request is made and no token is stored, read or deleted. Confirmations are kept in Kodare's own
+//! config folder by the project's UUID **and** canonical root: a repository carrying another
+//! project's UUID does not inherit them.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use tauri::Manager;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
-use crate::persist::{load_app_state, save_versioned, Source, Versioned};
+use crate::persist::{load_app_state, update_private, Source, Versioned};
+use crate::secrets::{Secrets, TokenStatus};
 use crate::settings::JiraSettings;
 
 pub const TRUST_FILE: &str = "jira-trust.json";
 pub const TRUST_VERSION: u32 = 1;
 
-/// One confirmation: this host for the project with this UUID at this canonical root.
+/// For the project with this UUID at this canonical root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Confirmed {
     pub project_id: uuid::Uuid,
     pub root: String,
+    /// `https://host[:port]/path`. A host alone, as an older Kodare wrote it, means `https://host`,
+    /// port 443, no path.
     pub host: String,
 }
 
@@ -65,82 +61,97 @@ pub fn trust_path(config_dir: &Path) -> PathBuf {
     config_dir.join(TRUST_FILE)
 }
 
-fn entry(project: &uuid::Uuid, root: &Path, host: &str) -> Option<Confirmed> {
+fn entry(project: &uuid::Uuid, root: &Path, origin: &str) -> Option<Confirmed> {
     Some(Confirmed {
         project_id: *project,
         root: root.to_str()?.to_owned(),
-        host: host.to_ascii_lowercase(),
+        host: origin.to_ascii_lowercase(),
     })
 }
 
-/// Whether the user confirmed `host` for the project `project` at canonical `root` (false without a config directory
-/// or a usable file).
+/// `stored` may be a host alone.
+fn covers(stored: &str, origin: &str) -> bool {
+    stored == origin || (!stored.contains("://") && format!("https://{stored}") == origin)
+}
+
+/// `root` is canonical. False without a config folder or a usable file.
 pub fn is_confirmed(
     config_dir: Option<&Path>,
     project: &uuid::Uuid,
     root: &Path,
-    host: &str,
+    origin: &str,
 ) -> bool {
-    let (Some(dir), Some(want)) = (config_dir, entry(project, root, host)) else {
+    let (Some(dir), Some(want)) = (config_dir, entry(project, root, origin)) else {
         return false;
     };
     load_app_state::<TrustFile>(&trust_path(dir), Source::Config)
         .value
         .sites
-        .contains(&want)
+        .iter()
+        .any(|c| {
+            c.project_id == want.project_id && c.root == want.root && covers(&c.host, &want.host)
+        })
 }
 
-/// Records that the user confirmed `host` for the project `project` at canonical `root` (idempotent). The config
-/// directory is created when missing.
-pub fn confirm(config_dir: &Path, project: &uuid::Uuid, root: &Path, host: &str) -> AppResult<()> {
-    let want = entry(project, root, host)
+/// `root` is canonical.
+pub fn confirm(
+    config_dir: &Path,
+    project: &uuid::Uuid,
+    root: &Path,
+    origin: &str,
+) -> AppResult<()> {
+    let want = entry(project, root, origin)
         .ok_or_else(|| AppError::Invalid(format!("{} is not a UTF-8 path", root.display())))?;
-    let _guard = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    std::fs::create_dir_all(config_dir).map_err(|e| AppError::io_at(config_dir, e))?;
-    let file = trust_path(config_dir);
-    let loaded = load_app_state::<TrustFile>(&file, Source::Config);
-    if !loaded.writable {
-        return Err(AppError::NotWritable(loaded.notice.unwrap_or_else(|| {
-            format!("{} cannot be replaced", file.display())
-        })));
-    }
-    let mut trust = loaded.value;
-    if trust.sites.contains(&want) {
-        return Ok(());
-    }
-    trust.sites.push(want);
-    save_versioned(&file, &trust)
+    update_private(
+        config_dir,
+        &trust_path(config_dir),
+        &WRITE,
+        |trust: &mut TrustFile| {
+            if trust.sites.contains(&want) {
+                return false;
+            }
+            trust.sites.push(want);
+            true
+        },
+    )
 }
 
-/// The Jira site as one project (or the global settings) sees it now.
+/// Refused by the settings reader, with nothing else in effect: named with the reader's notice, not
+/// as missing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefusedSetting {
+    /// `jira.url` or `jira.email`.
+    pub key: String,
+    pub reason: String,
+}
+
+/// As one project, or the global settings, sees it now.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Site {
-    /// The effective Jira settings (D-109, D-111).
     pub settings: JiraSettings,
-    /// The host of `settings.url` (the token's key).
+    /// Of `settings.url`: the token's key.
     pub host: Option<String>,
-    /// Only the project's file names this host, the user has not confirmed it for this project and does not trust the
-    /// project (D-135): no request, no token (J4).
+    /// Of `settings.url`, with the base path: what is compared and confirmed.
+    pub origin: Option<String>,
+    /// Only the project's file names this host, and the user has neither confirmed it nor trusts
+    /// the project: no request, no token.
     pub unconfirmed: bool,
-    /// The environment's token may go to this host: it is the global file's (D-111).
+    /// The host is the global file's.
     pub env_ok: bool,
-    /// `jira.url` / `jira.email` values the settings reader refused, with nothing else in effect: each with the
-    /// reader's notice (F-M11-R-08).
-    pub refused: Vec<crate::jira::RefusedSetting>,
+    /// Values the settings reader refused, with nothing else in effect.
+    pub refused: Vec<RefusedSetting>,
 }
 
 impl Site {
-    /// The host when the site waits for the user's confirmation.
+    /// Shown to the user as the "host" of the question.
     pub fn unconfirmed_host(&self) -> Option<&str> {
-        self.host.as_deref().filter(|_| self.unconfirmed)
+        self.origin.as_deref().filter(|_| self.unconfirmed)
     }
 }
 
-/// A project: its UUID and canonical root.
 pub type ProjectKey<'a> = (&'a uuid::Uuid, &'a Path);
 
-/// The Jira site of `project` (the global one without a project), with the settings read now and the confirmations
-/// from `config_dir`.
+/// Settings and confirmations are read now; without a project the global site.
 pub fn site_at(config_dir: Option<&Path>, project: Option<ProjectKey<'_>>) -> Site {
     let mut notices = Vec::new();
     let global = config_dir
@@ -148,16 +159,17 @@ pub fn site_at(config_dir: Option<&Path>, project: Option<ProjectKey<'_>>) -> Si
             crate::settings::load_global(&crate::settings::global_settings_path(d), &mut notices)
         })
         .unwrap_or_default();
-    let global_host = crate::secrets::host_of(global.jira.url.as_deref());
+    let global_origin = crate::secrets::origin_of(global.jira.url.as_deref());
     let own = project.map(|(_, root)| crate::settings::load_project(root, &mut notices));
     let from_project = own.as_ref().is_some_and(|p| p.jira_url.is_some());
     let settings = crate::settings::merge(global, own).jira;
     let host = crate::secrets::host_of(settings.url.as_deref());
-    let is_global = host.is_some() && host == global_host;
-    let unconfirmed = match (&host, project) {
+    let origin = crate::secrets::origin_of(settings.url.as_deref());
+    let is_global = origin.is_some() && origin == global_origin;
+    let unconfirmed = match (&origin, project) {
         (Some(h), Some((id, root))) if from_project && !is_global => {
             !is_confirmed(config_dir, id, root, h)
-                && !crate::project_trust::is_trusted(config_dir, id, root)
+                && !kodare_core::project_trust::is_trusted(config_dir, id, root)
         }
         _ => false,
     };
@@ -165,19 +177,15 @@ pub fn site_at(config_dir: Option<&Path>, project: Option<ProjectKey<'_>>) -> Si
     Site {
         settings,
         host,
+        origin,
         unconfirmed,
         env_ok: is_global,
         refused,
     }
 }
 
-/// The reader's notices about a `jira.url` or `jira.email` that is not set because its value was refused
-/// (F-M11-R-08): the widget and Test connection name it as refused, with the reason, not as missing. A refused value
-/// that left an earlier good one in effect (live reload) is not reported here: the site works.
-fn refused_settings(
-    notices: &[String],
-    settings: &JiraSettings,
-) -> Vec<crate::jira::RefusedSetting> {
+/// A refused value that left an earlier good one in effect is not among them: the site works.
+fn refused_settings(notices: &[String], settings: &JiraSettings) -> Vec<RefusedSetting> {
     let unset = [
         ("jira.url", settings.url.is_none()),
         ("jira.email", settings.email.is_none()),
@@ -185,7 +193,7 @@ fn refused_settings(
     let mut out = Vec::new();
     for (key, _) in unset.into_iter().filter(|(_, unset)| *unset) {
         for notice in notices.iter().filter(|n| is_about(n, key)) {
-            out.push(crate::jira::RefusedSetting {
+            out.push(RefusedSetting {
                 key: key.to_owned(),
                 reason: notice.clone(),
             });
@@ -194,13 +202,12 @@ fn refused_settings(
     out
 }
 
-/// Whether a reader's notice is about the value of `key`: "<file>: <key> must be …; using the default."
-/// (`Reader::reject`), or its section is not an object ("<file>: jira must be an object; …").
+/// "<file>: <key> must be …; using the default.", or its section is not an object ("<file>: jira
+/// must be an object; …").
 fn is_about(notice: &str, key: &str) -> bool {
     notice.contains(&format!(": {key} ")) || notice.contains(": jira must be an object")
 }
 
-/// [`site_at`] for an open project (`project`: its session id) with Kodare's config directory.
 pub fn site_for(
     registry: &crate::project::registry::Registry,
     project: Option<&str>,
@@ -216,18 +223,18 @@ pub fn site_for(
     ))
 }
 
-/// Confirms `host` for `project` (`jira_site_confirm`): `host` must be the host the project's Jira site resolves to
-/// now (`Changed` otherwise: the file changed since it was shown). What is recorded is the backend's own resolution.
+/// `Changed` unless `origin` is what the project's site resolves to now: the file may have changed
+/// since it was shown. What is recorded is the backend's own resolution.
 pub fn confirm_at(
     config_dir: Option<&Path>,
     project: ProjectKey<'_>,
-    host: &str,
+    origin: &str,
 ) -> AppResult<Site> {
     let now = site_at(config_dir, Some(project));
-    if now.host.as_deref() != Some(host) {
+    if now.origin.as_deref() != Some(origin) {
         return Err(AppError::Changed(format!(
-            "The Jira site is now {}, not {host}; nothing was confirmed. Look at it, then confirm again",
-            now.host.as_deref().unwrap_or("not set")
+            "The Jira site is now {}, not {origin}; nothing was confirmed. Look at it, then confirm again",
+            now.origin.as_deref().unwrap_or("not set")
         )));
     }
     if !now.unconfirmed {
@@ -236,13 +243,13 @@ pub fn confirm_at(
     let dir = config_dir.ok_or_else(|| {
         AppError::Invalid("neither XDG_CONFIG_HOME nor HOME is set; nothing was confirmed".into())
     })?;
-    confirm(dir, project.0, project.1, host)?;
+    confirm(dir, project.0, project.1, origin)?;
     Ok(site_at(config_dir, Some(project)))
 }
 
-/// A `jira.url` the user typed in Kodare's Settings (`settings_write_project`) counts as confirmed (J4): called after
-/// the write with the host the project's file named before it. Only a host that differs from that one is confirmed
-/// (re-saving the form with a site the file brought confirms nothing).
+/// A `jira.url` the user typed in Kodare's Settings counts as confirmed. Called after the write
+/// with the origin from before it: only one that differs is confirmed, so saving the form again
+/// with a site the file brought confirms nothing.
 pub fn confirm_typed(
     config_dir: Option<&Path>,
     project: ProjectKey<'_>,
@@ -257,36 +264,135 @@ pub fn confirm_typed(
     else {
         return Ok(());
     };
-    let Some(host) = crate::secrets::host_of(Some(typed.trim())) else {
+    let Some(origin) = crate::secrets::origin_of(Some(typed.trim())) else {
         return Ok(());
     };
-    if before == Some(host.as_str()) {
+    if before == Some(origin.as_str()) {
         return Ok(());
     }
     match config_dir {
-        Some(dir) => confirm(dir, project.0, project.1, &host),
+        Some(dir) => confirm(dir, project.0, project.1, &origin),
         None => Ok(()),
     }
 }
 
-/// The host a project's own file names now (`None` without one), read before a write ([`confirm_typed`]).
-pub fn project_host(root: &Path) -> Option<String> {
+/// Read before a write, for [`confirm_typed`].
+pub fn project_origin(root: &Path) -> Option<String> {
     let mut notices = Vec::new();
     let own = crate::settings::load_project(root, &mut notices);
-    crate::secrets::host_of(own.jira_url.as_deref())
+    crate::secrets::origin_of(own.jira_url.as_deref())
 }
 
-/// Confirms the Jira site a project's file names (J4): `host` is the one the user saw. Answers the token status after
-/// it.
-#[tauri::command(async)]
-pub fn jira_site_confirm(
-    secrets: tauri::State<'_, crate::secrets::Secrets>,
-    registry: tauri::State<'_, crate::project::registry::Registry>,
+/// The key store may ask the user to unlock it: off the async workers, as the three below.
+#[tauri::command]
+pub async fn jira_site_confirm(
+    app: tauri::AppHandle,
     project_id: String,
     host: String,
-) -> AppResult<crate::secrets::TokenStatus> {
-    let id = registry.project_id(&project_id)?;
-    let root = registry.root(&project_id)?;
-    let site = confirm_at(crate::paths::config_dir().as_deref(), (&id, &root), &host)?;
-    Ok(crate::secrets::status_of(&secrets, &site))
+) -> AppResult<TokenStatus> {
+    crate::proc::blocking_result(move || {
+        let registry = app.state::<crate::project::registry::Registry>();
+        let id = registry.project_id(&project_id)?;
+        let root = registry.root(&project_id)?;
+        let site = confirm_at(crate::paths::config_dir().as_deref(), (&id, &root), &host)?;
+        Ok(status_of(&app.state::<Secrets>(), &site))
+    })
+    .await
+}
+
+/// For an unconfirmed site the store is not asked.
+pub fn status_of(secrets: &Secrets, site: &Site) -> TokenStatus {
+    match site.unconfirmed_host() {
+        Some(host) => TokenStatus::Unconfirmed {
+            host: host.to_owned(),
+        },
+        None => secrets.status_for(site.host.as_deref(), site.env_ok),
+    }
+}
+
+/// Refused without a site, or before the site is confirmed.
+fn host_or_refuse(site: &Site) -> AppResult<&str> {
+    let Some(host) = site.host.as_deref() else {
+        return Err(AppError::Invalid(
+            "set the Jira site first: the token is kept for that site".into(),
+        ));
+    };
+    if site.unconfirmed {
+        return Err(AppError::Invalid(format!(
+            "confirm the Jira site {host} first: it comes from this project's file"
+        )));
+    }
+    Ok(host)
+}
+
+/// The site must be `seen`, the host the user saw when typing the token (the file may have changed
+/// since), and confirmed.
+pub fn token_set_at(
+    secrets: &Secrets,
+    site: &Site,
+    seen: &str,
+    token: &str,
+) -> AppResult<TokenStatus> {
+    if let Some(now) = site.host.as_deref().filter(|h| *h != seen) {
+        return Err(AppError::Changed(format!(
+            "The Jira site is now {now}, not {seen}; the token was not stored. Look at the site, then save the token again"
+        )));
+    }
+    let host = host_or_refuse(site)?;
+    secrets.set(host, token).map_err(AppError::Unavailable)?;
+    Ok(status_of(secrets, site))
+}
+
+/// Refused before the site is confirmed.
+pub fn token_delete_at(secrets: &Secrets, site: &Site) -> AppResult<TokenStatus> {
+    let host = host_or_refuse(site)?;
+    secrets.delete(host).map_err(AppError::Unavailable)?;
+    Ok(status_of(secrets, site))
+}
+
+/// `host` is the site the user saw: another one now refuses.
+#[tauri::command]
+pub async fn jira_token_set(
+    app: tauri::AppHandle,
+    token: String,
+    host: String,
+    project_id: Option<String>,
+) -> AppResult<TokenStatus> {
+    let token = zeroize::Zeroizing::new(token);
+    let set = move |secrets: &Secrets, site: &Site| token_set_at(secrets, site, &host, &token);
+    with_site(app, project_id, set).await
+}
+
+#[tauri::command]
+pub async fn jira_token_delete(
+    app: tauri::AppHandle,
+    project_id: Option<String>,
+) -> AppResult<TokenStatus> {
+    with_site(app, project_id, token_delete_at).await
+}
+
+#[tauri::command]
+pub async fn jira_token_status(
+    app: tauri::AppHandle,
+    project_id: Option<String>,
+) -> AppResult<TokenStatus> {
+    with_site(app, project_id, |secrets, site| {
+        Ok(status_of(secrets, site))
+    })
+    .await
+}
+
+async fn with_site(
+    app: tauri::AppHandle,
+    project_id: Option<String>,
+    f: impl FnOnce(&Secrets, &Site) -> AppResult<TokenStatus> + Send + 'static,
+) -> AppResult<TokenStatus> {
+    crate::proc::blocking_result(move || {
+        let site = site_for(
+            &app.state::<crate::project::registry::Registry>(),
+            project_id.as_deref(),
+        )?;
+        f(&app.state::<Secrets>(), &site)
+    })
+    .await
 }

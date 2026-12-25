@@ -1,0 +1,316 @@
+/* The two tables stand side by side where both fit. */
+.usage-rules-view > .settings__row,
+.usage-rules-view > .settings__actions {
+  max-width: 560px;
+}
+
+.usage-rules__quotas {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 32px;
+}
+
+.usage-rules__quota {
+  flex: 1 1 420px;
+  max-width: 560px;
+  margin: 10px 0 4px;
+  overflow-x: auto;
+}
+
+.usage-rules {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--size-s);
+}
+
+.usage-rules caption {
+  padding: 0 0 4px;
+  font-size: var(--size-m);
+  font-weight: 600;
+  text-align: left;
+}
+
+.usage-rules caption .settings__hint {
+  display: inline;
+  margin-left: 8px;
+  font-weight: 400;
+}
+
+.usage-rules th {
+  padding: 2px 4px;
+  font-weight: 500;
+  line-height: 1.2;
+  color: var(--muted);
+  vertical-align: bottom;
+}
+
+.usage-rules td {
+  padding: 0 4px;
+  text-align: center;
+  border-top: 1px solid var(--border);
+}
+
+.usage-rules tr[aria-current] td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.usage-rules td[data-in-force] {
+  background: var(--active-row);
+}
+
+.usage-rules td > label {
+  display: grid;
+  place-items: center;
+  min-height: 28px;
+  cursor: pointer;
+}
+
+.usage-rules input[type="radio"] {
+  margin: 0;
+}
+
+.usage-rules input[type="number"] {
+  width: 52px;
+  padding: 4px;
+  text-align: center;
+}
+
+.usage-rules--runs {
+  margin: 8px 0 6px;
+  table-layout: fixed;
+}
+
+.usage-rules--runs th:first-child {
+  width: 60px;
+}
+
+.usage-rules--runs tr:last-child th {
+  padding-left: 16px;
+  text-align: left;
+}
+
+.usage-rules--runs th[scope="colgroup"] {
+  padding: 0 0 0 16px;
+  font-weight: 600;
+  text-align: left;
+}
+
+.usage-rules__runs.button {
+  width: 100%;
+  background: none;
+}
+
+.claude__head {
+  display: flex;
+  align-items: center;
+  margin-left: -4px;
+}
+
+.claude__state {
+  min-width: 0;
+  padding-inline: 4px 8px;
+  text-align: left;
+}
+
+.claude__state-icon {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  font-size: var(--size-xs);
+  font-weight: 600;
+  color: var(--on-fill);
+  background: var(--muted);
+}
+
+.claude__state--asking {
+  color: var(--warning);
+}
+
+.claude__state--asking .claude__state-icon {
+  background: var(--warning);
+}
+
+.claude__state--waiting {
+  color: var(--info);
+}
+
+.claude__state--waiting .claude__state-icon {
+  background: var(--info);
+}
+
+.claude__facts {
+  gap: 4px 10px;
+  margin: 4px 0 6px;
+}
+
+/* The room of its (i), which comes and goes. */
+.claude__facts dt:first-child:not(:has(.info)) {
+  padding-right: var(--control-height);
+}
+
+.claude__facts dt,
+.claude__facts dd {
+  align-self: center;
+}
+
+.claude__row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin: 6px 0;
+}
+
+.claude__waiting .widget__note,
+.claude__waiting .button {
+  margin: 0;
+}
+
+.claude__waiting .button--compact {
+  margin-block: -4px;
+}
+
+.claude__context {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  align-items: center;
+  min-width: 0;
+}
+
+.claude__meter {
+  flex: 1 1 20px;
+  min-width: 0;
+  height: 6px;
+  overflow: hidden;
+  background: var(--hover);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-m);
+}
+
+.claude__meter-fill {
+  display: block;
+  height: 100%;
+  background: var(--info);
+}
+
+.claude__meter--high .claude__meter-fill {
+  background: var(--warning);
+}
+
+.claude__context-text {
+  flex: none;
+  white-space: nowrap;
+}
+
+.claude__context .claude__compact {
+  flex: none;
+  margin-left: auto;
+}
+
+.claude__choice {
+  width: 100%;
+}
+
+.claude__news {
+  margin-top: 6px;
+}
+
+.claude__news-heading {
+  margin: 0;
+  font-weight: 600;
+}
+
+.claude__news-fold {
+  display: flex;
+  gap: 4px;
+  align-items: baseline;
+  width: 100%;
+  color: var(--text);
+  text-align: left;
+}
+
+.claude__news-fold:hover,
+.claude__news-link:hover {
+  color: var(--accent-2);
+}
+
+.claude__unread {
+  color: var(--accent-2);
+  font-size: var(--size-3xs);
+  vertical-align: 1px;
+}
+
+.claude__news-list {
+  margin: 2px 0 0;
+  padding: 0 0 0 14px;
+  list-style: none;
+}
+
+.claude__news-list li {
+  padding: 2px 0;
+}
+
+.claude__news-link {
+  display: block;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  text-decoration: none;
+}
+
+.claude__news-date {
+  color: var(--muted);
+  font-size: var(--size-xs);
+}
+
+.usage__quotas {
+  display: grid;
+  grid-template-columns: auto 1fr auto auto;
+  gap: 2px 8px;
+  align-items: center;
+  margin: 0 0 8px;
+}
+
+.usage__quotas dt,
+.usage__muted {
+  color: var(--muted);
+}
+
+.usage__quotas dd {
+  display: contents;
+}
+
+.usage__resets {
+  margin: 0 0 8px;
+  white-space: normal;
+}
+
+.usage__resets ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.usage__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin: 0 0 8px;
+}
+
+.usage__in-force {
+  margin: 0 0 8px;
+  padding: 4px 8px;
+  border-left: 3px solid var(--warning);
+}
+
+.usage__in-force p {
+  margin: 0 0 4px;
+}
+
+.usage__in-force .usage__row {
+  margin: 0;
+}

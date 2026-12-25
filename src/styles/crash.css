@@ -1,0 +1,33 @@
+.crash-card {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+}
+
+.crash-card__error {
+  font-family: var(--font-mono);
+  color: var(--danger);
+  user-select: text;
+}
+
+.crash-window {
+  background: var(--bg);
+}
+
+.crash-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--danger);
+}
+
+.crash-line__text {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

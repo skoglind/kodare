@@ -21,7 +21,8 @@
     ],
     "windows": {
       "nsis": {
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "installerHooks": "windows/installer.nsh"
       },
       "webviewInstallMode": {
         "type": "downloadBootstrapper"

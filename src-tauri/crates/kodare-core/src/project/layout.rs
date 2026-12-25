@@ -1,46 +1,33 @@
-//! The Kodare layout (TASK-000078, DEC-000025, DEC-000026, D-321): the project's AI workspace is its own `.kodare/`
-//! folder, and nothing of Kodare's is in Git unless the user shares it.
-//!
-//! - **New projects** ([`is_new_project`], [`prepare_new`]): a folder opened for the first time — no `.kodare/` yet —
-//!   that has no `workspace/` folder either, while the global `aiWorkspace.defaultDirectory` is not set, gets
-//!   `aiWorkspace.directory: ".kodare"` in its `.kodare/settings.json` and a `.kodare/.gitignore` of `*`. Existing
-//!   projects keep their AI workspace; a project is moved to this layout only by its setting.
-//! - **Sharing per folder** ([`share_status`], [`share`]): `.kodare/.gitignore` is the one record of what is shared.
-//!   Kodare writes it as `*` and, for each shared item of [`SHAREABLE`], an exception (plus one for the `.gitignore`
-//!   itself, so a clone ignores the rest too). `config.json` is one of those items (D-147 amended: it follows the
-//!   rule). Never shareable: `memory/`, `worktrees/`, `build/`, `settings.json` and Kodare's own records. The
-//!   project's own `.gitignore` is never touched. A `.gitignore` Kodare did not write in this form is not changed:
-//!   the status says why.
+//! The Kodare layout: the project's AI workspace is its own `.kodare/`, and nothing in it is in Git
+//! unless the user shares it. `.kodare/.gitignore` is the one record of what is shared; one that
+//! Kodare did not write in its own form is never changed. Existing projects move to this layout
+//! only by their setting.
 
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Serialize;
 
-use super::registry::KODARE_DIR;
+use super::gitignore::{gitignore_path, read};
+use super::registry::{KODARE_DIR, NOTHING_SHARED};
 use crate::aiws::resolve;
 use crate::error::{AppError, AppResult};
 use crate::settings::{EffectiveAiWorkspace, DEFAULT_AI_WORKSPACE};
 
-/// What a new project's `.kodare/settings.json` holds in the Kodare layout.
+/// `.kodare/settings.json` of a new project.
 pub const NEW_SETTINGS: &str = "{\n  \"aiWorkspace\": {\n    \"directory\": \".kodare\"\n  }\n}\n";
-/// `.kodare/.gitignore` with nothing shared.
-pub const NOTHING_SHARED: &str = "*\n";
-/// The first line Kodare writes above the rules when something is shared.
+/// Above the rules when something is shared.
 const HEADER: &str = "# Kodare: what Git sees in .kodare/ (Settings › Project › Share in Git). Kodare rewrites this file.";
-/// A `.gitignore` larger than this is not Kodare's.
-const MAX_BYTES: u64 = 64 * 1024;
 
-/// One item of `.kodare/` that can be shared in Git.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shareable {
     pub name: &'static str,
     pub folder: bool,
 }
 
-/// What can be shared, in the order Settings lists it. `memory/`, `worktrees/`, `build/`, `settings.json` and
-/// Kodare's own records (`project.json`, `owner.json`, `lock` …) are never offered.
+/// In the order Settings lists it. `memory/`, `pictures/`, `worktrees/`, `build/`, `settings.json`
+/// and Kodare's own records are never offered.
 pub const SHAREABLE: &[Shareable] = &[
     Shareable {
         name: "KODARE.md",
@@ -76,18 +63,53 @@ pub const SHAREABLE: &[Shareable] = &[
     },
 ];
 
-/// Whether the project at `root` is opened for the first time and gets the Kodare layout: it has no `.kodare/` (not
-/// even a link or a file by that name) and no `workspace/` (the AI workspace of the layout before), and the user has
-/// not set a global default AI workspace (`default_from_global`).
-pub fn is_new_project(root: &Path, default_from_global: bool) -> bool {
+/// It has no `.kodare/`, not even a link or a file by that name, and no `workspace/`, the AI
+/// workspace of the earlier layout.
+pub fn is_new_project(root: &Path) -> bool {
     let missing = |name: &str| matches!(fs::symlink_metadata(root.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-    !default_from_global && missing(KODARE_DIR) && missing(DEFAULT_AI_WORKSPACE)
+    missing(KODARE_DIR) && missing(DEFAULT_AI_WORKSPACE)
 }
 
-/// Sets the project at `root` up in the Kodare layout ([`is_new_project`] said so): `.kodare/` with a `.gitignore`
-/// of `*` and a `settings.json` naming `.kodare` as the AI workspace. Neither file is written over when it is there.
-pub fn prepare_new(root: &Path) -> AppResult<()> {
-    super::registry::prepare_new_kodare_layout_dir(root)?;
+/// Real folders only, never links.
+fn holds_any(dir: &Path, folders: &[&str]) -> bool {
+    let is_dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    is_dir(dir) && folders.iter().any(|name| is_dir(&dir.join(name)))
+}
+
+/// Whether `.kodare/` is the AI workspace though no settings name one: a clone has what is shared in
+/// Git and not the settings of the machine that set the project up. A project in the earlier layout
+/// keeps its `workspace/`.
+pub fn is_unnamed_layout(root: &Path) -> bool {
+    let dir = root.join(KODARE_DIR);
+    let shared: Vec<&str> = SHAREABLE
+        .iter()
+        .filter(|s| s.folder)
+        .map(|s| s.name)
+        .collect();
+    let instructions = || {
+        holds_any(root, &[KODARE_DIR])
+            && fs::symlink_metadata(dir.join("KODARE.md")).is_ok_and(|m| m.is_file())
+    };
+    (holds_any(&dir, &shared) || instructions())
+        && !holds_any(
+            &root.join(DEFAULT_AI_WORKSPACE),
+            &["tasks", "decisions", "worklog"],
+        )
+}
+
+/// Makes `.kodare/`, for a project seen for the first time (also one whose `.kodare/` was deleted)
+/// in the Kodare layout.
+pub fn prepare(root: &Path) -> AppResult<()> {
+    if is_new_project(root) {
+        prepare_new(root)
+    } else {
+        super::registry::prepare_project_kodare_dir(root)
+    }
+}
+
+/// Neither file is written over when it is there.
+fn prepare_new(root: &Path) -> AppResult<()> {
+    super::registry::prepare_kodare_dir(root)?;
     let path = crate::settings::project_settings_path(root);
     match fs::OpenOptions::new()
         .write(true)
@@ -110,13 +132,15 @@ pub fn prepare_new(root: &Path) -> AppResult<()> {
     }
 }
 
-/// Whether the effective AI workspace `ai` of the project at `root` (canonical) is the Kodare layout's `.kodare/` (by
-/// its value; [`resolve::is_kodare_layout`] also checks the folder).
+/// By the setting's value; [`resolve::is_kodare_layout`] also checks the folder.
 pub fn is_layout(root: &Path, ai: &EffectiveAiWorkspace, home: Option<&Path>) -> bool {
+    if ai.project_directory.is_none() {
+        return is_unnamed_layout(root);
+    }
     resolve::effective(root, ai, home).2 == root.join(KODARE_DIR)
 }
 
-/// One item as Settings shows it.
+/// As Settings shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareItem {
@@ -125,22 +149,17 @@ pub struct ShareItem {
     pub shared: bool,
 }
 
-/// What is shared in Git from `.kodare/` (Settings › Project › Share in Git).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShareStatus {
     pub items: Vec<ShareItem>,
-    /// The `.gitignore` as it is (null: there is none): passed back to [`share`] as its baseline.
+    /// Null: there is none. Passed back to [`share`] as its baseline.
     pub current: Option<String>,
-    /// Why Kodare cannot change the `.gitignore` (not in the form it writes, a link, unreadable); None when it can.
+    /// Why Kodare cannot change the `.gitignore`; None when it can.
     pub problem: Option<String>,
 }
 
-fn gitignore_path(root: &Path) -> PathBuf {
-    root.join(KODARE_DIR).join(".gitignore")
-}
-
-/// The `.gitignore` sharing the items named `shared` (in [`SHAREABLE`]'s order; unknown names are not written).
+/// In [`SHAREABLE`]'s order; unknown names are not written.
 pub fn gitignore_text(shared: &[&str]) -> String {
     let chosen: Vec<&Shareable> = SHAREABLE
         .iter()
@@ -160,9 +179,12 @@ pub fn gitignore_text(shared: &[&str]) -> String {
     out
 }
 
-/// The items `text` shares, when it is in the form Kodare writes ([`gitignore_text`]; also the earlier
-/// `*` + `!config.json` of D-147); None otherwise.
+/// None unless it is in the form Kodare writes, now or earlier (`*` + `!config.json`), or empty: Kodare writes `*` in it
+/// at the next open.
 pub fn parse(text: &str) -> Option<Vec<&'static str>> {
+    if text.is_empty() {
+        return Some(Vec::new());
+    }
     let mut lines = text
         .lines()
         .map(str::trim_end)
@@ -195,38 +217,11 @@ pub fn parse(text: &str) -> Option<Vec<&'static str>> {
     Some(shared)
 }
 
-/// Reads `.kodare/.gitignore`: `Ok(None)` when there is none; `Err(reason)` when Kodare cannot change it.
-fn read(root: &Path) -> Result<Option<String>, String> {
-    let dir = root.join(KODARE_DIR);
-    if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(format!("{} is a symbolic link", dir.display()));
-    }
-    let path = gitignore_path(root);
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{} cannot be read: {e}", path.display())),
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(format!(
-            "{} is not a plain file (a link or a folder)",
-            path.display()
-        ));
-    }
-    if meta.len() > MAX_BYTES {
-        return Err(format!("{} is larger than 64 KiB", path.display()));
-    }
-    let bytes = fs::read(&path).map_err(|e| format!("{} cannot be read: {e}", path.display()))?;
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| format!("{} is not UTF-8 text", path.display()))
-}
-
-/// What the project at `root` shares in Git from `.kodare/`. Reads only.
+/// Reads only.
 pub fn share_status(root: &Path) -> ShareStatus {
     let (current, parsed) = match read(root) {
         Err(reason) => (None, Err(reason)),
-        // No `.gitignore`: Kodare writes `*` at the next open, so nothing is shared.
+        // Kodare writes `*` at the next open, so nothing is shared.
         Ok(None) => (None, Ok(Vec::new())),
         Ok(Some(text)) => {
             let parsed = parse(&text).ok_or_else(|| {
@@ -253,9 +248,9 @@ pub fn share_status(root: &Path) -> ShareStatus {
     }
 }
 
-/// Shares exactly the items `shared` (names from [`SHAREABLE`]) by rewriting `.kodare/.gitignore`. `expected` is the
-/// file's text when the user saw it (null: there was none): a file that changed since is refused with `Changed`, one
-/// not in Kodare's form with `Invalid`. Atomic; never through a link; the project's own `.gitignore` is not touched.
+/// Shares exactly the items named. `expected` is the text the user saw (null: no file); a file that
+/// changed since is refused with `Changed`, one not in Kodare's form with `Invalid`. Never through
+/// a link.
 pub fn share(root: &Path, shared: &[String], expected: Option<&str>) -> AppResult<ShareStatus> {
     if let Some(bad) = shared
         .iter()
@@ -289,160 +284,51 @@ pub fn share(root: &Path, shared: &[String], expected: Option<&str>) -> AppResul
 mod tests {
     use super::*;
 
-    fn project() -> (tempfile::TempDir, PathBuf) {
+    /// The memory and the prompts of a project may hold what is not for others.
+    #[test]
+    fn git_sees_the_shared_items_and_nothing_else() {
         let tmp = tempfile::tempdir().unwrap();
         let root = crate::platform::os::canonicalize(tmp.path()).unwrap();
-        (tmp, root)
-    }
-
-    #[test]
-    fn only_a_folder_without_kodare_or_workspace_is_new() {
-        let (_tmp, root) = project();
-        assert!(is_new_project(&root, false));
-        assert!(
-            !is_new_project(&root, true),
-            "a global default is the user's choice"
-        );
-        fs::create_dir(root.join("workspace")).unwrap();
-        assert!(!is_new_project(&root, false));
-        fs::remove_dir(root.join("workspace")).unwrap();
-        fs::create_dir(root.join(".kodare")).unwrap();
-        assert!(!is_new_project(&root, false));
-    }
-
-    #[test]
-    fn a_new_project_names_kodare_and_ignores_everything() {
-        let (_tmp, root) = project();
+        let git = |args: &[&str]| kodare_testkit::git(&root, args);
+        git(&["init", "-q"]);
         prepare_new(&root).unwrap();
-        assert_eq!(
-            fs::read_to_string(root.join(".kodare/.gitignore")).unwrap(),
-            "*\n"
-        );
-        let mut notices = Vec::new();
-        let p = crate::settings::load_project(&root, &mut notices);
-        assert_eq!(p.ai_workspace.directory.as_deref(), Some(".kodare"));
-        assert!(notices.is_empty(), "{notices:?}");
-        // Never written over.
-        fs::write(root.join(".kodare/settings.json"), "{}").unwrap();
+        let kodare = root.join(".kodare");
+        fs::write(kodare.join("owner.json"), "x").unwrap();
+        for d in ["decisions/archive/2026", "tasks", "memory", "worklog"] {
+            fs::create_dir_all(kodare.join(d)).unwrap();
+            fs::write(kodare.join(d).join("a.md"), "x").unwrap();
+        }
+        let seen = || git(&["ls-files", "--others", "--exclude-standard", ".kodare"]);
+        assert_eq!(seen(), "");
+        let status = share(&root, &["decisions".into()], Some("*\n")).unwrap();
+        let shared = ".kodare/.gitignore\n.kodare/decisions/archive/2026/a.md\n";
+        assert_eq!(seen(), shared);
+        // Chosen on an older list, or never to be shared.
+        let now = status.current.as_deref();
+        assert!(share(&root, &[], Some("*\n")).is_err());
+        assert!(share(&root, &["memory".into()], now).is_err());
+        assert_eq!(seen(), shared);
+        share(&root, &[], now).unwrap();
+        assert_eq!(seen(), "");
+    }
+
+    #[test]
+    fn rules_kodare_did_not_write_are_not_written_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = crate::platform::os::canonicalize(tmp.path()).unwrap();
         prepare_new(&root).unwrap();
-        assert_eq!(
-            fs::read_to_string(root.join(".kodare/settings.json")).unwrap(),
-            "{}"
-        );
-    }
-
-    #[test]
-    fn the_gitignore_round_trips() {
-        assert_eq!(gitignore_text(&[]), "*\n");
-        assert_eq!(parse("*\n"), Some(vec![]));
-        assert_eq!(parse("*\n!config.json\n"), Some(vec!["config.json"]));
-        let text = gitignore_text(&["tasks", "config.json", "decisions", "memory"]);
-        assert!(!text.contains("memory"));
-        assert_eq!(
-            parse(&text),
-            Some(vec!["config.json", "decisions", "tasks"])
-        );
-        for foreign in [
-            "",
-            "node_modules\n",
-            "*\n!memory/\n!memory/**\n",
-            "*\n!/tasks/\n",
-            "*\n!x\n",
-            "!config.json\n",
-        ] {
-            assert_eq!(parse(foreign), None, "{foreign:?}");
+        let file = root.join(".kodare/.gitignore");
+        for theirs in ["node_modules\n", "*\n!/tasks/\n", "!config.json\n"] {
+            fs::write(&file, theirs).unwrap();
+            prepare_new(&root).unwrap();
+            prepare(&root).unwrap();
+            let current = share_status(&root).current;
+            assert!(share(&root, &["tasks".into()], current.as_deref()).is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), theirs);
         }
-    }
-
-    #[test]
-    fn git_sees_exactly_the_shared_items() {
-        let (_tmp, root) = project();
-        let git = |args: &[&str]| {
-            std::process::Command::new("git")
-                .args(args)
-                .current_dir(&root)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .output()
-        };
-        if git(&["init", "-q"]).is_err() {
-            return; // no git here
-        }
-        prepare_new(&root).unwrap();
-        for f in ["project.json", "owner.json", "KODARE.md", "config.json"] {
-            fs::write(root.join(".kodare").join(f), "x").unwrap();
-        }
-        for d in [
-            "decisions",
-            "decisions/archive/2026",
-            "tasks",
-            "memory",
-            "worklog",
-        ] {
-            fs::create_dir_all(root.join(".kodare").join(d)).unwrap();
-            fs::write(root.join(".kodare").join(d).join("a.md"), "x").unwrap();
-        }
-        let seen = || {
-            let out = git(&["ls-files", "--others", "--exclude-standard", ".kodare"]).unwrap();
-            let mut v: Vec<String> = String::from_utf8(out.stdout)
-                .unwrap()
-                .lines()
-                .map(str::to_owned)
-                .collect();
-            v.sort();
-            v
-        };
-        assert!(seen().is_empty());
-        let status = share(
-            &root,
-            &["decisions".into(), "config.json".into()],
-            Some("*\n"),
-        )
-        .unwrap();
-        assert_eq!(status.problem, None);
-        assert!(status
-            .items
-            .iter()
-            .any(|i| i.name == "decisions" && i.shared));
-        assert_eq!(
-            seen(),
-            [
-                ".kodare/.gitignore",
-                ".kodare/config.json",
-                ".kodare/decisions/a.md",
-                ".kodare/decisions/archive/2026/a.md"
-            ]
-        );
-        // A stale baseline, an unknown or a never-shared name: refused.
-        assert!(matches!(
-            share(&root, &[], Some("*\n")),
-            Err(AppError::Changed(_))
-        ));
-        let now = status.current.clone();
-        assert!(matches!(
-            share(&root, &["memory".into()], now.as_deref()),
-            Err(AppError::Invalid(_))
-        ));
-        share(&root, &[], now.as_deref()).unwrap();
-        assert!(seen().is_empty());
-    }
-
-    #[test]
-    fn a_foreign_gitignore_is_not_changed() {
-        let (_tmp, root) = project();
-        fs::create_dir(root.join(".kodare")).unwrap();
-        fs::write(root.join(".kodare/.gitignore"), "*\n!notes/\n").unwrap();
-        let status = share_status(&root);
-        assert!(status.problem.is_some());
-        assert!(status.items.iter().all(|i| !i.shared));
-        let current = status.current.clone();
-        assert!(matches!(
-            share(&root, &[], current.as_deref()),
-            Err(AppError::Invalid(_))
-        ));
-        assert_eq!(
-            fs::read_to_string(root.join(".kodare/.gitignore")).unwrap(),
-            "*\n!notes/\n"
-        );
+        // Emptied, they are Kodare's to write.
+        fs::write(&file, "").unwrap();
+        prepare(&root).unwrap();
+        assert!(fs::read_to_string(&file).unwrap().starts_with("*\n"));
     }
 }

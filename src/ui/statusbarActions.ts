@@ -1,44 +1,30 @@
-// What the statusbar's fields open (T-INV-51, D-196; WA-14, WB-30): the Git field the Workspace tab with the Git
-// widget expanded, the Claude field the Agents widget (or the Claude widget when Agents is not shown), the usage field
-// Settings › Global › Claude usage, "Claude: asking in …" that project. The left panel is shown when hidden and the
-// widget scrolled into view. Activated with the keyboard, the focus moves there too (the widget's header, the
-// settings section's heading); a pointer click leaves it to focus return, which gives it back to the terminal
-// (T-UX-01).
-import type { WidgetId, WidgetSetting } from "../ipc/types";
+// A pointer click leaves the focus to focus return, which gives it back to the terminal; the
+// keyboard moves it along.
+import type { WidgetId } from "../ipc/types";
 import type { ProjectStoreApi } from "../state/projectStore";
-import { DEFAULT_WIDGETS } from "../state/settingsStore";
 import { shownWidgets } from "../widgets/registry";
-import type { WorkspaceServices } from "../widgets/WorkspaceHost";
+import { configuredWidgets, type WorkspaceServices } from "../widgets/WorkspaceHost";
 import { requestSettingsTab } from "./settings/fieldDrafts";
 import type { StatusBarActions } from "./StatusBar";
 
-export interface StatusBarActionDeps {
+interface StatusBarActionDeps {
   store: ProjectStoreApi;
-  /** The widgets and their settings; null (shell tests): every widget counts as shown. */
+  /** Null (shell tests): every widget counts as shown. */
   workspace: WorkspaceServices | null;
-  /** Opens the Settings view in the project's Documents; without it the usage field is text. */
   openSettings?(projectId: string): void;
-  /** Runs `fn` once the page shows the change (default: the next macrotask, after React's update). */
+  openUsageRules?(projectId: string, focus: boolean): void;
   defer?(fn: () => void): void;
-  /** The page (tests may pass their own). */
-  doc?: Document;
 }
 
-/** The widgets project `projectId` shows in its Workspace tab, in order; null when unknown. */
-export function workspaceWidgets(
+function workspaceWidgets(
   workspace: WorkspaceServices | null,
   projectId: string,
 ): WidgetId[] | null {
   if (!workspace) return null;
-  const configured: readonly WidgetSetting[] =
-    workspace.projectSettings?.getState().byProject[projectId]?.settings?.workspace.widgets ??
-    workspace.settings.getState().settings?.workspace.widgets ??
-    DEFAULT_WIDGETS;
-  return shownWidgets(configured, workspace.widgets).map((w) => w.id);
+  return shownWidgets(configuredWidgets(workspace, projectId), workspace.widgets).map((w) => w.id);
 }
 
-/** The first of `wanted` the project shows (all count when unknown); null: none of them. */
-export function pickWidget(
+function pickWidget(
   shown: readonly WidgetId[] | null,
   wanted: readonly WidgetId[],
 ): WidgetId | null {
@@ -48,9 +34,7 @@ export function pickWidget(
 export function createStatusBarActions(deps: StatusBarActionDeps): StatusBarActions {
   const { store } = deps;
   const defer = deps.defer ?? ((fn: () => void) => setTimeout(fn, 0));
-  const doc = () => deps.doc ?? document;
 
-  /** The Workspace tab of the active project with the first of `wanted` expanded (the tab alone without any). */
   const showWidget = (wanted: readonly WidgetId[], keyboard: boolean) => {
     const projectId = store.getState().activeId;
     if (projectId === null) return;
@@ -61,22 +45,27 @@ export function createStatusBarActions(deps: StatusBarActionDeps): StatusBarActi
     if (widget) s.setWidgetCollapsed(projectId, widget, false);
     defer(() => {
       const title = widget
-        ? doc().getElementById(`widget-${projectId}-${widget}-title`)
-        : doc().getElementById(`left-tab-${projectId}-workspace`);
-      title?.closest("section")?.scrollIntoView?.({ block: "nearest" });
+        ? document.getElementById(`widget-${projectId}-${widget}-title`)
+        : document.getElementById(`left-tab-${projectId}-workspace`);
+      title?.closest("section")?.scrollIntoView({ block: "nearest" });
       if (keyboard) title?.focus();
     });
   };
 
   return {
     showGit: (keyboard) => showWidget(["git"], keyboard),
-    showAgents: (keyboard) => showWidget(["agents", "claude"], keyboard),
-    showUsage: deps.openSettings
+    showUsageSetUp: deps.openSettings
       ? (keyboard) => {
           const projectId = store.getState().activeId;
           if (projectId === null) return;
           deps.openSettings!(projectId);
           requestSettingsTab(projectId, "global", { id: "settings-usage", focus: keyboard });
+        }
+      : undefined,
+    showUsageRules: deps.openUsageRules
+      ? (keyboard) => {
+          const projectId = store.getState().activeId;
+          if (projectId !== null) deps.openUsageRules!(projectId, keyboard);
         }
       : undefined,
     showProject: (projectId) => {

@@ -1,7 +1,4 @@
-//! `list [--pending] [--archived] [--json]`: the folder's derived state (T-M6-02) — with `--archived` the folder and
-//! `archive/` together (T-INV-50) — the auto level first, and an answered decision's
-//! provenance on this machine (T-INV-49, [`crate::provenance`]). Exit 1 when any file is invalid (an orphan included)
-//! — also with `--pending`, which lists only the pending decisions.
+//! `list`: the folder's derived state. Exit 1 when any file is invalid, also with `--pending`.
 
 use kodare_core::decisions::model::Priority;
 use kodare_core::decisions::status::{
@@ -22,8 +19,7 @@ pub fn run(ctx: &Ctx, pending: bool, archived: bool, json: bool) -> u8 {
         Ok(i) => i,
         Err(why) => return report::refuse(&why),
     };
-    let auto = ctx.auto();
-    let records = ctx.records(&auto);
+    let records = ctx.records(&ctx.project());
     let bad = inbox.files.iter().any(is_bad);
     if json {
         let mut value = serde_json::to_value(&inbox).unwrap_or_default();
@@ -46,18 +42,16 @@ pub fn run(ctx: &Ctx, pending: bool, archived: bool, json: bool) -> u8 {
                 "decisionsFolderFrom".into(),
                 ctx.location.source.describe().into(),
             );
-            map.insert("auto".into(), auto.json());
             map.insert("provenanceNote".into(), records.note.clone().into());
             map.insert("invalidFiles".into(), bad.into());
         }
-        // No raw control character reaches the terminal (SEC-17).
+        // No raw control character reaches the terminal.
         println!("{}", report::json_text(&value));
     } else {
         let mut head = format!(
-            "decisions: {} ({})\n{}\n",
+            "decisions: {} ({})\n",
             ctx.decisions().display(),
-            ctx.location.source.describe(),
-            auto.line()
+            ctx.location.source.describe()
         );
         if let Some(l) = records.line() {
             head.push_str(&l);
@@ -75,7 +69,7 @@ pub fn run(ctx: &Ctx, pending: bool, archived: bool, json: bool) -> u8 {
     }
 }
 
-/// The text after the auto line.
+/// After the header line.
 pub fn text(inbox: &Inbox, pending: bool, records: &Records) -> String {
     let mut out = String::new();
     let decisions: Vec<&DecisionState> = if pending {
@@ -142,8 +136,8 @@ fn status_word(s: Status) -> &'static str {
     }
 }
 
-/// `DEC-000012  pending     blocking  "Title"  blocks: T-12, T-13  2 required open`, or for an answered decision
-/// `DEC-000012  answered    normal    "Title"  answer v2, external — no Kodare record on this machine`.
+/// `DEC-000012  pending   blocking  "Title"  blocks: T-12, T-13  2 required open`, or when answered
+/// `DEC-000012  answered  normal    "Title"  answer v2, external — no Kodare record on this machine`.
 pub fn line(d: &DecisionState, records: &Records) -> String {
     let priority = match d.priority {
         Some(Priority::Blocking) => "blocking",
@@ -183,7 +177,7 @@ pub fn line(d: &DecisionState, records: &Records) -> String {
             }
             if let Some(p) = &d.proposal {
                 match p.state {
-                    ProposalStatus::Open => add("Claude proposes an answer".into()),
+                    ProposalStatus::Open => add("the agent proposes an answer".into()),
                     ProposalStatus::Invalid => add("invalid proposal".into()),
                     _ => {}
                 }

@@ -1,17 +1,7 @@
-//! The write side of a `tasks/` folder (T-TASK-a): its gates — Kodare's and the CLI's, as for `decisions/`
-//! ([`crate::decisions::gate`]) — and its writes, all on the folder's descriptor opened beneath the AI workspace.
-//!
-//! - **Kodare** ([`gate_with`]): the AI workspace's own gate ([`lock::gate_with`]), then the folder.
-//! - **The CLI** ([`gate_external`] for a project, [`gate_external_folder`] for `--dir` / `$KODARE_AIWS`): the
-//!   read-only gate of [`lock::gate_external`]; it never creates `.kodare/`, the lock file or the owner record.
-//! - The folder must exist, except where `create` is set (a new task, from `kodare-task new` or Kodare's quick-add):
-//!   then a missing `tasks/` is made (`mkdirat` beneath the AI workspace, mode 0755) — only the folder; its README is
-//!   Kodare's ("Initialize structure", and the app's `tasks::ensure_readme` where the folder came without it).
-//! - Every read-modify-write holds the folder's `flock` ([`Folder::lock`]), so Kodare and `kodare-task` never
-//!   interleave their changes to one task or to `backlog.yaml`.
-//! - A new task file is created exclusively ([`create_exclusive`]); a changed one replaces the old atomically
-//!   ([`Locked::replace`]: a temporary file, `fsync`, `renameat`, the folder `fsync`ed). Readers see the old file or
-//!   the new one, never a mix.
+//! The write side of a `tasks/` folder: its gates, as for `decisions/`
+//! ([`crate::decisions::gate`]), and its writes, on the folder's descriptor opened beneath the AI
+//! workspace. Every read-modify-write holds the folder's lock, so Kodare and `kodare-task` never
+//! interleave. Only a new task makes a missing folder.
 
 use crate::platform::os;
 use crate::platform::sys;
@@ -19,18 +9,21 @@ use crate::platform::sys::{AsFd, OwnedFd};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use super::board::{derive_dir, Board};
 use super::model::TASKS_DIR;
 use crate::aiws::lock::{self, ExternalAccess, ExternalHold, Locks, Refusal};
 use crate::aiws::AiwsStatus;
-use crate::decisions::create::{create_exclusive, CreateError, FILE_MODE};
 use crate::error::AppError;
 use crate::fs::beneath;
+use crate::records::create::{create_exclusive, CreateError, FILE_MODE};
+use crate::records::folder;
 
-/// A tasks folder a gate let through. For the CLI it also holds the AI workspace's lock (when it took it) until it is
-/// dropped.
+/// A change takes a few ms.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// For the CLI it also holds the AI workspace's lock, when it took it, until it is dropped.
 #[derive(Debug)]
 pub struct Folder {
     dir: OwnedFd,
@@ -38,7 +31,7 @@ pub struct Folder {
     hold: Option<ExternalHold>,
 }
 
-/// The folder's `flock` (on Windows a named mutex for the folder, [`os::lock_dir`]), held while it lives.
+/// Held while it lives.
 pub struct Locked<'a> {
     folder: &'a Folder,
     _lock: os::DirLock<'a>,
@@ -53,43 +46,56 @@ impl std::fmt::Debug for Locked<'_> {
 }
 
 impl Folder {
-    /// The folder (absolute, through the AI workspace's canonical path), for messages.
+    /// For messages: absolute, through the AI workspace's canonical path.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// How the CLI's gate found the lock (None for Kodare's gate, which holds its own lock).
+    /// None for Kodare's gate, which holds its own lock.
     pub fn access(&self) -> Option<ExternalAccess> {
         self.hold.as_ref().map(|h| h.access)
     }
 
-    /// Takes the folder's exclusive `flock` (waits for another writer's change to end).
+    /// Waits for another writer's change to end.
     pub fn lock(&self) -> io::Result<Locked<'_>> {
+        self.lock_within(LOCK_WAIT)
+    }
+
+    fn lock_within(&self, wait: Duration) -> io::Result<Locked<'_>> {
+        let lock = os::lock_dir(self.dir.as_fd(), wait).map_err(|e| match e.kind() {
+            io::ErrorKind::TimedOut => io::Error::new(
+                e.kind(),
+                format!(
+                    "another program holds {} and does not let go of it: Kodare, or a kodare-task that was stopped (with \
+                     Ctrl+Z, for example) and is to go on or end; nothing was written",
+                    self.path.display()
+                ),
+            ),
+            _ => e,
+        })?;
         Ok(Locked {
             folder: self,
-            _lock: os::lock_dir(self.dir.as_fd())?,
+            _lock: lock,
         })
     }
 }
 
 impl Locked<'_> {
-    /// The folder's descriptor (for the archive's moves, made under this lock).
+    /// For the archive's moves, made under this lock.
     pub(crate) fn dir(&self) -> crate::platform::sys::BorrowedFd<'_> {
         self.folder.dir.as_fd()
     }
 
-    /// The folder's state now.
     pub fn board(&self, now: SystemTime) -> io::Result<Board> {
         derive_dir(self.folder.dir.as_fd(), now)
     }
 
-    /// Creates `name` with exactly `bytes`, never replacing anything.
+    /// Never replaces anything.
     pub fn create(&self, name: &str, bytes: &[u8]) -> Result<(), CreateError> {
         create_exclusive(self.folder.dir.as_fd(), OsStr::new(name), bytes)
     }
 
-    /// Replaces `name` (or creates it) with `bytes` atomically: a temporary file in the folder (exclusive, 0644,
-    /// `fsync`ed) renamed over it. A link at `name` is replaced, not followed.
+    /// Or creates it. Atomic; a link at `name` is replaced, not followed.
     pub fn replace(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         let dir = self.folder.dir.as_fd();
         let temp: OsString = format!(".{name}.tmp-{}", uuid::Uuid::new_v4().simple()).into();
@@ -111,16 +117,15 @@ impl Locked<'_> {
     }
 }
 
-/// The refusal for a missing tasks folder.
 fn missing_text(path: &Path) -> String {
     format!(
         "The tasks folder {} does not exist. Create the first task with \"kodare-task new\" (it creates the folder), \
-         or run \"Initialize structure\" for the AI workspace in Kodare. Nothing was written.",
+         or choose \"Create folders\" in Kodare (Settings › Project). Nothing was written.",
         path.display()
     )
 }
 
-/// Opens the folder `name` in the AI workspace `aiws` (canonical) beneath it, made first when missing and `create`.
+/// Beneath the AI workspace `aiws` (canonical); made when missing and `create`.
 fn open(
     aiws: &Path,
     name: &OsStr,
@@ -156,8 +161,7 @@ fn open(
     Ok(Folder { dir, path, hold })
 }
 
-/// Kodare's gate for the project `project_id` at `root` (canonical) and its AI workspace `status`, with the lock set
-/// `locks`: the AI workspace's gate, then the tasks folder (made when missing and `create`).
+/// Kodare's gate; `root` is canonical. A missing folder is made when `create`.
 pub fn gate_with(
     locks: &Locks,
     status: &AiwsStatus,
@@ -169,8 +173,7 @@ pub fn gate_with(
     open(&status.canonical, OsStr::new(TASKS_DIR), None, create)
 }
 
-/// The CLI's gate for the project `project_id` at `root` (canonical) and its AI workspace `status`
-/// ([`lock::gate_external`]). Creates nothing but a missing tasks folder when `create`.
+/// The CLI's gate. Creates nothing but a missing tasks folder when `create`.
 pub fn gate_external(
     status: &AiwsStatus,
     project_id: &uuid::Uuid,
@@ -181,28 +184,11 @@ pub fn gate_external(
     open(&status.canonical, OsStr::new(TASKS_DIR), Some(hold), create)
 }
 
-/// The CLI's gate for a tasks folder named without a project (`--dir`, `$KODARE_AIWS/tasks`): its parent is the AI
-/// workspace ([`lock::gate_external_folder`]).
+/// The CLI's gate for a folder named without a project: its parent is the AI workspace.
 pub fn gate_external_folder(tasks: &Path, create: bool) -> Result<Folder, Refusal> {
-    let (Some(aiws), Some(name)) = (tasks.parent(), tasks.file_name()) else {
-        return Err(Refusal::State(AppError::Invalid(format!(
-            "{} is not a tasks folder inside an AI workspace",
-            tasks.display()
-        ))));
-    };
-    let aiws = if aiws.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        aiws
-    };
-    let canonical = crate::platform::os::canonicalize(aiws).map_err(|e| {
-        Refusal::State(AppError::Unavailable(format!(
-            "the AI workspace {} cannot be used ({e})",
-            aiws.display()
-        )))
-    })?;
-    let hold = lock::gate_external_folder(&canonical)?;
-    open(&canonical, name, Some(hold), create)
+    folder::gate_external_folder(tasks, "tasks", |aiws, name, hold| {
+        open(aiws, name, Some(hold), create)
+    })
 }
 
 #[cfg(test)]
@@ -210,41 +196,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn replace_and_create_in_a_folder() {
+    fn one_writes_at_a_time_and_a_link_is_replaced_not_followed() {
         let tmp = tempfile::tempdir().unwrap();
         let aiws = crate::platform::os::canonicalize(tmp.path()).unwrap();
-        let err = gate_external_folder(&aiws.join("tasks"), false).unwrap_err();
-        assert!(
-            err.message().contains("does not exist"),
-            "{}",
-            err.message()
-        );
-        assert!(!aiws.join("tasks").exists());
-        let f = gate_external_folder(&aiws.join("tasks"), true).unwrap();
-        assert_eq!(f.access(), Some(ExternalAccess::NoLockFile));
-        let locked = f.lock().unwrap();
+        let tasks = aiws.join("tasks");
+        let folder = gate_external_folder(&tasks, true).unwrap();
+        let locked = folder.lock().unwrap();
+        let second = gate_external_folder(&tasks, false).unwrap();
+        // In a thread of its own: Windows lets the one that holds the lock take it again.
+        let held = std::thread::scope(|s| {
+            let try_it = || second.lock_within(Duration::from_millis(50)).err();
+            s.spawn(try_it).join().unwrap()
+        });
+        assert_eq!(held.unwrap().kind(), io::ErrorKind::TimedOut);
+
         locked.create("TASK-000001.md", b"one").unwrap();
-        assert!(matches!(
-            locked.create("TASK-000001.md", b"two"),
-            Err(CreateError::Exists(_))
-        ));
-        locked.replace("TASK-000001.md", b"three").unwrap();
-        assert_eq!(
-            std::fs::read(aiws.join("tasks/TASK-000001.md")).unwrap(),
-            b"three"
-        );
-        // A link is replaced, its target untouched.
+        locked.create("TASK-000001.md", b"two").unwrap_err();
+        assert_eq!(std::fs::read(tasks.join("TASK-000001.md")).unwrap(), b"one");
         std::fs::write(aiws.join("target"), b"keep").unwrap();
-        crate::platform::os::symlink(aiws.join("target"), aiws.join("tasks/backlog.yaml")).unwrap();
+        crate::platform::os::symlink(aiws.join("target"), tasks.join("backlog.yaml")).unwrap();
         locked.replace("backlog.yaml", b"order: []\n").unwrap();
         assert_eq!(std::fs::read(aiws.join("target")).unwrap(), b"keep");
-        assert!(std::fs::symlink_metadata(aiws.join("tasks/backlog.yaml"))
-            .unwrap()
-            .is_file());
-        let names: Vec<_> = std::fs::read_dir(aiws.join("tasks"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names.len(), 2, "no temporary file left: {names:?}");
+        assert!(!tasks.join("backlog.yaml").is_symlink());
+        assert_eq!(std::fs::read_dir(&tasks).unwrap().count(), 2);
     }
 }

@@ -1,5 +1,3 @@
-// The Documents window (TASK-000090): its own composition root, only the commands its capability grants; loaded by
-// main.tsx as its own chunk (T-INV-71, STAB-21).
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { installErrorReporting } from "../diagnostics";
@@ -13,7 +11,6 @@ export function renderDocumentsWindow(container: HTMLElement) {
   const app = bootstrapDocumentsWindow(tauriIpc);
   installErrorReporting(window, tauriIpc.diagnosticsLog, (text) => console.error(text));
   document.title = "Documents — Kodare";
-  // A render exception shows a card instead of a blank window (T-INV-08); this window cannot gather the report.
   const crash: CrashServices = { log: logRenderError };
   createRoot(container).render(
     <StrictMode>

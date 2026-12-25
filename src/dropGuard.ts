@@ -1,11 +1,10 @@
-// Nothing dropped on Kodare's window navigates it (F-T-M4-12-01): WebKit's default for a dropped link — for example
-// one dragged out of the rendered HTML view's frame — is to load it in the main frame. Drops that a part of Kodare
-// handles (the editor, the Explorer) are theirs; whatever is left unhandled is cancelled here, last.
+// WebKit's default for a dropped link (for example one dragged out of the rendered HTML view) is to
+// load it in the main frame: whatever no part of Kodare handled is cancelled here, last.
 export function installDropGuard(target: Pick<Window, "addEventListener" | "removeEventListener">) {
   const cancel = (e: Event) => {
     if (!e.defaultPrevented) e.preventDefault();
   };
-  // A drop event only arrives where dragover was cancelled; then its default (navigation) is cancelled too.
+  // A drop event only arrives where dragover was cancelled.
   target.addEventListener("dragover", cancel);
   target.addEventListener("drop", cancel);
   return () => {
@@ -14,9 +13,10 @@ export function installDropGuard(target: Pick<Window, "addEventListener" | "remo
   };
 }
 
-/** WebKit's own context menu (Reload, Back, Inspect, …) never shows (source 14, F14-01): a right click keeps it only
- * where there is text to copy or paste — an input, an editor, or selected text. Kodare's own menus prevent the
- * default themselves. */
+/**
+ * WebKit's own context menu (Reload, Back, Inspect, …) shows only where there is text to copy or
+ * paste.
+ */
 export function installContextMenuGuard(
   target: Pick<Window, "addEventListener" | "removeEventListener" | "getSelection">,
 ) {

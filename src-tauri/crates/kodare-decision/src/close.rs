@@ -1,21 +1,18 @@
-//! `withdraw <id> [--reason <text>]` and `supersede <id> --by <id> [--reason <text>]`: the closure file
-//! `DEC-NNNNNN.closed.yaml` (§6, D-164, D-166) for a pending decision, created exclusively through the write gate.
-//! An answered, closed or invalid decision is refused (to reconsider an answered one, create a new decision with
-//! `supersedes`); `--by` must name an existing decision whose file is valid.
+//! `withdraw` and `supersede`: the closure file of a pending decision. An answered one is refused:
+//! to reconsider it, create a new decision with `supersedes`.
 
-use std::ffi::OsStr;
 use std::time::SystemTime;
 
-use kodare_core::decisions::create::CreateError;
+use kodare_core::decisions::emit::emit_closure;
 use kodare_core::decisions::model::{file_name, Closure, ClosureStatus, FileKind, SCHEMA_VERSION};
-use kodare_core::decisions::status::{rfc3339_utc, DecisionState, ReasonCode, Status};
+use kodare_core::decisions::status::{DecisionState, ReasonCode, Status};
 use kodare_core::decisions::validate::validate_closure;
-use kodare_core::decisions::yaml::emit_closure;
+use kodare_core::time::rfc3339_utc;
 
 use crate::folder::Ctx;
-use crate::report::{self, problem_line, OK, PROBLEMS};
+use crate::report;
 
-/// Whether `d` has a valid decision file of its own (not merely an ID other files name).
+/// Not merely an ID other files name.
 fn has_valid_file(d: &DecisionState) -> bool {
     d.decision.is_some()
         && !d
@@ -24,7 +21,7 @@ fn has_valid_file(d: &DecisionState) -> bool {
             .any(|r| matches!(r.code, ReasonCode::DecisionFile | ReasonCode::DuplicateId))
 }
 
-/// Why `d` cannot be closed now, if it cannot.
+/// None: it can be closed.
 fn not_closable(d: &DecisionState) -> Option<String> {
     if let Some(c) = &d.closure {
         return Some(format!(
@@ -98,26 +95,17 @@ pub fn run(ctx: &Ctx, id: &str, by: Option<&str>, reason: Option<&str>) -> u8 {
     };
     let bytes = emit_closure(&closure);
     let name = file_name(id, &FileKind::Closed);
-    if let Err(problems) = validate_closure(&name, bytes.as_bytes(), decision, sha) {
-        for p in &problems {
-            eprintln!("{}", problem_line(&name, p));
-        }
-        eprintln!("kodare-decision: the closure would not be valid; nothing was written");
-        return PROBLEMS;
-    }
-    match w.create(OsStr::new(&name), bytes.as_bytes()) {
-        Ok(()) => {
-            let what = if by.is_some() {
-                "superseded"
-            } else {
-                "withdrawn"
-            };
-            println!("{id} {what} {}", w.path().join(&name).display());
-            OK
-        }
-        Err(CreateError::Exists(_)) => report::refuse(&format!(
-            "{id} was closed meanwhile ({name} exists); nothing was written"
-        )),
-        Err(e) => report::refuse(&e.to_string()),
-    }
+    let what = if by.is_some() {
+        "superseded"
+    } else {
+        "withdrawn"
+    };
+    report::write_record(
+        &w,
+        &name,
+        &bytes,
+        validate_closure(&name, bytes.as_bytes(), decision, sha),
+        (id, "closure", "closed"),
+        &format!("{id} {what}"),
+    )
 }

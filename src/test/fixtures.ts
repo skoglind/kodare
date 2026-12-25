@@ -1,13 +1,13 @@
-// Test helpers shared by state tests.
 import { vi } from "vitest";
 import type { Ipc } from "../ipc/commands";
-import type { OpenResult, ProjectState } from "../ipc/types";
+import type { ClaudeStatus, OpenResult, ProjectState, SpawnResult } from "../ipc/types";
+import { createDocumentsStore } from "../state/documentsStore";
 import { DEFAULT_LAYOUT } from "../state/layout";
 
 export function projectState(patch: Partial<ProjectState> = {}): ProjectState {
   return {
     layout: { ...DEFAULT_LAYOUT },
-    explorer: { expanded: [], showExcluded: false },
+    explorer: { expanded: [] },
     documents: { tabs: [], active: null },
     terminals: { claude: { cwd: null }, personal: { cwd: null } },
     quickOpen: { recents: [] },
@@ -16,6 +16,10 @@ export function projectState(patch: Partial<ProjectState> = {}): ProjectState {
   };
 }
 
+/** Without a tab; one that opens a view reads nothing. */
+export const noDocuments = () =>
+  createDocumentsStore("p1", { fsReadFile: vi.fn(), fsWriteFile: vi.fn() }, vi.fn());
+
 export function opened(id: string, root: string, patch: Partial<OpenResult> = {}): OpenResult {
   return {
     id,
@@ -23,17 +27,13 @@ export function opened(id: string, root: string, patch: Partial<OpenResult> = {}
     name: root.split("/").pop() ?? root,
     projectId: `uuid-${id}`,
     persistent: true,
-    alreadyOpen: false,
     state: projectState(),
     notices: [],
     ...patch,
   };
 }
 
-/**
- * In-memory stand-in for the backend registry: canonical-root dedupe (`aliases` maps e.g. a symlink path to its
- * canonical root), session ids p1, p2, …, and errors shaped like the backend's `{ kind, message }`.
- */
+/** `aliases` maps a path (e.g. a symlink) to its canonical root. */
 export class FakeBackend implements Pick<Ipc, "projectOpen" | "projectClose"> {
   open = new Map<string, string>(); // id → canonical root
   calls: string[] = [];
@@ -48,7 +48,7 @@ export class FakeBackend implements Pick<Ipc, "projectOpen" | "projectClose"> {
     const root = this.aliases[path] ?? path;
     if (this.missing.includes(root)) throw { kind: "NotFound", message: `${root} does not exist` };
     for (const [id, r] of this.open) {
-      if (r === root) return opened(id, root, { alreadyOpen: true, state: null });
+      if (r === root) return opened(id, root);
     }
     const id = `p${++this.seq}`;
     this.open.set(id, root);
@@ -61,7 +61,6 @@ export class FakeBackend implements Pick<Ipc, "projectOpen" | "projectClose"> {
   }
 }
 
-/** A promise with its settle functions exposed, for controlling when an async dependency finishes. */
 export function deferred<T = void>() {
   let resolve!: (value: T) => void;
   let reject!: (e: unknown) => void;
@@ -72,8 +71,33 @@ export function deferred<T = void>() {
   return { promise, resolve, reject };
 }
 
-/** With fake timers: lets queued promise callbacks run (fake timers do not advance microtasks by themselves). */
+/** Fake timers do not advance microtasks by themselves. */
 export const settleFakeTimers = () => vi.advanceTimersByTimeAsync(0);
 
-/** With real timers: waits one macrotask, so every promise callback queued so far has run. */
-export const nextMacrotask = () => new Promise<void>((r) => setTimeout(r, 0));
+export const claudeStatus = (patch: Partial<ClaudeStatus> = {}): ClaudeStatus => ({
+  state: "idle",
+  event: "Stop",
+  detail: null,
+  sessionId: "s",
+  backgroundTasks: null,
+  scheduled: false,
+  prompts: 0,
+  at: 1,
+  usage: null,
+  unhooked: false,
+  startedAt: null,
+  ...patch,
+});
+
+/** A new shell in `src`, with nothing to tell. */
+export const spawnResult = (patch: Partial<SpawnResult> = {}): SpawnResult => ({
+  sessionId: "s1",
+  agent: "claude",
+  cwd: "src",
+  notice: null,
+  resumeWithheld: null,
+  interrupted: null,
+  resumed: false,
+  outdated: null,
+  ...patch,
+});

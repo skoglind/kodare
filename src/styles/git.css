@@ -1,0 +1,317 @@
+.git p {
+  margin: 2px 0;
+}
+
+.git__branch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
+  color: var(--text);
+}
+
+.git__branch-name {
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+}
+
+.git__upstream,
+.git__more {
+  color: var(--muted);
+}
+
+.git__upstream--pending {
+  color: var(--text);
+}
+
+.git__upstream--warning,
+.git__operation {
+  color: var(--warning);
+}
+
+.git__last {
+  margin: 2px 0 4px;
+}
+
+.git__group-title {
+  margin: 6px 0 2px;
+  font-size: 0.85em;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.git__group-count {
+  margin-left: 2px;
+  font-weight: normal;
+}
+
+.git__paths {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.git__path {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 2px;
+  border-radius: var(--radius-m);
+}
+
+.git__path:hover {
+  background: var(--hover);
+}
+
+.git__letter {
+  flex: none;
+  width: 1.5ch;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  text-align: center;
+}
+
+.git__letter--modified {
+  color: var(--warning);
+}
+
+.git__letter--added {
+  color: var(--success);
+}
+
+.git__letter--removed {
+  color: var(--danger);
+}
+
+.git__letter--moved {
+  color: var(--info-2);
+}
+
+.git__open {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 8px;
+  min-width: 0;
+  height: 1lh;
+  overflow: hidden;
+  color: var(--text);
+  text-align: left;
+  white-space: nowrap;
+}
+
+/* The name keeps its place; the folder takes what is left and loses its start first. With too little left to be read
+   it goes to a second line, which is not shown. */
+.git__file {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.git__dir {
+  flex: 1 1 60px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  direction: rtl;
+  text-align: left;
+  color: var(--muted);
+  font-size: 0.9em;
+}
+
+.git__open:hover .git__file {
+  color: var(--accent-2);
+  text-decoration: underline;
+}
+
+.git__open--inert {
+  cursor: default;
+  color: var(--muted);
+}
+
+.git__open--inert:hover .git__file {
+  color: inherit;
+  text-decoration: none;
+}
+
+.git__disclosure {
+  margin-left: -8px;
+  background: transparent;
+}
+
+.git__disclosure::before {
+  content: "▸";
+}
+
+.git__disclosure[aria-expanded="true"]::before {
+  content: "▾";
+}
+
+.commits {
+  container-type: inline-size;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.commits__item {
+  border-bottom: 1px solid var(--border);
+}
+
+.commits__row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 2px 4px;
+  text-align: left;
+  color: var(--text);
+  border: 1px solid transparent;
+  border-radius: var(--radius-m);
+}
+
+.commits__row:hover {
+  background: var(--hover);
+}
+
+.commits__row:focus-visible {
+  outline-offset: -2px;
+}
+
+.commits__hash {
+  flex: none;
+  font-family: var(--font-mono);
+  color: var(--muted);
+}
+
+.commits__subject {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.commits__meta {
+  display: flex;
+  flex: none;
+  white-space: pre;
+  color: var(--muted);
+  font-size: 0.9em;
+}
+
+.commits__author {
+  max-width: 16em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@container (max-width: 480px) {
+  .commits__author {
+    display: none;
+  }
+}
+
+.commit-doc__facts {
+  margin: 4px 0 0;
+}
+
+.commit-doc__hash {
+  font-family: var(--font-mono);
+  user-select: all;
+}
+
+.commit-doc__parent {
+  font-family: var(--font-mono);
+}
+
+.commit-doc__body {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--size-s);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+.commit-doc__files-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.commit-doc__files-head h3 {
+  margin: 0 0 6px;
+  font-size: var(--size-m);
+}
+
+.commit-doc__files {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.commit-doc__file {
+  border-bottom: 1px solid var(--border);
+}
+
+.commit-doc__file-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.commit-doc__toggle {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 2px 4px;
+  text-align: left;
+  color: var(--text);
+  border: 1px solid transparent;
+  border-radius: var(--radius-m);
+}
+
+.commit-doc__toggle::before {
+  content: "▸";
+  color: var(--muted);
+}
+
+.commit-doc__toggle[aria-expanded="true"]::before {
+  content: "▾";
+}
+
+.commit-doc__toggle:hover {
+  background: var(--hover);
+}
+
+.commit-doc__toggle:focus-visible {
+  outline-offset: -2px;
+}
+
+.commit-doc__code {
+  flex: none;
+  width: 1.2em;
+  font-family: var(--font-mono);
+  color: var(--muted);
+}
+
+.commit-doc__name {
+  min-width: 0;
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.commit-doc__change {
+  margin: 0 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-m);
+  overflow: auto;
+}

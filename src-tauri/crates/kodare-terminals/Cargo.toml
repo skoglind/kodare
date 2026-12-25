@@ -1,0 +1,40 @@
+[package]
+name = "kodare-terminals"
+version = "0.1.0"
+description = "Kodare's terminals and what it does for Claude Code in them, without Tauri"
+authors = ["Fredrik Skoglind <info@kodare.app>"]
+edition = "2021"
+rust-version.workspace = true
+# MIT with the Commons Clause (no selling) is no SPDX expression, so the file is named.
+license-file = "../../../LICENSE"
+publish = false
+
+# No Tauri, GTK, WebKit, wry or tao here, directly or through another crate (tests/service/main.rs).
+[dependencies]
+kodare-core = { path = "../kodare-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+regex = "1"
+# Reads the answers of a server on this computer; `reqwest` cannot be used where the terminals are started.
+httparse = "1"
+portable-pty = "0.9"
+# The rows of the terminals' screen model (`src/pty/screen/`), which corrects it where it differs from xterm.js: after a
+# change of version, here and in tests/terminal-screen/, run `npm run test:screen`.
+alacritty_terminal = { version = "0.26", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+signal-hook-registry = "1"
+zbus = "6"
+# Kodare's own icon, for the badge on it beside the clock.
+png = "0.18"
+
+[dev-dependencies]
+tempfile = "3"
+kodare-testkit = { path = "../kodare-testkit" }
+
+[lints]
+workspace = true

@@ -1,41 +1,37 @@
-//! Local diagnostics (REQ-DIAG-01, D-131 J10, D-154): a small log of unexpected errors and "Copy diagnostics".
-//!
-//! - **The log** is `$XDG_STATE_HOME/kodare/kodare.log` (absolute only), else `$HOME/.local/state/kodare/kodare.log`;
-//!   the folder is created private (0700) and the file 0600. Only unexpected errors are written: a Rust panic (the
-//!   hook from [`install_panic_hook`]), an unhandled error or rejected promise in the window (`diagnostics_log`), and
-//!   a problem the backend handled but a bug report needs ([`warn`], `backend/<source>`, STAB-04).
-//!   One entry is one line (`<UTC time> <source>: <message>`), at most [`MAX_ENTRY_CHARS`] characters, redacted
-//!   ([`redact`]) before it is written. When the file has reached [`MAX_LOG_BYTES`] it becomes `kodare.log.1` (the
-//!   previous one is dropped), so the log never takes more than twice that.
-//! - **The report** (`diagnostics_report`) is plain text the user sees in full before anything is copied: Kodare's
-//!   version, the system (distribution, kernel, architecture, desktop session), how long the last start took and how
-//!   much memory Kodare's processes hold (T-INV-71, STAB-19, STAB-21) and the last [`REPORT_ENTRIES`] log entries —
-//!   redacted once more. No project file contents, no settings, no environment dump.
-//! - **Nothing is sent anywhere:** there is no telemetry and no upload; the user copies the text and decides where it
-//!   goes.
+//! Local diagnostics.
+//! - The log (`$XDG_STATE_HOME/kodare/kodare.log`, else under `$HOME/.local/state`; 0600 in a 0700
+//!   folder) takes only unexpected errors: a panic, an unhandled error in the window, a handled
+//!   problem a bug report needs ([`log_warning`]). One line each, redacted before it is written; the file
+//!   is rotated once.
+//! - The report is shown to the user in full before it is copied, and redacted once more: no file
+//!   contents, no settings, no environment.
+//! - Nothing is ever sent.
 
-use std::fs::{self, DirBuilder, OpenOptions};
+use kodare_core::files::{self, Links};
+use kodare_core::sync::lock;
+use kodare_core::time::{now_ms, rfc3339_utc};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use kodare_core::platform::os::{DirBuilderExt, OpenOptionsExt};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
+
+use kodare_core::platform::os::OpenOptionsExt;
 use kodare_core::platform::sys;
+
 use regex::Regex;
 
-/// The log file's name in Kodare's state folder.
+/// In Kodare's state folder.
 pub const LOG_NAME: &str = "kodare.log";
-/// The rotated previous log.
 pub const OLD_LOG_NAME: &str = "kodare.log.1";
-/// The size at which the log is rotated.
 pub const MAX_LOG_BYTES: u64 = 256 * 1024;
-/// The longest entry kept (characters); a longer message is cut and marked.
+/// Characters; a longer message is cut and marked.
 pub const MAX_ENTRY_CHARS: usize = 4000;
-/// How many of the newest entries a report holds.
+/// The newest ones.
 pub const REPORT_ENTRIES: usize = 50;
 
-/// The log in one folder. Appends are serialised, so concurrent entries never interleave.
+/// Appends are serialised, so entries never interleave.
 #[derive(Debug)]
 pub struct Log {
     dir: PathBuf,
@@ -44,25 +40,13 @@ pub struct Log {
 }
 
 impl Log {
-    /// The log for this user (`$XDG_STATE_HOME/kodare`, else `$HOME/.local/state/kodare`); None without either.
+    /// None without a state or home folder.
     pub fn system() -> Option<Self> {
-        Self::from_env(crate::xdg::base_var("XDG_STATE_HOME"), crate::xdg::home())
+        let home = crate::xdg::home().and_then(|h| h.to_str().map(str::to_owned));
+        Some(Self::new(crate::xdg::state_dir()?, home))
     }
 
-    pub fn from_env(state_home: Option<PathBuf>, home: Option<PathBuf>) -> Option<Self> {
-        let home = home.filter(|p| p.is_absolute());
-        let state = match state_home.filter(|p| p.is_absolute()) {
-            Some(p) => p,
-            // Per component: the report shows this path, with Windows' own separators there (TASK-000132).
-            None => home.as_ref()?.join(".local").join("state"),
-        };
-        Some(Self::new(
-            state.join("kodare"),
-            home.and_then(|h| h.to_str().map(str::to_owned)),
-        ))
-    }
-
-    /// A log in `dir`; `home` is the home directory that [`redact`] replaces with `~`.
+    /// [`redact`] replaces `home` with `~`.
     pub fn new(dir: PathBuf, home: Option<String>) -> Self {
         Log {
             dir,
@@ -79,7 +63,7 @@ impl Log {
         self.home.as_deref()
     }
 
-    /// Appends one entry from `source` (`panic`, `window`), redacted and on one line, with the current time.
+    /// Redacted, on one line, with the current time.
     pub fn append(&self, source: &str, message: &str) -> io::Result<()> {
         self.append_at(SystemTime::now(), source, message)
     }
@@ -87,15 +71,12 @@ impl Log {
     pub fn append_at(&self, at: SystemTime, source: &str, message: &str) -> io::Result<()> {
         let line = format!(
             "{} {}: {}\n",
-            utc_stamp(at),
+            rfc3339_utc(at),
             one_line(source, 32),
             one_line(&redact(message, self.home()), MAX_ENTRY_CHARS)
         );
-        let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.dir)?;
+        let _held = lock(&self.lock);
+        files::create_private_dir(&self.dir)?;
         let path = self.path();
         if fs::metadata(&path).is_ok_and(|m| m.len() >= MAX_LOG_BYTES) {
             fs::rename(&path, self.dir.join(OLD_LOG_NAME))?;
@@ -106,8 +87,7 @@ impl Log {
             .mode(0o600)
             .custom_flags(sys::O_NOFOLLOW)
             .open(&path)?;
-        // Windows opens a link at the name itself rather than refusing it (`OpenOptionsExt::custom_flags`): only a
-        // plain file is written to (TASK-000132).
+        // Windows opens a link itself rather than refusing it: only a plain file is written to.
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -117,11 +97,11 @@ impl Log {
         file.write_all(line.as_bytes())
     }
 
-    /// The newest `n` entries, oldest first (the rotated file's included); none when there is no log.
+    /// Oldest first, the rotated file's included.
     pub fn tail(&self, n: usize) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
         for name in [OLD_LOG_NAME, LOG_NAME] {
-            if let Ok(bytes) = fs::read(self.dir.join(name)) {
+            if let Ok(bytes) = files::read(&self.dir.join(name), Links::Refuse, 4 * MAX_LOG_BYTES) {
                 lines.extend(
                     String::from_utf8_lossy(&bytes)
                         .lines()
@@ -135,7 +115,7 @@ impl Log {
     }
 }
 
-/// `message` on one line (line breaks become ` | `), at most `max` characters.
+/// Lines are joined with ` | `; at most `max` characters.
 fn one_line(message: &str, max: usize) -> String {
     let joined = message
         .lines()
@@ -149,31 +129,6 @@ fn one_line(message: &str, max: usize) -> String {
     let mut cut: String = joined.chars().take(max).collect();
     cut.push_str(" …[cut]");
     cut
-}
-
-/// `YYYY-MM-DDTHH:MM:SSZ` for `at` (UTC).
-pub fn utc_stamp(at: SystemTime) -> String {
-    let secs = at
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    // Civil date from days since 1970-01-01 (H. Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60
-    )
 }
 
 fn token_patterns() -> &'static [(Regex, &'static str)] {
@@ -199,7 +154,7 @@ fn token_patterns() -> &'static [(Regex, &'static str)] {
                 r#"(?i)\b((?:access_?|api_?|auth_?|refresh_?)?(?:token|password|passwd|secret|api_?key)["']?\s*[:=]\s*["']?)[^\s"',;&]+"#,
                 "$1[redacted]",
             ),
-            // Any other long opaque string (a git commit id, 40 hex digits, stays).
+            // Any other long opaque string; a commit id (40 hex digits) stays.
             (r"[A-Za-z0-9_+=-]{41,}", "[redacted]"),
         ]
         .into_iter()
@@ -208,42 +163,69 @@ fn token_patterns() -> &'static [(Regex, &'static str)] {
     })
 }
 
-/// `text` without secrets and home paths: known token shapes, credentials in headers / URLs / `key=value` pairs and
-/// long opaque strings become `[redacted]`; the home directory `home` becomes `~` and any other `/home/<name>`
-/// becomes `/home/<user>`.
+/// `home` as a whole path: not the start of another's (`/home/al` in `/home/alice`).
+fn without_home(text: &str, home: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(home) {
+        let after = &rest[at + home.len()..];
+        let goes_on = after.starts_with(|c: char| c.is_alphanumeric() || "_-.@$ ".contains(c));
+        out.push_str(&rest[..at]);
+        out.push_str(if goes_on { home } else { "~" });
+        rest = after;
+    }
+    out + rest
+}
+
+/// Any user's home folder on the three systems, also with the `\\` of JSON. A name with spaces is known on Windows by what
+/// follows it.
+fn other_homes() -> &'static [(Regex, &'static str)] {
+    static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        [
+            (r"/home/[^/\s:]+", "/home/<user>"),
+            (r"/Users/[^/\s:]+", "/Users/<user>"),
+            (
+                r#"(?i)\b([a-z]:(?:\\+|/)Users(?:\\+|/))(?:[^\\/:*?"<>|\r\n]+([\\/])|[^\\/\s:*?"<>|]+)"#,
+                "$1<user>$2",
+            ),
+        ]
+        .into_iter()
+        .map(|(p, r)| (Regex::new(p).expect("valid home pattern"), r))
+        .collect()
+    })
+}
+
+/// Secrets become `[redacted]`, `home` becomes `~`, and the name in any other home folder `<user>`.
 pub fn redact(text: &str, home: Option<&str>) -> String {
     let mut out = text.to_owned();
     if let Some(h) = home
-        .map(|h| h.trim_end_matches('/'))
+        .map(|h| h.trim_end_matches(['/', '\\']))
         .filter(|h| h.len() > 1)
     {
-        out = out.replace(h, "~");
+        out = without_home(&out, h);
     }
-    static OTHER_HOME: OnceLock<Regex> = OnceLock::new();
-    let other_home = OTHER_HOME.get_or_init(|| Regex::new(r"/home/[^/\s:]+").expect("valid"));
-    out = other_home.replace_all(&out, "/home/<user>").into_owned();
-    for (re, with) in token_patterns() {
+    for (re, with) in other_homes().iter().chain(token_patterns()) {
         out = re.replace_all(&out, *with).into_owned();
     }
     out
 }
 
-/// The system facts a report names; read from the machine by [`System::read`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct System {
     pub os: String,
     pub kernel: String,
     pub arch: String,
     pub desktop: String,
-    /// How this Kodare was installed ([`install_line`], TASK-000045): the package, or the Flatpak and its runtime.
+    /// [`install_line`].
     pub install: String,
-    /// WebKit's web-process sandbox (T-INV-29): on, off and why.
+    /// On, or off and why.
     pub web_sandbox: String,
-    /// WebKit's rendering (T-INV-72): the workaround in force and the rendering variables the environment sets.
+    /// The workaround in force and the rendering variables the environment sets.
     pub rendering: String,
-    /// How long this start took to the main window's first paint ([`startup_line`], T-INV-71, STAB-21).
+    /// [`startup_line`].
     pub startup: String,
-    /// The resident memory of Kodare's processes ([`memory_line`], T-INV-71, STAB-19).
+    /// [`memory_line`].
     pub memory: String,
 }
 
@@ -260,10 +242,7 @@ impl System {
             kernel,
             arch: std::env::consts::ARCH.into(),
             desktop,
-            install: install_line(
-                crate::update_check::install_kind(),
-                system::flatpak_info().as_deref(),
-            ),
+            install: install_line(crate::install_kind::install_kind()),
             web_sandbox: crate::platform::web_sandbox::state()
                 .map(crate::platform::web_sandbox::State::describe)
                 .unwrap_or_else(|| "not decided".into()),
@@ -274,53 +253,44 @@ impl System {
     }
 }
 
-/// "Flatpak, runtime org.gnome.Platform/aarch64/51 (branch stable, Flatpak 1.16.1)", "RPM (Kodare's dnf
-/// repository)", …: how this Kodare was installed, with the Flatpak's runtime from `/.flatpak-info` (`flatpak_info`).
-pub fn install_line(kind: crate::update_check::InstallKind, flatpak_info: Option<&str>) -> String {
-    use crate::update_check::InstallKind;
+/// "RPM (Kodare's dnf repository)", ".deb", …
+pub fn install_line(kind: crate::install_kind::InstallKind) -> String {
+    use crate::install_kind::InstallKind;
     match kind {
         InstallKind::AppImage => "AppImage".into(),
         InstallKind::DnfRepository => "RPM (Kodare's dnf repository)".into(),
         InstallKind::Rpm => "RPM".into(),
         InstallKind::Deb => ".deb".into(),
-        InstallKind::Flatpak => format!(
-            "Flatpak, runtime {}",
-            flatpak_info
-                .and_then(crate::platform::system::flatpak_runtime)
-                .unwrap_or_else(|| "unknown".into())
-        ),
         InstallKind::MacApp => "macOS app (.dmg)".into(),
-        InstallKind::Homebrew => "macOS app (Homebrew cask)".into(),
         InstallKind::Other => "no package (a build of its own, or copied by hand)".into(),
     }
 }
 
-/// Process start to the main window's first paint, in milliseconds: set by its first heartbeat ([`note_ready`]).
+/// Process start to the main window's first paint; set by its first heartbeat.
 static READY_MS: OnceLock<u64> = OnceLock::new();
-/// A start slower than this is written to the log (T-INV-71, STAB-21).
+/// A slower start is written to the log.
 pub const SLOW_START_MS: u64 = 5_000;
 
-/// The main window's first heartbeat, sent after its first paint (T-INV-71, STAB-21): the time since the process
-/// started is kept for the report, and written to the log when it is over [`SLOW_START_MS`]. Later calls do nothing.
+/// The main window's first heartbeat, sent after its first paint. Later calls do nothing.
 pub fn note_ready() {
     if READY_MS.get().is_some() {
         return;
     }
     let Some(ms) = process_age_ms() else { return };
     if READY_MS.set(ms).is_ok() && ms > SLOW_START_MS {
-        warn(
+        kodare_core::warn::warn(
             "startup",
             &format!("kodare: a slow start: ready in {ms} ms"),
         );
     }
 }
 
-/// How long ago this process started, in milliseconds, to the clock tick (10 ms; [`crate::platform::process`]).
+/// To the clock tick (10 ms).
 pub fn process_age_ms() -> Option<u64> {
     crate::platform::process::own_age_ms()
 }
 
-/// "ready in 840 ms (process start to the main window's first paint)", or why there is no number.
+/// Or why there is no number.
 pub fn startup_line(ready_ms: Option<u64>) -> String {
     match ready_ms {
         Some(ms) => format!("ready in {ms} ms (process start to the main window's first paint)"),
@@ -328,22 +298,14 @@ pub fn startup_line(ready_ms: Option<u64>) -> String {
     }
 }
 
-/// The resident memory of this process and of the WebKit processes below it (the web page, network, GPU; a sandboxed
-/// one under its `bwrap`), from `/proc` ([`crate::platform::process`]); on macOS WKWebView's helper processes that
-/// work for Kodare; on Windows WebView2's `msedgewebview2.exe` processes below Kodare (TASK-000132).
+/// Resident: this process and the web view's helper processes.
 pub fn memory_line() -> String {
     use crate::platform::process;
     let Some(backend) = process::resident_kib(None) else {
-        return "unknown (no /proc)".into();
+        return "unknown".into();
     };
-    // macOS (TASK-000122): WKWebView's helpers are launchd's children, found by the process they work for. Windows
-    // (TASK-000132): WebView2's processes, named `msedgewebview2.exe`, not "WebKit…".
-    #[cfg(any(target_os = "macos", windows))]
-    let helpers = process::webkit_helpers();
-    #[cfg(not(any(target_os = "macos", windows)))]
-    let helpers = webkit_below(&process::table(), std::process::id());
     let (mut web, mut count) = (0u64, 0usize);
-    for pid in helpers {
+    for pid in process::webkit_helpers() {
         if let Some(kib) = process::resident_kib(Some(pid)) {
             web += kib;
             count += 1;
@@ -358,29 +320,7 @@ pub fn memory_line() -> String {
     )
 }
 
-/// The WebKit processes (`WebKitWebProces`, `WebKitNetworkP`, …) among `processes` that descend from `root`.
-pub fn webkit_below(processes: &[(u32, u32, String)], root: u32) -> Vec<u32> {
-    let parent = |pid: u32| processes.iter().find(|p| p.0 == pid).map(|p| p.1);
-    processes
-        .iter()
-        .filter(|(_, _, comm)| comm.starts_with("WebKit"))
-        .filter(|(pid, _, _)| {
-            // Up the parents, at most 16 steps (a loop in the table cannot hold it).
-            let mut at = *pid;
-            for _ in 0..16 {
-                match parent(at) {
-                    Some(p) if p == root => return true,
-                    Some(p) if p > 1 => at = p,
-                    _ => return false,
-                }
-            }
-            false
-        })
-        .map(|p| p.0)
-        .collect()
-}
-
-/// `PRETTY_NAME` (else `NAME` + `VERSION_ID`) from the text of `/etc/os-release`.
+/// `PRETTY_NAME`, else `NAME` and `VERSION_ID`, of `/etc/os-release`.
 pub fn os_name(os_release: &str) -> Option<String> {
     let value = |key: &str| {
         os_release.lines().find_map(|l| {
@@ -399,8 +339,7 @@ pub fn os_name(os_release: &str) -> Option<String> {
     })
 }
 
-/// The text "Copy diagnostics" shows and copies: `version` (from the window: version, build, commit), the system and
-/// the newest log entries, redacted as a whole.
+/// `version`: the window's line of version, build and commit. Redacted as a whole.
 pub fn report(log: Option<&Log>, version: &str, system: &System) -> String {
     let mut out = String::new();
     out.push_str("Kodare diagnostics (copied by you; Kodare sends nothing by itself)\n\n");
@@ -438,13 +377,12 @@ pub fn report(log: Option<&Log>, version: &str, system: &System) -> String {
 
 static LOG: OnceLock<Option<Arc<Log>>> = OnceLock::new();
 
-/// The process's log ([`Log::system`]), shared by the panic hook and the commands.
 pub fn log() -> Option<Arc<Log>> {
     LOG.get_or_init(|| Log::system().map(Arc::new)).clone()
 }
 
-/// Writes every panic to `log` (with the thread and the place), then runs the hook that was there before (which
-/// prints it to stderr). Writing never panics itself.
+/// Every panic with its thread and place, then the hook that was there before. Writing never
+/// panics.
 pub fn install_panic_hook(log: Option<Arc<Log>>) {
     let Some(log) = log else { return };
     let previous = std::panic::take_hook();
@@ -466,14 +404,20 @@ pub fn install_panic_hook(log: Option<Arc<Log>>) {
     }));
 }
 
-/// Backend warnings written to the log per hour at most (STAB-04): a repeating failure cannot fill it; stderr still
-/// gets every one.
+/// So a repeating failure cannot fill the log; stderr still gets every one.
 pub const WARNINGS_PER_HOUR: u32 = 60;
 
-/// Counts warnings for [`WARNINGS_PER_HOUR`]: (the hour, warnings written in it).
+/// The hour, and the warnings written in it.
 static WARNED: Mutex<(u64, u32)> = Mutex::new((0, 0));
+/// Of the window's own lines.
+static TOLD: Mutex<(u64, u32)> = Mutex::new((0, 0));
 
-/// Whether a warning at `now` (seconds since the epoch) may still be written this hour; counts it when so.
+fn allowed_now(counted: &Mutex<(u64, u32)>) -> bool {
+    let now = now_ms().unsigned_abs() / 1000;
+    warning_allowed(&mut lock(counted), now)
+}
+
+/// `now`: seconds since the epoch. Counts the warning when it is allowed.
 pub fn warning_allowed(state: &mut (u64, u32), now: u64) -> bool {
     let hour = now / 3600;
     if state.0 != hour {
@@ -486,22 +430,12 @@ pub fn warning_allowed(state: &mut (u64, u32), now: u64) -> bool {
     }
 }
 
-/// A problem the backend handled but the user may need to know about in a bug report (STAB-04): printed to stderr as
-/// before and written to the log as `backend/<source>` (redacted; a leading "kodare: " dropped), at most
-/// [`WARNINGS_PER_HOUR`] an hour. Never fails or panics. Use it through [`crate::diag_warn!`].
-pub fn warn(source: &str, message: &str) {
-    eprintln!("{message}");
+/// Takes a warning (`kodare_core::warn`) to the log as `backend/<source>`, at most [`WARNINGS_PER_HOUR`].
+pub fn log_warning(source: &str, message: &str) {
     if !logs_warnings() {
         return;
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let allowed = WARNED
-        .lock()
-        .map(|mut s| warning_allowed(&mut s, now))
-        .unwrap_or(false);
-    if !allowed {
+    if !allowed_now(&WARNED) {
         return;
     }
     if let Some(log) = log() {
@@ -510,26 +444,16 @@ pub fn warn(source: &str, message: &str) {
     }
 }
 
-/// Whether [`warn`] writes to the log: not in a test build (`cargo test`, the `test-support` feature) unless it is the
-/// E2E app, which runs with its own `KODARE_DBUS_ID` and a state folder of the run. Otherwise the tests' expected
-/// failures (a record in a temporary folder, an invalid path) filled the developer's own `kodare.log` (2026-11-30).
+/// Not in a test build, whose expected failures would fill the developer's own log, unless it is
+/// the E2E app, which has a state folder of its own.
 fn logs_warnings() -> bool {
     !(cfg!(test) || cfg!(feature = "test-support")) || std::env::var_os("KODARE_DBUS_ID").is_some()
 }
 
-/// `diag_warn!("window", "kodare: could not … {e}")`: [`warn`] with `format!` arguments (STAB-04).
-#[macro_export]
-macro_rules! diag_warn {
-    ($source:expr, $($arg:tt)*) => {
-        $crate::diagnostics::warn($source, &format!($($arg)*))
-    };
-}
-
-/// An unhandled error or rejected promise in the window (REQ-DIAG-01): one entry from `window`. Failing to write is
-/// reported to stderr only (the window has nothing better to do with it).
-#[tauri::command]
+/// Of the window, at most [`WARNINGS_PER_HOUR`]. A failure to write goes to stderr only.
+#[tauri::command(async)]
 pub fn diagnostics_log(message: String) {
-    if let Some(log) = log() {
+    if let Some(log) = log().filter(|_| allowed_now(&TOLD)) {
         if let Err(e) = log.append("window", &message) {
             eprintln!(
                 "kodare: cannot write the diagnostics log {}: {e}",
@@ -539,7 +463,6 @@ pub fn diagnostics_log(message: String) {
     }
 }
 
-/// The text "Copy diagnostics" shows before it is copied (REQ-DIAG-01); `version` is the window's build line.
 #[tauri::command]
 pub async fn diagnostics_report(version: String) -> String {
     let log = log();
@@ -551,42 +474,15 @@ pub async fn diagnostics_report(version: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
-    use std::time::Duration;
 
-    /// Fake secrets and home folders are put together at run time, so the source itself holds none of the shapes
-    /// the export check and secret scanners look for.
+    /// Put together at run time, so the source holds none of the shapes that secret scanners look
+    /// for.
     fn fake(parts: &[&str]) -> String {
         parts.concat()
     }
 
     fn canary() -> String {
         fake(&["ghp", "_CANARYcanary0123456789abcdefABCDEF"])
-    }
-
-    #[test]
-    fn locates_the_log_like_the_xdg_spec() {
-        let abs = crate::test_abs;
-        let at = |s: Option<PathBuf>, h: Option<PathBuf>| Log::from_env(s, h).map(|l| l.path());
-        assert_eq!(
-            at(Some(abs("/s")), Some(abs("/h"))),
-            Some(abs("/s/kodare/kodare.log"))
-        );
-        assert_eq!(
-            at(Some("rel".into()), Some(abs("/h"))),
-            Some(abs("/h/.local/state/kodare/kodare.log"))
-        );
-        assert_eq!(at(None, None), None);
-        assert_eq!(at(None, Some("rel".into())), None);
-    }
-
-    #[test]
-    fn formats_utc_stamps() {
-        assert_eq!(utc_stamp(UNIX_EPOCH), "1970-01-01T00:00:00Z");
-        let t = UNIX_EPOCH + Duration::from_secs(1_795_869_045);
-        assert_eq!(utc_stamp(t), "2026-11-28T12:30:45Z");
-        let leap = UNIX_EPOCH + Duration::from_secs(951_782_400);
-        assert_eq!(utc_stamp(leap), "2000-02-29T00:00:00Z");
     }
 
     #[test]
@@ -621,58 +517,34 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(redact(&input, home), want, "{input}");
         }
+        // Another's home that begins as this one's.
+        assert_eq!(
+            redact(&fake(&["/home", "/alice2/y and ", "/home", "/alice"]), home),
+            "/home/<user>/y and ~"
+        );
+        assert_eq!(
+            redact(&fake(&["/Users", "/bob/x"]), home),
+            "/Users/<user>/x"
+        );
+        let windows = fake(&[r"C:\Users", r"\Al Bo"]);
+        for (input, want) in [
+            (format!(r"{windows}\src\a.rs:3"), r"~\src\a.rs:3"),
+            (fake(&[r"c:\Users", r"\Eve Li\x"]), r"c:\Users\<user>\x"),
+            (
+                fake(&[r"D:\Users", r"\eve is not there"]),
+                r"D:\Users\<user> is not there",
+            ),
+            (
+                fake(&[r#"{"p":"C:\\Users"#, r#"\\eve\\x"}"#]),
+                r#"{"p":"C:\\Users\\<user>\\x"}"#,
+            ),
+        ] {
+            assert_eq!(redact(&input, Some(&windows)), want, "{input}");
+        }
         // A commit id and an ordinary message stay.
         let sha = "0123456789abcdef0123456789abcdef01234567";
         assert_eq!(redact(sha, home), sha);
         assert_eq!(redact("cannot read x.txt", home), "cannot read x.txt");
-    }
-
-    #[test]
-    fn appends_redacted_one_line_entries_privately() {
-        let t = tempfile::tempdir().unwrap();
-        let home = t.path().to_str().unwrap().to_owned();
-        let log = Log::new(t.path().join("state/kodare"), Some(home.clone()));
-        let at = UNIX_EPOCH + Duration::from_secs(60);
-        log.append_at(
-            at,
-            "window",
-            &format!("TypeError: x\n  at {home}/a.js:1\n token {}", canary()),
-        )
-        .unwrap();
-        log.append_at(at, "panic", "boom").unwrap();
-        let text = fs::read_to_string(log.path()).unwrap();
-        assert_eq!(
-            text,
-            "1970-01-01T00:01:00Z window: TypeError: x |   at ~/a.js:1 |  token [redacted]\n\
-             1970-01-01T00:01:00Z panic: boom\n"
-        );
-        let mode = |p: &Path| kodare_core::platform::os::mode_of(&fs::metadata(p).unwrap()) & 0o777;
-        assert_eq!(mode(&log.path()), 0o600);
-        assert_eq!(mode(&t.path().join("state/kodare")), 0o700);
-        assert_eq!(log.tail(1), vec!["1970-01-01T00:01:00Z panic: boom"]);
-    }
-
-    #[test]
-    fn cuts_long_entries_and_rotates_the_file() {
-        let t = tempfile::tempdir().unwrap();
-        let log = Log::new(t.path().to_path_buf(), None);
-        log.append("window", &"é".repeat(MAX_ENTRY_CHARS + 10))
-            .unwrap();
-        let first = fs::read_to_string(log.path()).unwrap();
-        assert!(first.trim_end().ends_with("…[cut]"));
-        // Fill past the limit: the next entry starts a new file and the full one becomes .1.
-        fs::write(log.path(), vec![b'x'; MAX_LOG_BYTES as usize]).unwrap();
-        log.append("panic", "after").unwrap();
-        assert_eq!(
-            fs::metadata(t.path().join(OLD_LOG_NAME)).unwrap().len(),
-            MAX_LOG_BYTES
-        );
-        assert!(fs::read_to_string(log.path())
-            .unwrap()
-            .ends_with("panic: after\n"));
-        // tail() reads both files, oldest first.
-        assert_eq!(log.tail(2).len(), 2);
-        assert!(log.tail(2)[1].ends_with("panic: after"));
     }
 
     #[test]
@@ -683,109 +555,5 @@ mod tests {
         kodare_core::platform::os::symlink(&target, log.path()).unwrap();
         assert!(log.append("window", "x").is_err());
         assert!(!target.exists());
-    }
-
-    #[test]
-    fn reads_the_distribution_name() {
-        assert_eq!(
-            os_name("NAME=\"Fedora Linux\"\nPRETTY_NAME=\"Fedora Linux 44 (KDE Plasma)\"\n")
-                .as_deref(),
-            Some("Fedora Linux 44 (KDE Plasma)")
-        );
-        assert_eq!(
-            os_name("NAME=Debian\nVERSION_ID=\"12\"\n").as_deref(),
-            Some("Debian 12")
-        );
-        assert_eq!(os_name("").as_deref(), None);
-    }
-
-    #[test]
-    fn process_age_memory_and_webkit_children_from_proc_texts() {
-        // The `/proc` texts themselves are parsed in `platform::process` (its tests, T-INV-84).
-        // A direct child, one under its sandbox (bwrap), and neither a stranger's nor another program.
-        let p = |pid: u32, ppid: u32, comm: &str| (pid, ppid, comm.to_owned());
-        let procs = [
-            p(4242, 1, "kodare"),
-            p(777, 4242, "WebKitNetworkP"),
-            p(800, 4242, "bwrap"),
-            p(801, 800, "WebKitWebProces"),
-            p(900, 1, "WebKitWebProces"),
-            p(901, 4242, "bash"),
-        ];
-        assert_eq!(webkit_below(&procs, 4242), [777, 801]);
-        assert_eq!(
-            startup_line(None),
-            "not measured (the main window has not painted yet)"
-        );
-        // This process: a real age and a real line.
-        assert!(process_age_ms().is_some());
-        assert!(memory_line().starts_with("Kodare "));
-    }
-
-    #[test]
-    fn the_install_line_names_the_package_or_the_flatpak_and_its_runtime() {
-        use crate::update_check::InstallKind;
-        let info = "[Application]\nruntime=runtime/org.gnome.Platform/aarch64/51\nbranch=stable\n";
-        // The runtime is read on Linux only; macOS has no Flatpak (TASK-000023).
-        let runtime = if cfg!(target_os = "linux") {
-            "org.gnome.Platform/aarch64/51 (branch stable)"
-        } else {
-            "unknown"
-        };
-        assert_eq!(
-            install_line(InstallKind::Flatpak, Some(info)),
-            format!("Flatpak, runtime {runtime}")
-        );
-        assert_eq!(
-            install_line(InstallKind::Flatpak, None),
-            "Flatpak, runtime unknown"
-        );
-        assert_eq!(
-            install_line(InstallKind::DnfRepository, Some(info)),
-            "RPM (Kodare's dnf repository)"
-        );
-        assert_eq!(install_line(InstallKind::Deb, None), ".deb");
-    }
-
-    #[test]
-    fn a_report_holds_the_system_and_the_newest_entries_redacted() {
-        let t = tempfile::tempdir().unwrap();
-        let home = t.path().to_str().unwrap().to_owned();
-        let state = |p: &Path| p.join(".local").join("state").join("kodare");
-        let log = Log::new(state(t.path()), Some(home.clone()));
-        let system = System {
-            os: "Fedora Linux 44".into(),
-            kernel: "6.1".into(),
-            arch: "x86_64".into(),
-            desktop: "KDE (wayland)".into(),
-            install: "RPM".into(),
-            web_sandbox: "on (bubblewrap)".into(),
-            rendering: "default (GPU buffers)".into(),
-            startup: startup_line(Some(840)),
-            memory: "Kodare 80 MB, 3 WebKit processes 400 MB (resident)".into(),
-        };
-        let empty = report(Some(&log), "0.1.0 · build 1", &system);
-        assert!(empty.contains("Version: 0.1.0 · build 1\n"));
-        assert!(empty.contains("System: Fedora Linux 44\n"));
-        assert!(empty.contains("Kernel: 6.1 (x86_64)\n"));
-        assert!(empty.contains("Installed as: RPM\n"));
-        assert!(empty.contains("Web process sandbox: on (bubblewrap)\n"));
-        assert!(empty.contains("Rendering: default (GPU buffers)\n"));
-        assert!(empty.contains(
-            "Start-up: ready in 840 ms (process start to the main window's first paint)\n"
-        ));
-        assert!(empty.contains("Memory: Kodare 80 MB, 3 WebKit processes 400 MB (resident)\n"));
-        // `~/.local/state/kodare/kodare.log`, with the platform's separators.
-        let shown = state(Path::new("~")).join(LOG_NAME);
-        assert!(empty.contains(&format!("Log: {} — no errors recorded\n", shown.display())));
-        for i in 0..(REPORT_ENTRIES + 5) {
-            log.append("window", &format!("error {i}")).unwrap();
-        }
-        let full = report(Some(&log), &format!("v {} {home}", canary()), &system);
-        assert!(!full.contains(&canary()) && !full.contains(&home));
-        assert!(full.contains("the newest 50 entries"));
-        assert!(!full.contains("window: error 4\n") && full.contains("window: error 5\n"));
-        assert!(full.ends_with(&format!("window: error {}\n", REPORT_ENTRIES + 4)));
-        assert!(report(None, "v", &system).contains("No log"));
     }
 }

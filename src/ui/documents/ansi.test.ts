@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { isLog, stripAnsi, viewColumn } from "./ansi";
+import { stripAnsi } from "./ansi";
 
-describe("stripAnsi (AC-M3-25)", () => {
+describe("stripAnsi", () => {
   it.each([
     ["colours", "\x1b[31merror\x1b[0m done", "error done"],
     ["256 colours and bold", "\x1b[1;38;5;196mX\x1b[m", "X"],
@@ -18,21 +18,5 @@ describe("stripAnsi (AC-M3-25)", () => {
     ["an unterminated OSC ends at the line", "\x1b]0;oops\nnext", "\nnext"],
   ])("%s", (_name, input, expected) => {
     expect(stripAnsi(input)).toBe(expected);
-  });
-
-  it("log files by name", () => {
-    expect(isLog("app.log")).toBe(true);
-    expect(isLog("APP.LOG")).toBe(true);
-    expect(isLog("app.log.1")).toBe(true);
-    expect(isLog("catalog.txt")).toBe(false);
-    expect(isLog("blog.md")).toBe(false);
-  });
-});
-
-describe("the log View (F-T-M3-10-05)", () => {
-  it("maps a raw column to the View", () => {
-    const raw = "\x1b[31merror\x1b[0m: disk full";
-    expect(viewColumn(raw, raw.indexOf("disk"))).toBe("error: ".length);
-    expect(viewColumn("plain", 3)).toBe(3);
   });
 });

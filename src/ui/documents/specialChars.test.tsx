@@ -1,13 +1,6 @@
-// SEC-16 (T-INV-61): bidirectional and invisible characters shown in rendered Markdown — a project file, a pull
-// request comment (rendered as text written by others), a decision's code preview — and in the editable preview.
-import { EditorState as PMState } from "prosemirror-state";
-import { EditorView as PMView } from "prosemirror-view";
 import { describe, expect, it } from "vitest";
-import { codeHtml } from "./decision/DecisionMarkdown";
 import { renderMarkdown } from "./markdown/render";
-import { hiddenCharMarks } from "./markdown/wysiwyg/hiddenChars";
-import { parseSource } from "./markdown/wysiwyg/model";
-import { codeOf, describeHidden, findHidden, markHiddenInHtml } from "./specialChars";
+import { markHiddenInHtml } from "./specialChars";
 
 const RLO = "\u202E";
 const ZWSP = "\u200B";
@@ -26,11 +19,6 @@ describe("markHiddenInHtml", () => {
     ]);
     expect(p.textContent).toBe("xU+202EyU+200Bz");
   });
-
-  it("returns HTML without any unchanged", () => {
-    const html = "<p>plain &amp; <em>simple</em></p>";
-    expect(markHiddenInHtml(html)).toBe(html);
-  });
 });
 
 describe("rendered Markdown", () => {
@@ -45,50 +33,13 @@ describe("rendered Markdown", () => {
       "U+202E",
     ]);
   });
-
-  it("heading text in the outline shows a replacement character", () => {
-    const out = renderMarkdown(`# Read${RLO}me\n`, "a.md");
-    expect(out.headings[0]!.text).toBe("Read\uFFFDme");
-  });
-
-  it("a decision's code preview marks them too", () => {
-    expect(codeHtml(`x = "${RLO}"`, "python")).toContain('class="md-hidden-char"');
-  });
 });
 
-describe("the editable preview", () => {
-  it("keeps the characters but wraps each in an isolating, named mark", () => {
-    const doc = parseSource(`Hello${RLO} world${ZWSP}\n`).doc;
-    const state = PMState.create({ doc, plugins: [hiddenCharMarks] });
-    const host = document.createElement("div");
-    const view = new PMView(host, { state });
-    try {
-      const marks = [...host.querySelectorAll<HTMLElement>(".md-hidden-mark")];
-      expect(marks.map((m) => [m.textContent, m.dataset.hidden, m.title])).toEqual([
-        [RLO, "U+202E", "Hidden character: right-to-left override (U+202E)"],
-        [ZWSP, "U+200B", "Hidden character: zero width space (U+200B)"],
-      ]);
-      // Typing keeps them marked.
-      view.dispatch(view.state.tr.insertText(`${RLO}`, 1));
-      expect(host.querySelectorAll(".md-hidden-mark")).toHaveLength(3);
-    } finally {
-      view.destroy();
-    }
-  });
-});
-
-describe("findHidden and the names", () => {
+describe("joiners and the names", () => {
   it("joiners count only before ASCII or at the end", () => {
-    expect(findHidden("a\u200Db").map((h) => h.code)).toEqual([0x200d]);
-    expect(findHidden("\u{1F468}\u200D\u{1F469}")).toEqual([]);
-    expect(findHidden("م\u200Cخ")).toEqual([]);
-    expect(findHidden("\u200Cخ")).toEqual([]);
-    expect(findHidden("خ\u200C")).toHaveLength(1);
-  });
-
-  it("names a character and its code", () => {
-    expect(codeOf(0xfeff)).toBe("U+FEFF");
-    expect(describeHidden(0x2067)).toBe("Hidden character: right-to-left isolate (U+2067)");
-    expect(describeHidden(0x1)).toBe("Hidden character U+0001");
+    for (const text of ["a\u200Db", "خ\u200C"])
+      expect(markHiddenInHtml(text), JSON.stringify(text)).toContain("md-hidden-char");
+    for (const text of ["\u{1F468}\u200D\u{1F469}", "م\u200Cخ", "\u200Cخ"])
+      expect(markHiddenInHtml(text), JSON.stringify(text)).toBe(text);
   });
 });

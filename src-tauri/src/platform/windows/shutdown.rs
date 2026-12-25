@@ -1,17 +1,8 @@
-//! The session end on Windows (TASK-000132; the Linux module is `platform/shutdown.rs`). There is no logind and no
-//! SIGTERM at a logout: Windows asks every top-level window first (`WM_QUERYENDSESSION`), then tells it the session
-//! ends (`WM_ENDSESSION`), and ends the process once the window has returned from that message. So Kodare keeps a
-//! hidden top-level window of its own on this thread (a message-only window would not get these broadcasts):
-//!
-//! - At `WM_QUERYENDSESSION` it agrees (Kodare never vetoes a logout) and sets its block reason
-//!   (`ShutdownBlockReasonCreate`, "Saving the open projects' state"), which Windows shows should the save take
-//!   longer than it waits.
-//! - At `WM_ENDSESSION` with the session ending it runs Kodare's session-end close (`on_shutdown`) and does not return
-//!   until that close has ended the process (it exits by itself; at most [`ENDING_WAIT`]): Windows holds the logout
-//!   while the message is being handled — the delay inhibitor of Linux.
-//! - A logout that is cancelled (`WM_ENDSESSION` with the session going on) takes the block reason back.
-//!
-//! Runs until the window's message loop ends (never, in practice). The error says why there is no window.
+//! The session end. Windows asks every top-level window (`WM_QUERYENDSESSION`), tells it
+//! (`WM_ENDSESSION`), and ends the process once the window has returned from that message. So
+//! Kodare keeps a hidden top-level window (a message-only one gets no broadcasts), which never
+//! vetoes, and does not return from `WM_ENDSESSION` until the session-end close has ended the
+//! process.
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -26,19 +17,22 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::win::wide;
 
-/// The reason Windows shows for Kodare while it saves.
+/// Between two looks while the session end is held back.
+const ENDING_POLL: Duration = Duration::from_millis(100);
+
+/// Windows shows it should the save take longer than it waits.
 pub const BLOCK_REASON: &str = "Saving the open projects' state";
-/// The longest the session end is held for Kodare's close (its own deadline and exit grace are shorter).
+/// Kodare's close has a shorter deadline of its own.
 pub const ENDING_WAIT: Duration = Duration::from_secs(30);
-/// The hidden window's class name.
+/// Of the hidden window.
 const CLASS: &str = "KodareSessionEnd";
 
 thread_local! {
-    /// `on_shutdown` of the running [`inhibit_shutdown`] on this thread (its window procedure runs here).
+    /// On this thread, where the window procedure runs.
     static ON_SHUTDOWN: Cell<Option<*const (dyn Fn() + 'static)>> = const { Cell::new(None) };
 }
 
-/// Clears [`ON_SHUTDOWN`] when [`inhibit_shutdown`] returns, so its window procedure never calls a dropped closure.
+/// Clears [`ON_SHUTDOWN`], so the window procedure never calls a dropped closure.
 struct Registered;
 
 impl Drop for Registered {
@@ -68,7 +62,7 @@ unsafe extern "system" fn window_proc(
             // The close exits the process; until then the session end waits here.
             let start = Instant::now();
             while start.elapsed() < ENDING_WAIT {
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(ENDING_POLL);
             }
             0
         }
@@ -82,8 +76,7 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-/// Keeps the hidden session-end window and calls `on_shutdown` when the session ends (see the module). Runs until the
-/// message loop ends; the error says why there is no window.
+/// Runs until the message loop ends; the error says why there is no window.
 pub fn inhibit_shutdown(on_shutdown: impl Fn()) -> Result<(), String> {
     let callback: &dyn Fn() = &on_shutdown;
     // SAFETY: only the lifetime is erased; the pointer is cleared (by `Registered`) before `on_shutdown` is dropped.

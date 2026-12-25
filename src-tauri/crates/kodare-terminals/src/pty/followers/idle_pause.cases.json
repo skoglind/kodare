@@ -1,0 +1,110 @@
+[
+  {
+    "name": "asks once after the set time, and is safe when its turn ended with the worklog written",
+    "steps": [
+      { "at": 594, "expect": { "pausing": false } },
+      { "at": 600, "expect": { "asks": true, "pausing": true, "saved": null } },
+      { "at": 606, "status": "busy", "expect": { "saved": null, "pausing": true, "safe": false } },
+      { "at": 660, "status": "idle", "expect": { "saved": 660, "safe": true, "pausing": true } },
+      { "at": 3600 },
+      { "at": 36000, "expect": { "saved": 660, "safe": true } }
+    ]
+  },
+  {
+    "name": "is over at the next prompt, and asks again after that work",
+    "steps": [
+      { "at": 600, "expect": { "asks": true } },
+      { "at": 660, "status": "idle", "expect": { "saved": 660 } },
+      {
+        "at": 1200,
+        "status": { "state": "busy", "event": "UserPromptSubmit", "prompts": 4, "at": 1200 },
+        "expect": { "saved": null, "pausing": false, "safe": false }
+      },
+      { "at": 1500, "status": "idle" },
+      { "at": 2099 },
+      { "at": 2100, "expect": { "asks": true } }
+    ]
+  },
+  {
+    "name": "waits from the user's last key, and while the usage rules hold the work",
+    "steps": [
+      { "at": 1020, "lastInput": 480 },
+      { "at": 1079 },
+      { "at": 1080, "held": true },
+      { "at": 1080, "held": false, "expect": { "asks": true } }
+    ]
+  },
+  {
+    "name": "a line left in the prompt without its Enter is not typed again, and saves when the user sends it",
+    "steps": [
+      { "at": 600, "given": "left", "expect": { "asks": true, "pausing": true } },
+      { "at": 1200, "expect": { "saved": null } },
+      { "at": 1260, "status": "idle", "expect": { "saved": 1260, "safe": true } }
+    ]
+  },
+  {
+    "name": "does not call a project safe that did not save, and does not ask it again",
+    "steps": [
+      { "at": 600, "written": false, "expect": { "asks": true } },
+      { "at": 660, "status": "idle", "expect": { "saved": null, "safe": false } },
+      { "at": 3600, "written": true, "expect": { "saved": null, "safe": false } }
+    ]
+  },
+  {
+    "name": "nor one whose turn failed",
+    "steps": [
+      { "at": 600, "expect": { "asks": true } },
+      { "at": 660, "status": { "event": "StopFailure", "at": 660 }, "expect": { "saved": null } },
+      { "at": 3600, "expect": { "saved": null, "safe": false } },
+      { "at": 3660, "status": "idle", "expect": { "saved": null, "pausing": false } }
+    ]
+  },
+  {
+    "name": "a turn that leaves agents running has not ended",
+    "steps": [
+      { "at": 600, "expect": { "asks": true } },
+      {
+        "at": 660,
+        "status": { "state": "busy", "event": "Stop", "at": 660, "backgroundTasks": 1 },
+        "expect": { "saved": null, "pausing": true }
+      },
+      {
+        "at": 720,
+        "status": { "state": "idle", "backgroundTasks": 0, "at": 720 },
+        "expect": { "saved": 720, "safe": true }
+      }
+    ]
+  },
+  {
+    "name": "a key typed since ends it: at once for a close, and at the next look for the mark",
+    "steps": [
+      { "at": 600, "expect": { "asks": true } },
+      { "at": 660, "status": "idle", "expect": { "saved": 660 } },
+      { "at": 720, "lastInput": 720, "look": false, "expect": { "saved": 660, "safe": false } },
+      { "at": 726, "expect": { "saved": null, "safe": false } }
+    ]
+  },
+  {
+    "name": "another session ends it",
+    "steps": [
+      { "at": 600, "expect": { "asks": true } },
+      { "at": 660, "status": "idle" },
+      {
+        "at": 780,
+        "status": { "sessionId": "s2", "event": "Stop" },
+        "expect": { "saved": null, "safe": false, "pausing": false }
+      }
+    ]
+  },
+  {
+    "name": "is not safe when it left something running",
+    "steps": [
+      { "at": 600, "expect": { "asks": true } },
+      {
+        "at": 660,
+        "status": { "state": "idle", "backgroundTasks": 1, "at": 660 },
+        "expect": { "saved": null, "safe": false }
+      }
+    ]
+  }
+]

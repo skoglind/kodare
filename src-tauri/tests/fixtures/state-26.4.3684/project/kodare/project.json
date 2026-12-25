@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "projectId": "0b8f7a52-3d6c-4e19-9a41-5c2e7d90b6f3",
+  "layout": {
+    "explorerWidth": 300.0,
+    "documentsWidth": 640.0,
+    "terminalSplit": 0.5,
+    "explorerVisible": true,
+    "documentsVisible": false,
+    "zoomedTerminal": "claude"
+  },
+  "explorer": {
+    "expanded": [
+      "src"
+    ],
+    "aiwsExpanded": [
+      "tasks"
+    ]
+  },
+  "documents": {
+    "tabs": [
+      {
+        "path": "README.md",
+        "mode": "preview",
+        "scrollTop": 80.0
+      },
+      {
+        "path": "tasks/TASK-000001.md",
+        "mode": "edit",
+        "scrollTop": 0.0,
+        "root": "aiWorkspace"
+      },
+      {
+        "path": "data/config.json",
+        "mode": "edit",
+        "scrollTop": 0.0,
+        "tree": {
+          "expanded": [
+            "$"
+          ]
+        },
+        "view": "tree"
+      },
+      {
+        "path": "src/main.rs",
+        "mode": "edit",
+        "scrollTop": 0.0,
+        "preview": true
+      }
+    ],
+    "active": 3
+  },
+  "terminals": {
+    "claude": {
+      "cwd": null
+    },
+    "personal": {
+      "cwd": "/home/user/code/my-project/src"
+    }
+  },
+  "quickOpen": {
+    "recents": [
+      "src/main.rs"
+    ]
+  },
+  "workspace": {
+    "tab": "tasks",
+    "collapsed": [
+      "github"
+    ]
+  },
+  "settingsView": {
+    "advanced": [
+      "global"
+    ]
+  },
+  "view": {
+    "focus": "claude"
+  }
+}

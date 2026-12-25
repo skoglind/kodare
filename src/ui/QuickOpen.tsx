@@ -1,8 +1,4 @@
-// The quick-open palette (Ctrl+P; REQ-NAV-01..04; AC-M3-40..42): at the top of the window, the project's files
-// filtered by fuzzy match as you type (quickOpen.ts), matched characters highlighted; ↑/↓/Enter choose, Esc or a
-// click outside closes. The last file list is shown at once and refreshed in the background; `name:42` opens at a
-// line. A `>` first turns it into the command palette (T-INV-56, UX-02): Kodare's actions with their keys, run with
-// Enter, and the keys of the terminals, the editor and the Explorer, listed. The caller restores the focus on close.
+// The caller restores the focus on close.
 import {
   useEffect,
   useId,
@@ -10,39 +6,51 @@ import {
   useRef,
   useState,
   type KeyboardEvent,
+  type MouseEvent,
   type RefObject,
 } from "react";
 import { toIpcError } from "../ipc/errors";
 import type { FileList } from "../ipc/types";
+import { findItems, markedIn, withItems, type FoundItem } from "../state/findItems";
 import { filterFiles, parseQuery, prepare } from "../state/quickOpen";
 import { shownPath } from "../state/wirePath";
 import { filterCommands, type PaletteCommand } from "./commands";
-import type { ShortcutAction } from "./shortcuts";
+import { listFieldKeys } from "./listFieldKeys";
+import type { ShortcutAction } from "../state/shortcuts";
+import { useRead } from "./useRead";
+import { foundText, optionIdOf, useFoundTold } from "./announce";
+import { LOADING_TEXT } from "../text/loading";
+import { useCountsAsModal } from "./Dialog";
 
 export interface QuickOpenSource {
-  /** The list shown last time for this project (null before the first). */
   last(projectId: string): FileList | null;
-  /** Lists the project's files again (following the Explorer filter). */
   refresh(projectId: string): Promise<FileList>;
-  /** Recently opened files, most recent first (wire paths). */
   recents(projectId: string): readonly string[];
+  /** Without it only files are found. */
+  items?: ItemSource;
 }
 
-export interface QuickOpenProps {
+/** The project's tasks and decisions. */
+export interface ItemSource {
+  now(projectId: string): readonly FoundItem[];
+  archived(projectId: string): Promise<readonly FoundItem[]>;
+}
+
+interface QuickOpenProps {
   projectId: string;
   source: QuickOpenSource;
+  /** What the field holds at first: `>` is the list of commands. */
+  start?: string;
   onChoose(path: string, line: number | null): void;
+  onChooseItem?(id: string): void;
   onClose(): void;
-  /** The field, so Ctrl+P while open can return to it. */
   inputRef?: RefObject<HTMLInputElement | null>;
-  /** The command palette (`>` first): what it lists, and running a chosen action. Without it `>` is a file query. */
-  commands?: {
+  commands: {
     list(): readonly PaletteCommand[];
     run(action: ShortcutAction): void;
   };
 }
 
-/** A wire path as text (non-UTF-8 components decoded like the tree). */
 const shown = shownPath;
 
 function Highlighted({
@@ -73,39 +81,38 @@ function Highlighted({
 export function QuickOpen({
   projectId,
   source,
+  start = "",
   onChoose,
+  onChooseItem,
   onClose,
   inputRef,
   commands,
 }: QuickOpenProps) {
-  const [input, setInput] = useState("");
-  const [files, setFiles] = useState<FileList | null>(() => source.last(projectId));
-  const [error, setError] = useState<string | null>(null);
+  useCountsAsModal();
+  const [input, setInput] = useState(start);
+  const initial = useMemo(() => source.last(projectId), [source, projectId]);
   const [selected, setSelected] = useState(0);
+  /**
+   * With an active option from the start, Orca hears of the option alone: it does not say that the
+   * field has the focus, and takes the letters typed as its own commands.
+   */
+  const [used, setUsed] = useState(false);
   const listId = useId();
   const list = useRef<HTMLUListElement>(null);
 
-  // The last list at once; a fresh one in the background (AC-M3-42).
-  useEffect(() => {
-    let live = true;
-    source.refresh(projectId).then(
-      (f) => live && setFiles(f),
-      (e: unknown) => live && setError(toIpcError(e).message),
-    );
-    return () => {
-      live = false;
-    };
-  }, [projectId, source]);
+  const read = useRead(() => source.refresh(projectId), [projectId, source]);
+  const files: FileList | null = read.data ?? initial;
+  const error = read.failed ? toIpcError(read.error).message : null;
 
   const prepared = useMemo(() => {
     const wire = files?.files ?? [];
     return { wire, list: prepare(wire.map(shown)) };
   }, [files]);
   const recents = useMemo(() => source.recents(projectId).map(shown), [source, projectId]);
-  const commandMode = commands !== undefined && input.startsWith(">");
+  const commandMode = input.startsWith(">");
   const { query, line } = parseQuery(commandMode ? "" : input);
-  // Mapped back by list index: two files may show the same text (F-T-M3-12-10).
-  const items = useMemo(
+  // By list index: two files may show the same text.
+  const fileRows = useMemo(
     () =>
       commandMode
         ? []
@@ -115,84 +122,96 @@ export function QuickOpen({
           })),
     [commandMode, prepared, query, recents],
   );
+  const listed = useMemo(() => source.items?.now(projectId) ?? [], [source, projectId]);
+  const archive = useRead(
+    () => source.items?.archived(projectId) ?? Promise.resolve([]),
+    [projectId, source],
+  );
+  const known = useMemo(() => [...listed, ...(archive.data ?? [])], [listed, archive.data]);
+  const items = useMemo(
+    () => (commandMode ? [] : withItems(fileRows, findItems(known, query), query, line)),
+    [commandMode, fileRows, known, query, line],
+  );
   const commandItems = useMemo(
-    () => (commands && commandMode ? filterCommands(commands.list(), input.slice(1)) : []),
+    () => (commandMode ? filterCommands(commands.list(), input.slice(1)) : []),
     [commandMode, commands, input],
   );
   const count = commandMode ? commandItems.length : items.length;
-  // Kept within the list when it changes under the selection (F-T-M3-12-08).
   const current = count === 0 ? -1 : Math.min(Math.max(0, selected), count - 1);
 
   useEffect(() => setSelected(0), [input]);
   useEffect(() => {
-    if (current >= 0) list.current?.children[current]?.scrollIntoView?.({ block: "nearest" });
+    if (current >= 0) list.current?.children[current]?.scrollIntoView({ block: "nearest" });
   }, [current]);
 
   const choose = (i: number) => {
-    if (commands && commandMode) {
-      // Listed-only keys are not run: the palette stays open.
+    if (commandMode) {
       const action = commandItems[i]?.action;
       if (action) commands.run(action);
       return;
     }
     const item = items[i];
-    if (item) onChoose(item.wire, line);
+    if (!item) return;
+    if (!("id" in item)) return onChoose(item.wire, line);
+    onChooseItem?.(item.id);
   };
-  const onKeyDown = (e: KeyboardEvent) => {
-    // An input method composing text owns Enter and Esc (F-T-M3-12-09).
-    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-    const step = (by: number) => setSelected(Math.min(count - 1, Math.max(0, current + by)));
-    const handled = (() => {
-      switch (e.key) {
-        case "ArrowDown":
-          step(1);
-          return true;
-        case "ArrowUp":
-          step(-1);
-          return true;
-        case "PageDown":
-          step(10);
-          return true;
-        case "PageUp":
-          step(-10);
-          return true;
-        case "Enter":
-          if (current >= 0) choose(current);
-          return true;
-        case "Escape":
-          onClose();
-          return true;
-        case "Tab":
-          // The palette is modal with one field: the focus stays in it (F-T-M3-12-06).
-          return true;
-        default:
-          return false;
-      }
-    })();
-    if (handled) {
-      e.preventDefault();
-      e.stopPropagation();
-    }
-  };
+  const onKeyDown = (e: KeyboardEvent) =>
+    listFieldKeys(e, {
+      index: current,
+      move: (to) => {
+        setUsed(true);
+        setSelected(Math.min(count - 1, Math.max(0, to)));
+      },
+      onChoose: () => choose(current),
+      onClose,
+      holdTab: true,
+    });
 
-  // The cap notice stays with "No matching files": the file may be beyond it (F-T-M3-12-13).
+  // The cap notice stays with "No matches": the file may be beyond it.
   const notes = (
     commandMode
-      ? [commandItems.length === 0 && "No matching commands"]
+      ? [commandItems.length === 0 && "No matches"]
       : [
           error && `Could not list the files: ${error}`,
-          files === null && !error && "Listing files…",
-          files !== null && items.length === 0 && "No matching files",
-          files?.limited && "Not every file is listed (more than 50,000).",
+          archive.failed && `Could not read the archive: ${toIpcError(archive.error).message}`,
+          files === null && !error && LOADING_TEXT,
+          files !== null && items.length === 0 && "No matches",
+          files?.limited && "Only the first 50,000 files are listed",
         ]
   ).filter((n): n is string => typeof n === "string");
+
+  // By what it is: a new first match under an old id would not be told.
+  const keyOf = (i: number): string => {
+    const c = commandItems[i];
+    if (c) return `${c.area ?? ""}:${c.name}`;
+    const item = items[i]!;
+    return "id" in item ? item.id : item.path;
+  };
+  const nameOf = (i: number): string => {
+    const c = commandItems[i];
+    if (c) return c.name;
+    const item = items[i]!;
+    return "id" in item ? item.text : item.path.slice(item.path.lastIndexOf("/") + 1);
+  };
+  const typed = commandMode ? input.length > 1 : query !== "";
+  useFoundTold(typed && count > 0 ? foundText(count, nameOf(0)) : null);
+
+  const option = (i: number, look = "") => ({
+    id: optionIdOf(listId, keyOf(i)),
+    role: "option",
+    "aria-selected": i === current,
+    className: `quick-open__item${i === current ? " quick-open__item--selected" : ""}${look}`,
+    onMouseDown: (e: MouseEvent) => e.preventDefault(),
+    onMouseMove: () => i !== current && setSelected(i),
+    onClick: () => choose(i),
+  });
 
   return (
     <div
       className="quick-open__backdrop"
       onMouseDown={(e) => {
         if (e.target !== e.currentTarget) return;
-        // No blur to <body> after the focus went back where it was (F-T-M3-12-05).
+        // No blur to <body> after the focus went back where it was.
         e.preventDefault();
         onClose();
       }}
@@ -204,28 +223,29 @@ export function QuickOpen({
         aria-modal="true"
         onKeyDown={onKeyDown}
         onMouseDown={(e) => {
-          // Clicks on the dialog's own surface keep the keyboard in the field (F-T-M3-12-06).
+          // Clicks on the dialog's own surface keep the keyboard in the field.
           if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
         }}
       >
         <input
           ref={inputRef}
           className="quick-open__input"
-          aria-label="Go to file"
-          placeholder={
-            commands
-              ? "Go to file (name:line opens at a line; > lists the commands and keys)"
-              : "Go to file (name:line opens at a line)"
-          }
+          aria-label={commandMode ? "Run a command" : "Go to file"}
+          placeholder={`${source.items ? "File, name:line, task or decision" : "File or name:line"} (> for commands and shortcuts)`}
           autoFocus
           spellCheck={false}
           role="combobox"
-          aria-expanded="true"
+          aria-expanded={count > 0}
           aria-controls={listId}
           aria-autocomplete="list"
-          aria-activedescendant={current >= 0 ? `${listId}-${current}` : undefined}
+          aria-activedescendant={
+            used && current >= 0 ? optionIdOf(listId, keyOf(current)) : undefined
+          }
           value={input}
-          onChange={(e) => setInput(e.target.value)}
+          onChange={(e) => {
+            setUsed(true);
+            setInput(e.target.value);
+          }}
         />
         {notes.map((n) => (
           <p key={n} className="quick-open__note" role="status">
@@ -237,22 +257,13 @@ export function QuickOpen({
           id={listId}
           className="quick-open__list"
           role="listbox"
-          aria-label={commandMode ? "Commands" : "Files"}
+          aria-label={commandMode ? "Commands" : source.items ? "Files, tasks, decisions" : "Files"}
         >
           {commandItems.map((c, i) => (
             <li
               key={`${c.area ?? ""}:${c.name}`}
-              id={`${listId}-${i}`}
-              role="option"
-              aria-selected={i === current}
-              // Listed only: the keys act where their area has the focus.
+              {...option(i, c.action === null ? " quick-open__item--listed" : "")}
               aria-disabled={c.action === null || undefined}
-              className={`quick-open__item${i === current ? " quick-open__item--selected" : ""}${
-                c.action === null ? " quick-open__item--listed" : ""
-              }`}
-              onMouseDown={(e) => e.preventDefault()}
-              onMouseMove={() => i !== current && setSelected(i)}
-              onClick={() => choose(i)}
             >
               <span className="quick-open__name">{c.name}</span>
               {c.area && <span className="quick-open__dir">{c.area}</span>}
@@ -260,19 +271,23 @@ export function QuickOpen({
             </li>
           ))}
           {items.map((item, i) => {
+            if ("id" in item)
+              return (
+                <li key={item.id} {...option(i)}>
+                  <span className="quick-open__title">
+                    <Highlighted
+                      text={item.text}
+                      from={0}
+                      positions={new Set(markedIn(item.text, query))}
+                    />
+                  </span>
+                  <span className="quick-open__recent">{item.state}</span>
+                </li>
+              );
             const slash = item.path.lastIndexOf("/");
             const positions = new Set(item.positions);
             return (
-              <li
-                key={item.index}
-                id={`${listId}-${i}`}
-                role="option"
-                aria-selected={i === current}
-                className={`quick-open__item${i === current ? " quick-open__item--selected" : ""}`}
-                onMouseDown={(e) => e.preventDefault()}
-                onMouseMove={() => i !== current && setSelected(i)}
-                onClick={() => choose(i)}
-              >
+              <li key={item.index} {...option(i)}>
                 <span className="quick-open__name">
                   <Highlighted
                     text={item.path.slice(slash + 1)}

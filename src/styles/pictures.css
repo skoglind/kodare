@@ -1,0 +1,193 @@
+.picture-review {
+  min-width: 0;
+  margin: 0;
+  border: 0;
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.picture-review__verdict--approved {
+  --verdict: var(--success);
+}
+
+.picture-review__verdict--rejected {
+  --verdict: var(--danger);
+}
+
+.picture-review__verdict > span {
+  color: var(--verdict);
+}
+
+.picture-review .picture-review__verdict[aria-pressed="true"] {
+  box-shadow: none;
+  border-color: var(--verdict);
+  background: color-mix(in srgb, var(--verdict) 20%, var(--panel));
+  font-weight: 600;
+}
+
+.picture-review .picture-review__comment {
+  flex: 1 1 180px;
+  min-width: 0;
+  min-height: var(--control-height);
+  padding: 2px 8px;
+}
+
+.picture-review__bin {
+  width: 14px;
+  height: 14px;
+}
+
+.picture-review__note {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--size-s);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* There for the screen reader, which only hears a change of what is shown. */
+.picture-review__note:empty {
+  margin-top: -6px;
+}
+
+.pictures {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.pictures > section {
+  width: 100%;
+}
+
+.pictures__day {
+  margin: 0 0 4px;
+  color: var(--muted);
+  font-size: var(--size-xs);
+  font-weight: 400;
+}
+
+.pictures__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pictures__grid > li {
+  position: relative;
+  min-width: 0;
+}
+
+/* Over the thumbnail's corner while the tile is pointed at or has the focus. */
+.pictures__bin {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+  color: var(--text);
+  opacity: 0;
+}
+
+.pictures__bin svg {
+  width: 14px;
+  height: 14px;
+}
+
+.pictures__grid > li:hover .pictures__bin,
+.pictures__grid > li:focus-within .pictures__bin {
+  opacity: 1;
+}
+
+.pictures__bin:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+@media (hover: none) {
+  .pictures__bin {
+    opacity: 1;
+  }
+}
+
+.pictures__verdict--approved {
+  color: var(--success);
+}
+
+.pictures__verdict--rejected {
+  color: var(--danger);
+}
+
+.pictures__tile {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  color: var(--text);
+  text-align: left;
+}
+
+.pictures__tile:hover .pictures__name {
+  color: var(--accent-2);
+}
+
+/* The same place before and after the thumbnail is there: nothing jumps. */
+.pictures__thumb {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  aspect-ratio: 4 / 3;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.pictures__thumb img {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  object-fit: scale-down;
+}
+
+.pictures__none {
+  padding: 4px;
+  color: var(--muted);
+  font-size: var(--size-xs);
+  text-align: center;
+}
+
+.pictures__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pictures__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 6px;
+  color: var(--muted);
+  font-size: var(--size-xs);
+}
+
+.pictures__new {
+  color: var(--accent-2);
+  font-weight: 600;
+}

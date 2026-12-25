@@ -1,27 +1,8 @@
-//! The Windows primitives of [`super::beneath`] (TASK-000132): the walk that keeps every step beneath the root is
-//! `beneath`'s, shared with Linux and macOS; these are the calls it makes, over NT handles.
-//!
-//! - **One name at a time, relative to a handle.** [`openat`] opens a single name with `NtCreateFile`, its
-//!   `OBJECT_ATTRIBUTES.RootDirectory` the directory handle before it — never a path string the system resolves on
-//!   its own. With `O_NOFOLLOW` (every step of the walk) the name is opened with `FILE_OPEN_REPARSE_POINT`: a symbolic
-//!   link, a junction or a mount point is opened itself, never followed by the system; the walk then reads it
-//!   ([`readlink_at`]) and follows a relative target inside the root, as on Unix — a junction's or an absolute link's
-//!   target is a drive path, which the walk refuses as an escape.
-//! - **Reparse points that are not links** (OneDrive's placeholders, deduplicated files) are files: only a
-//!   name-surrogate tag counts as a link; a data open of another reparse point is reopened from its own handle without
-//!   `FILE_OPEN_REPARSE_POINT`, so the file system's filter serves the data.
-//! - **Names** are refused (`EINVAL`) when Windows would read them as something else: a stream (`:`), a separator, NUL,
-//!   or a trailing dot or space (which Win32 strips). Lookups are case-insensitive, as everywhere on Windows.
-//! - **Operations on a name** take the handle of the directory the walk resolved: `mkdir` and exclusive create are
-//!   `NtCreateFile` there (`FILE_CREATE`); rename and hard link set `FileRenameInformation(Ex)` /
-//!   `FileLinkInformation(Ex)` on the entry's own handle with the target directory's handle as `RootDirectory`;
-//!   removal opens the entry itself and marks it deleted (`FileDispositionInformationEx`, POSIX semantics).
-//! - **Errors** are reported as the Win32 codes [`super::sys`] names `ENOENT`, `EEXIST`, `ELOOP`, …: each NTSTATUS is
-//!   turned into exactly one of them.
-//!
-//! Not on Windows: `openat2` (the walk is the only resolver), creating symbolic links (`EOPNOTSUPP`: it needs a
-//! privilege), Unix permission bits (`fchmod` keeps none; Kodare's private folders are per-user folders), and a
-//! directory `fsync` (NTFS journals its metadata).
+//! The Windows primitives of [`super::beneath`], over NT handles: each name is opened with
+//! `NtCreateFile` relative to the directory handle before it, never through a path the system
+//! resolves. A link, a junction or a mount point is opened itself and left to the walk; other
+//! reparse points (OneDrive's placeholders) are files. Errors come back as the Win32 codes
+//! [`super::sys`] names.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -67,11 +48,11 @@ use super::sys::{
     self, AsFd, BorrowedFd, OwnedFd, O_ACCMODE, O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW,
     O_PATH, O_RDWR, O_TRUNC, O_WRONLY, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG,
 };
+use super::EPOCH_TICKS;
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 /// `IsReparseTagNameSurrogate`: the tag names another entry (a link, a junction, a mount point).
 const NAME_SURROGATE: u32 = 0x2000_0000;
-/// `SYMLINK_FLAG_RELATIVE` in a symbolic link's reparse data.
 const SYMLINK_FLAG_RELATIVE: u32 = 1;
 const STATUS_FILE_IS_A_DIRECTORY: NTSTATUS = 0xC000_00BA_u32 as NTSTATUS;
 const STATUS_INVALID_INFO_CLASS: NTSTATUS = 0xC000_0003_u32 as NTSTATUS;
@@ -85,7 +66,7 @@ fn errno(code: sys::c_int) -> io::Error {
     io::Error::from_raw_os_error(code)
 }
 
-/// The Win32 code of a failed NTSTATUS, as one of [`sys`]'s error numbers where it means one of their conditions.
+/// As one of [`sys`]'s error numbers where it means one of their conditions.
 fn nt_error(status: NTSTATUS) -> io::Error {
     match status {
         STATUS_FILE_IS_A_DIRECTORY => return errno(sys::EISDIR),
@@ -96,7 +77,7 @@ fn nt_error(status: NTSTATUS) -> io::Error {
     win32_error(unsafe { RtlNtStatusToDosError(status) } as i32)
 }
 
-/// A Win32 code, the synonyms folded into [`sys`]'s numbers.
+/// The synonyms folded into [`sys`]'s numbers.
 fn win32_error(code: i32) -> io::Error {
     errno(match code {
         3 => sys::ENOENT,   // ERROR_PATH_NOT_FOUND
@@ -119,9 +100,9 @@ fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().collect()
 }
 
-/// A name `openat` may pass to Windows as one component: not empty, `..`, a stream, a separator, NUL, or a name Win32
-/// would read differently (a trailing dot or space; a device name such as `CON` or `nul.txt`, which NT would create
-/// as a file that no Win32 program can open by its path).
+/// Refuses what Windows would read as something else: a stream (`:`), a separator, NUL, a trailing
+/// dot or space, or a device name such as `CON` or `nul.txt`, which NT would create as a file that
+/// no Win32 program can open by its path.
 fn valid_name(name: &[u16]) -> bool {
     if super::os::reserved_name(&String::from_utf16_lossy(name)) {
         return false;
@@ -139,7 +120,7 @@ fn valid_name(name: &[u16]) -> bool {
     !matches!(name.last(), Some(&c) if c == dot || c == u16::from(b' '))
 }
 
-/// `NtCreateFile` of `name` (UTF-16, one component, or empty: `dir` itself) relative to `dir`.
+/// `name`: one component, or empty for `dir` itself.
 fn nt_open(
     dir: HANDLE,
     name: &[u16],
@@ -189,9 +170,9 @@ fn raw(h: BorrowedFd) -> HANDLE {
     h.as_raw_handle()
 }
 
-/// The access rights for `flags`. Every handle may read its attributes: [`openat`] asks each one for its reparse tag
-/// and [`fstat`] for its identity, which a write-only handle (`FILE_GENERIC_WRITE` has no `FILE_READ_ATTRIBUTES`)
-/// is refused — the file would be created and the open still fail.
+/// Every handle may read its attributes: [`openat`] and [`fstat`] ask for them, which a write-only
+/// handle (`FILE_GENERIC_WRITE` has no `FILE_READ_ATTRIBUTES`) is refused; the file would be
+/// created and the open still fail.
 fn access_of(flags: sys::c_int) -> u32 {
     FILE_READ_ATTRIBUTES | access_bits(flags)
 }
@@ -202,7 +183,7 @@ fn access_bits(flags: sys::c_int) -> u32 {
     }
     let read = FILE_GENERIC_READ | FILE_TRAVERSE;
     let write = if flags & O_APPEND != 0 {
-        // Without FILE_WRITE_DATA every write appends (as the standard library opens for append).
+        // Without FILE_WRITE_DATA every write appends.
         FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | READ_CONTROL
     } else {
         FILE_GENERIC_WRITE
@@ -229,7 +210,6 @@ fn disposition_of(flags: sys::c_int) -> u32 {
     }
 }
 
-/// The file attributes and reparse tag of an open handle.
 fn tag_info(h: BorrowedFd) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
     let mut info = FILE_ATTRIBUTE_TAG_INFO {
         FileAttributes: 0,
@@ -256,7 +236,7 @@ fn is_link(attributes: u32, tag: u32) -> bool {
     attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && tag & NAME_SURROGATE != 0
 }
 
-/// `openat(dir, name)`: `name` one component, or `.` for `dir` itself.
+/// `name`: one component, or `.` for `dir` itself.
 pub(super) fn openat(
     dir: BorrowedFd,
     name: &OsStr,
@@ -285,8 +265,7 @@ pub(super) fn openat(
         options | FILE_OPEN_REPARSE_POINT,
     )
     .map_err(|e| {
-        // An exclusive create fails on anything at the name with EEXIST, as open(2) does; NT reports an existing
-        // directory as STATUS_FILE_IS_A_DIRECTORY (the open asks for a non-directory file).
+        // NT reports an existing directory as STATUS_FILE_IS_A_DIRECTORY; open(2) says EEXIST.
         if exclusive && e.raw_os_error() == Some(sys::EISDIR) {
             errno(sys::EEXIST)
         } else {
@@ -300,11 +279,11 @@ pub(super) fn openat(
         return Ok(handle);
     }
     if is_link(info.FileAttributes, info.ReparseTag) {
-        // A link: refused where it must not be followed; else for the walk to read and follow (it passes
-        // O_NOFOLLOW on every step, so this is a caller opening a single name without it).
+        // A link: refused where it must not be followed; else for the walk to read and follow.
         return Err(errno(sys::ELOOP));
     }
-    // Another reparse point (a cloud placeholder): reopened from its own handle, its filter serving the data.
+    // Another reparse point (a cloud placeholder): reopened from its own handle, its filter serving
+    // the data.
     nt_open(
         raw(handle.as_fd()),
         &[],
@@ -318,7 +297,6 @@ pub(super) fn creates(flags: sys::c_int) -> bool {
     flags & O_CREAT != 0
 }
 
-/// Windows has no `openat2`.
 pub(super) fn openat2(
     _: BorrowedFd,
     _: &OsStr,
@@ -332,7 +310,7 @@ pub(super) fn probe_openat2() -> io::Result<()> {
     Err(errno(sys::ENOSYS))
 }
 
-/// Opens an absolute path as it is (the root itself, a dropped item's folder).
+/// As it is, not beneath a root: for the root itself and a dropped item's folder.
 pub fn open_path(path: &Path, flags: sys::c_int) -> io::Result<OwnedFd> {
     let mut options = std::fs::OpenOptions::new();
     options
@@ -358,10 +336,7 @@ pub fn open_path(path: &Path, flags: sys::c_int) -> io::Result<OwnedFd> {
     Ok(file.into())
 }
 
-/// 100 ns ticks between 1601-01-01 (FILETIME) and 1970-01-01.
-const EPOCH_TICKS: i64 = 116_444_736_000_000_000;
-
-/// `fstat` of an open handle (also an `O_PATH` one): a link (name-surrogate reparse point) is `S_IFLNK`.
+/// A name-surrogate reparse point is `S_IFLNK`.
 pub fn fstat(fd: BorrowedFd) -> io::Result<sys::stat> {
     // SAFETY: plain data, filled by the call.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
@@ -403,17 +378,16 @@ pub fn fstat(fd: BorrowedFd) -> io::Result<sys::stat> {
     })
 }
 
-/// `lstat` of `name` in `dir` (a link is described itself).
+/// A link is described itself.
 pub fn lstat_at(dir: BorrowedFd, name: &OsStr) -> io::Result<sys::stat> {
     fstat(openat(dir, name, O_PATH | O_NOFOLLOW, 0)?.as_fd())
 }
 
-/// Opens `name` in `dir` without following a link there.
 pub fn open_child(dir: BorrowedFd, name: &OsStr, flags: sys::c_int) -> io::Result<OwnedFd> {
     openat(dir, name, flags | O_NOFOLLOW, 0)
 }
 
-/// Creates file `name` in `dir` exclusively (never through a link).
+/// Exclusively, never through a link.
 pub fn create_new(
     dir: BorrowedFd,
     name: &OsStr,
@@ -423,8 +397,8 @@ pub fn create_new(
     openat(dir, name, flags | O_CREAT | O_EXCL | O_NOFOLLOW, mode)
         .map(File::from)
         .map_err(|e| {
-            // A folder in the name's place is reported as `ERROR_DIRECTORY_NOT_SUPPORTED` (the create asks for a
-            // non-directory file); it is something there all the same, `EEXIST` as `O_EXCL` gives on Unix.
+            // A folder in the name's place is reported as `ERROR_DIRECTORY_NOT_SUPPORTED`; `O_EXCL`
+            // gives `EEXIST`.
             if e.raw_os_error() == Some(sys::EISDIR) {
                 errno(sys::EEXIST)
             } else {
@@ -433,7 +407,7 @@ pub fn create_new(
         })
 }
 
-/// Creates directory `name` in `dir` (no permission bits on Windows).
+/// No permission bits on Windows.
 pub fn mkdir_at(dir: BorrowedFd, name: &OsStr, _mode: sys::mode_t) -> io::Result<()> {
     let name = wide(name);
     if !valid_name(&name) {
@@ -449,7 +423,7 @@ pub fn mkdir_at(dir: BorrowedFd, name: &OsStr, _mode: sys::mode_t) -> io::Result
     .map(drop)
 }
 
-/// The entry `name` in `dir` itself (a link not followed), opened for `access`.
+/// A link is not followed.
 fn entry(dir: BorrowedFd, name: &OsStr, access: u32, options: u32) -> io::Result<OwnedHandle> {
     let name = wide(name);
     if !valid_name(&name) {
@@ -464,10 +438,8 @@ fn entry(dir: BorrowedFd, name: &OsStr, access: u32, options: u32) -> io::Result
     )
 }
 
-/// A `FILE_RENAME_INFORMATION` / `FILE_LINK_INFORMATION` buffer: flags (or the replace boolean), the target
-/// directory's handle and the new name, in a buffer aligned for the structure. Its length is never below the
-/// structure's own size: NT refuses a shorter one (`STATUS_INFO_LENGTH_MISMATCH`), which a one-character name (the
-/// header and two bytes, 22 of the structure's 24) would otherwise be.
+/// A buffer aligned for the structure and never shorter than it: NT refuses a shorter one
+/// (`STATUS_INFO_LENGTH_MISMATCH`), which a one-character name would otherwise be.
 fn name_info(flags: u32, dir: HANDLE, name: &[u16]) -> io::Result<(Vec<u64>, u32)> {
     let header = std::mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
     let size = (header + name.len() * 2).max(std::mem::size_of::<FILE_RENAME_INFORMATION>());
@@ -503,7 +475,7 @@ fn set_info(h: &OwnedHandle, buf: &mut [u64], len: u32, class: i32) -> NTSTATUS 
     }
 }
 
-/// Whether an `…Ex` information class is missing (an older Windows, FAT) and the plain one should be tried.
+/// An older Windows, or FAT: the plain class should be tried.
 fn unsupported(status: NTSTATUS) -> bool {
     matches!(
         status,
@@ -514,7 +486,6 @@ fn unsupported(status: NTSTATUS) -> bool {
     )
 }
 
-/// Renames `from` in `from_dir` to `to` in `to_dir`; `noreplace` never replaces an existing `to`.
 pub fn rename_at(
     from_dir: BorrowedFd,
     from: &OsStr,
@@ -542,7 +513,7 @@ pub fn rename_at(
     check(set_info(&h, &mut buf, len, FileRenameInformation))
 }
 
-/// Makes `to` in `to_dir` a hard link to `from` in `from_dir` (a link at `from` is linked itself); never replaces.
+/// A link at `from` is linked itself; never replaces.
 pub fn link_at(
     from_dir: BorrowedFd,
     from: &OsStr,
@@ -553,7 +524,7 @@ pub fn link_at(
     if !valid_name(&to) {
         return Err(errno(sys::EINVAL));
     }
-    // FILE_WRITE_ATTRIBUTES, as CreateHardLinkW opens the existing file: a new name changes its link count.
+    // As CreateHardLinkW opens the existing file: a new name changes its link count.
     let h = entry(from_dir, from, FILE_WRITE_ATTRIBUTES, 0)?;
     let _ = std::mem::size_of::<FILE_LINK_INFORMATION>();
     let (mut buf, len) = name_info(FILE_LINK_POSIX_SEMANTICS, raw(to_dir), &to)?;
@@ -565,7 +536,7 @@ pub fn link_at(
     check(set_info(&h, &mut buf, len, FileLinkInformation))
 }
 
-/// Removes `name` in `dir`: an empty directory when `is_dir`, else a file or link (a link to a directory included).
+/// An empty directory when `is_dir`, else a file or link (a link to a directory included).
 pub fn remove_at(dir: BorrowedFd, name: &OsStr, is_dir: bool) -> io::Result<()> {
     let h = entry(
         dir,
@@ -598,7 +569,7 @@ pub fn remove_at(dir: BorrowedFd, name: &OsStr, is_dir: bool) -> io::Result<()> 
     if !unsupported(status) {
         return check(status);
     }
-    let mut plain = FILE_DISPOSITION_INFORMATION { DeleteFile: true };
+    let mut plain = FILE_DISPOSITION_INFORMATION { DeleteFile: 1 };
     // SAFETY: as above.
     check(unsafe {
         NtSetInformationFile(
@@ -611,13 +582,13 @@ pub fn remove_at(dir: BorrowedFd, name: &OsStr, is_dir: bool) -> io::Result<()> 
     })
 }
 
-/// Creating a symbolic link needs a privilege (or Developer Mode) on Windows: not offered.
+/// Needs a privilege or Developer Mode on Windows: not offered.
 pub fn symlink_at(_target: &Path, _dir: BorrowedFd, _name: &OsStr) -> io::Result<()> {
     Err(errno(sys::EOPNOTSUPP))
 }
 
-/// The target of link `name` in `dir` (`""`: `dir` is the link's own handle): a symbolic link's text (relative, or the
-/// absolute path it names), a junction's or mount point's absolute path. Another reparse point is `EINVAL`.
+/// `name` may be `""` when `dir` is the link's own handle. A junction gives an absolute path;
+/// another reparse point is `EINVAL`.
 pub fn readlink_at(dir: BorrowedFd, name: &OsStr) -> io::Result<PathBuf> {
     let own;
     let h = if name.is_empty() {
@@ -653,7 +624,7 @@ pub fn readlink_at(dir: BorrowedFd, name: &OsStr) -> io::Result<PathBuf> {
     parse_reparse(&buf[..len as usize])
 }
 
-/// The path in a `REPARSE_DATA_BUFFER` of a symbolic link or a mount point.
+/// `data`: a `REPARSE_DATA_BUFFER` of a symbolic link or a mount point.
 fn parse_reparse(data: &[u8]) -> io::Result<PathBuf> {
     let u16_at = |i: usize| -> io::Result<u16> {
         data.get(i..i + 2)
@@ -666,7 +637,8 @@ fn parse_reparse(data: &[u8]) -> io::Result<PathBuf> {
             .try_into()
             .unwrap_or_default(),
     );
-    // Header: tag (4), data length (2), reserved (2); then the offsets and lengths of the two names (2 each).
+    // Header: tag (4), data length (2), reserved (2); then the offsets and lengths of the two names
+    // (2 each).
     let (subst_off, subst_len, print_off, print_len) =
         (u16_at(8)?, u16_at(10)?, u16_at(12)?, u16_at(14)?);
     let (path_buffer, relative) = match tag {
@@ -682,8 +654,8 @@ fn parse_reparse(data: &[u8]) -> io::Result<PathBuf> {
         IO_REPARSE_TAG_MOUNT_POINT => (16, false),
         _ => return Err(errno(sys::EINVAL)),
     };
-    // A relative link's text is its substitute name; an absolute one is read from its print name (`C:\…`, not the
-    // NT form `\??\C:\…`), falling back to the substitute name.
+    // An absolute link is read from its print name (`C:\…`), as the substitute name has the NT form
+    // `\??\C:\…`.
     let (off, len) = if relative || print_len == 0 {
         (subst_off, subst_len)
     } else {
@@ -694,13 +666,15 @@ fn parse_reparse(data: &[u8]) -> io::Result<PathBuf> {
         .get(start..start + usize::from(len))
         .ok_or_else(|| errno(sys::EINVAL))?;
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .as_chunks()
+        .0
+        .iter()
+        .map(|b| u16::from_le_bytes(*b))
         .collect();
     Ok(PathBuf::from(OsString::from_wide(&units)))
 }
 
-/// At most `max` entries of directory `dir` (without `.` and `..`), with their types; `stop` is polled every 1024.
+/// Without `.` and `..`; `stop` is polled every 1024.
 pub fn entries(dir: BorrowedFd, max: usize, stop: &dyn Fn() -> bool) -> io::Result<Entries> {
     let listing = nt_open(
         raw(dir),
@@ -774,12 +748,12 @@ pub fn entries(dir: BorrowedFd, max: usize, stop: &dyn Fn() -> bool) -> io::Resu
     }
 }
 
-/// NTFS journals directory changes; nothing to flush (callers ignore the result anyway).
+/// NTFS journals directory changes: nothing to flush.
 pub fn sync_dir(_dir: BorrowedFd) -> io::Result<()> {
     Ok(())
 }
 
-/// Windows keeps no Unix permission bits: Kodare's private files live in per-user folders, private by their ACL.
+/// Windows keeps no Unix permission bits: Kodare's private files are private by their folder's ACL.
 pub fn fchmod(_fd: BorrowedFd, _mode: sys::mode_t) -> io::Result<()> {
     Ok(())
 }

@@ -1,23 +1,25 @@
 #!/usr/bin/env bash
-# Writes the man pages of Kodare's four commands (TASK-000095) into src-tauri/man/<command>.1 from each command's own
-# --help, so `man kodare-task` says what `kodare-task --help` says. The packages install them (tauri.conf.json, RPM
-# and .deb: /usr/share/man/man1); build/install-local.sh copies them to ~/.local/share/man/man1. The pages are
-# committed; a test in each crate (tests/man_page.rs) fails when a --help changed and this was not run again.
+# Writes the man pages of Kodare's five commands into src-tauri/man/<command>.1 from each command's own --help. The pages
+# are committed. A test (man_page) fails when the --help of kodare-task or kodare-decision changed and this was not run
+# again; nothing checks the other three.
 #
 #   build/man.sh            # builds the debug binaries (cargo -j 4) and writes the pages
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo/src-tauri"
-cargo build -q -j 4 -p kodare --bin kodare --bin kodare-statusline -p kodare-decision -p kodare-task
+cargo build -q -j 4 -p kodare --bin kodare --bin kodare-statusline --bin kodare-service \
+  -p kodare-decision --bin kodare-decision -p kodare-task --bin kodare-task
 
 # <command>|<what it is, for NAME>
-pages='kodare|a Linux IDE built around Claude Code
-kodare-decision|Claude Code'"'"'s side of Kodare'"'"'s decision protocol
-kodare-task|Claude Code'"'"'s side of a project'"'"'s task list in Kodare
-kodare-statusline|Kodare'"'"'s statusline and hook helper for Claude Code'
+pages='kodare|a desktop IDE built around Claude Code
+kodare-decision|the agent'"'"'s side of Kodare'"'"'s decision protocol
+kodare-task|the agent'"'"'s side of a project'"'"'s task list in Kodare
+kodare-statusline|Kodare'"'"'s statusline and hook helper for the agents it starts
+kodare-service|the process that holds Kodare'"'"'s terminals when it is turned on'
 all=$(cut -d'|' -f1 <<<"$pages")
 
-# roff in a no-fill block: backslashes as \e, a leading . or ' guarded with \&, hyphens as \- (ASCII in copies).
+# In a no-fill block: backslashes as \e, a leading . or ' guarded with \&, hyphens as \- (ASCII in
+# copies).
 roff() { sed -e 's/\\/\\e/g' -e 's/-/\\-/g' -e "s/^\([.']\)/\\\\\&\1/"; }
 
 while IFS='|' read -r cmd what; do

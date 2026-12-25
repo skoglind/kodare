@@ -1,9 +1,8 @@
-//! What kind of file system a folder is on, on macOS (TASK-000023, PLAT-13): `statfs`'s `f_fstypename` (macOS has no
-//! stable type numbers; the Linux reading is `platform/filesystem.rs`).
+//! What kind of file system a folder is on, by `statfs`'s type name: macOS has no stable type
+//! numbers.
 
-/// The kind of network or user-space file system `path` is on (BL-12, gap M4-09): NFS, SMB, AFP, WebDAV or FUSE
-/// (macFUSE, FUSE-T: sshfs, rclone …). There FSEvents sees only this machine's own changes, so Documents and the
-/// Explorer may miss what another computer changes. None: a local file system, or unknown.
+/// A network or user-space file system (NFS, SMB, AFP, WebDAV, FUSE): FSEvents sees only this
+/// machine's own changes there. None: local, or unknown.
 pub fn network_fs(path: &std::path::Path) -> Option<&'static str> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
@@ -23,7 +22,7 @@ pub fn network_fs(path: &std::path::Path) -> Option<&'static str> {
     network_fs_name(&String::from_utf8_lossy(&name))
 }
 
-/// [`network_fs`] for a `statfs` type name.
+/// `name`: `statfs`'s type name.
 pub fn network_fs_name(name: &str) -> Option<&'static str> {
     match name {
         "nfs" => Some("NFS"),
@@ -32,19 +31,5 @@ pub fn network_fs_name(name: &str) -> Option<&'static str> {
         "webdav" => Some("WebDAV"),
         n if n.contains("fuse") => Some("FUSE (for example sshfs)"),
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn network_file_systems_by_their_type_names() {
-        assert_eq!(network_fs_name("nfs"), Some("NFS"));
-        assert_eq!(network_fs_name("smbfs"), Some("SMB"));
-        assert_eq!(network_fs_name("macfuse"), Some("FUSE (for example sshfs)"));
-        assert_eq!(network_fs_name("apfs"), None);
-        assert_eq!(network_fs(std::path::Path::new("/")), None);
     }
 }

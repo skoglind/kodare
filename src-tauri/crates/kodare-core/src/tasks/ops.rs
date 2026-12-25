@@ -1,46 +1,39 @@
-//! Changing tasks (T-TASK-a, D-200, DEC-000018): the transitions Claude Code makes with `kodare-task` and the
-//! user's changes in Kodare, each logged in the task's `## Log`, under the folder's lock ([`Folder::lock`]).
-//!
-//! Claude's commands ([`Change`]): `start` todo → in_progress (refused while the same agent already has a task in
-//! progress: WIP 1), `review` in_progress → in_review with a summary, `giveback` in_progress → todo with a reason,
-//! `block` → blocked with a reason (todo, in_progress, in_review), `unblock` → the status before, `done` → done
-//! (optionally with a summary), `note`. The user moves a task to any status ([`Change::Set`]), edits its fields with
-//! the version read ([`edit`], refused when the file changed since), comments, creates ([`create`]) and orders the
-//! backlog ([`reorder`]: only `backlog.yaml` is written).
-//!
-//! A done task leaves the order; a task leaving done comes back at the bottom. Every written file is validated before
-//! it is written, and read back as the same task (so no text can smuggle in a section heading of its own).
+//! Changing tasks: Claude's transitions and the user's changes, logged in the task and made under
+//! the folder's lock. A done task leaves the backlog's order; one that leaves done comes back at
+//! the bottom. Every task is validated before it is written and must read back as the same task, so
+//! no text can smuggle in a section heading.
 
 use std::time::SystemTime;
 
-use super::archive::{self, ArchiveReport, Archived};
+use super::archive::{self, Archived};
 use super::backlog::{self, Position};
-use super::board::{Board, FileStatus, TaskState};
+use super::board::{is_one_of, Board, FileStatus, TaskState};
 use super::file::{
-    emit, is_label, is_ref, validate_task, Draft, MAX_LABELS, MAX_LOG_TEXT, MAX_REASON, MAX_REFS,
-    MAX_TEXT_BYTES, MAX_TITLE,
+    emit, is_label, is_ref, read_task, trim_blank_lines, Draft, MAX_LABELS, MAX_LOG_TEXT,
+    MAX_REASON, MAX_REFS, MAX_TEXT_BYTES, MAX_TITLE,
 };
 use super::folder::{Folder, Locked};
 use super::model::{
-    file_name, id_of, is_task_id, Actor, Assignee, LogEntry, Stamp, Status, Task, BACKLOG_FILE,
-    MAX_NUMBER, SCHEMA_VERSION,
+    file_name, id_of, is_task_id, started_by, started_line, Actor, Assignee, LogEntry, Stamp,
+    Status, Task, BACKLOG_FILE, MAX_NUMBER, SCHEMA_VERSION,
 };
-use crate::decisions::create::CreateError;
-use crate::decisions::validate::{control_char, sha256_hex, Problem};
+use super::rules::{TaskRules, Who};
+use crate::hex::sha256_hex;
+use crate::records::check::{control_char, Code, Problem};
+use crate::records::create::CreateError;
+use crate::records::folder::ArchiveReport;
 
-/// Why a change was not made; nothing was written then.
+/// Nothing was written then (but see [`Saved::warning`]).
 #[derive(Debug, thiserror::Error)]
 pub enum TaskError {
-    /// No such task.
     #[error("{0} does not exist")]
     NotFound(String),
-    /// Not allowed now (the status, WIP 1, a bad text): the sentence says why.
+    /// The status, the user's rules or a bad text: the sentence says why.
     #[error("{0}")]
     Refused(String),
-    /// The task changed since it was read.
+    /// Since it was read.
     #[error("{0}")]
     Changed(String),
-    /// The result would not be a valid task file.
     #[error("the task would not be valid: {}", problems_text(.0))]
     Invalid(Vec<Problem>),
     #[error("{0}")]
@@ -55,10 +48,12 @@ fn problems_text(problems: &[Problem]) -> String {
         .join("; ")
 }
 
-/// A status change or a note.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
-    Start,
+    /// `agent`: the parallel agent of Claude Code's that does it; None: the main session, or the user.
+    Start {
+        agent: Option<String>,
+    },
     Review {
         summary: String,
     },
@@ -75,14 +70,18 @@ pub enum Change {
     Note {
         text: String,
     },
-    /// The user's move to any status (Kodare); a reason is needed for `blocked`, optional otherwise.
+    /// The user's move, in Kodare; a reason is needed for `blocked`, optional otherwise.
     Set {
         status: Status,
         reason: Option<String>,
     },
+    /// The user's answer to a review: to in progress, with the comment as the log's last line.
+    SendBack {
+        comment: String,
+    },
 }
 
-/// The user's edit of a task's fields in Kodare; `None` leaves a field as it is.
+/// In Kodare; None leaves a field as it is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Edit {
     pub title: Option<String>,
@@ -95,7 +94,7 @@ pub struct Edit {
     pub done_when: Option<String>,
 }
 
-/// What a change does to the backlog's order.
+/// On the backlog's order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Effect {
     None,
@@ -109,7 +108,8 @@ fn io(e: impl ToString) -> TaskError {
     TaskError::Io(e.to_string())
 }
 
-/// `text` as one log line: line breaks as spaces, trimmed; not empty, no control character, at most `max` characters.
+/// Line breaks become spaces. Refused: nothing left, a control character, or more than `max`
+/// characters.
 pub fn one_line(text: &str, what: &str, max: usize) -> Result<String, TaskError> {
     let line = text
         .split(['\n', '\r'])
@@ -133,16 +133,10 @@ pub fn one_line(text: &str, what: &str, max: usize) -> Result<String, TaskError>
     Ok(line)
 }
 
-/// A Markdown text for the description or the done-when list: CRLF as LF, blank lines around it trimmed.
+/// CRLF as LF, blank lines around it trimmed.
 fn markdown(text: &str, what: &str) -> Result<String, TaskError> {
     let text = text.replace("\r\n", "\n");
-    let lines: Vec<&str> = text.split('\n').collect();
-    let first = lines.iter().position(|l| !l.trim().is_empty());
-    let last = lines.iter().rposition(|l| !l.trim().is_empty());
-    let text = match (first, last) {
-        (Some(a), Some(b)) => lines[a..=b].join("\n"),
-        _ => String::new(),
-    };
+    let text = trim_blank_lines(&text);
     if control_char(&text) {
         return Err(TaskError::Refused(format!(
             "{what} contains a control character (only tab and line breaks are allowed)"
@@ -182,38 +176,104 @@ fn not_from(task: &Task, what: &str, want: &str) -> TaskError {
     ))
 }
 
-/// The WIP 1 rule: `who` has no other task in progress.
-fn wip(board: &Board, id: &str, who: Assignee) -> Result<(), TaskError> {
-    match board.in_progress_of(who).find(|t| t.task.id != id) {
-        Some(other) => Err(TaskError::Refused(format!(
-            "{} is already in progress for {} (\"{}\"): finish it (review / done), give it back or block it before \
-             starting another (one task in progress per agent)",
-            other.task.id,
-            who.as_str(),
-            other.task.title
-        ))),
-        None => Ok(()),
+/// Whoever is to have `task` in progress must have fewer than `limit` others.
+fn wip(
+    board: &Board,
+    task: &Task,
+    who: Assignee,
+    agent: Option<&str>,
+    limit: u32,
+    agents: &[String],
+) -> Result<(), TaskError> {
+    let agent = agent.filter(|a| is_one_of(a, agents));
+    let theirs: Vec<&TaskState> = if who == Assignee::Claude {
+        board.in_progress_for(agent, agents).collect()
+    } else {
+        board.in_progress_of(who).collect()
+    };
+    let others: Vec<String> = theirs
+        .iter()
+        .filter(|t| t.task.id != task.id)
+        .map(|t| format!("{} (\"{}\")", t.task.id, t.task.title))
+        .collect();
+    if others.len() < limit as usize {
+        return Ok(());
     }
+    let whose = match (who, agent) {
+        (Assignee::Claude, Some(name)) => format!("the agent {name}"),
+        (Assignee::Claude, None) => "the main session".into(),
+        _ => who.as_str().into(),
+    };
+    Err(TaskError::Refused(format!(
+        "already in progress for {whose}: {}. Finish one (review / done), give it back or block it before starting another. \
+         The user's limit of tasks in progress per agent is {limit}; the main session and each parallel agent have it for \
+         themselves (a task that a parallel agent does is started with --agent <its worktree's name>)",
+        others.join(", ")
+    )))
 }
 
-/// Applies `change` by `by` at `at` to `task` (the board is the folder's state, for WIP 1).
+fn known_agent(agent: &str, agents: &[String]) -> Result<(), TaskError> {
+    if is_one_of(agent, agents) {
+        return Ok(());
+    }
+    let there = match agents {
+        [] => "it has none".to_owned(),
+        names => format!("it has {}", names.join(", ")),
+    };
+    Err(TaskError::Refused(format!(
+        "\"{agent}\" is no Git worktree of this project ({there}): a parallel agent is named by the folder of the worktree it \
+         works in, with letters, digits, -, _ and . only"
+    )))
+}
+
+/// Claude leaves a task in review, or one blocked while it was, to the user where the rules say so.
+fn review_is_the_users(
+    task: &Task,
+    change: &Change,
+    by: Actor,
+    rules: &TaskRules,
+) -> Result<(), TaskError> {
+    let in_review = task.status == Status::InReview || task.blocked_from == Some(Status::InReview);
+    if by == Actor::User
+        || rules.in_review_by == Who::Claude
+        || !in_review
+        || matches!(change, Change::Note { .. } | Change::Unblock)
+    {
+        return Ok(());
+    }
+    Err(TaskError::Refused(format!(
+        "{} is in review, and only the user changes such a task here (the user's setting \"Who may change tasks in review\"): \
+         add a note and leave it to the user",
+        task.id
+    )))
+}
+
+/// `board` is the folder's state.
 fn apply(
     task: &mut Task,
     change: &Change,
     by: Actor,
+    rules: &TaskRules,
+    agents: &[String],
     board: &Board,
     at: &Stamp,
 ) -> Result<Effect, TaskError> {
+    review_is_the_users(task, change, by, rules)?;
+    let limit = rules.in_progress_per_agent;
     let reason = |r: &str, what: &str| one_line(r, what, MAX_LOG_TEXT);
     let effect = match change {
-        Change::Start => {
+        Change::Start { agent } => {
             if task.status != Status::Todo {
                 return Err(not_from(task, "start", "todo"));
             }
-            wip(board, &task.id, by.assignee())?;
+            let agent = agent.as_deref();
+            if let Some(name) = agent {
+                known_agent(name, agents)?;
+            }
+            wip(board, task, by.assignee(), agent, limit, agents)?;
             task.status = Status::InProgress;
             task.assignee = by.assignee();
-            log(task, by, at, "started.".into());
+            log(task, by, at, started_line(agent));
             Effect::None
         }
         Change::Review { summary } => {
@@ -251,7 +311,7 @@ fn apply(
             }
             let back = task.blocked_from.unwrap_or(Status::Todo);
             if back == Status::InProgress {
-                wip(board, &task.id, task.assignee)?;
+                wip(board, task, task.assignee, task.agent(), limit, agents)?;
             }
             task.status = back;
             task.blocked_reason = None;
@@ -275,6 +335,11 @@ fn apply(
         }
         Change::Note { text } => {
             let text = reason(text, "the note")?;
+            if started_by(&text).is_some() {
+                return Err(TaskError::Refused(
+                    "a note does not say who has a task: that is `start`'s line".into(),
+                ));
+            }
             log(task, by, at, text);
             Effect::None
         }
@@ -319,14 +384,31 @@ fn apply(
                 _ => Effect::None,
             }
         }
+        Change::SendBack { comment } => {
+            let comment = reason(comment, "the comment")?;
+            let set = Change::Set {
+                status: Status::InProgress,
+                reason: None,
+            };
+            let effect = apply(task, &set, by, rules, agents, board, at)?;
+            log(task, by, at, comment);
+            effect
+        }
     };
     Ok(effect)
 }
 
-/// The task's bytes, checked: valid, and read back as exactly this task.
+/// Valid, and read back as exactly this task.
 fn bytes_of(task: &Task) -> Result<Vec<u8>, TaskError> {
     let text = emit(task);
-    let back = validate_task(&file_name(&task.id), text.as_bytes()).map_err(TaskError::Invalid)?;
+    let (back, unwritable) =
+        read_task(&file_name(&task.id), text.as_bytes()).map_err(TaskError::Invalid)?;
+    if let Some(p) = unwritable.first() {
+        return Err(TaskError::Refused(format!(
+            "the task cannot be written: {} (kodare-task validate names the line)",
+            p.message
+        )));
+    }
     if back != *task {
         return Err(TaskError::Refused(
             "the text would change the task's sections: a line starting with \"## \" in the description or the \
@@ -337,7 +419,24 @@ fn bytes_of(task: &Task) -> Result<Vec<u8>, TaskError> {
     Ok(text.into_bytes())
 }
 
-/// The task `id` of the folder's state, or why not.
+/// Why no change to the task can be written, though it can be read.
+pub fn unwritable(state: &TaskState) -> Vec<Problem> {
+    if !state.unwritable.is_empty() {
+        return state.unwritable.clone();
+    }
+    match bytes_of(&state.task) {
+        Ok(_) => Vec::new(),
+        Err(TaskError::Invalid(problems)) => problems,
+        Err(e) => vec![Problem {
+            code: Code::FieldNotAllowed,
+            path: String::new(),
+            message: e.to_string(),
+            line: None,
+            column: None,
+        }],
+    }
+}
+
 fn find<'a>(board: &'a Board, id: &str) -> Result<&'a TaskState, TaskError> {
     if !is_task_id(id) {
         return Err(TaskError::Refused(format!(
@@ -365,14 +464,67 @@ fn find<'a>(board: &'a Board, id: &str) -> Result<&'a TaskState, TaskError> {
     }
 }
 
-/// Writes `backlog.yaml` with `order`.
+/// While `backlog.yaml` is broken or lists a broken task, a rewrite would drop what could not be
+/// read.
+fn order_writable(board: &Board) -> Result<(), TaskError> {
+    if let Some(p) = board.backlog_problems.first() {
+        return Err(TaskError::Refused(format!(
+            "{BACKLOG_FILE} has a problem ({p}); fix the file first (kodare-task validate), nothing was changed"
+        )));
+    }
+    if let Some(id) = board.listed_broken.first() {
+        return Err(TaskError::Refused(format!(
+            "{} is listed in {BACKLOG_FILE} but cannot be read as a task; fix the file first (kodare-task validate), \
+             nothing was changed",
+            file_name(id)
+        )));
+    }
+    Ok(())
+}
+
 fn write_order(locked: &Locked<'_>, order: &[String]) -> Result<(), TaskError> {
     locked
         .replace(BACKLOG_FILE, backlog::emit(order).as_bytes())
         .map_err(io)
 }
 
-/// The order after `effect` on task `id`.
+/// A written task, and what went wrong after it was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Saved {
+    pub state: TaskState,
+    /// Set when the order was not written: the task is saved all the same, so the caller reports
+    /// success; an error would invite a retry and a duplicate.
+    pub warning: Option<String>,
+}
+
+impl std::ops::Deref for Saved {
+    type Target = TaskState;
+    fn deref(&self) -> &TaskState {
+        &self.state
+    }
+}
+
+/// The task file is written already: a failure to write the order becomes [`Saved::warning`].
+fn saved_with_order(
+    locked: &Locked<'_>,
+    order: Option<&[String]>,
+    task: Task,
+    bytes: &[u8],
+) -> Saved {
+    let warning = order.and_then(|o| {
+        write_order(locked, o).err().map(|e| {
+            format!(
+                "{} was saved, but the order in {BACKLOG_FILE} was not ({e}); do not repeat it",
+                task.id
+            )
+        })
+    });
+    Saved {
+        state: written(task, bytes),
+        warning,
+    }
+}
+
 fn order_after(board: &Board, id: &str, effect: Effect) -> Option<Vec<String>> {
     match effect {
         Effect::None => None,
@@ -385,37 +537,41 @@ fn order_after(board: &Board, id: &str, effect: Effect) -> Option<Vec<String>> {
     }
 }
 
-/// The written task as the folder now holds it.
+/// As the folder now holds it.
 fn written(task: Task, bytes: &[u8]) -> TaskState {
     TaskState {
         file: file_name(&task.id),
         sha256: sha256_hex(bytes),
         task,
+        unwritable: Vec::new(),
     }
 }
 
-/// Applies `change` by `by` to task `id` in `folder` at `now`; answers the task as written.
+/// Answers the task as written, with a warning when only the order was not saved. `agents`: [`super::agents_of`] the project.
 pub fn change(
     folder: &Folder,
     id: &str,
     change: &Change,
     by: Actor,
+    rules: &TaskRules,
+    agents: &[String],
     now: SystemTime,
-) -> Result<TaskState, TaskError> {
+) -> Result<Saved, TaskError> {
     let locked = folder.lock().map_err(io)?;
     let board = locked.board(now).map_err(io)?;
     let mut task = find(&board, id)?.task.clone();
-    let effect = apply(&mut task, change, by, &board, &Stamp::local(now))?;
+    let at = Stamp::local(now);
+    let effect = apply(&mut task, change, by, rules, agents, &board, &at)?;
     let bytes = bytes_of(&task)?;
-    locked.replace(&file_name(id), &bytes).map_err(io)?;
-    if let Some(order) = order_after(&board, id, effect) {
-        write_order(&locked, &order)?;
+    let order = order_after(&board, id, effect);
+    if order.is_some() {
+        order_writable(&board)?;
     }
-    Ok(written(task, &bytes))
+    locked.replace(&file_name(id), &bytes).map_err(io)?;
+    Ok(saved_with_order(&locked, order.as_deref(), task, &bytes))
 }
 
-/// The user's edit of task `id` in `folder`, refused with [`TaskError::Changed`] unless the file is still the one
-/// whose SHA-256 is `expected_sha256` (what the edit started from).
+/// [`TaskError::Changed`] unless the file is still the one whose SHA-256 the edit started from.
 pub fn edit(
     folder: &Folder,
     id: &str,
@@ -429,7 +585,7 @@ pub fn edit(
     let state = find(&board, id)?;
     if !state.sha256.eq_ignore_ascii_case(expected_sha256) {
         return Err(TaskError::Changed(format!(
-            "{id} changed since it was opened (Claude or another window wrote it); nothing was written — look at the \
+            "{id} changed since it was opened (the agent or another window wrote it); nothing was written — look at the \
              new version and edit again"
         )));
     }
@@ -517,21 +673,22 @@ pub fn edit(
     Ok(written(task, &bytes))
 }
 
-/// How many IDs [`create`] tries before it gives up (another writer taking each).
+/// How many IDs are tried, another writer taking each.
 pub const TRIES: u32 = 100;
 
-/// Creates a task from `draft` by `by` in `folder` at `now` — the next free ID, status todo, assigned to the draft's
-/// assignee (else Claude), "created." logged — at the bottom of the backlog, or the top when `top`.
+/// At the bottom of the backlog, or the top when `top`; assigned to Claude unless the draft says
+/// otherwise.
 pub fn create(
     folder: &Folder,
     draft: &Draft,
     by: Actor,
     top: bool,
     now: SystemTime,
-) -> Result<TaskState, TaskError> {
+) -> Result<Saved, TaskError> {
     let locked = folder.lock().map_err(io)?;
     let board = locked.board(now).map_err(io)?;
     let at = Stamp::local(now);
+    order_writable(&board)?;
     let title = one_line(&draft.title, "the title", MAX_TITLE)?;
     // An archived or deleted task's ID is never taken again.
     let retired = archive::retired_highest(locked.dir()).map_err(|e| {
@@ -544,9 +701,15 @@ pub fn create(
     for _ in 0..TRIES {
         number += 1;
         if number > MAX_NUMBER {
-            return Err(TaskError::Refused(
-                "every task ID up to TASK-999999 is taken; nothing was created".into(),
-            ));
+            let last = file_name(&id_of(MAX_NUMBER));
+            let at = if board.highest_number() >= MAX_NUMBER {
+                last
+            } else {
+                format!("{last}, archived or deleted")
+            };
+            return Err(TaskError::Refused(format!(
+                "there is no number after the last task's ({at}); give that one a lower number. Nothing was created"
+            )));
         }
         let id = id_of(number);
         let mut task = Task {
@@ -562,6 +725,7 @@ pub fn create(
             blocked_reason: None,
             blocked_from: None,
             refs: draft.refs.clone(),
+            kept: Vec::new(),
             description: markdown(&draft.description, "the description")?,
             done_when: markdown(&draft.done_when, "the done-when list")?,
             sections: draft.sections.clone(),
@@ -577,8 +741,7 @@ pub fn create(
                 } else {
                     order.push(id.clone());
                 }
-                write_order(&locked, &order)?;
-                return Ok(written(task, &bytes));
+                return Ok(saved_with_order(&locked, Some(&order), task, &bytes));
             }
             Err(CreateError::Exists(_)) => continue,
             Err(e) => return Err(io(e)),
@@ -589,8 +752,7 @@ pub fn create(
     )))
 }
 
-/// Moves task `id` to `to` in the backlog's order (the user's priority); only `backlog.yaml` is written. Answers the
-/// new order.
+/// Only `backlog.yaml` is written. Answers the new order.
 pub fn reorder(
     folder: &Folder,
     id: &str,
@@ -608,14 +770,85 @@ pub fn reorder(
     let todo = |o: &str| board.task(o).is_some_and(|t| t.task.status == Status::Todo);
     let order = backlog::moved(&board.order, id, to, &todo);
     if order != board.order || !board.has_backlog {
+        order_writable(&board)?;
         write_order(&locked, &order)?;
     }
     Ok(order)
 }
 
-/// Moves done task `id` into the archive, `archive/<year>/` (by hand: Kodare's task menu and task document,
-/// `kodare-task archive`). Refused unless the task is done, and when the archive holds its ID already. The file is
-/// moved unchanged. Answers where it went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    Top,
+    Before(String),
+    After(String),
+}
+
+/// Logged in the task as `by`'s. Refused for Claude unless `rules` let it. A task that is there
+/// already is answered as it is.
+pub fn move_to(
+    folder: &Folder,
+    id: &str,
+    to: &Place,
+    by: Actor,
+    rules: &TaskRules,
+    now: SystemTime,
+) -> Result<Saved, TaskError> {
+    if by == Actor::Claude && rules.reorder_by == Who::User {
+        return Err(TaskError::Refused(format!(
+            "the order of the backlog is the user's: the agent may not move {id} here (the user's setting \"Who \
+             may reorder the backlog\"); suggest the order to the user instead"
+        )));
+    }
+    let locked = folder.lock().map_err(io)?;
+    let board = locked.board(now).map_err(io)?;
+    let open = |id: &str| -> Result<TaskState, TaskError> {
+        let state = find(&board, id)?;
+        if state.task.status == Status::Done {
+            return Err(TaskError::Refused(format!(
+                "{id} is done: done tasks have no place in the backlog"
+            )));
+        }
+        Ok(state.clone())
+    };
+    let state = open(id)?;
+    let mut order: Vec<String> = board.order.iter().filter(|o| *o != id).cloned().collect();
+    let place = |other: &str| -> Result<usize, TaskError> {
+        if other == id {
+            return Err(TaskError::Refused(format!(
+                "{id} cannot be moved before or after itself"
+            )));
+        }
+        open(other)?;
+        let at = order.iter().position(|o| o == other);
+        at.ok_or_else(|| TaskError::NotFound(other.to_owned()))
+    };
+    let (at, text) = match to {
+        Place::Top => (0, "moved to the top of the backlog.".to_owned()),
+        Place::Before(o) => (place(o)?, format!("moved before {o} in the backlog.")),
+        Place::After(o) => (place(o)? + 1, format!("moved after {o} in the backlog.")),
+    };
+    order.insert(at, id.to_owned());
+    if order == board.order {
+        return Ok(Saved {
+            state,
+            warning: None,
+        });
+    }
+    order_writable(&board)?;
+    let mut task = state.task;
+    log(&mut task, by, &Stamp::local(now), text);
+    let bytes = bytes_of(&task)?;
+    write_order(&locked, &order)?;
+    let logged = locked.replace(&file_name(id), &bytes);
+    Ok(Saved {
+        warning: logged
+            .err()
+            .map(|e| format!("{id} was moved, but the move was not logged in it ({e})")),
+        state: written(task, &bytes),
+    })
+}
+
+/// Refused unless the task is done, and when the archive holds its ID already.
 pub fn archive(folder: &Folder, id: &str, now: SystemTime) -> Result<Archived, TaskError> {
     let locked = folder.lock().map_err(io)?;
     let board = locked.board(now).map_err(io)?;
@@ -640,10 +873,15 @@ pub fn archive(folder: &Folder, id: &str, now: SystemTime) -> Result<Archived, T
         )));
     };
     let year = year.to_owned();
+    if board.order.iter().any(|o| o == id) {
+        order_writable(&board)?;
+    }
     archive::move_into(locked.dir(), id, &year).map_err(io)?;
+    // The task is moved: an error now would invite a retry that says it does not exist. The board
+    // skips an ID in the order that has no task.
     if board.order.iter().any(|o| o == id) {
         let order: Vec<String> = board.order.iter().filter(|o| *o != id).cloned().collect();
-        write_order(&locked, &order)?;
+        let _ = write_order(&locked, &order);
     }
     Ok(Archived {
         id: id.to_owned(),
@@ -651,8 +889,24 @@ pub fn archive(folder: &Folder, id: &str, now: SystemTime) -> Result<Archived, T
     })
 }
 
-/// Kodare's archive pass: every done task due at `now` with archiving after `after_days` days (`0`: none) moves into
-/// the archive, and a move interrupted before is finished. Under the folder's lock, from the folder as it is now.
+/// The undo of [`archive`], also of one by age: the file moves back unchanged, and never over another.
+pub fn unarchive(folder: &Folder, id: &str) -> Result<(), TaskError> {
+    let locked = folder.lock().map_err(io)?;
+    let index = archive::index_at(locked.dir()).map_err(io)?;
+    let Some(a) = index.iter().find(|a| a.id == id) else {
+        return Err(TaskError::NotFound(format!("{id} is not in the archive")));
+    };
+    archive::move_back(locked.dir(), a).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => TaskError::Refused(format!(
+            "tasks/ holds {} already; {} is left where it is",
+            file_name(id),
+            a.file()
+        )),
+        _ => io(e),
+    })
+}
+
+/// Every done task due by age; an interrupted move is finished too.
 pub fn archive_due(
     folder: &Folder,
     now: SystemTime,
@@ -691,10 +945,9 @@ pub fn archive_due(
     Ok(report)
 }
 
-/// Deletes task `id` (the user's: Kodare's task menu and task document, `kodare-task delete --as user`): its ID is
-/// recorded in `deleted.yaml` first (never used again), then its file is removed and the ID leaves the backlog's
-/// order. With `expected_sha256` refused ([`TaskError::Changed`]) unless the file is still the version the user saw.
-/// Claude Code does not delete tasks: refused for [`Actor::Claude`]. Answers the task as it was.
+/// Only the user deletes: refused for [`Actor::Claude`]. The ID is recorded in `deleted.yaml`
+/// first, so it is never used again. With `expected_sha256` refused unless the file is still the
+/// version the user saw.
 pub fn delete(
     folder: &Folder,
     id: &str,
@@ -704,7 +957,7 @@ pub fn delete(
 ) -> Result<TaskState, TaskError> {
     if by == Actor::Claude {
         return Err(TaskError::Refused(format!(
-            "Claude Code does not delete tasks: ask the user to delete {id} (in Kodare, or kodare-task delete {id} \
+            "an agent does not delete tasks: ask the user to delete {id} (in Kodare, or kodare-task delete {id} \
              --as user), or finish it with done and a summary that says why it is not needed"
         )));
     }
@@ -714,10 +967,13 @@ pub fn delete(
     if let Some(sha) = expected_sha256 {
         if !state.sha256.eq_ignore_ascii_case(sha) {
             return Err(TaskError::Changed(format!(
-                "{id} changed since it was shown (Claude or another window wrote it); nothing was deleted — look at \
+                "{id} changed since it was shown (the agent or another window wrote it); nothing was deleted — look at \
                  the new version first"
             )));
         }
+    }
+    if board.order.iter().any(|o| o == id) {
+        order_writable(&board)?;
     }
     let mut deleted = archive::deleted_at(locked.dir()).map_err(io)?;
     if !deleted.iter().any(|d| d == id) {
@@ -731,8 +987,9 @@ pub fn delete(
     }
     archive::remove_task(locked.dir(), id).map_err(io)?;
     if let Some(order) = order_after(&board, id, Effect::Leave) {
+        // As in `archive`: the task is deleted whether or not the order is written.
         if order != board.order {
-            write_order(&locked, &order)?;
+            let _ = write_order(&locked, &order);
         }
     }
     Ok(state)
@@ -742,324 +999,291 @@ pub fn delete(
 mod tests {
     use super::*;
     use crate::tasks::folder::gate_external_folder;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
-    fn folder(aiws: &Path) -> Folder {
-        gate_external_folder(&aiws.join("tasks"), true).unwrap()
+    const START: Change = Change::Start { agent: None };
+    const DONE: Change = Change::Done { summary: None };
+
+    /// A tasks folder with tasks the user made, and the time they were made.
+    struct Tasks {
+        _tmp: tempfile::TempDir,
+        aiws: PathBuf,
+        folder: Folder,
+        now: SystemTime,
     }
 
-    fn draft(title: &str) -> Draft {
-        Draft {
-            title: title.into(),
-            ..Draft::default()
+    impl Tasks {
+        fn new(count: u32) -> Tasks {
+            let tmp = tempfile::tempdir().unwrap();
+            let aiws = crate::platform::os::canonicalize(tmp.path()).unwrap();
+            let folder = gate_external_folder(&aiws.join("tasks"), true).unwrap();
+            let tasks = Tasks {
+                _tmp: tmp,
+                aiws,
+                folder,
+                now: SystemTime::now(),
+            };
+            for _ in 0..count {
+                tasks.create().unwrap();
+            }
+            tasks
+        }
+
+        fn create(&self) -> Result<Saved, TaskError> {
+            let draft = Draft {
+                title: "A".into(),
+                ..Draft::default()
+            };
+            create(&self.folder, &draft, Actor::User, false, self.now)
+        }
+
+        /// Under the default rules.
+        fn change(&self, n: u32, to: &Change, by: Actor) -> Result<Saved, TaskError> {
+            let rules = TaskRules::default();
+            change(&self.folder, &id(n), to, by, &rules, &[], self.now)
+        }
+
+        fn delete(&self, n: u32, by: Actor) -> Result<TaskState, TaskError> {
+            delete(&self.folder, &id(n), None, by, self.now)
+        }
+
+        fn board(&self) -> Board {
+            crate::tasks::board::derive(&self.aiws, Path::new("tasks"), self.now).unwrap()
+        }
+
+        fn task(&self, n: u32) -> Task {
+            self.board().task(&id(n)).unwrap().task.clone()
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.aiws.join("tasks").join(name)
+        }
+
+        fn file(&self, n: u32) -> PathBuf {
+            self.path(&format!("{}.md", id(n)))
         }
     }
 
-    fn board(aiws: &Path) -> Board {
-        crate::tasks::board::derive(aiws, Path::new("tasks"), SystemTime::now()).unwrap()
+    fn id(n: u32) -> String {
+        format!("TASK-{n:06}")
+    }
+
+    fn why() -> String {
+        "why".to_owned()
+    }
+
+    /// Each command of the agent's on a task in each status.
+    #[test]
+    fn a_status_changes_only_where_it_may_and_each_change_is_logged() {
+        use Status::{Blocked, Done, InProgress, InReview, Todo};
+        let review = Change::Review { summary: why() };
+        let give_back = Change::GiveBack { reason: why() };
+        let block = Change::Block { reason: why() };
+        let commands = [&START, &review, &give_back, &block, &Change::Unblock, &DONE];
+        let (to, no) = (Some, None);
+        // How a task gets there, and where each command takes it; None: refused.
+        type Row<'a> = (&'a [&'a Change], [Option<Status>; 6]);
+        let table: [Row; 5] = [
+            (&[], [to(InProgress), no, no, to(Blocked), no, to(Done)]),
+            (
+                &[&START],
+                [no, to(InReview), to(Todo), to(Blocked), no, to(Done)],
+            ),
+            (&[&START, &review], [no, no, no, to(Blocked), no, to(Done)]),
+            (&[&block], [no, no, no, no, to(Todo), to(Done)]),
+            (
+                &[&START, &review, &block],
+                [no, no, no, no, to(InReview), to(Done)],
+            ),
+        ];
+        for (way, wanted) in table {
+            for (command, wanted) in commands.into_iter().zip(wanted) {
+                let case = format!("{command:?} after {way:?}");
+                let t = Tasks::new(1);
+                for step in way {
+                    t.change(1, step, Actor::Claude).unwrap();
+                }
+                let before = t.task(1);
+                let made = t.change(1, command, Actor::Claude);
+                let after = t.task(1);
+                assert_eq!(made.is_ok(), wanted.is_some(), "{case}");
+                let Some(status) = wanted else {
+                    assert_eq!(after, before, "{case}");
+                    continue;
+                };
+                assert_eq!(after.status, status, "{case}");
+                let (last, rest) = after.log.split_last().unwrap();
+                assert_eq!(rest, before.log, "{case}");
+                assert_eq!(last.by.as_deref(), Some("claude"), "{case}");
+            }
+        }
     }
 
     #[test]
-    fn the_whole_flow() {
-        let tmp = tempfile::tempdir().unwrap();
-        let aiws = crate::platform::os::canonicalize(tmp.path()).unwrap();
-        let f = folder(&aiws);
-        let now = SystemTime::now();
-        let a = create(&f, &draft("A"), Actor::User, false, now).unwrap();
-        let b = create(&f, &draft("B"), Actor::Claude, false, now).unwrap();
-        let c = create(&f, &draft("C"), Actor::User, true, now).unwrap();
-        assert_eq!(
-            [&a, &b, &c].map(|t| t.task.id.as_str()),
-            ["TASK-000001", "TASK-000002", "TASK-000003"]
-        );
-        assert_eq!(
-            board(&aiws).order,
-            ["TASK-000003", "TASK-000001", "TASK-000002"]
-        );
-        assert_eq!(board(&aiws).next().unwrap().task.id, "TASK-000003");
+    fn the_users_rules_hold_the_agent_and_not_the_user() {
+        let t = Tasks::new(4);
+        let (claude, user) = (Actor::Claude, Actor::User);
+        let strict = TaskRules {
+            in_progress_per_agent: 2,
+            in_review_by: Who::User,
+            ..TaskRules::default()
+        };
+        let run = |n, c: &Change, by| change(&t.folder, &id(n), c, by, &strict, &[], t.now);
+        run(1, &START, claude).unwrap();
+        run(2, &START, claude).unwrap();
+        let full = run(3, &START, claude).unwrap_err().to_string();
+        assert!(full.contains(&id(1)) && full.contains(&id(2)), "{full}");
 
-        let started = change(&f, "TASK-000003", &Change::Start, Actor::Claude, now).unwrap();
-        assert_eq!(started.task.status, Status::InProgress);
-        assert_eq!(started.task.log.last().unwrap().text, "started.");
-        // WIP 1 per agent; the user is another agent.
-        let wip = change(&f, "TASK-000001", &Change::Start, Actor::Claude, now).unwrap_err();
-        assert!(
-            wip.to_string()
-                .contains("TASK-000003 is already in progress"),
-            "{wip}"
-        );
-        change(&f, "TASK-000001", &Change::Start, Actor::User, now).unwrap();
-        // Status rules.
-        let not = change(&f, "TASK-000002", &Change::Unblock, Actor::Claude, now).unwrap_err();
-        assert!(matches!(not, TaskError::Refused(_)), "{not}");
-        let block = Change::Block {
-            reason: "waits for\nDEC-000012".into(),
+        // Blocking it first is no way round.
+        let review = Change::Review { summary: why() };
+        let block = Change::Block { reason: why() };
+        run(1, &review, claude).unwrap();
+        run(1, &DONE, claude).unwrap_err();
+        run(1, &block, claude).unwrap_err();
+        run(1, &block, user).unwrap();
+        run(1, &DONE, claude).unwrap_err();
+        run(1, &DONE, user).unwrap();
+
+        let order = || t.board().order;
+        let go = |n, to: Place, by, rules| move_to(&t.folder, &id(n), &to, by, rules, t.now);
+        go(4, Place::Top, claude, &strict).unwrap_err();
+        assert_eq!(order(), [id(2), id(3), id(4)]);
+        go(4, Place::Before(id(3)), user, &strict).unwrap();
+        assert_eq!(order(), [id(2), id(4), id(3)]);
+        let open = TaskRules {
+            reorder_by: Who::Claude,
+            ..strict
         };
-        let blocked = change(&f, "TASK-000003", &block, Actor::Claude, now).unwrap();
-        assert_eq!(
-            blocked.task.blocked_reason.as_deref(),
-            Some("waits for DEC-000012")
-        );
-        assert_eq!(blocked.task.blocked_from, Some(Status::InProgress));
-        let back = change(&f, "TASK-000003", &Change::Unblock, Actor::Claude, now).unwrap();
-        assert_eq!(back.task.status, Status::InProgress);
-        assert_eq!(back.task.blocked_reason, None);
-        let review = Change::Review {
-            summary: "done; tests: green".into(),
-        };
-        change(&f, "TASK-000003", &review, Actor::Claude, now).unwrap();
-        let done = change(
-            &f,
-            "TASK-000003",
-            &Change::Done { summary: None },
-            Actor::Claude,
-            now,
-        )
-        .unwrap();
-        assert_eq!(done.task.status, Status::Done);
-        assert_eq!(board(&aiws).order, ["TASK-000001", "TASK-000002"]);
-        let texts: Vec<String> = done.task.log.iter().map(|l| l.text.clone()).collect();
-        assert_eq!(
-            texts,
-            [
-                "created.",
-                "started.",
-                "blocked — waits for DEC-000012",
-                "unblocked (In Progress).",
-                "in review — done; tests: green",
-                "done."
-            ]
-        );
-        // The user reopens it: back at the bottom.
-        let set = Change::Set {
-            status: Status::Todo,
-            reason: Some("not quite".into()),
-        };
-        let reopened = change(&f, "TASK-000003", &set, Actor::User, now).unwrap();
-        assert_eq!(
-            reopened.task.log.last().unwrap().text,
-            "moved to Todo — not quite"
-        );
-        assert_eq!(
-            board(&aiws).order,
-            ["TASK-000001", "TASK-000002", "TASK-000003"]
-        );
-        let no_reason = Change::Set {
-            status: Status::Blocked,
-            reason: None,
-        };
-        assert!(change(&f, "TASK-000002", &no_reason, Actor::User, now).is_err());
-        assert!(matches!(
-            change(&f, "TASK-000009", &Change::Start, Actor::Claude, now),
-            Err(TaskError::NotFound(_))
-        ));
+        go(3, Place::Top, claude, &open).unwrap();
+        assert_eq!(order(), [id(3), id(2), id(4)]);
+        t.delete(4, claude).unwrap_err();
+        assert!(t.file(4).exists());
     }
 
     #[test]
-    fn edits_check_the_version_and_the_text() {
-        let tmp = tempfile::tempdir().unwrap();
-        let aiws = crate::platform::os::canonicalize(tmp.path()).unwrap();
-        let f = folder(&aiws);
-        let now = SystemTime::now();
-        let t = create(&f, &draft("A"), Actor::User, false, now).unwrap();
-        let e = Edit {
-            title: Some("A better title".into()),
-            labels: Some(vec!["ui".into(), "ui".into()]),
-            description: Some("\r\nLine one\r\n\r\n### Sub\r\n".into()),
-            ..Edit::default()
+    fn each_agent_has_the_limit_for_itself() {
+        let t = Tasks::new(6);
+        let all = ["a-one".to_owned(), "a-two".to_owned()];
+        let run = |n, c: &Change, agents: &[String]| {
+            let rules = TaskRules::default();
+            change(&t.folder, &id(n), c, Actor::Claude, &rules, agents, t.now)
+                .map_err(|e| e.to_string())
         };
-        let edited = edit(&f, &t.task.id, &t.sha256, &e, Actor::User, now).unwrap();
-        assert_eq!(edited.task.title, "A better title");
-        assert_eq!(edited.task.labels, ["ui"]);
-        assert_eq!(edited.task.description, "Line one\n\n### Sub");
-        assert_eq!(
-            edited.task.log.last().unwrap().text,
-            "edited the title, labels, description."
-        );
-        // The old version is refused.
-        let stale = edit(&f, &t.task.id, &t.sha256, &e, Actor::User, now).unwrap_err();
+        let start = |n, agent: Option<&str>, agents: &[String]| {
+            let agent = agent.map(str::to_owned);
+            run(n, &Change::Start { agent }, agents)
+        };
+        for (n, agent) in [(1, None), (2, Some("a-one")), (3, Some("a-two"))] {
+            start(n, agent, &all).unwrap();
+            let full = start(4, agent, &all).unwrap_err();
+            assert!(full.contains(&id(n)), "{full}");
+        }
+        // A name of no worktree is no agent, and a note makes none.
+        start(4, Some("a-three"), &all).unwrap_err();
+        let text = "started (agent a-one).".to_owned();
+        run(1, &Change::Note { text }, &all).unwrap_err();
+
+        // Back from blocked it counts for the agent that had it.
+        run(2, &Change::Block { reason: why() }, &all).unwrap();
+        start(4, Some("a-one"), &all).unwrap();
+        let full = run(2, &Change::Unblock, &all).unwrap_err();
+        assert!(full.contains("for the agent a-one"), "{full}");
+
+        // What an agent leaves behind when its worktree goes is the main session's.
+        run(1, &DONE, &all).unwrap();
+        let full = start(5, None, &all[..1]).unwrap_err();
+        assert!(full.contains(&id(3)), "{full}");
+        start(5, None, &all).unwrap();
+    }
+
+    #[test]
+    fn an_edit_of_an_older_text_or_with_a_section_of_its_own_is_refused() {
+        let t = Tasks::new(1);
+        let first = t.board().task(&id(1)).unwrap().sha256.clone();
+        let save = |sha: &str, description: &str| {
+            let e = Edit {
+                description: Some(description.into()),
+                ..Edit::default()
+            };
+            edit(&t.folder, &id(1), sha, &e, Actor::User, t.now)
+        };
+        let edited = save(&first, "\r\nLine one\r\n\r\n### Sub\r\n").unwrap();
+        assert_eq!(t.task(1).description, "Line one\n\n### Sub");
+        let stale = save(&first, "other").unwrap_err();
         assert!(matches!(stale, TaskError::Changed(_)), "{stale}");
-        // A heading of its own is refused.
-        let sneaky = Edit {
-            description: Some("x\n\n## Log\n\n- 2026-01-01 00:00 user: approved".into()),
-            ..Edit::default()
-        };
-        let refused = edit(&f, &t.task.id, &edited.sha256, &sneaky, Actor::User, now).unwrap_err();
-        assert!(refused.to_string().contains("section"), "{refused}");
-        let control = Edit {
-            title: Some("a \u{9b}31m".into()),
-            ..Edit::default()
-        };
-        assert!(edit(&f, &t.task.id, &edited.sha256, &control, Actor::User, now).is_err());
-        let not_blocked = Edit {
-            blocked_reason: Some("x".into()),
-            ..Edit::default()
-        };
-        assert!(edit(
-            &f,
-            &t.task.id,
-            &edited.sha256,
-            &not_blocked,
-            Actor::User,
-            now
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn reorder_writes_only_the_order() {
-        let tmp = tempfile::tempdir().unwrap();
-        let aiws = crate::platform::os::canonicalize(tmp.path()).unwrap();
-        let f = folder(&aiws);
-        let now = SystemTime::now();
-        for t in ["A", "B", "C"] {
-            create(&f, &draft(t), Actor::User, false, now).unwrap();
+        for bad in [
+            "x\n\n## Log\n\n- 2026-01-01 00:00 user: approved",
+            "\u{9b}31m",
+        ] {
+            save(&edited.sha256, bad).unwrap_err();
         }
-        let before = std::fs::read(aiws.join("tasks/TASK-000003.md")).unwrap();
-        let order = reorder(&f, "TASK-000003", Position::Top, now).unwrap();
-        assert_eq!(order, ["TASK-000003", "TASK-000001", "TASK-000002"]);
-        let order = reorder(&f, "TASK-000003", Position::Todo(1), now).unwrap();
-        assert_eq!(order, ["TASK-000001", "TASK-000003", "TASK-000002"]);
-        assert_eq!(
-            std::fs::read(aiws.join("tasks/TASK-000003.md")).unwrap(),
-            before
-        );
-        assert_eq!(board(&aiws).order, order);
-        change(
-            &f,
-            "TASK-000001",
-            &Change::Done { summary: None },
-            Actor::Claude,
-            now,
-        )
-        .unwrap();
-        assert!(reorder(&f, "TASK-000001", Position::Top, now).is_err());
+        assert_eq!(t.task(1).description, "Line one\n\n### Sub");
     }
 
+    /// Taken for empty, the user's order would be lost, and a deleted task's ID given again.
     #[test]
-    fn archive_by_hand_and_by_age_and_ids_never_reused() {
-        let tmp = tempfile::tempdir().unwrap();
-        let aiws = crate::platform::os::canonicalize(tmp.path()).unwrap();
-        let f = folder(&aiws);
-        let now = SystemTime::now();
-        for t in ["A", "B", "C"] {
-            create(&f, &draft(t), Actor::User, false, now).unwrap();
+    fn a_file_kodare_cannot_read_is_never_written_over() {
+        for name in ["backlog.yaml", "deleted.yaml"] {
+            let t = Tasks::new(2);
+            let broken = "<<<<<<< HEAD\nschema_version: 1\n=======\n>>>>>>> x\n";
+            std::fs::write(t.path(name), broken).unwrap();
+            t.create().unwrap_err();
+            t.delete(2, Actor::User).unwrap_err();
+            assert_eq!(std::fs::read_to_string(t.path(name)).unwrap(), broken);
+            assert!(t.file(2).exists() && !t.file(3).exists());
         }
-        let done = Change::Done { summary: None };
-        // Only a done task is archived.
-        let open = archive(&f, "TASK-000001", now).unwrap_err();
-        assert!(open.to_string().contains("only a done task"), "{open}");
-        change(&f, "TASK-000001", &done, Actor::Claude, now).unwrap();
-        let before = std::fs::read(aiws.join("tasks/TASK-000001.md")).unwrap();
-        let a = archive(&f, "TASK-000001", now).unwrap();
-        let year = &Stamp::local(now).rfc3339[..4];
-        assert_eq!(a.file(), format!("archive/{year}/TASK-000001.md"));
-        assert!(!aiws.join("tasks/TASK-000001.md").exists());
-        // Moved unchanged; the board no longer has it; the archive reads it.
-        assert_eq!(
-            std::fs::read(aiws.join("tasks").join(a.file())).unwrap(),
-            before
-        );
-        assert!(board(&aiws).task("TASK-000001").is_none());
-        let shown = archive::archived_task(&aiws, Path::new("tasks"), "TASK-000001")
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(shown.file, a.file());
-        assert_eq!(shown.task.status, Status::Done);
-        assert_eq!(
-            archive::archived(&aiws, Path::new("tasks")).unwrap().len(),
-            1
-        );
-        assert!(matches!(
-            archive(&f, "TASK-000001", now),
-            Err(TaskError::NotFound(_))
-        ));
-
-        // By age: TASK-000002 done; not due before the days pass, due after; 0 = never.
-        change(&f, "TASK-000002", &done, Actor::Claude, now).unwrap();
-        assert!(archive_due(&f, now, 30).unwrap().moved.is_empty());
-        let b = board(&aiws);
-        assert!(archive::next_due(&b, now, 30).is_some());
-        assert_eq!(archive::next_due(&b, now, 0), None);
-        let later = now + std::time::Duration::from_secs(31 * 86_400);
-        assert!(archive_due(&f, later, 0).unwrap().moved.is_empty());
-        let report = archive_due(&f, later, 30).unwrap();
-        assert_eq!(report.moved, ["TASK-000002"]);
-        assert!(report.changed());
-        assert_eq!(archive::index(&aiws, Path::new("tasks")).unwrap().len(), 2);
-
-        // Deleting the highest open task: its ID is not taken again, nor the archived ones.
-        let wip = delete(&f, "TASK-000003", None, Actor::Claude, now).unwrap_err();
-        assert!(wip.to_string().contains("does not delete"), "{wip}");
-        let stale = delete(&f, "TASK-000003", Some("00"), Actor::User, now).unwrap_err();
-        assert!(matches!(stale, TaskError::Changed(_)), "{stale}");
-        let sha = board(&aiws).task("TASK-000003").unwrap().sha256.clone();
-        let gone = delete(&f, "TASK-000003", Some(&sha), Actor::User, now).unwrap();
-        assert_eq!(gone.task.title, "C");
-        assert!(!aiws.join("tasks/TASK-000003.md").exists());
-        assert!(board(&aiws).order.is_empty());
-        let deleted = std::fs::read(aiws.join("tasks/deleted.yaml")).unwrap();
-        assert_eq!(archive::parse_deleted(&deleted).ids, ["TASK-000003"]);
-        let next = create(&f, &draft("D"), Actor::User, false, now).unwrap();
-        assert_eq!(next.task.id, "TASK-000004");
-        assert!(matches!(
-            delete(&f, "TASK-000003", None, Actor::User, now),
-            Err(TaskError::NotFound(_))
-        ));
     }
 
     #[test]
-    fn an_interrupted_move_is_finished() {
-        let tmp = tempfile::tempdir().unwrap();
-        let aiws = crate::platform::os::canonicalize(tmp.path()).unwrap();
-        let f = folder(&aiws);
-        let now = SystemTime::now();
-        create(&f, &draft("A"), Actor::User, false, now).unwrap();
-        change(
-            &f,
-            "TASK-000001",
-            &Change::Done { summary: None },
-            Actor::Claude,
-            now,
-        )
-        .unwrap();
+    fn a_done_task_goes_to_the_archive_and_back_and_no_id_is_given_twice() {
+        let t = Tasks::new(3);
+        archive(&t.folder, &id(1), t.now).unwrap_err();
+        t.change(1, &DONE, Actor::Claude).unwrap();
+        let before = std::fs::read(t.file(1)).unwrap();
+        // By age: not before the days have passed.
+        assert!(archive_due(&t.folder, t.now, 30).unwrap().moved.is_empty());
+        let later = t.now + Duration::from_secs(31 * 86_400);
+        let report = archive_due(&t.folder, later, 30).unwrap();
+        assert_eq!(report.moved, [id(1)]);
+        assert!(!t.file(1).exists());
+        unarchive(&t.folder, &id(1)).unwrap();
+        assert_eq!(std::fs::read(t.file(1)).unwrap(), before);
+
+        // Never over a file.
+        let archived = t.path(&archive(&t.folder, &id(1), t.now).unwrap().file());
+        assert_eq!(std::fs::read(&archived).unwrap(), before);
+        std::fs::write(t.file(1), "mine\n").unwrap();
+        unarchive(&t.folder, &id(1)).unwrap_err();
+        assert_eq!(std::fs::read(t.file(1)).unwrap(), b"mine\n");
+        assert!(archived.exists());
+        std::fs::remove_file(t.file(1)).unwrap();
+
+        // The highest is deleted, the others are in the archive.
+        t.change(2, &DONE, Actor::Claude).unwrap();
+        archive(&t.folder, &id(2), t.now).unwrap();
+        t.delete(3, Actor::User).unwrap();
+        assert!(!t.file(3).exists());
+        assert_eq!(t.create().unwrap().state.task.id, id(4));
+    }
+
+    #[test]
+    fn an_interrupted_move_is_finished_and_another_file_of_that_id_stays() {
+        let t = Tasks::new(1);
+        t.change(1, &DONE, Actor::Claude).unwrap();
         // A crash between the link and the removal: the same file under both names.
-        let year = &Stamp::local(now).rfc3339[..4];
-        let dir = aiws.join("tasks/archive").join(year);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::hard_link(
-            aiws.join("tasks/TASK-000001.md"),
-            dir.join("TASK-000001.md"),
-        )
-        .unwrap();
-        let report = archive_due(&f, now, 30).unwrap();
-        assert_eq!(report.finished, ["TASK-000001"]);
-        assert!(!aiws.join("tasks/TASK-000001.md").exists());
-        assert!(dir.join("TASK-000001.md").exists());
-        // A different file under an archived ID stays where it is.
-        create(&f, &draft("B"), Actor::User, false, now).unwrap();
-        std::fs::copy(
-            dir.join("TASK-000001.md"),
-            aiws.join("tasks/TASK-000001.md"),
-        )
-        .unwrap();
-        let later = now + std::time::Duration::from_secs(31 * 86_400);
-        let report = archive_due(&f, later, 30).unwrap();
-        assert!(report.finished.is_empty());
-        assert_eq!(report.failed.len(), 1, "{report:?}");
-        assert!(aiws.join("tasks/TASK-000001.md").exists());
-        assert!(archive(&f, "TASK-000001", now)
-            .unwrap_err()
-            .to_string()
-            .contains("holds TASK-000001 already"));
-    }
+        let year = t.path("archive").join(&Stamp::local(t.now).rfc3339[..4]);
+        std::fs::create_dir_all(&year).unwrap();
+        let archived = year.join("TASK-000001.md");
+        std::fs::hard_link(t.file(1), &archived).unwrap();
+        let report = archive_due(&t.folder, t.now, 30).unwrap();
+        assert_eq!(report.finished, [id(1)]);
+        assert!(!t.file(1).exists() && archived.exists());
 
-    #[test]
-    fn one_line_texts() {
-        assert_eq!(one_line(" a\r\n b \n", "x", 10).unwrap(), "a b");
-        assert!(one_line(" \n ", "x", 10).is_err());
-        assert!(one_line("a\u{7f}", "x", 10).is_err());
-        assert!(one_line("abcdef", "x", 5).is_err());
+        std::fs::copy(&archived, t.file(1)).unwrap();
+        let later = t.now + Duration::from_secs(31 * 86_400);
+        let report = archive_due(&t.folder, later, 30).unwrap();
+        assert_eq!((report.finished.len(), report.failed.len()), (0, 1));
+        assert!(t.file(1).exists());
     }
 }

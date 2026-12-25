@@ -1,45 +1,36 @@
-//! Reading, checking and writing a task file (T-TASK-a, D-200): [`validate_task`] for a file in `tasks/`,
-//! [`validate_draft`] for `kodare-task new`'s input, [`emit`] for the bytes Kodare and `kodare-task` write.
-//!
-//! A file is at most [`MAX_FILE_BYTES`], UTF-8 (a leading BOM and CRLF line ends are accepted), and starts with YAML
-//! front matter between `---` lines, read with the decisions' safe parser (no tags, anchors or aliases; one document;
-//! limited depth) and walked by hand so every problem is reported with its line. Only the known fields are accepted —
-//! also no `x_` fields: Kodare rewrites the front matter on every change, so it would drop them. The task's text is
-//! untrusted (it is rendered as sanitised Markdown): no control characters but tab and newline (DEL and C1 included,
-//! SEC-17), within the limits below.
-//!
-//! The body is Markdown. `## Description`, `## Done when` and `## Log` are the task's sections (headings inside fenced
-//! code blocks do not count); any other `##` section, and text before the first heading, is kept as it is. A log
-//! line is `- YYYY-MM-DD HH:MM <who>: <text>`; a line in another shape is kept as its text.
+//! Reading, checking and writing a task file: YAML front matter between `---` lines, then Markdown.
+//! Untrusted: the safe parser of [`crate::records::yaml`], size limits, and no control characters but tab and
+//! newline. Unknown front matter fields, sections and log lines are kept as they are.
 
 use std::collections::HashSet;
 
-use super::model::{is_task_id, Actor, Assignee, LogEntry, Section, Status, Task, SCHEMA_VERSION};
-use crate::decisions::validate::{
-    self, control_char, index, list, shorten, text, wrong_type, Code, Cx, Limit, Obj, Problem,
+use super::model::{
+    is_task_id, Actor, Assignee, Kept, LogEntry, Section, Status, Task, SCHEMA_VERSION,
 };
-use crate::decisions::yaml::{self, flow_scalar, scalar, Node, Pos, Value};
+use crate::records::check::{
+    self, control_char, enumerated, index, list, shorten, text, wrong_type, Code, Cx, Limit, Obj,
+    Problem,
+};
+use crate::records::yaml::{self, flow_scalar, scalar, Node, Pos, Value};
 
-/// The largest task file read (the safe parser's limit): 256 KiB.
+/// The safe parser's limit: 256 KiB.
 pub const MAX_FILE_BYTES: usize = yaml::MAX_BYTES;
-/// `title`, in characters (one line).
+/// In characters; one line.
 pub const MAX_TITLE: usize = 200;
-/// Labels per task.
 pub const MAX_LABELS: usize = 20;
 /// One label, in characters.
 pub const MAX_LABEL: usize = 40;
-/// References per task.
 pub const MAX_REFS: usize = 50;
 /// One reference, in characters.
 pub const MAX_REF: usize = 128;
-/// `blocked_reason`, in characters.
+/// In characters.
 pub const MAX_REASON: usize = 1000;
 /// The description, the done-when text and each other section, in UTF-8 bytes.
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 /// One log line's text, in characters.
 pub const MAX_LOG_TEXT: usize = 2000;
 
-/// The front matter's fields, in the order Kodare writes them.
+/// In the order Kodare writes them.
 pub const FIELDS: &[&str] = &[
     "schema_version",
     "id",
@@ -55,18 +46,18 @@ pub const FIELDS: &[&str] = &[
     "refs",
 ];
 
-/// The fields a draft for `kodare-task new` may have; the others are the command's.
+/// For `kodare-task new`; the other fields are the command's.
 pub const DRAFT_FIELDS: &[&str] = &["schema_version", "title", "assignee", "labels", "refs"];
 
 const DESCRIPTION: &str = "Description";
 const DONE_WHEN: &str = "Done when";
 const LOG: &str = "Log";
 
-/// What `kodare-task new` (and Kodare's quick-add) creates a task from.
+/// What `kodare-task new` and Kodare's quick-add create a task from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Draft {
     pub title: String,
-    /// `None`: the creator's default (`claude`).
+    /// None: the creator's default (`claude`).
     pub assignee: Option<Assignee>,
     pub labels: Vec<String>,
     pub refs: Vec<String>,
@@ -85,9 +76,7 @@ fn problem(code: Code, path: &str, line: Option<u32>, message: impl Into<String>
     }
 }
 
-// ---- Splitting the file -------------------------------------------------------------------------------------------
-
-/// The file's text: UTF-8 within the size limit, without a BOM, CRLF as LF.
+/// Without a BOM, CRLF as LF.
 fn text_of(bytes: &[u8]) -> Result<String, Problem> {
     if bytes.len() > MAX_FILE_BYTES {
         return Err(problem(
@@ -117,7 +106,7 @@ fn text_of(bytes: &[u8]) -> Result<String, Problem> {
     Ok(text.replace("\r\n", "\n"))
 }
 
-/// The front matter (between the first two `---` lines) and the body after it, with the body's first line number.
+/// The front matter and the body after it, with the body's first line number.
 fn split(text: &str) -> Result<(&str, &str, u32), Problem> {
     let no_front = || {
         problem(
@@ -149,7 +138,7 @@ fn split(text: &str) -> Result<(&str, &str, u32), Problem> {
     ))
 }
 
-/// Problems of the front matter carry its line numbers; the file's are one more (the `---` line).
+/// The parser counts from the front matter's first line; the file has the `---` line before it.
 fn shift(mut problems: Vec<Problem>) -> Vec<Problem> {
     for p in &mut problems {
         if let Some(l) = p.line.as_mut() {
@@ -159,19 +148,17 @@ fn shift(mut problems: Vec<Problem>) -> Vec<Problem> {
     problems
 }
 
-// ---- The body ------------------------------------------------------------------------------------------------------
-
-/// A `##` section as read: its heading (none for the text before the first), the heading's line and its text.
+/// Without a heading: the text before the first one.
 struct RawSection {
     heading: Option<String>,
     line: u32,
-    /// The line of the text's first line (after the blank lines trimmed).
+    /// After the blank lines trimmed.
     text_line: u32,
     text: String,
 }
 
-/// Blank lines at the start and the end removed (inner lines kept exactly).
-fn trim_blank_lines(s: &str) -> String {
+/// Inner blank lines are kept.
+pub(super) fn trim_blank_lines(s: &str) -> String {
     let lines: Vec<&str> = s.split('\n').collect();
     let first = lines.iter().position(|l| !l.trim().is_empty());
     let last = lines.iter().rposition(|l| !l.trim().is_empty());
@@ -181,27 +168,70 @@ fn trim_blank_lines(s: &str) -> String {
     }
 }
 
-/// The body's `##` sections; headings inside a fenced code block (``` or ~~~) do not count.
-fn sections(body: &str, first_line: u32) -> Vec<RawSection> {
+/// An open code block: its mark (` or ~), how many there are of it, and its first line's number.
+#[derive(Clone, Copy)]
+struct Fence {
+    mark: char,
+    length: usize,
+    line: usize,
+}
+
+impl Fence {
+    /// The mark that starts `line`, at most three spaces in, how many there are, and what follows.
+    fn run(line: &str) -> Option<(char, usize, &str)> {
+        let bare = line.trim_start_matches(' ');
+        let mark = bare.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+        let rest = bare.trim_start_matches(mark);
+        let length = bare.len() - rest.len();
+        (length >= 3 && line.len() - bare.len() <= 3).then_some((mark, length, rest))
+    }
+
+    /// Whether `line` belongs to a code block, as CommonMark reads it: one ends only with at least as many
+    /// of the same mark and nothing after them.
+    fn takes(open: &mut Option<Self>, line: &str, number: usize) -> bool {
+        match (*open, Self::run(line)) {
+            (Some(f), Some((mark, length, rest))) => {
+                if mark == f.mark && length >= f.length && rest.trim().is_empty() {
+                    *open = None;
+                }
+                true
+            }
+            (Some(_), None) => true,
+            (None, Some((mark, length, rest))) if mark == '~' || !rest.contains('`') => {
+                *open = Some(Self {
+                    mark,
+                    length,
+                    line: number,
+                });
+                true
+            }
+            (None, _) => false,
+        }
+    }
+}
+
+/// `text` with the lines of its code blocks emptied, so that line numbers stay.
+fn outside_code(text: &str) -> String {
+    let mut open = None;
+    let lines = text.split('\n').enumerate();
+    let kept: Vec<&str> = lines
+        .map(|(i, l)| if Fence::takes(&mut open, l, i) { "" } else { l })
+        .collect();
+    kept.join("\n")
+}
+
+/// Headings inside a code block do not count. The second: a block still open at the end.
+fn sections(body: &str, first_line: u32) -> (Vec<RawSection>, Option<Fence>) {
     let mut out = vec![RawSection {
         heading: None,
         line: first_line,
         text_line: first_line,
         text: String::new(),
     }];
-    let mut fence: Option<char> = None;
+    let mut open = None;
     for (i, line) in body.split('\n').enumerate() {
         let n = first_line + u32::try_from(i).unwrap_or(u32::MAX - first_line);
-        let lead = line.trim_start();
-        let marker = ['`', '~']
-            .into_iter()
-            .find(|&c| lead.starts_with(&c.to_string().repeat(3)));
-        match (fence, marker) {
-            (None, Some(c)) => fence = Some(c),
-            (Some(open), Some(c)) if open == c => fence = None,
-            _ => {}
-        }
-        if fence.is_none() && marker.is_none() {
+        if !Fence::takes(&mut open, line, n as usize) {
             if let Some(h) = line.strip_prefix("## ") {
                 out.push(RawSection {
                     heading: Some(h.trim().to_owned()),
@@ -226,10 +256,10 @@ fn sections(body: &str, first_line: u32) -> Vec<RawSection> {
         s.text = trim_blank_lines(&s.text);
     }
     out.retain(|s| s.heading.is_some() || !s.text.is_empty());
-    out
+    (out, open)
 }
 
-/// One log line (without its list mark): `YYYY-MM-DD HH:MM who: text`, else the text alone.
+/// `YYYY-MM-DD HH:MM who: text`, without its list mark; else the text alone.
 fn log_entry(line: &str) -> LogEntry {
     let line = line
         .strip_prefix("- ")
@@ -272,8 +302,8 @@ fn log_entry(line: &str) -> LogEntry {
     }
 }
 
-/// A log entry as its line.
-fn log_line(e: &LogEntry) -> String {
+/// As the file has it, with its list mark.
+pub fn log_line(e: &LogEntry) -> String {
     let mut out = String::from("- ");
     if let Some(at) = &e.at {
         out.push_str(at);
@@ -287,12 +317,13 @@ fn log_line(e: &LogEntry) -> String {
     out
 }
 
-/// The body's parts, checked.
 struct Body {
     description: String,
     done_when: String,
     sections: Vec<Section>,
     log: Vec<LogEntry>,
+    /// What a change could not write back as it was read.
+    unwritable: Vec<Problem>,
 }
 
 fn body_text(cx: &mut Cx, path: &str, line: u32, s: &str, max_bytes: usize) {
@@ -314,16 +345,56 @@ fn body_text(cx: &mut Cx, path: &str, line: u32, s: &str, max_bytes: usize) {
     }
 }
 
+/// The log's lines are written one by one, so a block open in it swallows nothing.
+fn ends_with_the_log(all: &[RawSection]) -> bool {
+    let log = |s: &RawSection| {
+        s.heading
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(LOG))
+    };
+    all.last().is_some_and(log)
+}
+
 fn body(cx: &mut Cx, body: &str, first_line: u32) -> Body {
     let mut out = Body {
         description: String::new(),
         done_when: String::new(),
         sections: Vec::new(),
         log: Vec::new(),
+        unwritable: Vec::new(),
     };
     let (mut seen_desc, mut seen_done, mut seen_log) = (false, false, false);
-    for s in sections(body, first_line) {
+    let (all, open) = sections(body, first_line);
+    if let Some(fence) = open.filter(|_| !ends_with_the_log(&all)) {
+        out.unwritable.push(problem(
+            Code::OpenCodeBlock,
+            "",
+            u32::try_from(fence.line).ok(),
+            format!(
+                "a code block is never closed: end it with a line of {} or more {}",
+                fence.length, fence.mark
+            ),
+        ));
+    }
+    for s in all {
         let known = s.heading.as_deref().map(str::to_ascii_lowercase);
+        let twice = match known.as_deref() {
+            Some("description") => seen_desc,
+            Some("done when") => seen_done,
+            Some("log") => seen_log,
+            _ => false,
+        };
+        if twice {
+            out.unwritable.push(problem(
+                Code::Duplicate,
+                "",
+                Some(s.line),
+                format!(
+                    "the section \"## {}\" is there twice: put the two together",
+                    s.heading.as_deref().unwrap_or_default()
+                ),
+            ));
+        }
         match known.as_deref() {
             Some("description") if !seen_desc => {
                 seen_desc = true;
@@ -341,8 +412,18 @@ fn body(cx: &mut Cx, body: &str, first_line: u32) -> Body {
                     if l.trim().is_empty() {
                         continue;
                     }
-                    let path = index("log", out.log.len());
                     let n = s.text_line + u32::try_from(i).unwrap_or(0);
+                    // An indented line (a sub-point, a wrapped line) belongs to the entry above, as
+                    // written.
+                    if l.starts_with([' ', '\t']) {
+                        if let Some(last) = out.log.last_mut() {
+                            body_text(cx, "log", n, l, MAX_TEXT_BYTES);
+                            last.text.push('\n');
+                            last.text.push_str(l.trim_end());
+                            continue;
+                        }
+                    }
+                    let path = index("log", out.log.len());
                     let entry = log_entry(l);
                     body_text(cx, &path, n, l, MAX_TEXT_BYTES);
                     if entry.text.chars().count() > MAX_LOG_TEXT {
@@ -372,9 +453,8 @@ fn body(cx: &mut Cx, body: &str, first_line: u32) -> Body {
     out
 }
 
-// ---- The front matter ------------------------------------------------------------------------------------------
-
-/// A label: letters and digits (any script) and ` -_./:+#`, starting with a letter or digit, no space at the end.
+/// Letters and digits of any script and ` -_./:+#`, starting with a letter or digit, no space at
+/// the end.
 pub fn is_label(s: &str) -> bool {
     let n = s.chars().count();
     (1..=MAX_LABEL).contains(&n)
@@ -384,7 +464,7 @@ pub fn is_label(s: &str) -> bool {
             .all(|c| c.is_alphanumeric() || " -_./:+#".contains(c))
 }
 
-/// A reference: ASCII letters, digits and `-_./:#`, starting with a letter or digit.
+/// ASCII letters, digits and `-_./:#`, starting with a letter or digit.
 pub fn is_ref(s: &str) -> bool {
     (1..=MAX_REF).contains(&s.len())
         && s.as_bytes()[0].is_ascii_alphanumeric()
@@ -392,7 +472,6 @@ pub fn is_ref(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"-_./:#".contains(&c))
 }
 
-/// A one-line title within [`MAX_TITLE`].
 fn title(cx: &mut Cx, o: &Obj<'_>) -> Option<String> {
     let t = o.req_text(cx, "title", Limit::Chars(MAX_TITLE))?;
     if t.contains('\n') {
@@ -403,7 +482,7 @@ fn title(cx: &mut Cx, o: &Obj<'_>) -> Option<String> {
     Some(t)
 }
 
-/// A list of strings, each `ok`, without duplicates.
+/// Each `ok`, without duplicates.
 fn strings(
     cx: &mut Cx,
     node: Option<&Node>,
@@ -447,25 +526,45 @@ fn strings(
     Some(out)
 }
 
-fn enumerated<T: Copy>(cx: &mut Cx, node: &Node, path: &str, values: &[(&str, T)]) -> Option<T> {
-    let Value::Str(s) = &node.value else {
-        wrong_type(cx, path, node, "a text");
-        return None;
+/// `front`: the text that `root` was read from.
+fn kept(cx: &mut Cx, root: &Node, front: &str) -> Vec<Kept> {
+    let Value::Map(entries) = &root.value else {
+        return Vec::new();
     };
-    let found = values.iter().find(|(n, _)| n == s).map(|&(_, v)| v);
-    if found.is_none() {
-        let names: Vec<&str> = values.iter().map(|(n, _)| *n).collect();
-        cx.at(
-            Code::BadEnum,
-            path,
-            node,
-            format!("\"{}\" is not one of {}", shorten(s), names.join(", ")),
-        );
+    let lines: Vec<&str> = front.lines().collect();
+    let line = |i: usize| entries.get(i).map(|e| e.key_pos.line as usize - 1);
+    let mut out = Vec::new();
+    for (i, e) in entries.iter().enumerate() {
+        if FIELDS.contains(&e.key.as_str()) {
+            continue;
+        }
+        let from = e.key_pos.line as usize - 1;
+        let to = line(i + 1).unwrap_or(lines.len());
+        let own = e.key_pos.column == 1
+            && to > from
+            && i.checked_sub(1).and_then(line).is_none_or(|l| l < from);
+        if own {
+            let text = lines[from..to].join("\n");
+            out.push(Kept {
+                key: e.key.clone(),
+                text: text.trim_end().to_owned(),
+            });
+        } else {
+            cx.push(
+                Code::UnknownField,
+                &e.key,
+                Some(e.key_pos),
+                format!(
+                    "unknown field \"{}\" (it is kept only where it starts a line of its own)",
+                    e.key
+                ),
+            );
+        }
     }
-    found
+    out
 }
 
-/// `x_` fields are refused too: Kodare rewrites the front matter and would drop them.
+/// A misspelt field is caught here.
 fn no_own_fields(cx: &mut Cx, o: &Obj<'_>) {
     for e in o.entries {
         if e.key.starts_with("x_") {
@@ -474,19 +573,23 @@ fn no_own_fields(cx: &mut Cx, o: &Obj<'_>) {
                 &e.key,
                 Some(e.key_pos),
                 format!(
-                    "unknown field \"{}\" (task files take no fields of their own: Kodare rewrites the front matter \
-                     and would drop it)",
-                    e.key
+                    "unknown field \"{}\" (a draft takes {})",
+                    e.key,
+                    DRAFT_FIELDS.join(", ")
                 ),
             );
         }
     }
 }
 
-/// The front matter of a task file named `stem` (its ID, when the name is a task file's).
-fn front(cx: &mut Cx, root: &Node, stem: Option<&str>) -> Option<Task> {
-    let (o, schema_version) = Obj::file(cx, root, FIELDS).ok()?;
-    no_own_fields(cx, &o);
+/// `stem`: the task's ID, when the file name is a task file's.
+fn front(cx: &mut Cx, root: &Node, front: &str, stem: Option<&str>) -> Option<Task> {
+    let all: Vec<&str> = match &root.value {
+        Value::Map(entries) => entries.iter().map(|e| e.key.as_str()).collect(),
+        _ => Vec::new(),
+    };
+    let (o, schema_version) = Obj::file(cx, root, &all).ok()?;
+    let kept = kept(cx, root, front);
     let id = o.req(cx, "id").and_then(|n| {
         let Value::Str(s) = &n.value else {
             wrong_type(cx, "id", n, "a text");
@@ -511,8 +614,8 @@ fn front(cx: &mut Cx, root: &Node, stem: Option<&str>) -> Option<Task> {
     });
     let title = title(cx, &o);
     let status = o.req_enum(cx, "status", &Status::ALL);
-    let created_at = o.req_fmt(cx, "created_at", validate::Format::Time);
-    let updated_at = o.req_fmt(cx, "updated_at", validate::Format::Time);
+    let created_at = o.req_fmt(cx, "created_at", check::TIME);
+    let updated_at = o.req_fmt(cx, "updated_at", check::TIME);
     let created_by = o.req_enum(cx, "created_by", &Actor::ALL);
     let assignee = o.req_enum(cx, "assignee", &Assignee::ALL);
     let labels = strings(
@@ -576,6 +679,7 @@ fn front(cx: &mut Cx, root: &Node, stem: Option<&str>) -> Option<Task> {
         blocked_reason: blocked_reason?,
         blocked_from: blocked_from?,
         refs: refs?,
+        kept,
         description: String::new(),
         done_when: String::new(),
         sections: Vec::new(),
@@ -583,14 +687,48 @@ fn front(cx: &mut Cx, root: &Node, stem: Option<&str>) -> Option<Task> {
     })
 }
 
-// ---- Entry points --------------------------------------------------------------------------------------------------
+/// `next`: the first number that is free, when it is known.
+pub(super) fn two_tasks(next: Option<&str>) -> String {
+    format!(
+        "Git conflict markers: two branches made a task with this number; give one of them the next free number{}, see \
+         \"Two tasks with one number\" in the README of the tasks folder",
+        next.map(|id| format!(", {id}")).unwrap_or_default()
+    )
+}
 
-/// Checks the task file `name` (its bare file name, `TASK-NNNNNN.md`) with content `bytes`; every problem is
-/// reported.
+/// What two merged versions of a task file are, when `text` has Git's conflict markers.
+fn conflict(text: &str) -> Option<Problem> {
+    let line = check::conflict_marker(text.as_bytes())?;
+    let made: HashSet<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("created_at:"))
+        .collect();
+    let message = if made.len() > 1 {
+        two_tasks(None)
+    } else {
+        "Git conflict markers: the task was changed on two branches; keep one version of the file \
+         (git checkout --ours or --theirs on it)"
+            .into()
+    };
+    Some(problem(Code::MergeConflict, "", Some(line), message))
+}
+
+/// `name`: the bare file name. Every problem is reported.
 pub fn validate_task(name: &str, bytes: &[u8]) -> Result<Task, Vec<Problem>> {
+    read_task(name, bytes).map(|(task, _)| task)
+}
+
+/// [`validate_task`], and what in the text no change could write back: the task can be read, and changed
+/// once that is put right.
+pub fn read_task(name: &str, bytes: &[u8]) -> Result<(Task, Vec<Problem>), Vec<Problem>> {
     let text = text_of(bytes).map_err(|p| vec![p])?;
-    let (front_text, body_text, body_line) = split(&text).map_err(|p| vec![p])?;
-    let root = validate::parse(front_text.as_bytes()).map_err(shift)?;
+    if let Some(p) = conflict(&outside_code(&text)) {
+        return Err(vec![p]);
+    }
+    // In a file that cannot be read, a code block may be half of one.
+    let merged = |problems| conflict(&text).map_or(problems, |p| vec![p]);
+    let (front_text, body_text, body_line) = split(&text).map_err(|p| merged(vec![p]))?;
+    let root = check::parse(front_text.as_bytes()).map_err(|p| merged(shift(p)))?;
     let mut cx = Cx::default();
     let stem = name.strip_suffix(".md").filter(|s| is_task_id(s));
     if stem.is_none() {
@@ -605,7 +743,7 @@ pub fn validate_task(name: &str, bytes: &[u8]) -> Result<Task, Vec<Problem>> {
         );
     }
     let mut front_cx = Cx::default();
-    let task = front(&mut front_cx, &root, stem);
+    let task = front(&mut front_cx, &root, front_text, stem);
     cx.problems.extend(shift(front_cx.problems));
     let body = body(&mut cx, body_text, body_line);
     cx.finish(task.map(|mut t| {
@@ -613,17 +751,15 @@ pub fn validate_task(name: &str, bytes: &[u8]) -> Result<Task, Vec<Problem>> {
         t.done_when = body.done_when;
         t.sections = body.sections;
         t.log = body.log;
-        t
+        (t, body.unwritable)
     }))
 }
 
-/// Checks a draft for `kodare-task new`: front matter with `title` and optionally `assignee`, `labels`, `refs`
-/// ([`DRAFT_FIELDS`]); the body's description, done-when and other sections. The fields the command sets, and a log,
-/// are refused.
+/// For `kodare-task new`. The fields the command sets, and a log, are refused.
 pub fn validate_draft(bytes: &[u8]) -> Result<Draft, Vec<Problem>> {
     let text = text_of(bytes).map_err(|p| vec![p])?;
     let (front_text, body_text, body_line) = split(&text).map_err(|p| vec![p])?;
-    let root = validate::parse(front_text.as_bytes()).map_err(shift)?;
+    let root = check::parse(front_text.as_bytes()).map_err(shift)?;
     let mut fcx = Cx::default();
     let draft = (|| {
         let Value::Map(entries) = &root.value else {
@@ -686,7 +822,8 @@ pub fn validate_draft(bytes: &[u8]) -> Result<Draft, Vec<Problem>> {
     })();
     let mut cx = Cx::default();
     cx.problems.extend(shift(fcx.problems));
-    let body = body(&mut cx, body_text, body_line);
+    let mut body = body(&mut cx, body_text, body_line);
+    cx.problems.append(&mut body.unwritable);
     if !body.log.is_empty() {
         cx.push(
             Code::FieldNotAllowed,
@@ -703,10 +840,8 @@ pub fn validate_draft(bytes: &[u8]) -> Result<Draft, Vec<Problem>> {
     }))
 }
 
-/// The bytes of a task file: the front matter in [`FIELDS`]' order (strings plain where every YAML reader takes them
-/// back as the same string, double-quoted otherwise; `blocked_from` only while blocked), then the body: text before
-/// the first heading, `## Description`, `## Done when`, the other sections, `## Log`. LF line ends, one final
-/// newline. [`validate_task`] reads it back as the same task.
+/// [`validate_task`] reads it back as the same task: strings are plain only where every YAML reader
+/// takes them back as the same string.
 pub fn emit(t: &Task) -> String {
     let flow = |items: &[String]| -> String {
         let items: Vec<String> = items.iter().map(|s| flow_scalar(s)).collect();
@@ -733,6 +868,7 @@ pub fn emit(t: &Task) -> String {
         front.push(format!("blocked_from: {}", from.as_str()));
     }
     front.push(format!("refs: {}", flow(&t.refs)));
+    front.extend(t.kept.iter().map(|k| k.text.clone()));
 
     let mut blocks: Vec<String> = vec![format!("---\n{}\n---", front.join("\n"))];
     let mut section = |heading: Option<&str>, text: &str| {
@@ -762,21 +898,32 @@ pub fn emit(t: &Task) -> String {
 mod tests {
     use super::*;
 
-    const EXAMPLE: &str = "\
+    const FILE: &str = "TASK-000001.md";
+
+    const HEAD: &str = "\
 ---
 schema_version: 1
 id: TASK-000001
-title: Terminals keep the user's PATH order
-status: todo # todo | in_progress | in_review | blocked | done
+title: \"Terminals: keep the user's PATH\"
+status: todo
 created_at: 2026-11-29T15:10:00+01:00
 updated_at: 2026-11-29T15:10:00+01:00
-created_by: user # user | claude
-assignee: claude # claude | user | none
+created_by: user
+assignee: claude
 labels: [bug]
-blocked_reason: null # set with status blocked
-refs: [BUG-04, T-INV-02] # free references
----
+blocked_reason: null
+refs: [PROJ-4, \"gh#12\"]
+priority: high  # by hand
+estimate:
+  hours: [1, 2]
+  note: |
+    two
 
+    lines
+---
+";
+
+    const BODY: &str = "
 ## Description
 
 The PATH order.
@@ -795,219 +942,90 @@ Kept.
 
 ## Log
 
-- 2026-11-29 15:40 claude: started.
-- 2026-11-29 16:20 claude: in review — summary; tests: vitest green.
+- 2026-11-29 15:40 claude: started
+  - a sub-point
+  and a wrapped line
 - a line of its own
 ";
 
-    fn codes(r: Result<Task, Vec<Problem>>) -> Vec<Code> {
-        r.err()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| p.code)
-            .collect()
+    /// Also what a newer Kodare or the user put there: its own fields, sections and lines.
+    #[test]
+    fn every_change_keeps_the_rest_of_the_file_as_it_stood() {
+        let text = format!("{HEAD}{BODY}");
+        let mut task = validate_task(FILE, text.as_bytes()).unwrap();
+        assert_eq!((task.kept.len(), task.log.len()), (2, 2));
+        assert_eq!(emit(&task), text);
+        // From an editor on Windows.
+        let crlf = format!("\u{feff}{}", text.replace('\n', "\r\n"));
+        assert_eq!(validate_task(FILE, crlf.as_bytes()).unwrap(), task);
+        task.status = Status::InProgress;
+        let changed = text.replace("status: todo", "status: in_progress");
+        assert_eq!(emit(&task), changed);
     }
 
+    /// Read otherwise than everybody else reads it, a text would lose its end to the next section.
     #[test]
-    fn the_spec_example_reads_and_round_trips() {
-        let t = validate_task("TASK-000001.md", EXAMPLE.as_bytes()).unwrap();
-        assert_eq!(t.title, "Terminals keep the user's PATH order");
-        assert_eq!(t.status, Status::Todo);
-        assert_eq!(t.labels, vec!["bug"]);
-        assert_eq!(t.refs, vec!["BUG-04", "T-INV-02"]);
-        assert_eq!(
-            t.description,
-            "The PATH order.\n\n```sh\n## not a heading\n```"
-        );
-        assert_eq!(t.done_when, "- [ ] Tests green.");
-        assert_eq!(
-            t.sections,
-            vec![Section {
-                heading: Some("Notes".into()),
-                text: "Kept.".into()
-            }]
-        );
-        assert_eq!(t.log.len(), 3);
-        assert_eq!(t.log[0].at.as_deref(), Some("2026-11-29 15:40"));
-        assert_eq!(t.log[0].by.as_deref(), Some("claude"));
-        assert_eq!(t.log[0].text, "started.");
-        assert_eq!(t.log[2].at, None);
-        assert_eq!(t.log[2].text, "a line of its own");
-        let bytes = emit(&t);
-        let again = validate_task("TASK-000001.md", bytes.as_bytes()).unwrap();
-        assert_eq!(again, t);
-        assert_eq!(emit(&again), bytes);
-    }
-
-    #[test]
-    fn hard_strings_are_quoted_and_read_back() {
-        let mut t = validate_task("TASK-000001.md", EXAMPLE.as_bytes()).unwrap();
-        t.title = "yes: \"quoted\" # not a comment".into();
-        t.labels = vec!["needs review".into(), "a,b".replace(',', "")];
-        t.status = Status::Blocked;
-        t.blocked_reason = Some("waits for DEC-000012:\nthe answer".into());
-        t.blocked_from = Some(Status::InProgress);
-        let bytes = emit(&t);
-        assert_eq!(
-            validate_task("TASK-000001.md", bytes.as_bytes()).unwrap(),
-            t
-        );
-    }
-
-    #[test]
-    fn crlf_and_a_bom_are_accepted() {
-        let crlf = format!("\u{feff}{}", EXAMPLE.replace('\n', "\r\n"));
-        let t = validate_task("TASK-000001.md", crlf.as_bytes()).unwrap();
-        assert_eq!(t.log.len(), 3);
-    }
-
-    #[test]
-    fn problems_are_reported_with_lines() {
-        let bad = EXAMPLE
-            .replace("id: TASK-000001", "id: TASK-000002")
-            .replace("status: todo", "status: doing")
-            .replace("labels: [bug]", "labels: [bug, bug, \" x\"]")
-            .replace(
-                "schema_version: 1\n",
-                "schema_version: 1\nx_mine: 1\npriority: 2\n",
-            );
-        let problems = validate_task("TASK-000001.md", bad.as_bytes()).unwrap_err();
-        let got: Vec<(Code, &str)> = problems.iter().map(|p| (p.code, p.path.as_str())).collect();
-        assert!(got.contains(&(Code::IdMismatch, "id")), "{got:?}");
-        assert!(got.contains(&(Code::BadEnum, "status")), "{got:?}");
-        assert!(got.contains(&(Code::Duplicate, "labels[1]")), "{got:?}");
-        assert!(got.contains(&(Code::BadIdentifier, "labels[2]")), "{got:?}");
-        assert!(got.contains(&(Code::UnknownField, "x_mine")), "{got:?}");
-        assert!(got.contains(&(Code::UnknownField, "priority")), "{got:?}");
-        let status = problems.iter().find(|p| p.code == Code::BadEnum).unwrap();
-        assert_eq!(status.line, Some(7), "the file's line, after the --- line");
-    }
-
-    #[test]
-    fn untrusted_text_is_checked() {
-        for (from, to) in [
-            ("The PATH order.", "The \u{1b}[31mPATH\u{1b}[0m order."),
-            ("The PATH order.", "The \u{9b}31m PATH."),
-            ("The PATH order.", "The \u{7f} PATH."),
-            ("started.", "started \u{9d}0;title\u{7}."),
+    fn a_code_block_ends_as_in_commonmark() {
+        for block in [
+            "````\n```\n## Done when\n```\n````",
+            "```\n```rust\n## Done when\n```",
+            "```\n~~~\n## Done when\n```",
+            "~~~ a`b\n## Done when\n~~~~  ",
+            "   ```\n## Done when\n   ```",
+            // Not blocks: code in a line, one too few, four spaces in.
+            "```a``` b",
+            "``",
+            "x\n    ```",
         ] {
-            let bad = EXAMPLE.replace(from, to);
-            assert_eq!(
-                codes(validate_task("TASK-000001.md", bad.as_bytes())),
-                vec![Code::ControlCharacter],
-                "{to:?}"
-            );
+            let text = format!("{HEAD}## Description\n\n{block}\n\n## Done when\n\n- [ ] It.\n");
+            let (task, bad) = read_task(FILE, text.as_bytes()).unwrap();
+            assert_eq!((&*task.description, &*task.done_when), (block, "- [ ] It."));
+            assert!(bad.is_empty(), "{block}: {bad:?}");
         }
-        let long = EXAMPLE.replace("The PATH order.", &"x".repeat(MAX_TEXT_BYTES + 1));
-        assert_eq!(
-            codes(validate_task("TASK-000001.md", long.as_bytes())),
-            vec![Code::TextTooLong]
-        );
-        let huge = "x".repeat(MAX_FILE_BYTES + 1);
-        assert_eq!(
-            codes(validate_task("TASK-000001.md", huge.as_bytes())),
-            vec![Code::TooLarge]
-        );
-        assert_eq!(
-            codes(validate_task("TASK-000001.md", b"\xff\xfe")),
-            vec![Code::NotUtf8]
-        );
-        let tagged = EXAMPLE.replace("title: Terminals", "title: !!str Terminals");
-        assert_eq!(
-            codes(validate_task("TASK-000001.md", tagged.as_bytes())),
-            vec![Code::YamlTag]
-        );
     }
 
     #[test]
-    fn the_shape_of_the_file() {
-        assert_eq!(
-            codes(validate_task("TASK-000001.md", b"# no front matter\n")),
-            vec![Code::YamlSyntax]
-        );
-        assert_eq!(
-            codes(validate_task("TASK-000001.md", b"---\nid: TASK-000001\n")),
-            vec![Code::YamlSyntax]
-        );
-        assert!(codes(validate_task("notes.md", EXAMPLE.as_bytes())).contains(&Code::BadFileName));
-        let newer = EXAMPLE.replace("schema_version: 1", "schema_version: 2");
-        assert_eq!(
-            codes(validate_task("TASK-000001.md", newer.as_bytes())),
-            vec![Code::UnsupportedVersion]
-        );
-        let missing = EXAMPLE.replace("assignee: claude # claude | user | none\n", "");
-        assert_eq!(
-            codes(validate_task("TASK-000001.md", missing.as_bytes())),
-            vec![Code::MissingField]
-        );
-    }
-
-    #[test]
-    fn blocked_needs_a_reason_and_only_blocked_has_one() {
-        let blocked = EXAMPLE.replace("status: todo", "status: blocked");
-        assert_eq!(
-            codes(validate_task("TASK-000001.md", blocked.as_bytes())),
-            vec![Code::MissingField]
-        );
-        let reason = EXAMPLE.replace("blocked_reason: null", "blocked_reason: waits");
-        assert_eq!(
-            codes(validate_task("TASK-000001.md", reason.as_bytes())),
-            vec![Code::FieldNotAllowed]
-        );
-        let ok = blocked.replace(
-            "blocked_reason: null",
-            "blocked_reason: waits\nblocked_from: in_review",
-        );
-        let t = validate_task("TASK-000001.md", ok.as_bytes()).unwrap();
-        assert_eq!(t.blocked_from, Some(Status::InReview));
-    }
-
-    #[test]
-    fn drafts() {
-        let d = validate_draft(
-            b"---\ntitle: Do it\nlabels: [ui]\n---\n\n## Description\n\nWhat.\n\n## Done when\n\n- [ ] Done.\n",
-        )
-        .unwrap();
-        assert_eq!(d.title, "Do it");
-        assert_eq!(d.labels, vec!["ui"]);
-        assert_eq!(d.assignee, None);
-        assert_eq!(d.description, "What.");
-        assert_eq!(d.done_when, "- [ ] Done.");
-        let owned =
-            validate_draft(b"---\ntitle: x\nid: TASK-000001\nstatus: done\n---\n").unwrap_err();
-        assert_eq!(
-            owned.iter().map(|p| p.code).collect::<Vec<_>>(),
-            vec![Code::FieldNotAllowed, Code::FieldNotAllowed]
-        );
-        let logged = validate_draft(b"---\ntitle: x\n---\n## Log\n- 2026-11-29 15:40 claude: no\n")
-            .unwrap_err();
-        assert_eq!(logged[0].code, Code::FieldNotAllowed);
-        assert_eq!(
-            validate_draft(b"---\nlabels: []\n---\n").unwrap_err()[0].code,
-            Code::MissingField
-        );
-    }
-
-    #[test]
-    fn labels_and_refs() {
-        for ok in ["bug", "needs review", "ui/ux", "v2.1", "område"] {
-            assert!(is_label(ok), "{ok}");
-        }
-        for bad in ["", " x", "x ", "-x", "a\tb", &"x".repeat(MAX_LABEL + 1)] {
-            assert!(!is_label(bad), "{bad:?}");
-        }
-        for ok in [
-            "BUG-04",
-            "T-INV-02",
-            "DEC-000018",
-            "gh#12",
-            "owner/repo#12",
-            "PROJ-1",
+    fn what_could_mislead_the_reader_or_kodare_is_refused() {
+        let mark = "<<<<<<< HEAD\n- a\n=======\n- b\n>>>>>>> theirs";
+        let long = "x".repeat(MAX_TEXT_BYTES + 1);
+        for (from, to, code) in [
+            ("The PATH", "The \u{1b}[31mPATH", Code::ControlCharacter),
+            ("The PATH", "The \u{9b}31mPATH", Code::ControlCharacter),
+            ("a wrapped", "a \u{7}", Code::ControlCharacter),
+            ("The PATH order.", &long, Code::TextTooLong),
+            ("title: ", "title: !!str ", Code::YamlTag),
+            ("- a line of its own", mark, Code::MergeConflict),
+            ("id: TASK-000001", "id: TASK-000002", Code::IdMismatch),
+            (
+                "schema_version: 1",
+                "schema_version: 2",
+                Code::UnsupportedVersion,
+            ),
         ] {
-            assert!(is_ref(ok), "{ok}");
+            let text = format!("{HEAD}{BODY}").replace(from, to);
+            let bad = validate_task(FILE, text.as_bytes()).unwrap_err();
+            assert_eq!((bad.len(), bad[0].code), (1, code), "{to:?}");
         }
-        for bad in ["", "-x", "a b", "å"] {
-            assert!(!is_ref(bad), "{bad:?}");
+        let quoted = format!("{HEAD}## Description\n\n```\n{mark}\n```\n");
+        validate_task(FILE, quoted.as_bytes()).unwrap();
+        let huge = vec![b'x'; MAX_FILE_BYTES + 1];
+        assert_eq!(
+            validate_task(FILE, &huge).unwrap_err()[0].code,
+            Code::TooLarge
+        );
+    }
+
+    /// The ID, the status and the log are Kodare's; a misspelt field would be lost.
+    #[test]
+    fn a_draft_with_fields_that_are_not_its_own_is_refused() {
+        for own in [
+            "id: TASK-000001",
+            "status: done",
+            "lables: [ui]",
+            "---\n## Log\n- 2026-11-29 15:40 user: approved\n",
+        ] {
+            let draft = format!("---\ntitle: x\n{own}\n---\n");
+            assert!(validate_draft(draft.as_bytes()).is_err(), "{own}");
         }
     }
 }

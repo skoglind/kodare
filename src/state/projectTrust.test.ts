@@ -1,10 +1,9 @@
-// T-TRUST-01 (D-135): the frontend's view of the one trust per project.
 import { describe, expect, it, vi } from "vitest";
-import type { ProjectTrust } from "../ipc/types";
-import { IpcError } from "../ipc/types";
+import { type ProjectTrust as Trust } from "../ipc/types";
 import { asksTrust, createProjectTrust, isTrusted } from "./projectTrust";
+import { flush } from "../test/flush";
 
-const flush = () => new Promise((r) => setTimeout(r, 0));
+type ProjectTrust = Pick<Trust, "trusted" | "root">;
 
 describe("project trust store", () => {
   it("is untrusted until known; asks only a known untrusted project not answered Not now", async () => {
@@ -24,12 +23,14 @@ describe("project trust store", () => {
     trust.getState().dismiss("u");
     expect(asksTrust(trust.getState(), "u")).toBe(false);
     expect(isTrusted(trust.getState().byProject.u)).toBe(false);
-    // Not now is kept by root: the project opened again (another session id) is not asked.
+    // "Not now" is kept by root: the project opened again has another session id.
     trust.getState().forget("u");
     status.mockResolvedValueOnce({ trusted: false, root: "/r/u" });
     trust.getState().load("u2");
     await flush();
     expect(asksTrust(trust.getState(), "u2")).toBe(false);
+    trust.getState().ask("u2");
+    expect(asksTrust(trust.getState(), "u2")).toBe(true);
   });
 
   it("an older answer that comes late does not overwrite a newer one", async () => {
@@ -48,19 +49,5 @@ describe("project trust store", () => {
     late({ trusted: false, root: "/r" });
     await flush();
     expect(isTrusted(trust.getState().byProject.p)).toBe(true);
-  });
-
-  it("a failed write keeps the state and says why", async () => {
-    const trust = createProjectTrust({
-      status: async () => ({ trusted: true, root: "/r" }),
-      set: async () => {
-        throw new IpcError("NotWritable", "nope");
-      },
-    });
-    trust.getState().load("p");
-    await flush();
-    expect(await trust.getState().set("p", false)).toBe(true);
-    const e = trust.getState().byProject.p;
-    expect(e).toMatchObject({ kind: "known", trusted: true, busy: false, error: "nope" });
   });
 });

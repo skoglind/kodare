@@ -1,20 +1,39 @@
-// The one question per untrusted project (D-135, T-TRUST-01): a dialog card in the notice strip (TASK-000085) (warning colour, the
-// text, then a green "Trust" and a neutral "Not now" below it; T-UI-01). Non-blocking: everything works untrusted,
-// behind the per-action gates. "Not now" (or Escape in the card) hides it for this project for the rest of the
-// session; Settings › Project shows the state and can trust or revoke at any time.
 import { useStore } from "zustand";
+import { useAgent } from "../../state/agents";
 import { asksTrust, type ProjectTrustStore } from "../../state/projectTrust";
-import { DialogButton, DialogCard } from "../common/DialogCard";
+import { gateAllows, type TerminalGateStore } from "../../state/terminalGate";
+import { Button } from "../common/Button";
+import { DialogCard } from "../common/DialogCard";
+import { TextWithInfo } from "../common/Info";
 
-/** What trusting a project means, shown where the user decides. */
-export const TRUST_MEANS =
-  // The terminals: T-INV-11 (SEC-07).
-  "In a trusted project, the terminals start when it opens, HTML pages run when opened and their links " +
-  "open in your browser without asking, and the " +
-  "Jira site and AI workspace its settings name are used without a separate confirmation. Pages still have no " +
-  "network access. Trust only projects whose files you trust; moving the project asks again.";
+const RISK =
+  "Files in the project can then run code on your computer, so trust it only if you know where the project comes from.";
 
-export function TrustNotice({ projectId, trust }: { projectId: string; trust: ProjectTrustStore }) {
+export const trustMeans = (agent: string) =>
+  `${RISK} Terminals start by themselves, ${agent} reads the worklog, and pages and links open without asking.`;
+
+/** A folder known from before the question, or started for this session only. */
+const trustMeansRunning = (agent: string) =>
+  `${RISK} Its terminals already run; next time they start by themselves, ${agent} reads the worklog, and pages and links open without asking.`;
+
+const TRUST_COVERS =
+  "What the project's own settings say then counts too: its Jira site, its AI workspace folder and its rules for " +
+  "tasks. Its HTML pages still have no network access. In a folder that is new to Kodare it writes nothing of its own " +
+  "until you trust it, so tabs and layout are not kept. Then it keeps them in .kodare/, outside Git. You can take the " +
+  "trust back in Settings › Project.";
+
+/** The first question about a new folder; the set-up (`SetupDialog`) comes after it. */
+export function TrustNotice({
+  projectId,
+  trust,
+  gate,
+}: {
+  projectId: string;
+  trust: ProjectTrustStore;
+  gate: TerminalGateStore;
+}) {
+  const agent = useAgent(projectId).name;
+  const running = useStore(gate, (s) => gateAllows(s.byProject[projectId]));
   const asks = useStore(trust, (s) => asksTrust(s, projectId));
   const entry = useStore(trust, (s) => s.byProject[projectId]);
   if (!asks || entry?.kind !== "known") return null;
@@ -28,25 +47,25 @@ export function TrustNotice({ projectId, trust }: { projectId: string; trust: Pr
       onEscape={later}
       actions={
         <>
-          <DialogButton
-            kind="success"
-            disabled={entry.busy}
+          <Button
+            kind="primary"
+            busy={entry.busy}
             onClick={() => void trust.getState().set(projectId, true)}
           >
             Trust
-          </DialogButton>
-          <DialogButton onClick={later}>Not now</DialogButton>
+          </Button>
+          <Button onClick={later}>Not now</Button>
         </>
       }
-      after={
-        entry.error && (
-          <p className="dialog-card__error" role="alert">
-            Could not trust the project: {entry.error}
-          </p>
-        )
-      }
+      error={entry.error && `Could not trust the project: ${entry.error}`}
     >
-      <p>{TRUST_MEANS}</p>
+      <p>
+        <TextWithInfo
+          text={(running ? trustMeansRunning : trustMeans)(agent)}
+          label="More about trust"
+          info={TRUST_COVERS}
+        />
+      </p>
     </DialogCard>
   );
 }

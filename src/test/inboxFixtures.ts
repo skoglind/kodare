@@ -1,7 +1,6 @@
-// The Decision Inbox window's state in app.json as the backend sends it by default (T-M7-06): for AppState fixtures.
-import type { InboxWindowState } from "../ipc/types";
+import type { WindowPlace } from "../ipc/types";
 
-export const INBOX_WINDOW_DEFAULT: InboxWindowState = {
+export const INBOX_WINDOW_DEFAULT: WindowPlace = {
   width: 1100,
   height: 720,
   x: null,
@@ -9,6 +8,5 @@ export const INBOX_WINDOW_DEFAULT: InboxWindowState = {
   monitor: null,
   maximized: false,
   open: false,
-  reopen: false,
   alwaysOnTop: false,
 };

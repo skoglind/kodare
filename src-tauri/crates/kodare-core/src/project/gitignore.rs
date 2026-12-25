@@ -1,48 +1,43 @@
-//! `.kodare/.gitignore` and the shareable `.kodare/config.json` (Q2, D-132, D-147; REQ-PER-03, AC-M1-13).
-//!
-//! A new project's `.kodare/.gitignore` is `*` plus an exception for `config.json` ([`NEW_PROJECT_GITIGNORE`]), so Git
-//! sees that one file and nothing else in `.kodare/`. An existing `.gitignore` is never changed on its own: Settings ›
-//! Project shows [`status`] — whether Git sees `config.json`, and if not the file as it is and as it would be — and
-//! [`share`] writes the shown change only on the user's click, refusing a file that changed since it was shown. The
-//! user's own `.gitignore` files elsewhere are never touched.
+//! `.kodare/.gitignore` and the shareable `.kodare/config.json`, the one file there that Git sees
+//! by default. An existing `.gitignore` is changed only on the user's click, as the preview showed
+//! it; the user's own `.gitignore` files elsewhere are never touched.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use super::registry::KODARE_DIR;
 use crate::error::{AppError, AppResult};
+use crate::files::{self, Links};
 
-/// `.kodare/.gitignore` of a new project: everything ignored except the shareable `config.json`.
+/// Everything ignored except the shareable `config.json`.
 pub const NEW_PROJECT_GITIGNORE: &str = "*\n!config.json\n";
-/// The line the offer adds.
 pub const EXCEPTION: &str = "!config.json";
-/// A `.gitignore` larger than this is not offered a change (it is not Kodare's).
+/// A larger file is not Kodare's: no change is offered.
 const MAX_BYTES: u64 = 64 * 1024;
 
-/// Whether Git sees `.kodare/config.json` (Q2).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub enum GitignoreStatus {
-    /// `config.json` is not ignored by `.kodare/.gitignore`: nothing to offer.
+    /// Nothing to offer.
     Shared,
-    /// It is ignored: the change offered, as a preview. `current` is the file's text (null: there is none).
+    /// It is ignored: the change offered, as a preview. `current` is null when there is no file.
     Offer {
         current: Option<String>,
         proposed: String,
     },
-    /// The file cannot be changed by Kodare (a link, not a file, unreadable, too large): why.
+    /// A link, not a file, unreadable or too large.
     Unavailable { reason: String },
 }
 
-fn gitignore_path(root: &Path) -> PathBuf {
+pub(super) fn gitignore_path(root: &Path) -> PathBuf {
     root.join(KODARE_DIR).join(".gitignore")
 }
 
-/// Whether the rules in `text` leave `config.json` (directly in `.kodare/`) ignored: the last line that matches it
-/// decides, as in Git. Only the forms Kodare and people write are recognised (`*`, `/*`, `*.json`, `config.json`,
-/// `/config.json`, each optionally negated with `!`).
+/// The last line that matches decides, as in Git. Only the forms Kodare and people write are
+/// recognised (`*`, `/*`, `*.json`, `config.json`, `/config.json`, each with or without `!`).
 pub fn ignores_config(text: &str) -> bool {
     let mut ignored = false;
     for line in text.lines() {
@@ -61,7 +56,6 @@ pub fn ignores_config(text: &str) -> bool {
     ignored
 }
 
-/// The text `current` becomes with the exception added at its end.
 pub fn with_exception(current: Option<&str>) -> String {
     match current {
         None => NEW_PROJECT_GITIGNORE.to_owned(),
@@ -77,41 +71,37 @@ pub fn with_exception(current: Option<&str>) -> String {
     }
 }
 
-/// Reads `.kodare/.gitignore`: `Ok(None)` when there is none; `Err(reason)` when Kodare cannot change it.
-fn read(root: &Path) -> Result<Option<String>, String> {
+/// `Ok(None)`: there is none; `Err`: why Kodare cannot change it.
+pub(super) fn read(root: &Path) -> Result<Option<String>, String> {
     let dir = root.join(KODARE_DIR);
     if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(format!("{} is a symbolic link", dir.display()));
     }
     let path = gitignore_path(root);
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{} cannot be read: {e}", path.display())),
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(format!(
-            "{} is not a plain file (a link or a folder)",
-            path.display()
-        ));
+    let shown = path.display();
+    match files::read(&path, Links::Refuse, MAX_BYTES) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| format!("{shown} is not UTF-8 text")),
+        Err(e) => match e.kind() {
+            ErrorKind::NotFound => Ok(None),
+            ErrorKind::FileTooLarge => Err(format!("{shown} is larger than 64 KiB")),
+            // Windows does not open a folder at all.
+            kind if kind == ErrorKind::InvalidData || path.is_dir() => {
+                Err(format!("{shown} is not a plain file (a link or a folder)"))
+            }
+            _ => Err(format!("{shown} cannot be read: {e}")),
+        },
     }
-    if meta.len() > MAX_BYTES {
-        return Err(format!("{} is larger than 64 KiB", path.display()));
-    }
-    let bytes = fs::read(&path).map_err(|e| format!("{} cannot be read: {e}", path.display()))?;
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| format!("{} is not UTF-8 text", path.display()))
 }
 
-/// Whether Git sees the project's `config.json`, with the offered change when it does not (a preview, nothing
-/// written).
+/// Writes nothing.
 pub fn status(root: &Path) -> GitignoreStatus {
     match read(root) {
         Err(reason) => GitignoreStatus::Unavailable { reason },
         Ok(current) => {
-            // Without a `.gitignore` nothing in `.kodare/` is ignored by it: Kodare recreates it as `*` at the next
-            // save, so the offer is the new-project file.
+            // Without a `.gitignore` Kodare writes `*` at the next save, so the offer is the
+            // new-project file.
             if current.as_deref().is_some_and(|t| !ignores_config(t)) {
                 return GitignoreStatus::Shared;
             }
@@ -121,9 +111,8 @@ pub fn status(root: &Path) -> GitignoreStatus {
     }
 }
 
-/// Adds the exception for `config.json` to `.kodare/.gitignore` (the user confirmed the preview). `expected` is the
-/// text the preview showed (null: no file): a file that changed since is refused with `Changed`; one that already lets
-/// Git see `config.json` is left as it is. Atomic; never through a link.
+/// `expected` is the text the preview showed (null: no file); a file that changed since is refused
+/// with `Changed`. Never through a link.
 pub fn share(root: &Path, expected: Option<&str>) -> AppResult<()> {
     let current = read(root).map_err(AppError::Invalid)?;
     if current.as_deref() != expected {

@@ -12,6 +12,7 @@
     "macOS": {
       "minimumSystemVersion": "13.0",
       "hardenedRuntime": true,
+      "signingIdentity": "-",
       "entitlements": "macos/Entitlements.plist",
       "infoPlist": "macos/Info.plist",
       "files": {
@@ -20,7 +21,8 @@
         "Resources/man/kodare.1": "man/kodare.1",
         "Resources/man/kodare-decision.1": "man/kodare-decision.1",
         "Resources/man/kodare-task.1": "man/kodare-task.1",
-        "Resources/man/kodare-statusline.1": "man/kodare-statusline.1"
+        "Resources/man/kodare-statusline.1": "man/kodare-statusline.1",
+        "Resources/man/kodare-service.1": "man/kodare-service.1"
       },
       "dmg": {
         "windowSize": { "width": 660, "height": 400 },

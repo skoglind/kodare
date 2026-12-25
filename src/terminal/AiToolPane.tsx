@@ -1,106 +1,126 @@
-// The upper pane without its AI tool (T-INV-11; DEC-000013 `claude_install`, D-023 amended): when Claude Code is
-// missing, the pane shows no terminal but the Kodare logo and "Choose AI tool". Choosing a tool starts the upper
-// terminal with it — and only then may Kodare run the tool's official installer there. Kodare never installs anything
-// without that click. Today the list holds Claude Code only; another CLI tool is one more entry from the backend.
-import { useEffect, useState, type ReactNode } from "react";
+// The upper pane without its AI tool: nothing is ever installed without the user's choice here.
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import logoUrl from "../../assets/brand/kodare-paths.svg";
 import { toIpcError } from "../ipc/errors";
-import type { AiTool, AiToolStatus } from "../ipc/types";
-import { DialogButton } from "../ui/common/DialogCard";
+import type { AgentId, AiTool, AiToolStatus } from "../ipc/types";
+import { agentInfo } from "../state/agents";
+import { CLAUDE_ACCOUNT } from "../text/claudeAccount";
+import { Button } from "../ui/common/Button";
+import { ErrorLine } from "../ui/common/loadStates";
 
-/** What choosing a tool does, per tool id (shown before the click: informed consent). */
-export const AI_TOOL_NOTES: Readonly<Record<string, { about: string; install: string }>> = {
-  claude: {
-    about: "Anthropic's coding agent, in this terminal.",
-    install:
-      "Kodare downloads Anthropic's official installer (https://claude.ai/install.sh) and runs it in this " +
-      "terminal, as you (into ~/.local/bin), then starts Claude Code. Ctrl+C cancels it.",
-  },
+/** Said before an agent is installed. */
+const ACCOUNTS: Partial<Record<AgentId, string>> = {
+  claude: CLAUDE_ACCOUNT,
+  codex:
+    "Codex needs a ChatGPT account or an OpenAI API key and asks you to log in the first time it starts.",
+  copilot:
+    "Copilot CLI needs a GitHub account with Copilot. Signed in, it syncs its history to that account by default.",
+  opencode:
+    "opencode works with models from many companies. Until you choose one it uses a free model of its own, at opencode.ai.",
+  qwen: "Qwen Code needs an account with a model provider and asks for it the first time it starts.",
+  antigravity:
+    "Antigravity CLI needs a Google account and asks you to log in the first time it starts.",
 };
+
+/** Shown before the click, so the user knows what installing runs. */
+function aboutInstall(tool: AiTool): string {
+  const url = /https:\/\/\S+/.exec(tool.installCommand)?.[0];
+  return `Kodare downloads the official installer${url ? ` (${url})` : ""} and runs it in this terminal, as you.`;
+}
 
 export function AiToolPane({
   status,
-  onChoose,
+  onInstall,
   onCheck,
+  others,
+  onUse,
   checking,
   error,
 }: {
   status: AiToolStatus;
-  /** The user chose `tool`: start the upper terminal with it (`install` when it is missing). */
-  onChoose(tool: AiTool, install: boolean): void;
-  /** Look for the tools again (installed by hand meanwhile). */
+  /** Agents that are installed, though another is chosen. */
+  others: readonly AgentId[];
+  onUse(id: AgentId): void;
+  onInstall(): void;
+  /** Looks for the tools again (installed by hand meanwhile). */
   onCheck(): void;
   checking: boolean;
   error: string | null;
 }) {
   const [choosing, setChoosing] = useState(false);
+  // What Kodare never installs leaves nothing to choose: how to install it is said at once.
+  const byHand = status.tools.every((tool) => !agentInfo(tool.id).abilities.installs);
   return (
     <div className="ai-tool" role="group" aria-label="AI tool">
       <img className="ai-tool__logo" src={logoUrl} alt="" width={64} height={64} />
-      <p className="ai-tool__text">No AI tool is installed for this terminal.</p>
-      {!choosing ? (
-        <DialogButton kind="accent" className="ai-tool__choose" onClick={() => setChoosing(true)}>
+      {!byHand && (
+        <p className="ai-tool__text">
+          {others.length > 0
+            ? `${status.tools[0]?.name ?? "The AI tool"} is not installed`
+            : "No AI tool installed"}
+        </p>
+      )}
+      {!byHand && !choosing ? (
+        <Button kind="primary" onClick={() => setChoosing(true)}>
           Choose AI tool
-        </DialogButton>
+        </Button>
       ) : (
         <>
           <ul className="ai-tool__list" aria-label="AI tools">
             {status.tools.map((tool) => (
-              <ToolItem key={tool.id} tool={tool} onChoose={onChoose} />
+              <ToolItem key={tool.id} tool={tool} onInstall={onInstall} />
             ))}
           </ul>
           <div className="ai-tool__actions">
-            <DialogButton disabled={checking} onClick={onCheck}>
+            <Button busy={checking} onClick={onCheck}>
               {checking ? "Checking…" : "Check again"}
-            </DialogButton>
-            <DialogButton onClick={() => setChoosing(false)}>Cancel</DialogButton>
+            </Button>
+            {!byHand && <Button onClick={() => setChoosing(false)}>Cancel</Button>}
           </div>
         </>
       )}
-      {error && (
-        <p className="dialog-card__error" role="alert">
-          Could not check for the AI tools: {error}
-        </p>
+      {others.length > 0 && (
+        <div className="ai-tool__actions" role="group" aria-label="Installed">
+          {others.map((id) => (
+            <Button key={id} onClick={() => onUse(id)}>
+              Use {agentInfo(id).name}
+            </Button>
+          ))}
+        </div>
       )}
+      {error && <ErrorLine>{error}</ErrorLine>}
     </div>
   );
 }
 
-function ToolItem({ tool, onChoose }: { tool: AiTool; onChoose(t: AiTool, i: boolean): void }) {
-  const notes = AI_TOOL_NOTES[tool.id];
-  let action: ReactNode;
-  if (tool.installed)
-    action = (
-      <DialogButton kind="success" onClick={() => onChoose(tool, false)}>
-        Start
-      </DialogButton>
-    );
-  else if (tool.canInstall)
-    action = (
-      <DialogButton kind="success" onClick={() => onChoose(tool, true)}>
-        Install and start
-      </DialogButton>
-    );
+function ToolItem({ tool, onInstall }: { tool: AiTool; onInstall(): void }) {
   return (
     <li className="ai-tool__item">
       <div className="ai-tool__head">
         <span className="ai-tool__name">{tool.name}</span>
-        <span className="ai-tool__state">{tool.installed ? "Installed" : "Not installed"}</span>
+        <span className="ai-tool__state">Not installed</span>
       </div>
-      {notes && <p className="ai-tool__about">{notes.about}</p>}
-      {!tool.installed &&
-        (tool.canInstall ? (
-          notes && <p className="ai-tool__about">{notes.install}</p>
-        ) : (
-          <p className="ai-tool__about">
-            Kodare's installation is turned off (<code>claude.autoInstall</code>). To install it
-            yourself, run <code className="selectable">{tool.installCommand}</code> and choose Check
-            again.
-          </p>
-        ))}
-      {action}
+      {tool.canInstall ? (
+        <p className="ai-tool__about">{aboutInstall(tool)}</p>
+      ) : (
+        <p className="ai-tool__about">
+          Run <code className="selectable">{tool.installCommand}</code>, then Check again.
+        </p>
+      )}
+      {ACCOUNTS[tool.id] && <p className="ai-tool__about">{ACCOUNTS[tool.id]}</p>}
+      {tool.canInstall && (
+        <Button kind="primary" onClick={onInstall}>
+          Install and start
+        </Button>
+      )}
     </li>
   );
+}
+
+export interface InstalledAgents {
+  installed(): Promise<readonly AgentId[]>;
+  /** Makes it the chosen one. */
+  use(id: AgentId): Promise<void>;
 }
 
 type Slot =
@@ -108,21 +128,24 @@ type Slot =
   | { kind: "missing"; status: AiToolStatus; checking: boolean; error: string | null }
   | { kind: "terminal"; install: boolean };
 
-/**
- * The upper pane: asks whether its AI tool is there (`check`), then renders the terminal (`terminal(install)`) or the
- * logo with "Choose AI tool". A failed check starts the terminal as before (the launcher explains a missing tool
- * without installing it).
- */
+/** When the check fails the terminal starts anyway: the launcher explains a missing tool without installing it. */
 export function AiToolSlot({
   check,
+  chosen,
+  agents,
   terminal,
   header,
 }: {
   check(): Promise<AiToolStatus>;
+  /** The agent that is looked for. */
+  chosen: AgentId;
+  agents?: InstalledAgents;
   terminal(install: boolean): ReactNode;
   header: ReactNode;
 }) {
   const [slot, setSlot] = useState<Slot>({ kind: "checking" });
+  const [installed, setInstalled] = useState<readonly AgentId[]>([]);
+  const missing = slot.kind === "missing";
   useEffect(() => {
     let live = true;
     check().then(
@@ -141,12 +164,11 @@ export function AiToolSlot({
     return () => {
       live = false;
     };
-    // Checked once per pane: the project's upper terminal.
+    // Checked once per pane.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  if (slot.kind === "terminal") return <>{terminal(slot.install)}</>;
-  if (slot.kind === "checking") return <>{header}</>;
   const again = () => {
+    if (slot.kind !== "missing") return;
     setSlot({ ...slot, checking: true, error: null });
     check().then(
       (status) =>
@@ -155,9 +177,36 @@ export function AiToolSlot({
             ? { kind: "missing", status, checking: false, error: null }
             : { kind: "terminal", install: false },
         ),
-      (e: unknown) => setSlot({ ...slot, checking: false, error: toIpcError(e).message }),
+      (e: unknown) =>
+        setSlot({
+          ...slot,
+          checking: false,
+          error: `Could not check for the AI tools: ${toIpcError(e).message}`,
+        }),
     );
   };
+  useEffect(() => {
+    if (!missing) return;
+    let live = true;
+    agents?.installed().then(
+      (ids) => live && setInstalled(ids),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [missing]);
+  const looked = useRef(chosen);
+  useEffect(() => {
+    if (looked.current === chosen) return;
+    looked.current = chosen;
+    again();
+    // Another was chosen, here or in Settings.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chosen]);
+  if (slot.kind === "terminal") return <>{terminal(slot.install)}</>;
+  if (slot.kind === "checking") return <>{header}</>;
   return (
     <>
       {header}
@@ -166,7 +215,15 @@ export function AiToolSlot({
         checking={slot.checking}
         error={slot.error}
         onCheck={again}
-        onChoose={(_tool, install) => setSlot({ kind: "terminal", install })}
+        others={installed.filter((id) => id !== chosen)}
+        onUse={(id) =>
+          void agents
+            ?.use(id)
+            .catch((e: unknown) =>
+              setSlot({ ...slot, error: `Could not choose it: ${toIpcError(e).message}` }),
+            )
+        }
+        onInstall={() => setSlot({ kind: "terminal", install: true })}
       />
     </>
   );

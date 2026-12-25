@@ -1,6 +1,6 @@
-// markdown-it-footnote 4.0.0 ships no types (T-INV-66).
+// markdown-it-footnote ships no types.
 declare module "markdown-it-footnote" {
-  import type MarkdownIt from "markdown-it";
+  import type { MarkdownIt } from "markdown-it";
   const footnotePlugin: (md: MarkdownIt) => void;
   export default footnotePlugin;
 }

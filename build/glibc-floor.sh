@@ -1,17 +1,14 @@
 #!/usr/bin/env bash
-# Asserts the glibc floor of release files (T-INV-22, PLAT-02, DEC-000016): every ELF file given, or found under a
-# directory given, or inside an AppImage given (extracted with its own runtime, which needs no FUSE), may reference
-# glibc symbol versions up to <max> only:
+# Asserts the glibc floor of release files: every ELF file given, or found under a directory given, or inside an AppImage
+# given (extracted with its own runtime, which needs no FUSE), may reference glibc symbol versions up to <max> only:
 #
 #   build/glibc-floor.sh <max> <file | directory | .AppImage>...
 #
 #   build/glibc-floor.sh 2.34 src-tauri/target/release/{kodare,kodare-statusline,kodare-decision}
 #   build/glibc-floor.sh 2.35 release-assets/kodare-x86_64.AppImage
 #
-# The release workflow runs it after the build with the floors Kodare promises (Ubuntu 22.04 / Debian 12): the three
-# binaries need at most glibc 2.34, the AppImage (its bundled WebKitGTK, GTK and their libraries from Ubuntu 22.04)
-# at most 2.35. A build on a newer base fails here instead of shipping packages that do not start on the floor.
-# Prints each file's highest version (objdump -T, binutils) and exits 1 when one is above <max>.
+# The floors Kodare promises (Ubuntu 22.04 / Debian 12): 2.34 for the binaries, 2.35 for the AppImage with its bundled
+# libraries. Prints each file's highest version (objdump -T, binutils) and exits 1 when one is above <max>.
 set -euo pipefail
 
 if [ $# -lt 2 ] || ! [[ "$1" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
@@ -25,7 +22,7 @@ command -v objdump >/dev/null || { echo "glibc-floor: objdump (binutils) is miss
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-# The highest GLIBC_x.y[.z] a dynamic ELF file references (empty for a static one or one without glibc symbols).
+# Empty for a static file or one without glibc symbols.
 highest() {
   { objdump -T "$1" 2>/dev/null || true; } | { grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' || true; } | sed 's/^GLIBC_//' | sort -uV |
     tail -n 1

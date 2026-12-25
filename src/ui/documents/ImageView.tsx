@@ -1,34 +1,33 @@
-// The image view (REQ-DOC-10, T-INV-67, DOC-24): the file's bytes through a `blob:` URL (CSP `img-src blob:`), on a
-// checkerboard so transparency shows. The document's bar names the pixel and file size and zooms: Fit (the whole image
-// in the panel, never enlarged; the default), 100 %, − / +; while the image area has the focus the arrow and page keys
-// scroll it, `+` / `-` zoom and `0` fits, and Ctrl+wheel zooms (zoom.ts). The zoom is kept per tab while Kodare runs
-// (viewState.ts). An image without a size of its own (an SVG without width / height) is drawn to the panel's width and
-// cannot be zoomed.
+// Bytes through a `blob:` URL (CSP `img-src blob:`). An SVG without width / height is drawn to the
+// panel's width and cannot be zoomed.
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Button } from "../common/Button";
 import { toIpcError } from "../../ipc/errors";
-import { tabView } from "./viewState";
+import { isSvg } from "../../state/documents";
+import { isHeavySvg } from "../../state/svg";
+import { useTabPref } from "./useTabPref";
 import { stepZoom, useCtrlWheelZoom, zoomKeyOf } from "./zoom";
+import { ErrorLine } from "../common/loadStates";
 
-/** The scroll area's padding on each side, in px: `.documents__image` in shell.css. */
+/** px on each side: `.documents__image` in documents.css. */
 const PADDING = 12;
-/** From this scale on, pixels are drawn as squares (an icon zoomed in), not smoothed. */
+/** From this scale on, pixels are drawn as squares, not smoothed. */
 const PIXELATED_FROM = 2;
 
-export interface ImageViewProps {
+interface ImageViewProps {
   projectId: string;
-  /** The tab's editor key: its zoom is kept per tab (viewState.ts). */
   tabKey: string;
   path: string;
   title: string;
   mime: string;
-  /** The file's size, as shown ("12 KB"). */
   fileSize: string;
-  /** Changes when the file is read again (reloaded from disk). */
+  /** Changes when the file is read again. */
   version: unknown;
-  /** The file's bytes (fs_read_image); a stable function, or the image is read again. */
+  /** A stable function, or the image is read again. */
   readBytes(projectId: string, path: string): Promise<ArrayBuffer>;
-  /** The document's mode buttons (an SVG's Image / Edit / Diff), first in the bar. */
   modes?: ReactNode;
+  /** Under the bar. */
+  review?: ReactNode;
 }
 
 export function ImageView({
@@ -41,26 +40,34 @@ export function ImageView({
   version,
   readBytes,
   modes,
+  review,
 }: ImageViewProps) {
-  const place = tabView(projectId, tabKey);
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  /** The image's own size in pixels once it is decoded; null before, or when it has none. */
-  const [natural, setNatural] = useState<{ width: number; height: number } | null>(null);
+  /** What the user has asked to see though it is heavy. */
+  const [asked, setAsked] = useState<{ path: string; version: unknown } | null>(null);
+  const anyway = asked?.path === path && asked.version === version;
+  const [heavy, setHeavy] = useState(false);
+  const [decoded, setDecoded] = useState<{ width: number; height: number } | null>(null);
+  /** Null before it is decoded, when it has no size of its own, or cannot be shown. */
+  const natural = error === null ? decoded : null;
   /** Null: fit the panel. */
-  const [zoom, setZoomState] = useState<number | null>(() => place.imageZoom ?? null);
+  const [zoomPref, setZoomPref] = useTabPref(projectId, tabKey, "imageZoom");
+  const zoom = zoomPref ?? null;
   const [room, setRoom] = useState({ width: 0, height: 0 });
   const scroller = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let created: string | null = null;
     let live = true;
-    setError(null);
     readBytes(projectId, path).then(
       (bytes) => {
         if (!live) return;
-        created = URL.createObjectURL(new Blob([bytes], { type: mime }));
+        const stop = isSvg(path) && !anyway && isHeavySvg(new TextDecoder().decode(bytes));
+        setHeavy(stop);
+        if (!stop) created = URL.createObjectURL(new Blob([bytes], { type: mime }));
         setUrl(created);
+        setError(null);
       },
       (e: unknown) => live && setError(toIpcError(e).message),
     );
@@ -68,10 +75,8 @@ export function ImageView({
       live = false;
       if (created) URL.revokeObjectURL(created);
     };
-    // A new content object (reloaded from disk, T-M4-04) reads the image again.
-  }, [projectId, path, mime, readBytes, version]);
+  }, [projectId, path, mime, readBytes, version, anyway]);
 
-  // The room for the image, for Fit.
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!el) return;
@@ -81,71 +86,61 @@ export function ImageView({
         height: Math.max(0, el.clientHeight - 2 * PADDING),
       });
     measure();
-    if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [error]);
+  }, []);
 
   const fit =
     natural && room.width > 0 && room.height > 0
       ? Math.min(1, room.width / natural.width, room.height / natural.height)
       : 1;
   const scale = zoom ?? fit;
-  const setZoom = (next: number | null) => {
-    place.imageZoom = next ?? undefined;
-    setZoomState(next);
-  };
+  const setZoom = (next: number | null) => setZoomPref(next ?? undefined);
   const step = (direction: 1 | -1) => setZoom(stepZoom(scale, direction));
   useCtrlWheelZoom(scroller, step, natural !== null);
 
-  if (error)
-    return (
-      <p className="documents__note" role="alert">
-        Could not show the image: {error}
-      </p>
-    );
   return (
     <div className="documents__image-view">
-      <div className="documents__bar">
+      <div className="documents__modebar">
         {modes}
         <div className="documents__options" role="group" aria-label="Image">
           <span className="documents__image-size">
             {natural ? `${natural.width} × ${natural.height} px · ` : ""}
             {fileSize}
           </span>
-          <button type="button" aria-label="Zoom out" disabled={!natural} onClick={() => step(-1)}>
+          <Button kind="icon" aria-label="Zoom out" disabled={!natural} onClick={() => step(-1)}>
             −
-          </button>
+          </Button>
           <span className="documents__image-zoom">
             {natural ? `${Math.round(scale * 100)}%` : "—"}
           </span>
-          <button type="button" aria-label="Zoom in" disabled={!natural} onClick={() => step(1)}>
+          <Button kind="icon" aria-label="Zoom in" disabled={!natural} onClick={() => step(1)}>
             +
-          </button>
-          <button
-            type="button"
+          </Button>
+          <Button
+            kind="quiet"
             aria-pressed={zoom === null}
             disabled={!natural}
-            title="The whole image in the panel"
             onClick={() => setZoom(null)}
           >
             Fit
-          </button>
-          <button
-            type="button"
+          </Button>
+          <Button
+            kind="quiet"
             aria-pressed={zoom === 1}
             disabled={!natural}
-            title="One image pixel to one screen pixel"
             onClick={() => setZoom(1)}
           >
             100%
-          </button>
+          </Button>
         </div>
       </div>
+      {review}
       <div
         ref={scroller}
         className="documents__image"
+        data-view-place="keys"
         role="region"
         aria-label={`Image of ${title}`}
         tabIndex={0}
@@ -157,7 +152,17 @@ export function ImageView({
           else step(key);
         }}
       >
-        {url && (
+        {error !== null && (
+          <ErrorLine className="documents__note">Could not show the image: {error}</ErrorLine>
+        )}
+        {heavy && error === null && (
+          <p className="documents__note" role="status">
+            This picture draws itself many times over. It may take long, and Kodare does not answer
+            meanwhile.
+            <Button onClick={() => setAsked({ path, version })}>Show it</Button>
+          </p>
+        )}
+        {url && error === null && (
           <img
             src={url}
             alt={title}
@@ -176,12 +181,13 @@ export function ImageView({
             }
             onLoad={(e) => {
               const img = e.currentTarget;
-              setNatural(
+              setDecoded(
                 img.naturalWidth > 0 && img.naturalHeight > 0
                   ? { width: img.naturalWidth, height: img.naturalHeight }
                   : null,
               );
             }}
+            onError={() => setError("the file is damaged or not finished")}
           />
         )}
       </div>

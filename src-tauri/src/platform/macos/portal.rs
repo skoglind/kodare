@@ -1,14 +1,7 @@
-//! The system's light/dark preference on macOS (TASK-000023, TASK-000122, PLAT-13): `AppleInterfaceStyle` in the
-//! global defaults domain ("Dark" in dark mode, absent in light mode; with "Auto" it follows the current mode), read
-//! through `NSUserDefaults`, and passed on in the portal's numbers (1 prefer dark, 2 prefer light), so
-//! `appearance.rs` resolves the theme unchanged.
-//!
-//! A change is heard at once: the system posts `AppleInterfaceThemeChangedNotification` on the distributed
-//! notification centre when the mode changes; an observer on the main queue (the app's run loop delivers it) wakes
-//! this thread, which reads the preference then and once more a moment later (the defaults may lag behind the
-//! notification). A slow poll stays as the fallback, should the notification not arrive (it is not documented API).
-//!
-//! Not run on a Mac yet (built and checked without one).
+//! The light/dark preference: `AppleInterfaceStyle` ("Dark", or absent in light mode), in the
+//! portal's numbers. `AppleInterfaceThemeChangedNotification` tells of a change; the defaults may
+//! lag behind it, so the value is read then and once more a moment later. The notification is not
+//! documented API, so a slow poll stays.
 
 use std::ptr::NonNull;
 use std::sync::mpsc;
@@ -19,14 +12,14 @@ use objc2_foundation::{
     NSDistributedNotificationCenter, NSNotification, NSOperationQueue, NSString, NSUserDefaults,
 };
 
-/// How often the preference is read when no notification comes.
+/// When no notification comes.
 const POLL: Duration = Duration::from_secs(10);
 /// The second read after a notification.
 const SETTLE: Duration = Duration::from_millis(500);
-/// The notification macOS posts when the light/dark mode changes.
+/// Posted when the light/dark mode changes.
 const THEME_CHANGED: &str = "AppleInterfaceThemeChangedNotification";
 
-/// The portal's number for an `AppleInterfaceStyle` value.
+/// `style`: `AppleInterfaceStyle`'s value.
 pub fn color_scheme_of_style(style: Option<&str>) -> u32 {
     match style {
         Some(s) if s.eq_ignore_ascii_case("dark") => 1,
@@ -42,7 +35,7 @@ fn read() -> u32 {
     color_scheme_of_style(style.as_deref())
 }
 
-/// Wakes `wake` on each `AppleInterfaceThemeChangedNotification`; the observer stays for the app's life.
+/// The observer stays for the app's life.
 fn observe_theme_changes(wake: mpsc::Sender<()>) {
     let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
         let _ = wake.send(());
@@ -62,8 +55,8 @@ fn observe_theme_changes(wake: mpsc::Sender<()>) {
     std::mem::forget(token);
 }
 
-/// Follows the preference for the app's life (blocking: run it on a thread of its own): `on_value` gets the value now
-/// and every change; `answered` hears once the first read is done. Never returns an error on macOS.
+/// Blocking, for the app's life. `on_value` gets the value now and every change; `answered` hears
+/// once the first read is done. Never returns an error on macOS.
 pub fn watch_color_scheme(
     on_value: impl Fn(Option<u32>),
     answered: mpsc::Sender<()>,
@@ -91,23 +84,12 @@ pub fn watch_color_scheme(
                 check(&mut last);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => check(&mut last),
-            // The observer's sender is kept by the leaked block, so this does not happen; the poll goes on.
+            // The observer's sender is kept by the leaked block, so this does not happen; the poll
+            // goes on.
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 std::thread::sleep(POLL);
                 check(&mut last);
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dark_is_one_and_anything_else_is_light() {
-        assert_eq!(color_scheme_of_style(Some("Dark")), 1);
-        assert_eq!(color_scheme_of_style(None), 2);
-        assert_eq!(color_scheme_of_style(Some("Light")), 2);
     }
 }

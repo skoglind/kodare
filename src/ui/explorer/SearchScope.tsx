@@ -1,8 +1,6 @@
-// The search scope bar (TASK-000102): below the "Search in files" field, the folder searched as a chip (the whole
-// project by default) that opens a picker of the project's folders, and ✕ to go back to the whole project. The picker
-// is a filter field over a list (combobox pattern: the focus stays in the field, ↑/↓ move, Enter chooses, Esc
-// closes); it lists the folders that hold files as the search walks them (searchScope.ts).
-import { useEffect, useId, useMemo, useRef, useState, type RefObject } from "react";
+// A combobox: the focus stays in the filter field.
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { Button } from "../common/Button";
 import { toIpcError } from "../../ipc/errors";
 import type { FileList } from "../../ipc/types";
 import {
@@ -13,17 +11,28 @@ import {
   type ScopeFolder,
 } from "../../state/searchScope";
 import { iconFor, useIconTheme } from "./icons";
+import { listFieldKeys } from "../listFieldKeys";
+import { useRead } from "../useRead";
+import { foundText, optionIdOf, useFoundTold } from "../announce";
+import { LOADING_TEXT } from "../../text/loading";
 
-export interface SearchScopeBarProps {
+interface SearchScopeBarProps {
   projectId: string;
-  /** The folder searched (wire path, "" = the whole project). */
+  /** A wire path; "" = the whole project. */
   scope: string;
   onChange(scope: string): void;
-  /** The project's files as the search walks them (fs_list_files). */
   listFiles(): Promise<FileList>;
+  /** At the end of the row. */
+  children?: ReactNode;
 }
 
-export function SearchScopeBar({ projectId, scope, onChange, listFiles }: SearchScopeBarProps) {
+export function SearchScopeBar({
+  projectId,
+  scope,
+  onChange,
+  listFiles,
+  children,
+}: SearchScopeBarProps) {
   useIconTheme();
   const [open, setOpen] = useState(false);
   const chip = useRef<HTMLButtonElement>(null);
@@ -38,14 +47,12 @@ export function SearchScopeBar({ projectId, scope, onChange, listFiles }: Search
       <span className="search-scope__label" aria-hidden="true">
         In
       </span>
-      <button
+      <Button
         ref={chip}
-        type="button"
         className="search-scope__chip"
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label={`Folder searched: ${label}. Choose another folder`}
-        title={`Search in ${scope === "" ? "the whole project" : label}: choose another folder`}
         data-scope={scope}
         onClick={() => setOpen((o) => !o)}
         onKeyDown={(e) => {
@@ -60,18 +67,19 @@ export function SearchScopeBar({ projectId, scope, onChange, listFiles }: Search
         <span className="search-scope__caret" aria-hidden="true">
           ▾
         </span>
-      </button>
+      </Button>
       {scope !== "" && (
-        <button
-          type="button"
+        <Button
+          kind="icon"
           className="search-scope__reset"
           aria-label="Search the whole project"
           title="Search the whole project"
           onClick={() => choose("")}
         >
-          ✕
-        </button>
+          ×
+        </Button>
       )}
+      {children && <span className="search-scope__options">{children}</span>}
       {open && (
         <ScopePicker
           projectId={projectId}
@@ -93,7 +101,6 @@ type Listing = { folders: ScopeFolder[]; limited: boolean } | { error: string } 
 
 const ROOT: ScopeFolder = { path: "", name: scopeLabel(""), dir: "", key: "" };
 
-/** A folder's shown path (the whole project for the root). */
 const pathOf = (f: ScopeFolder) => (f.dir === "" ? f.name : `${f.dir}/${f.name}`);
 
 function ScopePicker({
@@ -113,27 +120,23 @@ function ScopePicker({
   onClose(refocus: boolean): void;
 }) {
   const [filter, setFilter] = useState("");
-  const [listing, setListing] = useState<Listing>(null);
   const [active, setActive] = useState<number | null>(null);
   const list = useRef<HTMLUListElement>(null);
   const field = useRef<HTMLInputElement>(null);
   const ids = useId();
   useEffect(() => field.current?.focus(), []);
   const listId = `${ids}-folders`;
-  const optionId = (i: number) => `${ids}-folder-${i}`;
 
-  useEffect(() => {
-    let live = true;
-    listFiles().then(
-      (l) => live && setListing({ folders: foldersOf(l.files), limited: l.limited }),
-      (e: unknown) => live && setListing({ error: toIpcError(e).message }),
-    );
-    return () => {
-      live = false;
-    };
+  const read = useRead(async () => {
+    const l = await listFiles();
+    return { folders: foldersOf(l.files), limited: l.limited };
   }, [listFiles]);
+  const listing = useMemo<Listing>(
+    () => (read.failed ? { error: toIpcError(read.error).message } : (read.data ?? null)),
+    [read.failed, read.error, read.data],
+  );
 
-  // The whole project first while nothing is typed, then the folders that match.
+  // The whole project first while nothing is typed.
   const { options, more } = useMemo(() => {
     const folders = listing && "folders" in listing ? listing.folders : [];
     const shown = filterFolders(folders, filter);
@@ -149,30 +152,35 @@ function ScopePicker({
 
   useEffect(() => {
     if (index < 0) return;
-    list.current?.querySelector(`[data-index="${index}"]`)?.scrollIntoView?.({ block: "nearest" });
+    list.current?.querySelector(`[data-index="${index}"]`)?.scrollIntoView({ block: "nearest" });
   }, [index]);
+
+  const optionId = (i: number) => optionIdOf(listId, options[i]!.path);
+  useFoundTold(
+    filter.trim() !== "" && options[0] ? foundText(options.length, pathOf(options[0])) : null,
+  );
 
   const move = (to: number) => setActive(Math.max(0, Math.min(options.length - 1, to)));
 
   const note =
     listing === null
-      ? "Listing folders…"
+      ? LOADING_TEXT
       : "error" in listing
         ? `Could not list the folders: ${listing.error}`
         : options.length === 0
-          ? "No folder matches."
+          ? "No matches"
           : more
-            ? `Only the first ${MAX_LISTED} folders are listed: type to narrow the list.`
+            ? `First ${MAX_LISTED} folders`
             : listing.limited
-              ? "The project has more files than are listed: some folders may be missing."
+              ? "Some folders may be missing"
               : null;
 
   return (
     <div
-      className="search-scope__picker"
+      className="search-scope__picker popup"
       data-search-scope-picker={projectId}
       onBlur={(e) => {
-        // Closed when the focus leaves it; a click on the chip closes it there (the chip toggles).
+        // A click on the chip closes it there (the chip toggles).
         const to = e.relatedTarget as Node | null;
         if (to && (e.currentTarget.contains(to) || chip.current === to)) return;
         onClose(false);
@@ -183,7 +191,7 @@ function ScopePicker({
         type="text"
         role="combobox"
         aria-label="Filter folders"
-        aria-expanded="true"
+        aria-expanded={options.length > 0}
         aria-controls={listId}
         aria-autocomplete="list"
         aria-activedescendant={index >= 0 ? optionId(index) : undefined}
@@ -195,36 +203,14 @@ function ScopePicker({
           setFilter(e.target.value);
           setActive(null);
         }}
-        onKeyDown={(e) => {
-          const handled = (() => {
-            switch (e.key) {
-              case "ArrowDown":
-                move(index + 1);
-                return true;
-              case "ArrowUp":
-                move(index - 1);
-                return true;
-              case "PageDown":
-                move(index + 10);
-                return true;
-              case "PageUp":
-                move(index - 10);
-                return true;
-              case "Enter":
-                if (index >= 0) onChoose(options[index]!.path);
-                return true;
-              case "Escape":
-                onClose(true);
-                return true;
-              default:
-                return false;
-            }
-          })();
-          if (handled) {
-            e.preventDefault();
-            e.stopPropagation();
-          }
-        }}
+        onKeyDown={(e) =>
+          listFieldKeys(e, {
+            index,
+            move,
+            onChoose: () => onChoose(options[index]!.path),
+            onClose: () => onClose(true),
+          })
+        }
       />
       <ul ref={list} id={listId} className="search-scope__list" role="listbox" aria-label="Folders">
         {options.map((o, i) => (

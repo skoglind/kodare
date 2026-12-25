@@ -1,30 +1,16 @@
-// Structured files as trees (REQ-DOC-19, D-057): JSON (and JSONC: comments, trailing commas) with a parser of its own
-// that keeps each node's line and names the line of an error (WebKit's JSON.parse gives no position); JSON Lines as
-// one node per line; YAML with `yaml` (lines from its ranges); TOML with `smol-toml` (no lines). CSS is in css.ts.
+// The JSON parser is our own: WebKit's JSON.parse gives no position for an error.
 import { LineCounter, isAlias, isMap, isPair, isScalar, isSeq, parseAllDocuments } from "yaml";
 import { TomlDate, TomlError, parse as parseTomlText } from "smol-toml";
 import type { Node as YamlNode } from "yaml";
 import { lineIndex, parseCss } from "./css";
+import { treeFormatOf } from "../../../state/fileTypes";
 import type { Tree, TreeNode } from "./model";
+
+export { treeFormatOf };
 
 export type ParseResult =
   { ok: true; tree: Tree } | { ok: false; line: number | null; message: string };
 
-/** The format a file is shown as a tree in, by name; null when it has no tree. */
-export function treeFormatOf(
-  name: string,
-): "json" | "jsonc" | "jsonl" | "yaml" | "toml" | "css" | null {
-  const n = name.toLowerCase();
-  if (/\.(json|geojson|webmanifest)$/.test(n)) return "json";
-  if (/\.jsonc$/.test(n)) return "jsonc";
-  if (/\.(jsonl|ndjson)$/.test(n)) return "jsonl";
-  if (/\.ya?ml$/.test(n)) return "yaml";
-  if (/\.toml$/.test(n)) return "toml";
-  if (/\.css$/.test(n)) return "css";
-  return null;
-}
-
-/** The format's name in a notice. */
 export const FORMAT_NAMES = {
   json: "JSON",
   jsonc: "JSON",
@@ -34,11 +20,10 @@ export const FORMAT_NAMES = {
   css: "CSS",
 } as const;
 
-/** The last few parses, so a tab switch (the view remounts) does not parse a large file again (F-T-M4-11-09). */
+/** A tab switch remounts the view: a large file is not parsed again. */
 const cache = new Map<string, { text: string; result: ParseResult }>();
 const CACHED = 4;
 
-/** Parses `text` as the tree format of `name` (cached by name and text). */
 export function parseStructured(name: string, text: string): ParseResult {
   const hit = cache.get(name);
   if (hit && hit.text === text) {
@@ -57,8 +42,8 @@ function parseUncached(name: string, text: string): ParseResult {
   const format = treeFormatOf(name);
   switch (format) {
     case "json": {
-      // Many `.json` files have comments (tsconfig.json, .vscode/settings.json): read them as JSONC when strict JSON
-      // fails; a file that is neither shows the strict error (F-T-M4-11-05).
+      // Many `.json` files have comments (tsconfig.json): read as JSONC when strict JSON fails; a
+      // file that is neither shows the strict error.
       const strict = parseJson(text);
       if (strict.ok) return strict;
       const lenient = parseJson(text, true);
@@ -94,7 +79,6 @@ const MAX_DEPTH = 1000;
 const NUMBER = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
 const PLAIN = /[^"\\\u0000-\u001f]*/y;
 
-/** One JSON value at `text[pos]` as a node; `lineAt` gives lines. */
 function jsonParser(text: string, comments: boolean, lineAt: (pos: number) => number) {
   let pos = 0;
   const fail = (message: string, at = pos): never => {
@@ -228,9 +212,9 @@ function jsonParser(text: string, comments: boolean, lineAt: (pos: number) => nu
 const asRoot = (node: TreeNode): TreeNode =>
   node.children ? node : { key: "", type: "array", children: [{ ...node, key: 0 }] };
 
-/** JSON (with `comments`: JSONC, also trailing commas). A scalar document shows as one row. */
-export function parseJson(text: string, comments = false): ParseResult {
-  // A leading byte order mark is not part of the value (it is on line 1, so the lines are the same).
+/** `comments`: JSONC, also trailing commas. */
+function parseJson(text: string, comments = false): ParseResult {
+  // A leading byte order mark is not part of the value.
   const body = text.startsWith("\uFEFF") ? text.slice(1) : text;
   const lineAt = lineIndex(body);
   try {
@@ -244,8 +228,7 @@ export function parseJson(text: string, comments = false): ParseResult {
   }
 }
 
-/** JSON Lines: each non-empty line one value, numbered by its line. */
-export function parseJsonLines(text: string): ParseResult {
+function parseJsonLines(text: string): ParseResult {
   const children: TreeNode[] = [];
   const lines = text.split("\n");
   for (let i = 0; i < lines.length; i++) {
@@ -262,10 +245,10 @@ export function parseJsonLines(text: string): ParseResult {
   return { ok: true, tree: { kind: "data", root: { key: "", type: "array", children } } };
 }
 
-/** YAML; several documents in one file become a list of documents. */
-export function parseYaml(text: string): ParseResult {
+/** Several documents in one file become a list of documents. */
+function parseYaml(text: string): ParseResult {
   const counter = new LineCounter();
-  // Source tokens: numbers are shown as written (`1.0`, `0x1F`, large integers), as for JSON.
+  // Source tokens: numbers are shown as written (`1.0`, `0x1F`, large integers).
   const docs = parseAllDocuments(text, {
     lineCounter: counter,
     prettyErrors: false,
@@ -321,7 +304,6 @@ export function parseYaml(text: string): ParseResult {
   };
 }
 
-/** A plain JavaScript value as a node (YAML scalars, TOML). */
 function scalar(key: string | number, v: unknown, line?: number): TreeNode {
   const at = line === undefined ? {} : { line };
   if (v === null || v === undefined) return { key, type: "null", value: "null", ...at };
@@ -345,8 +327,7 @@ function fromValue(key: string | number, v: unknown): TreeNode {
   return scalar(key, v);
 }
 
-/** TOML: tables as objects; no lines are known (the parser gives none). */
-export function parseToml(text: string): ParseResult {
+function parseToml(text: string): ParseResult {
   try {
     return {
       ok: true,

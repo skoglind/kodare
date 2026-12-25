@@ -65,7 +65,8 @@
           "/usr/share/man/man1/kodare.1": "man/kodare.1",
           "/usr/share/man/man1/kodare-decision.1": "man/kodare-decision.1",
           "/usr/share/man/man1/kodare-task.1": "man/kodare-task.1",
-          "/usr/share/man/man1/kodare-statusline.1": "man/kodare-statusline.1"
+          "/usr/share/man/man1/kodare-statusline.1": "man/kodare-statusline.1",
+          "/usr/share/man/man1/kodare-service.1": "man/kodare-service.1"
         }
       },
       "deb": {
@@ -79,7 +80,8 @@
           "/usr/share/man/man1/kodare.1": "man/kodare.1",
           "/usr/share/man/man1/kodare-decision.1": "man/kodare-decision.1",
           "/usr/share/man/man1/kodare-task.1": "man/kodare-task.1",
-          "/usr/share/man/man1/kodare-statusline.1": "man/kodare-statusline.1"
+          "/usr/share/man/man1/kodare-statusline.1": "man/kodare-statusline.1",
+          "/usr/share/man/man1/kodare-service.1": "man/kodare-service.1"
         }
       },
       "appimage": {
@@ -93,8 +95,8 @@
     "category": "DeveloperTool",
     "license": "MIT with Commons Clause",
     "licenseFile": "../LICENSE",
-    "shortDescription": "Terminal-centric engineering workspace",
-    "longDescription": "Kodare is a project-based workspace around Claude Code: a project Explorer, two real terminals (one for Claude Code, one for your own work) and a docked Documents panel, in workspace tabs.",
+    "shortDescription": "Desktop IDE built around Claude Code",
+    "longDescription": "Kodare is a desktop IDE built around Claude Code: a project Explorer, two real terminals (one for Claude Code, one for your own work) and a docked Documents panel, all in project tabs.",
     "icon": [
       "icons/32x32.png",
       "icons/64x64.png",

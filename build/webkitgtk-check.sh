@@ -1,21 +1,17 @@
 #!/usr/bin/env bash
-# The AppImage's own WebKitGTK against Ubuntu 22.04's (T-INV-28, SEC-03, D-199): the RPM and the .deb use the
-# distribution's WebKitGTK, which the system's updates keep current, but the AppImage carries the WebKitGTK of the
-# Ubuntu 22.04 it was built on until the next Kodare release rebuilds it. Ubuntu 22.04 takes new WebKitGTK versions
-# only as security updates, so a bundled version older than Ubuntu 22.04's newest means the AppImage misses a security
-# fix, and SECURITY.md's rule asks for a release within 7 days.
+# The AppImage's own WebKitGTK against Ubuntu 22.04's. The system's updates keep the RPM's and the .deb's current, but the
+# AppImage carries the one it was built with until the next release. Ubuntu 22.04 takes new WebKitGTK versions only as
+# security updates, so an older bundled version misses a security fix that only a new release brings.
 #
 #   build/webkitgtk-check.sh [--fail-if-older] [--bundled <version>] [--ubuntu <version>] [<AppImage | squashfs-root>]
 #
 #   build/webkitgtk-check.sh release-assets/kodare-x86_64.AppImage                 (the release build: prints both)
 #   build/webkitgtk-check.sh --fail-if-older kodare-x86_64.AppImage                (the daily check of the release)
 #
-# The bundled version is read from the AppImage's libjavascriptcoregtk-4.1 (jsc_get_{major,minor,micro}_version, with
-# python3's ctypes; JavaScriptCore is built from the same WebKitGTK source and has its version). The AppImage is
-# extracted with its own runtime (no FUSE). Ubuntu 22.04's version is the apt candidate of libjavascriptcoregtk-4.1-0,
-# so the script runs on Ubuntu 22.04 after `apt-get update` (the release build's container). --bundled and --ubuntu
-# give a version instead (upstream form, 2.50.4, or Ubuntu's, 2.50.4-0ubuntu0.22.04.1); only the upstream versions are
-# compared.
+# The bundled version is read from the AppImage's libjavascriptcoregtk-4.1 (built from the same WebKitGTK source), with
+# python3's ctypes. Ubuntu 22.04's is the apt candidate of libjavascriptcoregtk-4.1-0, so the script runs on Ubuntu 22.04
+# after `apt-get update`. --bundled and --ubuntu give a version instead (upstream form, 2.50.4, or Ubuntu's,
+# 2.50.4-0ubuntu0.22.04.1); only the upstream versions are compared.
 #
 # Prints both versions; when the bundled one is older, a GitHub warning (and the job summary, in Actions). Exit 0,
 # or 1 with --fail-if-older when it is older; 2 on a usage error or when a version cannot be read.
@@ -58,7 +54,7 @@ if [ -z "$bundled" ]; then
   jsc=$(find "$root" -name 'libjavascriptcoregtk-4.1.so*' -type f | sort | head -n 1)
   [ -n "$jsc" ] || { echo "webkitgtk-check: no libjavascriptcoregtk-4.1 in $appimage" >&2; exit 2; }
   command -v python3 >/dev/null || { echo "webkitgtk-check: python3 is missing" >&2; exit 2; }
-  # Loaded with the AppImage's own libraries first, as AppRun runs Kodare.
+  # With the AppImage's own libraries first, as AppRun runs Kodare.
   bundled=$(LD_LIBRARY_PATH="$(dirname "$jsc")" python3 -c '
 import ctypes, sys
 lib = ctypes.CDLL(sys.argv[1])
@@ -88,7 +84,7 @@ done
 echo "WebKitGTK: the AppImage bundles $b; Ubuntu 22.04 has $u${ubuntu_package:+ (libjavascriptcoregtk-4.1-0 $ubuntu_package)}"
 
 if [ "$b" != "$u" ] && [ "$(printf '%s\n%s\n' "$b" "$u" | sort -V | head -n 1)" = "$b" ]; then
-  message="The AppImage bundles WebKitGTK $b, older than Ubuntu 22.04's $u (a security update): release a rebuilt AppImage within 7 days (SECURITY.md, Dependencies)."
+  message="The AppImage bundles WebKitGTK $b, older than Ubuntu 22.04's $u (a security update): a new release rebuilds the AppImage (SECURITY.md, Dependencies)."
   echo "::warning title=AppImage WebKitGTK::$message"
   if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then echo "**$message**" >>"$GITHUB_STEP_SUMMARY"; fi
   [ "$fail_if_older" = 0 ] || exit 1

@@ -1,7 +1,5 @@
-//! `.kodare/project.json` schema, version 1 (REQ-PER-02, ADR-0002, ADR-0007).
-//!
-//! The backend is the single source of defaults for persisted project state: a missing file or missing
-//! fields yield these defaults, so the frontend always receives a complete state.
+//! The schema of `.kodare/project.json`. The backend is the one source of defaults: missing fields
+//! yield them, so the frontend always gets a complete state.
 
 use serde::{Deserialize, Serialize};
 
@@ -9,7 +7,6 @@ use crate::persist::Versioned;
 
 pub const PROJECT_FILE_VERSION: u32 = 1;
 
-/// State owned and edited by the frontend.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProjectState {
@@ -19,13 +16,16 @@ pub struct ProjectState {
     pub terminals: TerminalsState,
     pub quick_open: QuickOpenState,
     pub workspace: WorkspacePanelState,
-    /// The Settings view's own state (TASK-000112); written only when not the default.
+    /// Written only when not the default.
     #[serde(skip_serializing_if = "SettingsViewState::is_default")]
     pub settings_view: SettingsViewState,
+    /// Where the user was (focus, carets, folds, filters). Kept as the frontend wrote it; untrusted, the frontend
+    /// checks it when restoring.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view: Option<serde_json::Value>,
 }
 
-/// The Settings view (TASK-000112, DEC-000051): which tabs' Advanced group is open ("global", "project"); collapsed by
-/// default. Untrusted: unknown ids are ignored (frontend).
+/// Which tabs' Advanced group is open. Untrusted: the frontend ignores unknown ids.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SettingsViewState {
@@ -38,18 +38,13 @@ impl SettingsViewState {
     }
 }
 
-/// The left panel's tabs and the Workspace widgets (REQ-WS-01, REQ-WS-02, AC-M9-04).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WorkspacePanelState {
-    /// The selected tab: "files" or "workspace". Untrusted: anything else is "files" (frontend).
+    /// "files" or "workspace". Untrusted: anything else is "files" (frontend).
     pub tab: String,
-    /// Ids of collapsed widgets. Untrusted: unknown ids are ignored.
+    /// Untrusted: unknown ids are ignored.
     pub collapsed: Vec<String>,
-    /// The Activity widget's source choice ("git", "kodare", "session"; absent: all; T-INV-54, WB-17). Untrusted:
-    /// anything else is all (frontend).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub activity_shown: Option<String>,
 }
 
 impl Default for WorkspacePanelState {
@@ -57,16 +52,15 @@ impl Default for WorkspacePanelState {
         Self {
             tab: "files".into(),
             collapsed: Vec::new(),
-            activity_shown: None,
         }
     }
 }
 
-/// Ctrl+P state (REQ-NAV-02, AC-M3-27).
+/// Ctrl+P.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct QuickOpenState {
-    /// Recently opened files, most recent first, at most 50; relative paths, untrusted (checked when used).
+    /// Most recent first, at most 50; relative and untrusted, checked when used.
     pub recents: Vec<String>,
 }
 
@@ -104,11 +98,10 @@ impl Default for Layout {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ExplorerState {
-    /// Expanded directories, relative to the project root. Untrusted: validated by the path guard when used.
+    /// Relative to the project root. Untrusted: checked by the path guard when used.
     pub expanded: Vec<String>,
-    pub show_excluded: bool,
-    /// Expanded directories of the AI workspace node (T-M5-07), relative to the AI workspace outside the project;
-    /// written only when there are any. Untrusted: validated by its path guard when used.
+    /// Relative to an AI workspace outside the project; written only when there are any. Untrusted:
+    /// checked by its path guard when used.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub aiws_expanded: Vec<String>,
 }
@@ -127,19 +120,17 @@ pub struct DocumentTab {
     pub path: String,
     pub mode: String,
     pub scroll_top: f64,
-    /// The preview tab (REQ-DOC-18); written only when true.
+    /// Written only when true.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub preview: bool,
-    /// The tree view's state (REQ-DOC-19), kept as the frontend wrote it; absent until the tree is used. Untrusted:
-    /// the frontend checks it when restoring.
+    /// Kept as the frontend wrote it; untrusted, the frontend checks it when restoring.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tree: Option<serde_json::Value>,
-    /// A view tab (not a file): its id, e.g. "settings" (T-M9-06); `path` is empty then. Untrusted.
+    /// A view tab (not a file): its id, e.g. "settings"; `path` is empty then. Untrusted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,
-    /// The root a file tab's `path` is relative to (D-114, T-M5-02): absent for the project, `aiWorkspace` for the
-    /// AI workspace outside it. Untrusted and kept as text, so an unknown value cannot make the whole file
-    /// unreadable: the frontend drops a tab whose root it does not know when restoring.
+    /// The root `path` is relative to: absent for the project, `aiWorkspace` for one outside it.
+    /// Kept as text, so an unknown value cannot make the whole file unreadable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
 }
@@ -154,11 +145,10 @@ pub struct TerminalsState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TerminalState {
-    /// Last known working directory: relative to the root when inside it, else absolute.
+    /// Relative to the root when inside it, else absolute.
     pub cwd: Option<String>,
 }
 
-/// On-disk file: version + identity + frontend state. `version` is required.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectFile {
@@ -171,7 +161,6 @@ pub struct ProjectFile {
 }
 
 impl Default for ProjectFile {
-    /// A fresh file with a newly generated project identity.
     fn default() -> Self {
         Self {
             version: PROJECT_FILE_VERSION,
@@ -183,8 +172,7 @@ impl Default for ProjectFile {
 
 impl Versioned for ProjectFile {
     const VERSION: u32 = PROJECT_FILE_VERSION;
-    /// A newer `project.json` still gives the project's identity, layout and tabs as far as they read; the file is not
-    /// written (T-INV-21, D-199).
+    /// Read as far as it goes; the file is not written.
     const READ_NEWER: bool = true;
     fn version(&self) -> u32 {
         self.version

@@ -1,18 +1,16 @@
 #!/usr/bin/env bash
-# Builds the release packages the way the release workflow does (TASK-000091, for TASK-000049), on this machine: in
-# the same pinned ubuntu:22.04 container (podman, no sudo), with the Node.js of the workflow and the Rust of
-# rust-toolchain.toml, so the AppImage and the .deb carry Ubuntu 22.04's libraries and glibc floor — a build on the
-# Fedora host links Fedora's newer glibc and does not start on Ubuntu 24.04.
+# Builds the release packages the way the release workflow does, on this machine: in the same pinned ubuntu:22.04
+# container (podman, no sudo), with the Node.js of the workflow and the Rust of rust-toolchain.toml. A build on the Fedora
+# host links Fedora's newer glibc and does not start on Ubuntu 24.04.
 #
 #   build/release-in-container.sh [--bundles appimage,deb,rpm] <out dir>
 #
-# The committed HEAD is built (a clone with the full history: build/version.sh counts commits), not the working
-# tree. Downloads (rustup, Node.js, crates, npm packages) go to the podman volumes kodare-release-cache-*, kept for the
-# next run; `podman volume rm` them to start clean. The host's AppImage tool cache (~/.cache/tauri) is copied in, so
-# the pinned tools this machine has are used (their SHA-256 is checked again). Tools missing there are downloaded inside
-# the container: the two from the private build-tools release need BUILD_TOOLS_TOKEN in the environment (handed to the
-# container by name, so it is on no command line; BUILD_TOOLS_REPOSITORY defaults to the `origin` remote's repository),
-# or a tool directory seeded as build/appimage-tools.sh says (TASK-000120).
+# The committed HEAD is built (a clone with the full history: build/version.sh counts commits), not the working tree.
+# Downloads go to the podman volumes kodare-release-cache-*, kept for the next run; `podman volume rm` them to start
+# clean. The host's AppImage tool cache (~/.cache/tauri) is copied in. Tools missing there are downloaded inside the
+# container: those of the private build-tools release need BUILD_TOOLS_TOKEN in the environment
+# (BUILD_TOOLS_REPOSITORY defaults to the `origin` remote's repository), or a tool directory seeded as
+# build/appimage-tools.sh says.
 set -euo pipefail
 
 bundles=appimage,deb,rpm
@@ -32,8 +30,8 @@ rust=$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$repo/rust-toolchain.toml")
   echo "release-in-container.sh: could not read the image, Node.js or Rust version" >&2
   exit 1
 }
-# Node.js for the host architecture: the pinned image is a multi-architecture index, so podman runs the arm64 image on
-# an aarch64 host (the Asahi machine) and the packages are aarch64 ones (TASK-000119).
+# The pinned image is a multi-architecture index: an aarch64 host runs the arm64 image and gets
+# aarch64 packages.
 case "$(uname -m)" in
   x86_64) nodearch=x64 ;;
   aarch64) nodearch=arm64 ;;
@@ -44,15 +42,15 @@ case "$(uname -m)" in
 esac
 echo "Building $(git -C "$repo" rev-parse --short HEAD) in $image (Node.js $node, Rust $rust) → $out"
 
-# A worktree's .git names the repository's own .git folder outside it: that goes in too, at the same path, so the clone
-# inside finds it.
+# A worktree's .git names the repository's own .git folder outside it: that goes in too, at the same
+# path.
 common=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)
 gitdir=()
 case "$common" in
   "$repo"/*) ;;
   *) gitdir=(-v "$common:$common:ro,z") ;;
 esac
-# The build-tools release (build/appimage-tools.sh): the token only by name (-e NAME passes the host's value).
+# The token only by name: -e NAME passes the host's value.
 tokens=()
 if [ -n "${BUILD_TOOLS_TOKEN:-}" ]; then
   tokens=(-e BUILD_TOOLS_TOKEN)
@@ -60,7 +58,7 @@ if [ -n "${BUILD_TOOLS_TOKEN:-}" ]; then
     sed -nE 's#^(git@github\.com:|https://github\.com/|ssh://git@github\.com/)([^/]+/[^/]+)$#\2#p' | sed 's/\.git$//')}
   [ -n "$repo_name" ] && tokens+=(-e "BUILD_TOOLS_REPOSITORY=$repo_name")
 fi
-# The bind mount needs the folder (a machine that never built an AppImage has none).
+# The bind mount needs the folder.
 mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}/tauri"
 podman run --rm \
   -v "$repo:/src:ro,z" "${gitdir[@]}" -v "$out:/out:z" \
@@ -86,12 +84,13 @@ podman run --rm \
     rustup toolchain install "$RUST" --profile minimal >/dev/null
     # The AppImage tools this machine already checked (build/appimage-tools.sh verifies them again): a pinned
     # `continuous` file that upstream replaced is then still the reviewed one, not a refused download.
-    mkdir -p /root/.cache/tauri && cp -n /hostcache/tauri/* /root/.cache/tauri/ 2>/dev/null || true
+    mkdir -p /root/.cache/tauri && cp -rn /hostcache/tauri/* /root/.cache/tauri/ 2>/dev/null || true
     git config --global --add safe.directory "*"
     git clone -q /src /build
     cd /build
     npm ci --ignore-scripts --no-audit --no-fund >/dev/null
     build/release.sh --bundles "$BUNDLES" --out /out
-    build/glibc-floor.sh 2.34 src-tauri/target/release/kodare
+    build/glibc-floor.sh 2.34 src-tauri/target/release/kodare{,-statusline,-service,-decision,-task}
+    case " $BUNDLES " in *appimage*) build/glibc-floor.sh 2.35 /out/*.AppImage ;; esac
   '
 echo "release-in-container.sh: packages in $out"

@@ -1,28 +1,23 @@
-// The Settings view of a settings file (TASK-000030, REQ-DOC-24): one row per setting — its name, an input fitting the
-// value (on/off, number, path, text), the comment above it as its description — grouped by section, with a filter.
-// A change edits the tab's text at once (the tab becomes unsaved, as in Edit), written by Save (with the backup every
-// save keeps, REQ-DOC-25; "Restore backup…" brings one back) or dropped by Reset. Only the value's characters change in the file (settingsFile.ts).
-// Values whose names look secret are masked until shown. The file's text stays untrusted: names, values and comments
-// are text nodes.
+// A change edits the tab's text at once; Save writes it. The file's text is untrusted: names,
+// values and comments are text nodes.
 import { useId, useMemo, useState } from "react";
-import { visible } from "../../widgets/git/visible";
+import { Button } from "../common/Button";
+import { visible } from "../../text/visible";
 import { isOn, parseSettings, setValue, toggled, type SettingEntry } from "./settingsFile";
 
-export interface SettingsFileViewProps {
+interface SettingsFileViewProps {
   name: string;
-  /** The tab's text now (unsaved changes included). */
   text: string;
-  /** The text can be changed (an editable text file). */
   editable: boolean;
   dirty: boolean;
   onChange(next: string): void;
   onSave(): void;
   onReset(): void;
-  /** Opens "Restore backup…" (REQ-DOC-25): a backup's text comes in as unsaved edits. Absent: no backups here. */
+  /** Absent: no backups here. */
   onRestoreBackup?: () => void;
 }
 
-/** Whether `entry` matches the filter (its name, value unless secret, description or section). */
+/** A secret's value is not searched. */
 function matches(entry: SettingEntry, filter: string): boolean {
   const f = filter.trim().toLowerCase();
   if (f === "") return true;
@@ -81,9 +76,8 @@ export function SettingsFileView({
           onChange={(ev) => change(e, ev.target.value)}
         />
         {e.secret && (
-          <button
-            type="button"
-            className="settings-file__show"
+          <Button
+            aria-label={`Show ${label}`}
             aria-pressed={!masked}
             onClick={() =>
               setShown((s) => {
@@ -94,8 +88,8 @@ export function SettingsFileView({
               })
             }
           >
-            {masked ? "Show" : "Hide"}
-          </button>
+            Show
+          </Button>
         )}
       </span>
     );
@@ -109,7 +103,6 @@ export function SettingsFileView({
           id={filterId}
           type="search"
           value={filter}
-          placeholder="Name, value or description"
           onChange={(e) => setFilter(e.target.value)}
         />
         <span className="settings-file__count" role="status">
@@ -117,27 +110,21 @@ export function SettingsFileView({
             ? `${doc.entries.length} ${doc.entries.length === 1 ? "setting" : "settings"}`
             : `${entries.length} of ${doc.entries.length}`}
         </span>
-        <button type="button" disabled={!editable || !dirty} onClick={onSave}>
+        <Button kind="primary" disabled={!editable} aria-disabled={!dirty} onClick={onSave}>
           Save
-        </button>
-        <button type="button" disabled={!editable || !dirty} onClick={onReset}>
+        </Button>
+        <Button disabled={!editable} aria-disabled={!dirty} onClick={onReset}>
           Reset
-        </button>
+        </Button>
         {onRestoreBackup && (
-          <button type="button" disabled={!editable} onClick={onRestoreBackup}>
+          <Button disabled={!editable} onClick={onRestoreBackup}>
             Restore backup…
-          </button>
+          </Button>
         )}
       </div>
-      {!editable && (
-        <p className="documents__note">
-          This file is read-only here: its settings are shown, not changed.
-        </p>
-      )}
+      {!editable && <p className="documents__note">Read-only</p>}
       {doc.entries.length === 0 ? (
-        <p className="documents__note">
-          No settings found in {visible(name)}: Edit shows the file as text.
-        </p>
+        <p className="documents__note">No settings</p>
       ) : (
         groups.map((g, gi) => (
           <section

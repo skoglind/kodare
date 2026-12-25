@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "hooks": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "bash": "/bin/sh -c \"$KODARE_HOOK\" || true",
+        "timeoutSec": 2
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "type": "command",
+        "bash": "/bin/sh -c \"$KODARE_HOOK\" || true",
+        "timeoutSec": 2
+      }
+    ],
+    "PostToolUse": [
+      {
+        "type": "command",
+        "bash": "/bin/sh -c \"$KODARE_HOOK\" || true",
+        "timeoutSec": 2
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "type": "command",
+        "bash": "/bin/sh -c \"$KODARE_HOOK\" || true",
+        "timeoutSec": 2
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "bash": "/bin/sh -c \"$KODARE_HOOK\" || true",
+        "timeoutSec": 2
+      }
+    ],
+    "SubagentStart": [
+      {
+        "type": "command",
+        "bash": "/bin/sh -c \"$KODARE_HOOK\" || true",
+        "timeoutSec": 2
+      }
+    ],
+    "SubagentStop": [
+      {
+        "type": "command",
+        "bash": "/bin/sh -c \"$KODARE_HOOK\" || true",
+        "timeoutSec": 2
+      }
+    ],
+    "SessionEnd": [
+      {
+        "type": "command",
+        "bash": "/bin/sh -c \"$KODARE_HOOK\" || true",
+        "timeoutSec": 2
+      }
+    ]
+  }
+}

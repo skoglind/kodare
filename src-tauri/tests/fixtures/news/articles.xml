@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <title>Claude articles</title>
+    <link>https://claude.com/resources/articles</link>
+    <item>
+      <title>Don&apos;t let infrastructure slow down your agent build</title>
+      <link>https://claude.com/resources/articles/infrastructure</link>
+      <guid>https://claude.com/resources/articles/infrastructure</guid>
+      <pubDate>Mon, 21 Dec 2026 19:34:45 GMT</pubDate>
+    </item>
+    <item>
+      <title>An advertisement</title>
+      <link>https://elsewhere.example/</link>
+      <pubDate>Mon, 21 Dec 2026 19:00:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>Introducing Claude Ship</title>
+      <link>https://claude.com/resources/articles/claude-ship</link>
+      <pubDate>some day</pubDate>
+    </item>
+  </channel>
+</rss>

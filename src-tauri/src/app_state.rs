@@ -1,7 +1,10 @@
-//! `$XDG_CONFIG_HOME/kodare/app.json` — application state written by the app (REQ-PER-04, REQ-PRJ-08).
+//! `$XDG_CONFIG_HOME/kodare/app.json`: application state written by the app.
 
+use kodare_core::sync::lock;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -9,40 +12,34 @@ use crate::error::{AppError, AppResult};
 use crate::persist::{load_app_state, save_versioned_private, Source, Versioned};
 
 pub const APP_STATE_VERSION: u32 = 1;
-pub const MAX_RECENT: usize = 10;
-/// Bounds for a restored window dimension, in logical pixels.
+const MAX_RECENT: usize = 10;
+/// In logical pixels.
 pub const WINDOW_MIN: f64 = 200.0;
 pub const WINDOW_MAX: f64 = 32_768.0;
+pub const SAVE_SOON: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppState {
     pub version: u32,
-    /// Open project roots in tab order.
+    /// In tab order.
     #[serde(default)]
     pub projects: Vec<String>,
-    /// Index into `projects` of the active tab.
+    /// Index into `projects`.
     #[serde(default)]
     pub active: Option<usize>,
     #[serde(default)]
     pub window: WindowState,
-    /// Most recently opened roots, newest first, at most [`MAX_RECENT`].
+    /// Newest first, at most [`MAX_RECENT`].
     #[serde(default)]
     pub recent: Vec<String>,
-    /// The Decision Inbox window (T-M7-06): its geometry, whether it was open, and its two options.
     #[serde(default)]
-    pub inbox: InboxWindowState,
-    /// The Tasks window with the kanban board (T-TASK-e): the same kind of state as the Inbox window's.
+    pub inbox: WindowPlace,
     #[serde(default)]
-    pub tasks_window: InboxWindowState,
-    /// The Documents window (TASK-000090): the same kind of state as the Inbox window's.
+    pub tasks_window: WindowPlace,
     #[serde(default)]
-    pub documents_window: InboxWindowState,
-    /// The Documents window's terminal pane (TASK-000100): shown or not, and its share of the window's height.
-    #[serde(default)]
-    pub documents_terminal: DocumentsTerminal,
-    /// The setup guide (TASK-000087, DEC-000041) was finished or skipped. Missing in the file of an earlier Kodare:
-    /// true — only a first start offers the guide by itself.
+    pub documents_window: WindowPlace,
+    /// Finished or skipped. Missing in the file of an earlier Kodare: true, as only a first start offers the guide.
     #[serde(default = "guide_seen_when_missing")]
     pub guide_seen: bool,
 }
@@ -59,10 +56,9 @@ impl Default for AppState {
             active: None,
             window: WindowState::default(),
             recent: vec![],
-            inbox: InboxWindowState::default(),
-            tasks_window: InboxWindowState::default(),
-            documents_window: InboxWindowState::default(),
-            documents_terminal: DocumentsTerminal::default(),
+            inbox: WindowPlace::default(),
+            tasks_window: WindowPlace::default(),
+            documents_window: WindowPlace::default(),
             guide_seen: false,
         }
     }
@@ -70,8 +66,7 @@ impl Default for AppState {
 
 impl Versioned for AppState {
     const VERSION: u32 = APP_STATE_VERSION;
-    /// After a downgrade the open projects and the window come back from a newer `app.json` as far as they read; the
-    /// file itself is not written (T-INV-21, D-199).
+    /// After a downgrade the state comes back from a newer file as far as it reads; that file is not written.
     const READ_NEWER: bool = true;
     fn version(&self) -> u32 {
         self.version
@@ -86,6 +81,11 @@ pub struct WindowState {
     pub height: f64,
     pub maximized: bool,
     pub fullscreen: bool,
+    /// The outer position in physical pixels, when the window system reports one (Wayland does not).
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    /// The position is used only while that monitor is still there.
+    pub monitor: Option<String>,
 }
 
 impl Default for WindowState {
@@ -95,32 +95,36 @@ impl Default for WindowState {
             height: 900.0,
             maximized: false,
             fullscreen: false,
+            x: None,
+            y: None,
+            monitor: None,
         }
     }
 }
 
-/// The Decision Inbox window's state (T-M7-06, D-164): tracked by the backend like the main window's geometry.
+/// The state of a window beside the main one (Decision Inbox, Tasks, Documents).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct InboxWindowState {
+pub struct WindowPlace {
     /// Logical (CSS) pixels of the inner size when not maximized.
     pub width: f64,
     pub height: f64,
-    /// The outer position in physical pixels (desktop coordinates), when the window system reports one.
+    /// The outer position in physical pixels, when the window system reports one.
     pub x: Option<i32>,
     pub y: Option<i32>,
-    /// The name of the monitor it was on: the position is used only while that monitor is still there.
+    /// The position is used only while that monitor is still there.
     pub monitor: Option<String>,
     pub maximized: bool,
-    /// Open when Kodare last closed (or now).
+    /// Open when Kodare last closed (or now): the next start opens it again.
     pub open: bool,
-    /// Open it again at start when it was open (the user's option in the window).
-    pub reopen: bool,
-    /// Keep it above other windows (the user's option in the window).
+    /// The user's option.
     pub always_on_top: bool,
 }
 
-impl Default for InboxWindowState {
+/// Which of the windows' states in [`AppState`].
+pub type WindowPart = fn(&mut AppState) -> &mut WindowPlace;
+
+impl Default for WindowPlace {
     fn default() -> Self {
         Self {
             width: 1100.0,
@@ -130,53 +134,16 @@ impl Default for InboxWindowState {
             monitor: None,
             maximized: false,
             open: false,
-            reopen: false,
             always_on_top: false,
         }
     }
 }
 
-/// The Documents window's terminal pane (TASK-000100, DEC-000049): whether it is shown, and the share of the window's
-/// body (below its header) it takes. Hidden by default: the shell starts the first time the user shows it.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct DocumentsTerminal {
-    pub visible: bool,
-    /// The pane's share of the body's height, [`DocumentsTerminal::SPLIT_MIN`]..=[`DocumentsTerminal::SPLIT_MAX`].
-    pub split: f64,
-}
-
-impl DocumentsTerminal {
-    pub const SPLIT_MIN: f64 = 0.1;
-    pub const SPLIT_MAX: f64 = 0.9;
-    pub const SPLIT_DEFAULT: f64 = 0.35;
-
-    /// A share within the bounds (a value that is not a number: the default).
-    pub fn normalized(self) -> Self {
-        let split = if self.split.is_finite() {
-            self.split.clamp(Self::SPLIT_MIN, Self::SPLIT_MAX)
-        } else {
-            Self::SPLIT_DEFAULT
-        };
-        Self { split, ..self }
-    }
-}
-
-impl Default for DocumentsTerminal {
-    fn default() -> Self {
-        Self {
-            visible: false,
-            split: Self::SPLIT_DEFAULT,
-        }
-    }
-}
-
-/// Bounds for a restored window position, in physical pixels (anything further out is not a real desktop).
+/// In physical pixels: anything further out is not a real desktop.
 pub const POSITION_LIMIT: i32 = 1_000_000;
 
-impl InboxWindowState {
-    /// A plausible size (else the default's), a position with both coordinates near a real desktop (else none), and
-    /// a monitor name of a sane length (else none).
+impl WindowPlace {
+    /// An implausible size becomes the default's; an implausible position or monitor name none.
     fn normalize(&mut self) {
         let defaults = Self::default();
         let plausible = |v: f64| v.is_finite() && (WINDOW_MIN..=WINDOW_MAX).contains(&v);
@@ -186,26 +153,26 @@ impl InboxWindowState {
         if !plausible(self.height) {
             self.height = defaults.height;
         }
-        let near = |v: Option<i32>| v.filter(|v| v.abs() <= POSITION_LIMIT);
-        let (x, y) = (near(self.x), near(self.y));
-        // A position needs both coordinates.
-        (self.x, self.y) = if x.is_some() && y.is_some() {
-            (x, y)
-        } else {
-            (None, None)
-        };
-        if let Some(name) = &self.monitor {
-            if name.is_empty() || name.len() > 256 {
-                self.monitor = None;
-            }
-        }
+        plausible_place(&mut self.x, &mut self.y, &mut self.monitor);
+    }
+}
+
+fn plausible_place(x: &mut Option<i32>, y: &mut Option<i32>, monitor: &mut Option<String>) {
+    let near =
+        |v: Option<i32>| v.is_some_and(|v| v.unsigned_abs() <= POSITION_LIMIT.unsigned_abs());
+    if !near(*x) || !near(*y) {
+        (*x, *y) = (None, None);
+    }
+    if monitor
+        .as_ref()
+        .is_some_and(|name| name.is_empty() || name.len() > 256)
+    {
+        *monitor = None;
     }
 }
 
 impl AppState {
-    /// Enforces invariants on data from disk or from the frontend: current version, at most [`MAX_RECENT`] recent
-    /// roots, no duplicate roots (first occurrence wins; `active` follows its root), a valid `active` index and a
-    /// plausible window size (each dimension finite and within [`WINDOW_MIN`, `WINDOW_MAX`], else its default).
+    /// Enforces the invariants on data from disk or the frontend. `active` follows its root when duplicates go.
     pub fn normalized(mut self) -> Self {
         self.version = APP_STATE_VERSION;
         let active_root = self.active.and_then(|i| self.projects.get(i).cloned());
@@ -221,10 +188,14 @@ impl AppState {
         if !plausible(self.window.height) {
             self.window.height = defaults.height;
         }
+        plausible_place(
+            &mut self.window.x,
+            &mut self.window.y,
+            &mut self.window.monitor,
+        );
         self.inbox.normalize();
         self.tasks_window.normalize();
         self.documents_window.normalize();
-        self.documents_terminal = self.documents_terminal.normalized();
         self
     }
 }
@@ -239,15 +210,13 @@ fn dedupe(items: &mut Vec<String>) {
 pub struct AppStateLoaded {
     pub state: AppState,
     pub notices: Vec<String>,
-    /// The home folder as `HOME` names it and, when different, its canonical path (Fedora Atomic's `/home` is a link
-    /// to `/var/home`): the terminal header shows these as `~` (T-INV-57, UX-07). Empty without a usable `HOME`.
+    /// The home folder as `HOME` names it and, when different, its canonical path (Fedora Atomic's `/home` is a
+    /// link).
     pub homes: Vec<String>,
 }
 
-/// The home folder's spellings for [`AppStateLoaded::homes`]: `home` without a trailing slash, then its canonical
-/// path when that differs. Nothing for a missing, relative, non-UTF-8 home or for `/` itself (every path would become
-/// `~`).
-pub fn home_folders(home: Option<&Path>) -> Vec<String> {
+/// Nothing for a missing, relative or non-UTF-8 home, or for `/` (every path would become `~`).
+fn home_folders(home: Option<&Path>) -> Vec<String> {
     let Some(home) = home.filter(|h| h.is_absolute()) else {
         return vec![];
     };
@@ -267,17 +236,16 @@ pub fn home_folders(home: Option<&Path>) -> Vec<String> {
     homes
 }
 
-/// A recently opened folder and whether it is still there (`recent_projects`, T-INV-57, UX-03).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecentProject {
     pub root: String,
-    /// The root is an existing folder (a missing one is listed as "Not found").
+    /// The root is an existing folder.
     pub exists: bool,
 }
 
-/// Each of `roots` with whether it is an existing folder (an absolute path only).
-pub fn recent_status(roots: &[String]) -> Vec<RecentProject> {
+/// Only absolute paths count as existing.
+fn recent_status(roots: &[String]) -> Vec<RecentProject> {
     roots
         .iter()
         .take(MAX_RECENT)
@@ -295,8 +263,7 @@ pub fn app_state_path(config_dir: &Path) -> PathBuf {
     config_dir.join("app.json")
 }
 
-/// The part of [`AppState`] the frontend owns and saves (`app_state_save`). The window geometry is tracked by the
-/// backend itself (see `crate::window`).
+/// The part the frontend owns; the backend tracks the window geometry itself (`crate::window`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSession {
@@ -305,24 +272,23 @@ pub struct AppSession {
     pub recent: Vec<String>,
 }
 
-/// The in-memory application state and the single writer of `app.json`.
-///
-/// The file is read once (at startup, before the window is shown); later loads return the in-memory state. Saves
-/// write the whole state: the frontend's session merged with the backend-tracked window geometry. If an unusable
-/// file could not be moved aside at load, every save is refused so the user's file is never replaced (REQ-PER-08).
+/// The state in memory and the single writer of `app.json`, which is read once. If an unusable file could not be
+/// moved aside at load, every save is refused, so the user's file is never replaced.
 #[derive(Default)]
 pub struct AppStateStore {
     inner: Mutex<Inner>,
-    /// Held for a whole write (snapshot + disk I/O), so writes stay in order. `inner` is held only for the
-    /// snapshot: window tracking on the UI thread never waits for the disk (F-T-M1-07-04).
+    /// Held for a whole write, so writes stay in order. `inner` is held only for the snapshot: the UI thread
+    /// waits for the disk only at the close.
     writer: Mutex<()>,
+    /// A write is on its way ([`save_soon`]).
+    soon: AtomicBool,
 }
 
 #[derive(Default)]
 struct Inner {
     /// `None` until the first load.
     current: Option<AppState>,
-    /// Load notices not yet handed to the frontend.
+    /// Not yet handed to the frontend.
     notices: Vec<String>,
     blocked: Option<String>,
 }
@@ -361,7 +327,7 @@ fn read(config_dir: Option<&Path>) -> (AppState, Vec<String>, Option<String>) {
     };
     let path = app_state_path(dir);
     let loaded = load_app_state::<AppState>(&path, Source::Config);
-    // Not writable: an unusable file that could not be moved aside, or a newer Kodare's file (T-INV-21, D-199).
+    // An unusable file that could not be moved aside, or a newer Kodare's file.
     let blocked = (!loaded.writable).then(|| {
         format!(
             "{} is kept as it is (see the notice at start), so it is not overwritten",
@@ -377,18 +343,20 @@ fn read(config_dir: Option<&Path>) -> (AppState, Vec<String>, Option<String>) {
 
 impl AppStateStore {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&self.inner)
     }
 
-    /// Writes `snapshot`'s result; the caller holds `writer`.
+    /// The caller holds `writer`.
     fn write(config_dir: &Path, snapshot: AppResult<AppState>) -> AppResult<()> {
         save_versioned_private(&app_state_path(config_dir), &snapshot?)
     }
 
-    /// Reads `app.json` from `config_dir` on the first call (without a usable config directory: defaults with a
-    /// notice); later calls return the in-memory state. Each load notice is returned once.
+    /// Before there is a page: the load notices are kept for it.
+    pub fn at_setup(&self, config_dir: Option<&Path>) -> AppState {
+        self.lock().ensure_loaded(config_dir).clone()
+    }
+
+    /// The page's. Each load notice is returned once.
     pub fn load(&self, config_dir: Option<&Path>) -> AppStateLoaded {
         let mut inner = self.lock();
         let state = inner.ensure_loaded(config_dir).clone();
@@ -399,12 +367,8 @@ impl AppStateStore {
         }
     }
 
-    /// Replaces the frontend-owned part of the state and writes `app.json`.
     pub fn save_session(&self, config_dir: &Path, session: AppSession) -> AppResult<()> {
-        let _writer = self
-            .writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _writer = lock(&self.writer);
         let snapshot = {
             let mut inner = self.lock();
             let current = inner.ensure_loaded(Some(config_dir));
@@ -420,21 +384,38 @@ impl AppStateStore {
         Self::write(config_dir, snapshot)
     }
 
-    /// The window geometry recorded in memory (written with the next save).
+    /// None before the load.
+    fn read<T>(&self, part: impl FnOnce(&AppState) -> T) -> Option<T> {
+        self.lock().current.as_ref().map(part)
+    }
+
+    /// Ignored before the load; written by the next save. Whether anything changed.
+    fn change(&self, change: impl FnOnce(&mut AppState)) -> bool {
+        let mut inner = self.lock();
+        let Some(current) = inner.current.as_mut() else {
+            return false;
+        };
+        let mut next = current.clone();
+        change(&mut next);
+        let next = next.normalized();
+        let changed = next != *current;
+        *current = next;
+        changed
+    }
+
     pub fn window(&self) -> Option<WindowState> {
-        self.lock().current.as_ref().map(|s| s.window.clone())
+        self.read(|s| s.window.clone())
     }
 
-    /// Records the window geometry in memory; ignored before the state is loaded (the window is shown only after
-    /// the load). Written by the next save.
-    pub fn set_window(&self, window: WindowState) {
-        if let Some(current) = self.lock().current.as_mut() {
-            current.window = window;
-            *current = current.clone().normalized();
-        }
+    pub fn set_window(&self, window: WindowState) -> bool {
+        self.change(|s| s.window = window)
     }
 
-    /// The recently opened roots as last saved by the frontend (or loaded), newest first; none before the load.
+    /// The root of the project the user looks at, as last saved by the frontend.
+    pub fn active_root(&self) -> Option<PathBuf> {
+        self.read(|s| s.projects.get(s.active?).map(PathBuf::from))?
+    }
+
     pub fn recent(&self) -> Vec<String> {
         self.lock()
             .current
@@ -443,71 +424,25 @@ impl AppStateStore {
             .unwrap_or_default()
     }
 
-    /// The Decision Inbox window's state recorded in memory.
-    pub fn inbox(&self) -> Option<InboxWindowState> {
-        self.lock().current.as_ref().map(|s| s.inbox.clone())
+    pub fn side_window(&self, part: WindowPart) -> Option<WindowPlace> {
+        self.read(|s| part(&mut s.clone()).clone())
     }
 
-    /// Changes the Decision Inbox window's state in memory (ignored before the load); written by the next save.
-    pub fn update_inbox(&self, change: impl FnOnce(&mut InboxWindowState)) {
-        if let Some(current) = self.lock().current.as_mut() {
-            change(&mut current.inbox);
-            *current = current.clone().normalized();
-        }
+    pub fn update_side_window(
+        &self,
+        part: WindowPart,
+        change: impl FnOnce(&mut WindowPlace),
+    ) -> bool {
+        self.change(|s| change(part(s)))
     }
 
-    /// The Tasks window's state recorded in memory (T-TASK-e).
-    pub fn tasks_window(&self) -> Option<InboxWindowState> {
-        self.lock().current.as_ref().map(|s| s.tasks_window.clone())
-    }
-
-    /// Changes the Tasks window's state in memory (ignored before the load); written by the next save.
-    pub fn update_tasks_window(&self, change: impl FnOnce(&mut InboxWindowState)) {
-        if let Some(current) = self.lock().current.as_mut() {
-            change(&mut current.tasks_window);
-            *current = current.clone().normalized();
-        }
-    }
-
-    /// The Documents window's state recorded in memory (TASK-000090).
-    pub fn documents_window(&self) -> Option<InboxWindowState> {
-        self.lock()
-            .current
-            .as_ref()
-            .map(|s| s.documents_window.clone())
-    }
-
-    /// Changes the Documents window's state in memory (ignored before the load); written by the next save.
-    pub fn update_documents_window(&self, change: impl FnOnce(&mut InboxWindowState)) {
-        if let Some(current) = self.lock().current.as_mut() {
-            change(&mut current.documents_window);
-            *current = current.clone().normalized();
-        }
-    }
-
-    /// The Documents window's terminal pane recorded in memory (TASK-000100).
-    pub fn documents_terminal(&self) -> Option<DocumentsTerminal> {
-        self.lock().current.as_ref().map(|s| s.documents_terminal)
-    }
-
-    /// Records the Documents window's terminal pane in memory (ignored before the load); written by the next save.
-    pub fn set_documents_terminal(&self, terminal: DocumentsTerminal) {
-        if let Some(current) = self.lock().current.as_mut() {
-            current.documents_terminal = terminal.normalized();
-        }
-    }
-
-    /// Whether the setup guide was finished or skipped (TASK-000087); loads the state first.
+    /// Loads the state first.
     pub fn guide_seen(&self, config_dir: Option<&Path>) -> bool {
         self.lock().ensure_loaded(config_dir).guide_seen
     }
 
-    /// Records that the setup guide was finished or skipped, and writes `app.json`.
     pub fn set_guide_seen(&self, config_dir: &Path) -> AppResult<()> {
-        let _writer = self
-            .writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _writer = lock(&self.writer);
         let snapshot = {
             let mut inner = self.lock();
             inner.ensure_loaded(Some(config_dir)).guide_seen = true;
@@ -516,36 +451,59 @@ impl AppStateStore {
         Self::write(config_dir, snapshot)
     }
 
-    /// Writes the current state, e.g. at exit to record the window geometry.
     pub fn save(&self, config_dir: &Path) -> AppResult<()> {
-        let _writer = self
-            .writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _writer = lock(&self.writer);
         let snapshot = self.lock().snapshot(config_dir);
         Self::write(config_dir, snapshot)
     }
 }
 
+/// After a window was moved or resized, so a crash does not lose it: at most one write per [`SAVE_SOON`].
+pub fn save_soon(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if app
+        .state::<AppStateStore>()
+        .soon
+        .swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(SAVE_SOON);
+        let store = app.state::<AppStateStore>();
+        store.soon.store(false, Ordering::SeqCst);
+        if let Err(e) = crate::paths::ensure_config_dir().and_then(|dir| store.save(&dir)) {
+            crate::diag_warn!("window", "kodare: could not save the windows' places: {e}");
+        }
+    });
+}
+
 #[tauri::command(async)]
-pub fn app_state_load(store: tauri::State<'_, AppStateStore>) -> AppResult<AppStateLoaded> {
+pub fn app_state_load(
+    store: tauri::State<'_, AppStateStore>,
+    registry: tauri::State<'_, crate::project::registry::Registry>,
+) -> AppResult<AppStateLoaded> {
     let mut loaded = store.load(crate::paths::config_dir().as_deref());
+    // Of a page that is gone, which had not saved them: their terminals run.
+    let open = registry.roots().into_iter();
+    let open = open.filter_map(|(_, root)| root.into_os_string().into_string().ok());
+    loaded.state.projects.extend(open);
+    dedupe(&mut loaded.state.projects);
     let home = crate::xdg::home();
     loaded.homes = home_folders(home.as_deref());
     Ok(loaded)
 }
 
-/// The recent folders Kodare knows (the frontend's last saved list) and which of them still exist, for the start
-/// screen and the `+` menu (T-INV-57, UX-03). Only that list is checked: the page cannot probe other paths.
+/// Only the list Kodare saved is checked: the page cannot probe other paths.
 #[tauri::command(async)]
 pub fn recent_projects(store: tauri::State<'_, AppStateStore>) -> Vec<RecentProject> {
     recent_status(&store.recent())
 }
 
-/// Whether Kodare offers the setup guide by itself now (TASK-000087): a first start — the guide was never finished or
-/// skipped, and there is no global settings file yet (a Kodare that was set up some other way is not asked).
-pub fn offers_guide(seen: bool, config_dir: Option<&Path>) -> bool {
-    !seen && config_dir.is_some_and(|d| !d.join("settings.json").exists())
+/// A first start: the guide was never finished or skipped, and there is no global settings file yet.
+fn offers_guide(seen: bool, config_dir: Option<&Path>) -> bool {
+    !seen && config_dir.is_some_and(|d| !kodare_core::settings::global_settings_path(d).exists())
 }
 
 #[tauri::command(async)]
@@ -554,7 +512,6 @@ pub fn guide_status(store: tauri::State<'_, AppStateStore>) -> bool {
     offers_guide(store.guide_seen(dir.as_deref()), dir.as_deref())
 }
 
-/// The setup guide was finished or skipped: not offered by itself again (Settings and the start screen still run it).
 #[tauri::command(async)]
 pub fn guide_done(store: tauri::State<'_, AppStateStore>) -> AppResult<()> {
     store.set_guide_seen(&crate::paths::ensure_config_dir()?)
