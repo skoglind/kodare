@@ -3,7 +3,7 @@
 User-facing changes in each release of Kodare. Releases and their packages:
 <https://github.com/skoglind/kodare/releases>.
 
-## 26.4.3684 (2026-12-25)
+## 26.4.3689 (2026-12-25)
 
 ### Start, close and crash
 
@@ -240,8 +240,8 @@ User-facing changes in each release of Kodare. Releases and their packages:
   each has a build provenance attestation (`gh attestation verify <file> --repo skoglind/kodare`; manual › Verify a download).
 - **Windows: an update and an uninstall end Kodare's small programs first,** and leave nothing in the folder where Kodare was
   installed. The copies of saved files move to `%LOCALAPPDATA%\app.kodare.Kodare`.
-- **No Apple silicon build for now:** macOS called the one of 26.4.1101 damaged
-  ([#26](https://github.com/skoglind/kodare/issues/26)). The Intel build runs there through Rosetta 2.
+- **The Apple silicon build starts:** macOS called the one of 26.4.1101 damaged, as the app was not sealed
+  ([#26](https://github.com/skoglind/kodare/issues/26)).
 - **SECURITY.md says what Kodare sends, what it stores and how to remove everything.** It no longer promises
   an answer or a fix within a number of days, and says that the AppImage's pages run without WebKit's sandbox.
 - **The README is a first page;** everything else is in the manual, `docs/manual.md`. Building Kodare yourself needs Rust 1.100.1

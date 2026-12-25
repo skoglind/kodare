@@ -30,7 +30,7 @@ const RELEASES: [Release; 3] = [
         project_id: "0b8f7a52-3d6c-4e19-9a41-5c2e7d90b6f3",
     },
     Release {
-        version: "26.4.3684",
+        version: "26.4.3689",
         project_id: "0b8f7a52-3d6c-4e19-9a41-5c2e7d90b6f3",
     },
 ];
