@@ -4,33 +4,29 @@ import react from "@vitejs/plugin-react";
 import { configDefaults } from "vitest/config";
 import { buildInfo } from "./build/buildInfo.ts";
 import { frozenPrototypeFix, frozenPrototypeFixForOptimizer } from "./build/frozenPrototypeFix.ts";
-import { thirdPartyLicenses, workerLicenseCollector } from "./build/thirdPartyLicenses.ts";
+import { thirdPartyLicenses } from "./build/thirdPartyLicenses.ts";
 
 /** The `.test.ts` files that need a DOM (window, document, DOMPurify, CodeMirror): they run in jsdom. */
 const DOM_TESTS = [
   "src/diagnostics.test.ts",
   "src/dropGuard.test.ts",
-  "src/terminal/TerminalFind.test.ts",
-  "src/ui/appearance.test.ts",
   "src/ui/documents/blame.test.ts",
   "src/ui/documents/markdown/mermaid.test.ts",
+  "src/ui/documents/markdown/mermaidFrame.test.ts",
   "src/ui/documents/markdown/render.test.ts",
-  "src/ui/documents/markdown/wysiwyg/model.test.ts",
   "src/ui/explorer/dropTarget.test.ts",
-  "src/ui/explorer/icons.test.ts",
-  "src/ui/focusReturn.test.ts",
+  "src/ui/liveSpeech.test.ts",
   "src/ui/panelFocus.test.ts",
-  "src/ui/statusbarActions.test.ts",
 ];
 
 // Tauri expects a fixed dev-server port and must not have the screen cleared.
 export default defineConfig({
   plugins: [frozenPrototypeFix(), react(), thirdPartyLicenses()],
-  // The version, build number and commit the statusbar and About show (T-UI-02, T-UI-03, D-153).
+  // The version, build number and commit the statusbar and About show.
   define: { __APP_BUILD__: JSON.stringify(buildInfo()) },
   clearScreen: false,
-  // `tauri dev`: the dependency optimizer pre-bundles Mermaid and friends without running the plugin above, so it gets
-  // the same rewrites (D-020, F-T-M3-09-03). xterm is not pre-bundled at all.
+  // `tauri dev`: the dependency optimizer pre-bundles the grammars without running the plugin above, so it gets the
+  // same rewrites. xterm is not pre-bundled at all.
   optimizeDeps: {
     exclude: ["@xterm/xterm", "@xterm/addon-webgl"],
     rolldownOptions: { plugins: [frozenPrototypeFixForOptimizer()] },
@@ -43,11 +39,17 @@ export default defineConfig({
   },
   build: {
     target: "es2022",
-    // Start-up (T-INV-71, STAB-21): each window's root is its own chunk (src/main.tsx) and the Documents panel loads
+    // Start-up: each window's root is its own chunk (src/main.tsx) and the Documents panel loads
     // after the first paint (src/ui/ProjectView.tsx). CodeMirror and its grammars are one chunk of their own, loaded
     // only by what shows an editor or highlighted code; left to itself the bundler puts them into the chunk every
-    // window loads. The legacy grammars stay one small chunk each, on first use (grammars.ts).
+    // window loads. The legacy grammars stay one small chunk each, on first use (grammars.ts). A feature's index.ts
+    // only names its parts: without that said, a window that uses one part loads them all (the main window an editor).
     rolldownOptions: {
+      treeshake: {
+        moduleSideEffects: [
+          { test: /[\\/]src[\\/]features[\\/][^\\/]+[\\/]index\.ts$/, sideEffects: false },
+        ],
+      },
       output: {
         codeSplitting: {
           groups: [
@@ -60,19 +62,21 @@ export default defineConfig({
       },
     },
   },
-  // The JavaScript formatter's worker (T-M4-13) loads Prettier lazily: it needs module workers (code splitting).
-  worker: { format: "es", plugins: () => [workerLicenseCollector()] },
-  // Two projects (T-INV-70, STAB-08): `unit` runs the `.test.ts` files in Node, `dom` the components (`.test.tsx`)
+  // Two projects: `unit` runs the `.test.ts` files in Node, `dom` the components (`.test.tsx`)
   // and the `.test.ts` files that need a DOM in jsdom, which costs about a second per file. A new `.test.ts` that
-  // fails with "document is not defined" belongs in DOM_TESTS. Timing budgets live in `*.perf.test.ts`, which only
-  // `npm run test:perf` runs (vitest.perf.config.ts, STAB-05).
+  // fails with "document is not defined" belongs in DOM_TESTS.
   test: {
-    // `npm run test:coverage` (T-INV-70, STAB-07): a report of what the tests run, without a threshold, to find
+    // `npm run test:coverage`: a report of what the tests run, without a threshold, to find
     // untested modules by measurement; CI publishes it as an artifact.
     coverage: {
       provider: "v8",
       include: ["src/**/*.{ts,tsx}"],
-      exclude: ["src/**/*.test.{ts,tsx}", "src/**/*.testkit.ts", "src/test/**"],
+      exclude: [
+        "src/**/*.test.{ts,tsx}",
+        "src/ipc/contract.sample.ts",
+        "src/**/*.testkit.ts",
+        "src/test/**",
+      ],
       reporter: ["text-summary", "html", "lcov"],
       reportsDirectory: "coverage/frontend",
     },
@@ -93,6 +97,8 @@ export default defineConfig({
         test: {
           name: "dom",
           environment: "jsdom",
+          // Each file still has an environment of its own, made in a quarter of the time that a process takes.
+          pool: "vmThreads",
           include: ["src/**/*.test.tsx", ...DOM_TESTS],
           // KODARE_TEST_BUSY=1: as on a busy machine (src/test/busyClock.ts).
           setupFiles: [

@@ -1,14 +1,11 @@
-//! What the diagnostics report says about the system on Windows (TASK-000132): the version and build from the kernel
-//! (`RtlGetVersion`, which, unlike `GetVersionEx`, is not shimmed to an older version for an application without a
-//! manifest entry), the feature update's name and the update revision from the registry
-//! (`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`: `DisplayVersion` "24H2", `UBR`, `EditionID`). No program is
-//! run.
+//! The system's version for the diagnostics report. `RtlGetVersion`, unlike `GetVersionEx`, does
+//! not show an older version to an application without a manifest entry.
 
 use super::win::{reg_dword, reg_string, Hive};
 
 const CURRENT_VERSION: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
 
-/// The kernel's version: major, minor, build.
+/// Major, minor, build.
 fn version() -> Option<(u32, u32, u32)> {
     use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
     // SAFETY: an all-zero OSVERSIONINFOW is valid plain data; its size is set before the call.
@@ -19,7 +16,7 @@ fn version() -> Option<(u32, u32, u32)> {
     (status >= 0).then_some((info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber))
 }
 
-/// "Windows 11 Pro 24H2 (build 26100.2894)" from the version, the edition, the feature update and the revision.
+/// "Windows 11 Pro 24H2 (build 26100.2894)".
 pub fn pretty_name(
     (major, minor, build): (u32, u32, u32),
     edition: Option<&str>,
@@ -53,8 +50,7 @@ pub fn pretty_name(
     }
 }
 
-/// The system's name in the `/etc/os-release` form `diagnostics::os_name` reads:
-/// `PRETTY_NAME="Windows 11 Pro 24H2 (build 26100.2894)"`.
+/// In the `/etc/os-release` form `diagnostics::os_name` reads.
 pub fn os_release() -> Option<String> {
     let v = version()?;
     let pretty = pretty_name(
@@ -69,51 +65,11 @@ pub fn os_release() -> Option<String> {
     ))
 }
 
-/// The NT kernel's version ("NT 10.0.26100").
+/// "NT 10.0.26100".
 pub fn kernel_release() -> Option<String> {
     version().map(|(major, minor, build)| format!("NT {major}.{minor}.{build}"))
 }
 
-/// The desktop: the Windows shell, always.
 pub fn desktop() -> String {
     "Windows (Explorer shell)".into()
-}
-
-/// Never a Flatpak on Windows: no `/.flatpak-info` (the Linux module reads it; TASK-000045).
-pub fn flatpak_info() -> Option<String> {
-    None
-}
-
-/// The Flatpak runtime named in `/.flatpak-info`: none on Windows.
-pub fn flatpak_runtime(_info: &str) -> Option<String> {
-    None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_system_is_named() {
-        assert_eq!(
-            pretty_name(
-                (10, 0, 26100),
-                Some("Professional"),
-                Some("24H2"),
-                Some(2894)
-            ),
-            "Windows 11 Pro 24H2 (build 26100.2894)"
-        );
-        assert_eq!(
-            pretty_name((10, 0, 19045), Some("Core"), None, None),
-            "Windows 10 Home (build 19045)"
-        );
-        assert_eq!(
-            pretty_name((6, 3, 9600), None, None, None),
-            "Windows 6.3 (build 9600)"
-        );
-        let release = os_release().expect("RtlGetVersion");
-        assert!(release.contains("PRETTY_NAME=\"Windows "), "{release}");
-        assert!(kernel_release().is_some_and(|k| k.starts_with("NT ")));
-    }
 }

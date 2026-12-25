@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# Starts a built Kodare.app on a Mac and reports what came up (TASK-000023, TASK-000024), for the system's bash 3.2:
+# Starts a built Kodare.app on a Mac and reports what came up, for the system's bash 3.2:
 #
 #   build/macos-smoke.sh <Kodare.app> <out dir> [project folder] [seconds, default 45]
 #
-# The macOS workflow's rehearse job runs it on the runner's desktop session — once for the app as Homebrew installed it
-# and once for the app signed with the hardened runtime (build/macos-sign.sh --rehearse). No WebDriver exists for
-# WKWebView, so it checks from outside, with the project trusted first so its terminals start: Kodare still runs after
-# <seconds>, its terminals' shells run as its children (and Claude Code in the Claude terminal, when `claude` is on the
-# PATH), and it leaves in <out dir> a screenshot (screen.png), the process tree (processes.txt), the app's signature
-# (codesign.txt), its output and its log.
+# Only where CI is set: it replaces the account's list of trusted projects.
+# No WebDriver exists for WKWebView, so it checks from outside, with the project trusted first so its terminals start:
+# Kodare still runs after <seconds>, its terminals' shells run as its children (and Claude Code in the Claude terminal,
+# when `claude` is on the PATH), and it leaves in <out dir> a screenshot (screen.png), the process tree (processes.txt),
+# the app's signature (codesign.txt), its output and its log.
 # Exits 1 when Kodare ended early or started no shell.
 set -euo pipefail
 
@@ -17,13 +16,13 @@ out=${2:?usage: build/macos-smoke.sh <Kodare.app> <out dir> [project folder] [se
 project=${3:-}
 seconds=${4:-45}
 bin="$app/Contents/MacOS/kodare"
+[ -n "${CI:-}" ] || { echo "only on a CI runner: it replaces your list of trusted projects" >&2; exit 2; }
 [ -x "$bin" ] || { echo "no $bin" >&2; exit 2; }
 mkdir -p "$out"
 log="$HOME/.local/state/kodare/kodare.log"
 
-# Kodare's own trust record for the project, as its "Trust and start" writes it (project-trust.json: the project's UUID
-# at its canonical root), so the terminals start: an untrusted project shows the gate instead. The UUID is the
-# project's .kodare/project.json, written here when missing (a fresh checkout).
+# Kodare's own trust record, as its "Trust" writes it (the project's UUID at its canonical
+# root), so the terminals start. The UUID is in .kodare/project.json, written here when missing.
 trust() { # <project folder>
   local root id cfg
   root=$(cd "$1" && pwd -P)
@@ -61,7 +60,7 @@ fi
 
 screencapture -x "$out/screen.png" || echo "::warning::no screenshot (screencapture failed)"
 
-# Kodare and everything it started (pid, ppid, command), from one snapshot of the process table.
+# From one snapshot of the process table.
 ps -axo pid=,ppid=,command= | awk -v root="$pid" '
   { cmd = $0; sub(/^ *[0-9]+ +[0-9]+ +/, "", cmd); parent[$1] = $2; line[$1] = cmd; order[NR] = $1 }
   END {

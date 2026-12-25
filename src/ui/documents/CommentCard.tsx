@@ -1,21 +1,56 @@
-// The comment card and reply box shared by the pull-request and Jira issue documents (D-101): a header row with an
-// initial, the author, an optional badge (a review's verdict) and the time, then the body (compact Markdown preview).
-// The reply box is a full-width text area with its buttons right-aligned under it.
-//
-// Posting is an external write (H5, D-131, T-SAFE-04): write → "Preview" (the exact text, rendered as the page's
-// comments are) → "Publish to <host>" → exactly one request → the result or the error. Enter and Ctrl+Enter never
-// publish (Ctrl+Enter opens the preview); a second click while publishing does nothing; the text stays unless it was
-// published; after an unclear failure the next preview warns that the earlier attempt may have been posted.
+// Posting is an external write: preview, then an explicit "Publish to <host>", then exactly one
+// request. Enter and Ctrl+Enter never publish.
+import { commandKey } from "../../state/platform";
+import { Button } from "../common/Button";
+import { errorText } from "../../ipc/errors";
+import { keyText } from "../../state/shortcuts";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { visible } from "../../widgets/git/visible";
+import { visible } from "../../text/visible";
+import { useKeptDraft, useKeptSend } from "./keptRemote";
+import type { RemoteView } from "../../state/viewState";
+import { MarkdownPreview } from "./markdown/MarkdownPreview";
+import { stampText } from "../../text/stamp";
+import { ErrorLine } from "../common/loadStates";
 
-/** A date as GitHub or Jira gives it (ISO 8601) in the local form; the text itself when it does not parse. */
-export function when(iso: string): string {
-  const t = Date.parse(iso);
-  return Number.isNaN(t) ? visible(iso) : new Date(t).toLocaleString();
+const noImages = () => Promise.reject(new Error("images are not loaded from remote text"));
+
+/**
+ * Text written by others: no images, no diagrams, no project file to follow, links only through
+ * `openUrl`. The one place that sets this up.
+ */
+export function RemoteText({
+  projectId,
+  title,
+  text,
+  openUrl,
+  notify,
+  compact = false,
+}: {
+  projectId: string;
+  title: string;
+  text: string;
+  openUrl(url: string): Promise<void>;
+  notify(text: string): void;
+  compact?: boolean;
+}) {
+  return (
+    <MarkdownPreview
+      projectId={projectId}
+      title={title}
+      path={null}
+      text={text}
+      readImage={noImages}
+      openUrl={openUrl}
+      openDocument={() => undefined}
+      notify={notify}
+      scrollTop={0}
+      onScroll={() => undefined}
+      compact={compact}
+      diagrams={false}
+    />
+  );
 }
 
-/** The first letter or digit of a name, upper-cased ("?" when there is none). */
 export function initial(name: string): string {
   const m = /[\p{L}\p{N}]/u.exec(name);
   return m ? m[0].toUpperCase() : "?";
@@ -29,10 +64,8 @@ export function CommentCard({
   children,
 }: {
   author: string;
-  /** ISO 8601. */
   time: string;
   badge?: ReactNode;
-  /** Inside a thread: no own border, separated from its neighbours by a line. */
   flat?: boolean;
   children?: ReactNode;
 }) {
@@ -45,7 +78,7 @@ export function CommentCard({
         <span className="comment__author">{visible(author)}</span>
         {badge}
         <time className="comment__time" dateTime={time}>
-          {when(time)}
+          {stampText(time)}
         </time>
       </header>
       {children && <div className="comment__body">{children}</div>}
@@ -53,11 +86,9 @@ export function CommentCard({
   );
 }
 
-/** What a publish came to, as the reply box shows it (the caller words the message). */
 export type PublishOutcome =
-  /** Published: the text is cleared. */
   | { kind: "done"; message: string }
-  /** Nothing was posted: the text is kept and may be published again. */
+  /** Nothing was posted: the text may be published again. */
   | { kind: "failed"; message: string }
   /** It may or may not have been posted: the text is kept, the next preview warns. */
   | { kind: "unknown"; message: string };
@@ -65,40 +96,38 @@ export type PublishOutcome =
 export function ReplyBox({
   label,
   placeholder,
-  value,
-  onChange,
   host,
   preview,
   onPublish,
   extra,
+  kept,
+  box,
 }: {
   label: string;
   placeholder: string;
-  value: string;
-  onChange(value: string): void;
-  /** Where it is published ("acme.atlassian.net", "github.com"): the publish button names it. */
   host: string;
-  /** The text as it will be shown once posted. */
   preview(text: string): ReactNode;
   /** Sends the text once; never called twice for one click. */
   onPublish(text: string): Promise<PublishOutcome>;
-  /** Buttons after the preview button (Resolve), shown while writing. */
   extra?: ReactNode;
+  /** Documents mounts only the active tab, so the text and the publishing state are kept here. */
+  kept: RemoteView;
+  box: string;
 }) {
-  const [mode, setMode] = useState<"write" | "preview" | "publishing">("write");
-  const [status, setStatus] = useState<PublishOutcome | null>(null);
-  const [uncertain, setUncertain] = useState(false);
-  const sending = useRef(false);
+  const [shown, setMode] = useState<"write" | "preview">("write");
+  const [value, onChange] = useKeptDraft(kept, box);
+  const [{ sending, status, uncertain }, send] = useKeptSend(kept, box);
+  const mode = sending ? "publishing" : shown;
   const previewRef = useRef<HTMLDivElement>(null);
   const textRef = useRef<HTMLTextAreaElement>(null);
   const ready = value.trim() !== "";
-  // The preview takes the focus: no key in it publishes (Enter on a focused button would).
+  // The preview takes the focus: Enter on a focused button would publish.
   useEffect(() => {
     if (mode === "preview") previewRef.current?.focus();
   }, [mode]);
   const openPreview = () => {
     if (!ready) return;
-    setStatus(null);
+    send({ status: null });
     setMode("preview");
   };
   const back = () => {
@@ -106,12 +135,11 @@ export function ReplyBox({
     requestAnimationFrame(() => textRef.current?.focus());
   };
   const publish = () => {
-    if (sending.current || !ready) return;
-    sending.current = true;
+    if (kept.sends.get(box)?.sending || !ready) return;
     const text = value;
-    setMode("publishing");
+    send({ sending: true });
     const thrown = (e: unknown): PublishOutcome => {
-      const why = e instanceof Error ? e.message : String(e);
+      const why = errorText(e);
       return {
         kind: "unknown",
         message: `Result unknown — check ${host} before posting again (${why}).`,
@@ -122,13 +150,11 @@ export function ReplyBox({
       .then((outcome) => {
         if (outcome.kind === "done") {
           onChange("");
-          setUncertain(false);
-        } else if (outcome.kind === "unknown") setUncertain(true);
-        setStatus(outcome);
+          send({ sending: false, uncertain: false, status: outcome });
+        } else if (outcome.kind === "unknown")
+          send({ sending: false, uncertain: true, status: outcome });
+        else send({ sending: false, status: outcome });
         setMode("write");
-      })
-      .finally(() => {
-        sending.current = false;
       });
   };
   if (mode !== "write")
@@ -147,33 +173,23 @@ export function ReplyBox({
             }
           }}
         >
-          <p className="reply__preview-note">
-            Preview — exactly this will be posted to {host} as you. Nothing is sent until you click
-            “Publish to {host}”.
-          </p>
+          <p className="reply__preview-note">This will be posted to {host} as you.</p>
           <div className="comment comment--preview">
             <div className="comment__body">{preview(value)}</div>
           </div>
           {uncertain && (
-            <p className="reply__warning" role="alert">
-              An earlier attempt may already have posted this text. Check on {host} before
-              publishing again.
-            </p>
+            <ErrorLine className="reply__warning">
+              This text may already be posted. Check {host} before you publish again.
+            </ErrorLine>
           )}
         </div>
         <div className="reply__actions">
-          <button type="button" disabled={mode === "publishing"} onClick={back}>
+          <Button busy={mode === "publishing"} onClick={back}>
             Edit
-          </button>
-          <button
-            type="button"
-            className="reply__send"
-            disabled={mode === "publishing"}
-            title={`Posts this text on ${host} as you, once`}
-            onClick={publish}
-          >
+          </Button>
+          <Button kind="primary" busy={mode === "publishing"} onClick={publish}>
             {mode === "publishing" ? `Publishing to ${host}…` : `Publish to ${host}`}
-          </button>
+          </Button>
         </div>
       </div>
     );
@@ -188,8 +204,7 @@ export function ReplyBox({
         rows={value.includes("\n") ? 5 : 3}
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => {
-          // Ctrl+Enter opens the preview; nothing here publishes.
-          if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+          if (e.key === "Enter" && commandKey(e)) {
             e.preventDefault();
             openPreview();
           }
@@ -204,17 +219,10 @@ export function ReplyBox({
         </p>
       )}
       <div className="reply__actions">
-        <span className="reply__hint">Ctrl+Enter previews</span>
         {extra}
-        <button
-          type="button"
-          className="reply__send"
-          disabled={!ready}
-          title={`Shows exactly what will be posted on ${host}; nothing is sent yet`}
-          onClick={openPreview}
-        >
+        <Button disabled={!ready} title={keyText("Preview (Mod+Enter)")} onClick={openPreview}>
           Preview
-        </button>
+        </Button>
       </div>
     </div>
   );

@@ -4,21 +4,33 @@ The reply depends on the last user message: it contains a keyword -> a scripted 
 otherwise the text "OK". Every request is logged (path, model, keyword) to <log>.
 Usage: python3 -I fakeapi.py <port> <log>
 """
-import json, sys, time, uuid
+import json, re, sys, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT, LOG = int(sys.argv[1]), sys.argv[2]
 
 TOOLS = {
     "DOBASH": ("Bash", {"command": "touch made-by-fake.txt", "description": "Create a file"}),
+    "DOSLEEP": ("Bash", {"command": "sleep 20", "description": "Sleep"}),
+    "DOFALSE": ("Bash", {"command": "exit 3", "description": "Fail"}),
+    "DOHEAVY": ("Bash", {"command": "make --version", "description": "Something heavy"}),
     "DONEST": ("Bash", {"command": "claude -p 'say hi'", "description": "Run a nested claude"}),
-    "DOPLAN": ("ExitPlanMode", {"plan": "1. Do nothing.\n2. Stop."}),
+    # In plan mode; the plan is the text before the call.
+    "DOPLAN": ("ExitPlanMode", {}),
     "DOAGENT": ("Agent", {"description": "Look around", "prompt": "SUBAGENT list files", "subagent_type": "general-purpose"}),
     "DOTASK": ("Task", {"description": "Look around", "prompt": "SUBAGENT list files", "subagent_type": "general-purpose"}),
     "DOASK": ("AskUserQuestion", {"questions": [{"question": "Pick one?", "header": "Pick", "multiSelect": False,
                                                   "options": [{"label": "Alpha", "description": "first"},
                                                               {"label": "Beta", "description": "second"}]}]}),
     "DOMCP": ("mcp__elicit__ask", {}),
+    # Agents that end in an API error, and a workflow of three agents.
+    # A command in the background, a wake-up and a schedule.
+    "DOBG": ("Bash", {"command": "sleep 5", "description": "Wait", "run_in_background": True}),
+    "DOWAKE": ("ScheduleWakeup", {"delaySeconds": 60, "prompt": "go on", "reason": "a test", "noop": True}),
+    "DOCRON": ("CronCreate", {"cron": "*/5 * * * *", "prompt": "look again", "recurring": True}),
+    "DOCRASH": ("Agent", {"description": "Crash", "prompt": "SUBAGENT SUBFAIL", "subagent_type": "general-purpose"}),
+    "DOFLOW": ("Workflow", {"script": "export const meta = { name: 'three', description: 'Three agents' }\n"
+                                      "return await parallel([1, 2, 3].map((n) => () => agent('SUBAGENT DOLONG ' + n)))"}),
 }
 
 
@@ -66,11 +78,11 @@ class H(BaseHTTPRequestHandler):
             body = {}
         text, result = last_user(body)
         tool = None
-        if True:
-            for k, v in TOOLS.items():
-                # only the keyword at the start of the user's own last line counts (not system reminders)
-                if any(line.strip().startswith(k) for line in text.splitlines()):
-                    tool = v
+        for k, v in TOOLS.items():
+            # only the keyword at the start of the user's own last line counts (not system reminders)
+            if any(line.strip().startswith(k) for line in text.splitlines()):
+                tool = v
+        fail = "SUBFAIL" in text and "SUBAGENT" in text
         with open(LOG, "a") as f:
             f.write(json.dumps({"t": time.time(), "path": self.path, "model": body.get("model"),
                                 "stream": body.get("stream"), "tool": tool[0] if tool else None,
@@ -79,13 +91,22 @@ class H(BaseHTTPRequestHandler):
             return self.json({"input_tokens": 10})
         if not self.path.startswith("/v1/messages"):
             return self.json({})
+        if fail:
+            self.send_response(400)
+            b = json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": "made to fail"}}).encode()
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(b)))
+            self.end_headers()
+            return self.wfile.write(b)
         model = body.get("model", "claude-fake")
         if tool:
             content = [{"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex[:20], "name": tool[0], "input": tool[1]}]
+            if tool[0] == "ExitPlanMode":
+                content.insert(0, {"type": "text", "text": "1. Do nothing.\n2. Stop."})
             stop = "tool_use"
         else:
             content = [{"type": "text", "text": "Done." if result else "OK"}]
-            if "DOLONG" in text:
+            if "DOLONG" in text or re.search(rb"SUBAGENT DOLONG \d", raw):
                 time.sleep(6)
             stop = "end_turn"
         usage = {"input_tokens": 10, "output_tokens": 2, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}

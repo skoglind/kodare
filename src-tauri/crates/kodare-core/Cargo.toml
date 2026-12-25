@@ -4,41 +4,51 @@ version = "0.1.0"
 description = "Kodare's Tauri-free core: confined file access, AI workspace, persistence, settings readers"
 authors = ["Fredrik Skoglind <info@kodare.app>"]
 edition = "2021"
-rust-version = "1.85"
-# MIT with the Commons Clause (no selling), D-067: not an SPDX expression, so the file is named.
+rust-version.workspace = true
+# MIT with the Commons Clause (no selling) is no SPDX expression, so the file is named.
 license-file = "../../../LICENSE"
 publish = false
 
-# No Tauri, GTK, WebKit, wry or tao here, directly or through another crate (T-DEC-01, J7): the `kodare-decision`
-# binary links this crate only. tests/no_gui_deps.rs checks the normal dependency tree.
+# No Tauri, GTK, WebKit, wry or tao here, directly or through another crate: the CLIs link this
+# crate only (tests/all/main.rs).
+[features]
+# Hooks for tests, not in a release: turned on by the app's feature of the same name.
+test-support = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 globset = "0.4"
-sha2 = "0.10"
-# The parser reqwest uses (`reqwest::Url` is `url::Url`), for the Jira site check; not reqwest itself.
+sha2 = "0.11"
+# The parser reqwest uses (`reqwest::Url` is `url::Url`), so the Jira site check reads an address as
+# the request will.
 url = "2"
-# The YAML 1.2 event parser under the safe decision-file parser (T-DEC-03, D-170): pure Rust, no aliases expanded.
+# Pure Rust; expands no aliases.
 saphyr-parser = "0.4"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Windows (TASK-000132): the confined file access over NT handles (platform/beneath_windows.rs), the locks and the job
-# objects that stand in for process groups (platform/os.rs, ProcessTree).
+# Confined file access over NT handles, locks and job objects.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Wdk_Foundation",
   "Wdk_Storage_FileSystem",
+  "Wdk_System_Threading",
   "Win32_Foundation",
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Environment",
   "Win32_System_IO",
-  "Win32_System_JobObjects",
   "Win32_System_Ioctl",
+  "Win32_System_JobObjects",
+  "Win32_System_Pipes",
+  "Win32_System_ProcessStatus",
+  "Win32_System_SystemInformation",
   "Win32_System_SystemServices",
   "Win32_System_Threading",
   "Win32_System_Time",
@@ -46,6 +56,7 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 tempfile = "3"
-# Only for tests/schema_consistency.rs (T-M6-01, ADR-0009): the published JSON Schemas against the fixture corpus.
-# Without its default features (no HTTP or file resolving of `$ref`s, no TLS).
-jsonschema = { version = "0.64", default-features = false }
+kodare-testkit = { path = "../kodare-testkit" }
+
+[lints]
+workspace = true

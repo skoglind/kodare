@@ -1,5 +1,3 @@
-// A failed backup's question and the draft recovery card (J15, J12, D-144): split from DocumentsPanel.test.tsx by
-// view (T-INV-68, DOC-26).
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { IpcError } from "../../ipc/types";
@@ -8,7 +6,7 @@ import { createStore } from "zustand/vanilla";
 import type { DraftsState } from "../../state/drafts";
 import { base, setup, text } from "./documentsPanel.testkit";
 
-describe("a failed backup and drafts (J15, J12, D-144)", () => {
+describe("a failed backup and drafts", () => {
   it("a save whose backup failed asks; Save without backup saves once, Cancel keeps the changes", async () => {
     const { store, ipc, disk } = setup();
     act(() => store.getState().open("a.txt"));
@@ -20,14 +18,12 @@ describe("a failed backup and drafts (J15, J12, D-144)", () => {
     await act(() => store.getState().save("a.txt"));
     const ask = screen.getByRole("alertdialog", { name: "Save a.txt without a backup?" });
     expect(ask).toHaveTextContent("no space left");
-    expect(ask).toHaveTextContent("Kodare keeps no copy of what it held before");
-    // The safe answer has the focus; Escape cancels.
+    expect(ask).toHaveTextContent("cannot be brought back");
     expect(within(ask).getByRole("button", { name: "Cancel" })).toHaveFocus();
     fireEvent.keyDown(ask, { key: "Escape" });
     expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(disk["a.txt"]).toBe("alpha");
     expect(D.isDirty(store.getState().docs[0]!)).toBe(true);
-    // Again, and confirmed: saved once without a backup.
     ipc.fsWriteFile.mockRejectedValueOnce(new IpcError("BackupFailed", "no space left"));
     await act(() => store.getState().save("a.txt"));
     const again = screen.getByRole("alertdialog", { name: "Save a.txt without a backup?" });
@@ -35,15 +31,12 @@ describe("a failed backup and drafts (J15, J12, D-144)", () => {
       fireEvent.click(within(again).getByRole("button", { name: "Save without backup" })),
     );
     expect(disk["a.txt"]).toBe("alpha!");
-    expect(ipc.fsWriteFile).toHaveBeenLastCalledWith(
-      "p1",
-      "a.txt",
-      "alpha!",
-      base(5),
-      false,
-      "project",
-      true,
-    );
+    expect(ipc.fsWriteFile).toHaveBeenLastCalledWith("p1", "a.txt", "alpha!", {
+      expected: base(5),
+      force: false,
+      root: "project",
+      noBackup: true,
+    });
     expect(screen.queryByRole("alertdialog")).toBeNull();
   });
 
@@ -80,25 +73,23 @@ describe("a failed backup and drafts (J15, J12, D-144)", () => {
     const card = screen.getByRole("group", { name: "Recover unsaved changes" });
     expect(card).toHaveTextContent("Unsaved changes from an earlier session");
     expect(card).toHaveTextContent("docs/a.md");
-    expect(card).toHaveTextContent("new document, not saved yet");
+    expect(card).toHaveTextContent("new document");
     fireEvent.click(within(card).getByRole("button", { name: "Restore a.md" }));
     expect(restore).toHaveBeenCalledWith("file:project:docs/a.md");
-    // Discard asks first, Cancel focused; Cancel keeps the draft (T-INV-03, DOC-27).
     fireEvent.click(within(card).getByRole("button", { name: "Discard the draft of Untitled-2" }));
     expect(discard).not.toHaveBeenCalled();
-    expect(card).toHaveTextContent("Delete this draft? Its text cannot be restored.");
+    expect(card).toHaveTextContent("Discard this draft for good?");
     expect(within(card).getByRole("button", { name: "Cancel" })).toHaveFocus();
     fireEvent.click(within(card).getByRole("button", { name: "Cancel" }));
     expect(discard).not.toHaveBeenCalled();
     fireEvent.click(within(card).getByRole("button", { name: "Discard the draft of Untitled-2" }));
-    fireEvent.click(within(card).getByRole("button", { name: "Delete the draft of Untitled-2" }));
+    fireEvent.click(within(card).getByRole("button", { name: "Discard the draft of Untitled-2" }));
     expect(discard).toHaveBeenCalledWith("untitled:Untitled-2");
-    // Discard all asks with the number of drafts.
     fireEvent.click(within(card).getByRole("button", { name: "Discard all" }));
     expect(discard).toHaveBeenCalledTimes(1);
-    expect(card).toHaveTextContent("Delete 2 drafts? Their text cannot be restored.");
+    expect(card).toHaveTextContent("Discard 2 drafts for good?");
     expect(within(card).getByRole("button", { name: "Cancel" })).toHaveFocus();
-    fireEvent.click(within(card).getByRole("button", { name: "Delete 2 drafts" }));
+    fireEvent.click(within(card).getByRole("button", { name: "Discard 2 drafts" }));
     expect(discard).toHaveBeenCalledTimes(3);
     act(() => drafts.setState({ recovery: [] }));
     expect(screen.queryByRole("group", { name: "Recover unsaved changes" })).toBeNull();

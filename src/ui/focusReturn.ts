@@ -1,17 +1,12 @@
-// Typing focus goes back to the terminal after a pointer click elsewhere (T-UX-01, D-194): a click on a widget, a
-// button, a tab, the statusbar or empty space would otherwise leave the keyboard focus there (or on the page body),
-// and the next keystrokes meant for Claude Code would go nowhere. Clicks into something that takes text or is driven
-// by the keyboard after the click (inputs, editors, Documents, dialogs, menus, the Explorer and search trees) keep
-// their focus; keyboard activation (Tab, Enter, Space) never triggers it.
-import { createStore } from "zustand/vanilla";
+// A click on a button, a tab or empty space would leave the keyboard focus there, and the next
+// keystrokes meant for Claude Code would go nowhere.
+import { keep, oneOf, readKept } from "../state/keptView";
 import type { TerminalRole } from "../state/layout";
 
 /**
- * Where a click keeps its focus: text-taking elements, dialogs and menus, keyboard-driven lists (the Explorer and
- * search results are trees: F2, Delete and arrows follow the click), the Documents panel (documents, Settings,
- * decisions), and anything marked `data-keeps-focus`.
+ * The Explorer and search results count as keyboard-driven: F2, Delete and arrows follow the click.
  */
-export const KEEPS_FOCUS = [
+const KEEPS_FOCUS = [
   "input",
   "textarea",
   "select",
@@ -20,6 +15,7 @@ export const KEEPS_FOCUS = [
   '[role="dialog"]',
   '[role="alertdialog"]',
   '[role="menu"]',
+  '[role="combobox"]',
   '[role="listbox"]',
   '[role="tree"]',
   '[role="grid"]',
@@ -29,32 +25,27 @@ export const KEEPS_FOCUS = [
 ].join(", ");
 
 const TERMINAL = "[data-terminal-role]";
+/** The terminal that had the focus last, also in the session before. */
+const LAST = "terminal";
+const isRole = oneOf<TerminalRole>("claude", "personal");
 
-/** Whether focus return is on (`terminal.focusReturn`, default true; set from the global settings). */
-export const focusReturnStore = createStore<{ enabled: boolean }>(() => ({ enabled: true }));
-
-export interface FocusReturnOptions {
-  /** The active project's id (the one whose terminal gets the focus). */
+interface FocusReturnOptions {
   activeProjectId(): string | null;
-  /** True while something owns the keyboard (a modal dialog, the quick-open palette). */
   blocked(): boolean;
-  /** Runs `fn` after the click's own handlers and React's update (default: a microtask). */
   defer?(fn: () => void): void;
 }
 
-/** The terminal's text input (xterm's helper textarea), or null when the terminal has none (yet). */
-export function terminalInput(section: Element): HTMLElement | null {
+/** xterm's helper textarea; null when the terminal has none (yet). */
+function terminalInput(section: Element): HTMLElement | null {
   return section.querySelector<HTMLElement>("textarea.xterm-helper-textarea");
 }
 
-/** The pane `<section>` of a project's terminal, when it is in the page and not hidden. */
 export function terminalSection(projectId: string, role: TerminalRole): HTMLElement | null {
   const project = document.querySelector<HTMLElement>(`[data-project-id="${projectId}"]`);
   const section = project?.querySelector<HTMLElement>(`${TERMINAL}[data-terminal-role="${role}"]`);
   return section && !section.hidden ? section : null;
 }
 
-/** Focuses the project's terminal input; false when there is none to focus. */
 export function focusTerminal(projectId: string, role: TerminalRole): boolean {
   const section = terminalSection(projectId, role);
   const input = section && terminalInput(section);
@@ -63,13 +54,48 @@ export function focusTerminal(projectId: string, role: TerminalRole): boolean {
   return document.activeElement === input;
 }
 
-/** Whether a click on `target`, with the focus now on `active`, should give the focus back to a terminal. */
-export function wantsTerminalFocus(target: Element | null, active: Element | null): boolean {
+/** Before a view the user asked for has rendered: a key typed meanwhile goes nowhere. */
+export function leaveTerminal(): void {
+  const at = document.activeElement;
+  if (at instanceof HTMLElement && at.closest(TERMINAL)) at.blur();
+}
+
+/** A field in Settings or the usage rules saves on blur, which an element taken away never gets. */
+export function leaveSettingsField(): void {
+  if (typeof document === "undefined") return;
+  const at = document.activeElement;
+  if (at instanceof HTMLElement && at.closest("[data-settings-tab]")) at.blur();
+}
+
+/** `TerminalPane.tsx` listens for it on `.terminal__xterm`. */
+export const SHOW_END = "kodare-show-end";
+
+export function showTerminalEnd(projectId: string, role: TerminalRole): void {
+  terminalSection(projectId, role)
+    ?.querySelector(".terminal__xterm")
+    ?.dispatchEvent(new Event(SHOW_END));
+}
+
+export type TerminalAct = "restart" | "clear";
+/** `TerminalPane.tsx` listens for it on `.terminal__xterm`; `detail` is a `TerminalAct`. */
+export const TERMINAL_ACT = "kodare-terminal-act";
+
+/** The terminal of the project that had the focus last; Claude Code's when none had. */
+export const lastTerminal = (projectId: string): TerminalRole =>
+  readKept(projectId, LAST, isRole) ?? "claude";
+
+export function actOnTerminal(projectId: string, role: TerminalRole, act: TerminalAct): void {
+  terminalSection(projectId, role)
+    ?.querySelector(".terminal__xterm")
+    ?.dispatchEvent(new CustomEvent<TerminalAct>(TERMINAL_ACT, { detail: act }));
+}
+
+function wantsTerminalFocus(target: Element | null, active: Element | null): boolean {
   if (!target) return false;
-  // The terminal itself (its own click focuses xterm; the header forwards it, `forwardPaneFocus`).
+  // Its own click focuses xterm; the header forwards it.
   if (target.closest(TERMINAL)) return false;
   if (target.closest(KEEPS_FOCUS)) return false;
-  // The click's handler put the focus somewhere that keeps it (a field it opened, a document it showed).
+  // The click's handler put the focus somewhere that keeps it.
   if (active && active !== document.body && active.closest(`${KEEPS_FOCUS}, ${TERMINAL}`))
     return false;
   // Text the user is selecting stays selected.
@@ -78,18 +104,12 @@ export function wantsTerminalFocus(target: Element | null, active: Element | nul
   return true;
 }
 
-/**
- * Installs the handler on `doc` and returns its removal. Remembers the last terminal focused per project (the Claude
- * terminal when none was) and gives it the focus after a pointer click that does not keep its own.
- */
 export function installFocusReturn(
   options: FocusReturnOptions,
   doc: Document = document,
 ): () => void {
-  const last = new Map<string, TerminalRole>();
-  // A microtask: after the click's own handlers and React's synchronous update (both run before this document-level
-  // listener), but before the next input event — with a timeout, keys typed at once could still go to the clicked
-  // element (seen in E2E: WebDriver types right after its click).
+  // A microtask: after the click's own handlers and React's synchronous update, but before the next
+  // input event. With a timeout, keys typed at once could still go to the clicked element.
   const defer = options.defer ?? ((fn: () => void) => queueMicrotask(fn));
 
   const onFocusIn = (e: FocusEvent) => {
@@ -97,19 +117,19 @@ export function installFocusReturn(
     const pane = e.target.closest<HTMLElement>(TERMINAL);
     const projectId = pane?.closest<HTMLElement>("[data-project-id]")?.dataset.projectId;
     const role = pane?.dataset.terminalRole;
-    if (projectId && (role === "claude" || role === "personal")) last.set(projectId, role);
+    if (projectId && (role === "claude" || role === "personal")) keep(projectId, LAST, role);
   };
 
   const onClick = (e: MouseEvent) => {
-    // detail is 0 for a click made with the keyboard (Enter / Space on a button): keyboard users keep their place.
+    // `detail` is 0 for a click made with the keyboard: keyboard users keep their place.
     if (e.detail === 0 || e.button !== 0) return;
     const target = e.target instanceof Element ? e.target : null;
     defer(() => {
-      if (!focusReturnStore.getState().enabled || options.blocked()) return;
+      if (options.blocked()) return;
       const projectId = options.activeProjectId();
       if (!projectId) return;
       if (!wantsTerminalFocus(target, doc.activeElement)) return;
-      const role = last.get(projectId) ?? "claude";
+      const role = lastTerminal(projectId);
       if (!focusTerminal(projectId, role) && role !== "claude") focusTerminal(projectId, "claude");
     });
   };
@@ -122,10 +142,6 @@ export function installFocusReturn(
   };
 }
 
-/**
- * For the terminal pane's `onFocus`: when the pane itself gets the focus (a click on its header, Tab), the focus moves
- * on into the terminal's input so typing reaches the shell.
- */
 export function forwardPaneFocus(e: { target: EventTarget; currentTarget: HTMLElement }): void {
   if (e.target !== e.currentTarget) return;
   terminalInput(e.currentTarget)?.focus();

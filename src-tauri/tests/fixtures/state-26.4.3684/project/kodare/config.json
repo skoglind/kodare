@@ -1,0 +1,14 @@
+{
+  "workspace": {
+    "widgets": [
+      {
+        "id": "git",
+        "visible": true
+      },
+      {
+        "id": "jira",
+        "visible": false
+      }
+    ]
+  }
+}

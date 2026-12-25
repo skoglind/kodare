@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?><rss xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:atom="http://www.w3.org/2005/Atom" version="2.0">
+    <channel>
+        <title><![CDATA[Claude Code changelog]]></title>
+        <link>https://code.claude.com/docs</link>
+        <atom:link href="https://code.claude.com/docs/en/changelog/rss.xml" rel="self" type="application/rss+xml"/>
+        <item>
+            <title><![CDATA[2.1.357]]></title>
+            <link>https://code.claude.com/docs/en/changelog#2-1-357</link>
+            <guid isPermaLink="false">79375c2b11d99194</guid>
+            <pubDate>Wed, 23 Dec 2026 06:09:02 GMT</pubDate>
+            <content:encoded><![CDATA[<ul>
+<li>Bug fixes and reliability improvements</li>
+</ul>]]></content:encoded>
+        </item>
+        <item>
+            <title><![CDATA[2.1.354]]></title>
+            <link>https://code.claude.com/docs/en/changelog#2-1-354</link>
+            <guid isPermaLink="false">34a20408a48795a5</guid>
+            <pubDate>Tue, 15 Dec 2026 00:10:46 GMT</pubDate>
+            <content:encoded><![CDATA[<p><strong>Added</strong></p>
+<ul>
+<li>Added Claude Opus 5.6 (<code>claude-opus-5-6</code>), now the default Opus model on most plans</li>
+<li>Added Claude Sonnet 5.6 (<code>claude-sonnet-5-6</code>), now the default Sonnet model on most plans</li>
+<li>Added fast mode for Opus 5.6 on Google Cloud</li>
+</ul>]]></content:encoded>
+        </item>
+        <item>
+            <title><![CDATA[2.1.353]]></title>
+            <link>https://code.claude.com/docs/en/changelog#2-1-353</link>
+            <guid isPermaLink="false">aa</guid>
+            <pubDate>Mon, 14 Dec 2026 00:10:46 GMT</pubDate>
+            <content:encoded><![CDATA[<ul><li>Fixed a crash</li></ul>]]></content:encoded>
+        </item>
+    </channel>
+</rss>

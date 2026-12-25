@@ -1,32 +1,29 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- AppStream metadata of the RPM, the .deb and the AppImage (T-PUB-07g, PLAT-07): a template. build/release.sh writes
+<!-- AppStream metadata of the RPM, the .deb and the AppImage: a template. build/release.sh writes
      the installed file, /usr/share/metainfo/app.kodare.Kodare.metainfo.xml, with build/metainfo.ts, which fills in
      the two placeholders: the screenshot's release tag (v<version>) and the releases (one for this version and one
      for every earlier CHANGELOG section). build/metainfo-check.sh validates the result (appstreamcli, as CI does).
-     The Flatpak's and the snap's builds write theirs from it too, each with its own desktop entry as the launchable
-     (flatpak/app.kodare.Kodare.yml, snap/snapcraft.yaml; TASK-000127, TASK-000130).
-     The ID is the one D-181 gave Kodare (the Flatpak's), and since
-     TASK-000043 also the app's Tauri identifier and its windows' app id; the launchable is the desktop file the RPM
+     The ID is also the app's Tauri identifier and its windows' app id; the launchable is the desktop file the RPM
      and the .deb install, app.kodare.Kodare.desktop (Tauri names it Kodare.desktop, after productName, with no
-     setting to change that: build/release.sh renames it in the packages, TASK-000125). The AppImage keeps
-     Kodare.desktop, and build/release.sh gives it a MetaInfo of its own with that launchable (TASK-000129); its
-     entry names the app id as StartupWMClass. -->
+     setting to change that: build/release.sh renames it in the packages). The AppImage keeps Kodare.desktop, and
+     build/release.sh gives it a MetaInfo of its own with that launchable; its entry names the app id as
+     StartupWMClass. -->
 <component type="desktop-application">
   <id>app.kodare.Kodare</id>
   <metadata_license>CC0-1.0</metadata_license>
   <!-- MIT with the Commons Clause (LICENSE): source-available, not OSI open source and not an SPDX expression, so
-       it is declared the way Flathub asks for licences that are not free software (D-181). -->
+       it is declared the way Flathub asks for licences that are not free software. -->
   <project_license>LicenseRef-proprietary=https://github.com/skoglind/kodare/blob/main/LICENSE</project_license>
 
   <name>Kodare</name>
-  <summary>Terminal-centric workspace around Claude Code</summary>
+  <summary>Desktop IDE built around Claude Code</summary>
   <developer id="app.kodare">
     <name>Fredrik Skoglind</name>
   </developer>
 
   <description>
     <p>
-      Kodare is a project-based workspace around Claude Code: a project Explorer, two real terminals (the upper one
+      Kodare is a desktop IDE built around Claude Code: a project Explorer, two real terminals (the upper one
       runs Claude Code, the lower one is yours) and a docked Documents panel for code, Markdown, diffs, images and
       PDFs, all in project tabs.
     </p>

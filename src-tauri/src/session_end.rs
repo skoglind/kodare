@@ -1,15 +1,14 @@
-//! The session ends: logout, shutdown or a signal (gap assessment S-B5, T-P10-02, D-141).
+//! The session ends: logout, shutdown or a signal.
 //!
 //! SIGTERM (systemd stopping the session, `kill`), SIGHUP (the terminal Kodare was started from is gone) and SIGINT
-//! (Ctrl+C there) no longer end Kodare on the spot: they run the close path with a deadline
+//! (Ctrl+C there) do not end Kodare on the spot: they run the close path with a deadline
 //! ([`crate::window::session_end`]), so `app.json` and the projects' state are written. The handler only writes the
 //! signal's number to a pipe (async-signal-safe); a thread reads it and does the work.
 //!
 //! Shutdown: a logind delay inhibitor holds the shutdown until the same close has run ([`crate::platform::shutdown`]).
-//! Logout has no such signal natively: KDE either closes the window (the normal close) or systemd sends SIGTERM (manual
-//! check S-B6). In a Flatpak the Inhibit portal's session monitor runs the close at logout instead (TASK-000046).
+//! Logout has no such signal natively: KDE either closes the window (the normal close) or systemd sends SIGTERM.
 //!
-//! Windows (TASK-000132) has no POSIX signals, so nothing here is installed there: a logout or shutdown reaches the
+//! Windows has no POSIX signals, so nothing here is installed there: a logout or shutdown reaches the
 //! app as `WM_QUERYENDSESSION` / `WM_ENDSESSION` ([`crate::platform::shutdown`] runs the same close), `taskkill` without
 //! `/F` closes the window (the normal close path), and `taskkill /F` cannot be caught on any system. A console's
 //! Ctrl+C (only a development build started from one has a console) still ends the process at once.
@@ -17,7 +16,7 @@
 #[cfg(unix)]
 use std::io::Read;
 
-use tauri::{AppHandle, Runtime};
+use tauri::AppHandle;
 
 /// The signals that end the session gracefully.
 #[cfg(unix)]
@@ -65,9 +64,9 @@ pub fn watch_signals(
     Ok(())
 }
 
-/// Starts the signal handling and the session-end inhibitor (logind, or the portal in a Flatpak) for the app (from `setup`). Failures are logged: Kodare then
-/// ends on these signals as before.
-pub fn start<R: Runtime>(app: &AppHandle<R>) {
+/// Starts the signal handling and the session-end inhibitor (logind) for the app (from `setup`). Failures are logged:
+/// these signals then end Kodare on the spot.
+pub fn start(app: &AppHandle) {
     #[cfg(unix)]
     watch_session_signals(app);
     let handle = app.clone();
@@ -83,7 +82,7 @@ pub fn start<R: Runtime>(app: &AppHandle<R>) {
 
 /// [`SIGNALS`] run the close path with a deadline (Unix: Windows has no signals, see the module's notes).
 #[cfg(unix)]
-fn watch_session_signals<R: Runtime>(app: &AppHandle<R>) {
+fn watch_session_signals(app: &AppHandle) {
     let handle = app.clone();
     if let Err(e) = watch_signals(&SIGNALS, move |signal| {
         crate::window::session_end(&handle, signal_name(signal));

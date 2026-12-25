@@ -1,13 +1,7 @@
-// The notice area at the bottom right (T-INV-59, UX-10): the short text notices with their level's look (info,
-// success), then the cards (a new version, decisions). Errors are announced at once (`role="alert"`), info and warnings
-// politely (`role="status"`). Info notices expire after INFO_EXPIRY_MS, but not while the pointer is over the notice
-// area or the focus is in it (their timers start again when it leaves). The stack scrolls when it is taller than the
-// window; "Dismiss all" removes every text notice when there are two or more. A click on a notice gives the typing
-// focus back to the terminal like any other button (T-UX-01).
 import { useEffect, useRef, useState, type FocusEvent, type ReactNode } from "react";
+import { Button } from "./common/Button";
 import { expires as expiring, expiryMs, type Notice, type NoticeLevel } from "../state/notices";
 
-/** What a screen reader hears before the text (the look carries it for the eye). */
 const LEVEL_WORD: Record<NoticeLevel, string> = {
   success: "Done: ",
   info: "Info: ",
@@ -23,6 +17,7 @@ const ICON: Record<NoticeLevel, string> = {
   error: "\u203c",
 };
 
+/** What goes by itself; what stays is in the strip (`NoticeStrip.tsx`). */
 export function Notices({
   notices,
   onDismiss,
@@ -31,9 +26,7 @@ export function Notices({
 }: {
   notices: readonly Notice[];
   onDismiss(id: number): void;
-  /** "Dismiss all" (shown with two or more text notices). */
   onDismissAll?(): void;
-  /** More notices after the text ones (the decision notices, T-M7-05). */
   children?: ReactNode;
 }) {
   const [hovered, setHovered] = useState(false);
@@ -45,9 +38,6 @@ export function Notices({
     setFocused(area.current?.contains(document.activeElement) ?? false);
     if (notices.length === 0) setHovered(false);
   }, [notices]);
-  const errors = notices.filter((n) => n.level === "error");
-  const others = notices.filter((n) => n.level !== "error");
-  const row = (n: Notice) => <NoticeRow key={n.id} notice={n} held={held} onDismiss={onDismiss} />;
   return (
     <div
       ref={area}
@@ -60,24 +50,18 @@ export function Notices({
       }}
     >
       {onDismissAll && notices.length >= 2 && (
-        <button
-          type="button"
+        <Button
           className="notices__dismiss-all"
           aria-label={`Dismiss all ${notices.length} notices`}
           onClick={onDismissAll}
         >
           Dismiss all
-        </button>
-      )}
-      {/* Only while there is one: an alert is announced when it appears (and an empty one would be a stray
-          alert in the page). */}
-      {errors.length > 0 && (
-        <div className="notices__group" role="alert">
-          {errors.map(row)}
-        </div>
+        </Button>
       )}
       <div className="notices__group" role="status" aria-live="polite">
-        {others.map(row)}
+        {notices.map((n) => (
+          <NoticeRow key={n.id} notice={n} held={held} onDismiss={onDismiss} />
+        ))}
         {children}
       </div>
     </div>
@@ -93,7 +77,8 @@ export function NoticeRow({
   held: boolean;
   onDismiss(id: number): void;
 }) {
-  const expires = expiring(n.level) && !held;
+  const timed = expiring(n.level) && !n.action?.stays;
+  const expires = timed && !held;
   const ms = expiryMs(n.level);
   useEffect(() => {
     if (!expires) return;
@@ -107,17 +92,27 @@ export function NoticeRow({
       </span>
       <span className="visually-hidden">{LEVEL_WORD[n.level]}</span>
       <span className="notice__text">{n.text}</span>
-      <button
-        type="button"
+      {n.action && (
+        <Button
+          onClick={() => {
+            onDismiss(n.id);
+            n.action!.run();
+          }}
+        >
+          {n.action.label}
+        </Button>
+      )}
+      <Button
+        kind="icon"
         className="notice__dismiss"
         aria-label="Dismiss notice"
         onClick={() => onDismiss(n.id)}
       >
         ×
-      </button>
-      {/* The countdown (TASK-000085): a bar that runs out with the notice's time; held, it is full and still (the
-          time starts again when the pointer and the focus leave). */}
-      {expiring(n.level) && (
+      </Button>
+      {/* Held, the bar is full and still: the time starts again when the pointer and the focus
+         leave. */}
+      {timed && (
         <span
           key={expires ? "running" : "held"}
           className={`notice__countdown${expires ? " notice__countdown--running" : ""}`}

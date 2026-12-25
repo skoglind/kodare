@@ -1,4 +1,4 @@
-<!-- Kodare template workspace-init v2. The initialization prompt bundled with Kodare; Settings › Claude Code › Initialization prompt makes your own copy. -->
+<!-- Kodare template workspace-init v5. The initialization prompt bundled with Kodare. -->
 
 # Initialize the AI workspace of {{project_name}}
 
@@ -21,12 +21,12 @@ yours, other agents' and the user's — can rely on them. Follow these instructi
 | Initialization status | `{{status_file}}` (Kodare's; do not edit it) |
 | Status command        | `{{status_cli}}`                             |
 
-A path that does not start with `/` is relative to the project folder.
+A path that is not absolute is relative to the project folder.
 
 ## Rules for this run
 
-1. **Look before you write.** Read before you change anything: the AI workspace's `README.md` and the `README.md` in
-   its decisions, tasks and worklog folders; then the project — its README and other documentation, build and
+1. **Look before you write.** Read before you change anything: the AI workspace's `INDEX.md` or `README.md`, and
+   the `README.md` in its decisions, tasks and worklog folders; then the project — its README and other documentation, build and
    package files, the layout of the source, the tests, CI configuration and the recent Git history. The AI workspace
    may hold documents already (this can be a second run): read them too.
 2. **Keep facts, assumptions and open questions apart.** A fact names where it was found (a file, a commit, a
@@ -42,8 +42,8 @@ A path that does not start with `/` is relative to the project folder.
 5. **Report conflicts.** Where two sources disagree (a document and the code, two documents, a document and the Git
    history), record both sides and where each comes from, and ask; do not pick one quietly.
 6. **Follow the project's own way of working.** When the project already describes how work is done (its `CLAUDE.md`,
-   contribution guide, the AI workspace's `README.md` or documents already in it), fit into that. The folders the AI
-   workspace's `README.md` lists are a suggestion; keep a layout that is already there.
+   contribution guide, the AI workspace's `INDEX.md` or `README.md`, documents already in it), fit into that. The
+   folders those list are a suggestion; keep a layout that is already there.
 7. **Ask through the Decision Inbox.** A question that needs the user — a choice with consequences, a conflict, a
    missing fact only they know — becomes a decision in `{{decisions_dir}}`, created with `{{decision_cli}}` (read
    `{{decisions_dir}}/README.md` first; `{{decision_cli}} --help` lists the commands). Do not wait idle for an answer:
@@ -56,8 +56,8 @@ A path that does not start with `/` is relative to the project folder.
 
 ## The project's setup
 
-Kodare asked the user the questions every project has — the language of documents and chat, the Definition of Done
-and of Ready, the code standard, tests, commits and branches, review — in the setup decision named above (read it with
+Kodare asked the user the questions every project has — the language of documents and chat, when a task is
+done and when it may be started, the code standard, tests, commits and branches, review — in the setup decision named above (read it with
 `{{decision_cli}} show <id>`; do not create another one).
 
 1. After reading the project, ask what is particular to it in **one** decision of your own: only questions the setup

@@ -1,0 +1,282 @@
+[
+  {
+    "name": "no hooks: quiet first, then the text, then Enter",
+    "steps": [{ "claude": null }],
+    "expect": {
+      "did": [
+        [1000, "text"],
+        [1150, "Enter"]
+      ],
+      "at": 1150
+    }
+  },
+  {
+    "name": "pasted when the terminal asked for that",
+    "bracketed": true,
+    "steps": [{ "claude": null }],
+    "expect": {
+      "did": [
+        [1000, "write", "\u001b[200~Kodare: DEC-000012 answered\u001b[201~"],
+        [1150, "Enter"]
+      ],
+      "at": 1150
+    }
+  },
+  {
+    "name": "the user's draft: refused at once",
+    "steps": [{ "claude": null, "input": "half" }],
+    "expect": {
+      "why": "Your unsent text is in the prompt: send it, or clear it and press Enter",
+      "at": 0
+    }
+  },
+  {
+    "name": "a question on the screen: refused at once",
+    "steps": [{ "claude": null, "screen": " Switch model?\n ❯ 1. Yes\n   2. No, go back" }],
+    "expect": { "why": "{agent} is asking a question", "at": 0 }
+  },
+  {
+    "name": "a screen that cannot be read counts as a question",
+    "steps": [{ "claude": null, "screen": null }],
+    "expect": { "why": "{agent} is asking a question", "at": 0 }
+  },
+  {
+    "name": "a question the hooks report: refused at once",
+    "steps": [{ "claude": "asking" }],
+    "expect": { "why": "{agent} is asking a question", "at": 0 }
+  },
+  {
+    "name": "the user starts to type during the wait",
+    "steps": [{ "claude": null }, { "at": 450, "input": "a" }],
+    "expect": {
+      "why": "Your unsent text is in the prompt: send it, or clear it and press Enter",
+      "at": 1000
+    }
+  },
+  {
+    "name": "another program takes the terminal during the wait",
+    "steps": [{ "claude": null }, { "at": 450, "foreground": "shell" }],
+    "expect": { "why": "{agent} stopped", "at": 1000 }
+  },
+  {
+    "name": "the user types between the text and its Enter",
+    "steps": [{ "claude": null }, { "at": 1050, "input": "x" }],
+    "expect": {
+      "did": [[1000, "text"]],
+      "why": "You typed into {agent}'s prompt meanwhile; Enter was not sent",
+      "at": 1150
+    }
+  },
+  {
+    "name": "a question opens between them, on the screen",
+    "steps": [
+      { "claude": null },
+      { "at": 1050, "screen": " Switch model?\n ❯ 1. Yes\n   2. No, go back" }
+    ],
+    "expect": {
+      "did": [[1000, "text"]],
+      "why": "{agent} stopped, became busy or asked a question; Enter was not sent",
+      "at": 1150
+    }
+  },
+  {
+    "name": "a question opens between them, by the hooks",
+    "steps": [{ "claude": null }, { "at": 1050, "claude": "asking" }],
+    "expect": {
+      "did": [[1000, "text"]],
+      "why": "{agent} stopped, became busy or asked a question; Enter was not sent",
+      "at": 1150
+    }
+  },
+  {
+    "name": "busy for too long",
+    "steps": [{ "claude": "busy" }],
+    "expect": { "why": "{agent} is busy", "at": 10100 }
+  },
+  {
+    "name": "in one write: the user's draft",
+    "gated": true,
+    "steps": [{ "claude": "busy", "input": "half" }],
+    "expect": {
+      "why": "Your unsent text is in the prompt: send it, or clear it and press Enter",
+      "at": 0
+    }
+  },
+  {
+    "name": "in one write: a question opens while it is held back",
+    "gated": true,
+    "steps": [
+      { "claude": "busy", "free": false },
+      { "at": 450, "screen": " Switch model?\n ❯ 1. Yes\n   2. No, go back" },
+      { "at": 1050, "free": true }
+    ],
+    "expect": { "why": "{agent} is asking a question", "at": 500 }
+  },
+  {
+    "name": "in one write: pasted text that is not drawn yet is a draft",
+    "gated": true,
+    "steps": [
+      {
+        "claude": "busy",
+        "screen": "────────────────────────────────────────\n❯ \n────────────────────────────────────────\n  auto mode on",
+        "free": false
+      },
+      { "at": 450, "input": "\u001b[200~a paragraph\u001b[201~", "free": true },
+      {
+        "at": 3050,
+        "screen": "────────────────────────────────────────\n❯ a paragraph\n────────────────────────────────────────\n  auto mode on",
+        "output": true
+      }
+    ],
+    "expect": {
+      "why": "Your unsent text is in the prompt: send it, or clear it and press Enter",
+      "at": 3100
+    }
+  },
+  {
+    "name": "told beside the user's draft, in a turn, after a minute",
+    "via": "tell",
+    "steps": [
+      { "claude": "busy", "input": "half" },
+      { "at": 60050, "told": "given" }
+    ],
+    "expect": { "at": 60250 }
+  },
+  {
+    "name": "the hooks cannot: typed",
+    "via": "tell",
+    "steps": [{ "claude": "idle", "told": "no" }],
+    "expect": {
+      "did": [
+        [0, "taken back"],
+        [1000, "whole"]
+      ],
+      "at": 1000
+    }
+  },
+  {
+    "name": "the hooks fail but had given it: not typed",
+    "via": "tell",
+    "steps": [{ "claude": "idle", "told": "fails", "given": true }],
+    "expect": { "did": [[0, "taken back"]], "at": 0 }
+  },
+  {
+    "name": "it is not known whether the hooks gave it, then it is taken back: typed",
+    "via": "tell",
+    "steps": [
+      { "claude": "idle", "told": "no", "given": "unknown" },
+      { "at": 600, "given": false }
+    ],
+    "expect": {
+      "did": [
+        [0, "taken back"],
+        [500, "taken back"],
+        [1000, "taken back"],
+        [1000, "whole"]
+      ],
+      "at": 1000
+    }
+  },
+  {
+    "name": "it is not known whether the hooks gave it, then they had: not typed",
+    "via": "tell",
+    "steps": [
+      { "claude": "idle", "told": "no", "given": "unknown" },
+      { "at": 600, "given": true }
+    ],
+    "expect": {
+      "did": [
+        [0, "taken back"],
+        [500, "taken back"],
+        [1000, "taken back"]
+      ],
+      "at": 1000
+    }
+  },
+  {
+    "name": "it is never known whether the hooks gave it: not typed, and said",
+    "via": "tell",
+    "steps": [{ "claude": "idle", "told": "no", "given": "unknown" }],
+    "expect": {
+      "did": [
+        [0, "taken back"],
+        [500, "taken back"],
+        [1000, "taken back"],
+        [1500, "taken back"],
+        [2000, "taken back"],
+        [2500, "taken back"],
+        [3000, "taken back"]
+      ],
+      "why": "It could not be taken back from {agent}'s hooks: {agent} may still be told",
+      "at": 3000
+    }
+  },
+  {
+    "name": "the user types while the hooks are asked to hold: not sent with their text",
+    "via": "tell",
+    "steps": [{ "claude": "idle", "told": "no", "held": "x" }],
+    "expect": {
+      "did": [[0, "taken back"]],
+      "why": "Your unsent text is in the prompt: send it, or clear it and press Enter",
+      "at": 2000
+    }
+  },
+  {
+    "name": "a question opens: taken back from the hooks",
+    "via": "tell",
+    "idleOnly": true,
+    "steps": [{ "claude": "idle" }, { "at": 600, "claude": "asking" }],
+    "expect": { "did": [[750, "taken back"]], "why": "{agent} is asking a question", "at": 750 }
+  },
+  {
+    "name": "the user types as the Enter goes in: a draft",
+    "steps": [
+      { "claude": null, "screen": "Working…" },
+      { "at": 1050, "during": "x" }
+    ],
+    "expect": {
+      "did": [
+        [1000, "text"],
+        [1150, "Enter"]
+      ],
+      "at": 1150,
+      "draft": "unsent"
+    }
+  },
+  {
+    "name": "in one write: the user types as it goes: a draft",
+    "gated": true,
+    "steps": [{ "claude": "busy", "screen": "Working…", "during": "x" }],
+    "expect": { "did": [[0, "whole"]], "at": 0, "draft": "unsent" }
+  },
+  {
+    "name": "Codex: nothing is typed",
+    "agent": "codex",
+    "steps": [{ "claude": null }],
+    "expect": { "why": "Kodare does not type to this agent", "at": 0 }
+  },
+  {
+    "name": "Copilot CLI: nothing is typed while it asks about the folder, which it does not say",
+    "agent": "copilot",
+    "gated": true,
+    "steps": [
+      {
+        "claude": { "state": "idle", "event": "SessionStart", "sessionId": "s" },
+        "screen": "│ Do you trust the files in this folder?\n│\n│ ❯ 1. Yes\n│   2. Yes, and remember this folder for future sessions"
+      }
+    ],
+    "expect": { "why": "{agent} is asking a question", "at": 0 }
+  },
+  {
+    "name": "Antigravity CLI: nothing is typed into a menu",
+    "agent": "antigravity",
+    "gated": true,
+    "steps": [
+      {
+        "claude": { "state": "idle", "event": "SessionStart", "sessionId": "s" },
+        "screen": "────────────────────────\n> hello there\n\n  OK\n\n────────────────────────────────────────\n>\n────────────────────────────────────────\nSwitch Model\n\n  Search:\n\n> Gemini 4 Neon     (current · 512K)\n  Gemini 4 Carbon\n\nKeyboard: ↑/↓ Navigate  ←/→ Effort  enter Select  esc Go Back"
+      }
+    ],
+    "expect": { "why": "{agent} is asking a question", "at": 0 }
+  }
+]

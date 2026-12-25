@@ -1,5 +1,4 @@
-//! `kodare-repack <package.rpm|package.deb> <from> <to>`: renames the file `from` to `to` (absolute paths) inside a
-//! package the Tauri bundler wrote, in place (TASK-000125; see the library's documentation).
+//! `kodare-repack <package.rpm|package.deb> <from> <to>`: see the library.
 
 use std::process::ExitCode;
 

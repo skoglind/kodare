@@ -1,80 +1,84 @@
-// The set-up question for the shown project (TASK-000065, D-326): a dialog card in the notice strip at the top of the
-// window (TASK-000085) — not modal, so it covers nothing and blocks nothing — asked once per session, only while the
-// project is the one shown.
-// "Set up" creates the AI workspace's folders and files (setupOffer.ts); "Later" (or Escape) leaves everything as it
-// is and asks again at the next start.
-import { useState } from "react";
+// Not modal: it covers nothing, and only the agent waits for the answer. "Later" (or Escape) is remembered for the
+// project. A project that is not trusted is not asked.
 import { useStore } from "zustand";
-import { toIpcError } from "../../ipc/errors";
-import { visible } from "../../widgets/git/visible";
-import { DialogButton, DialogCard } from "../common/DialogCard";
+import { agentInfo } from "../../state/agents";
+import { chosenAgent } from "../../state/projectSettingsStore";
+import { isTrusted, type ProjectTrustStore } from "../../state/projectTrust";
+import { visible } from "../../text/visible";
+import { Button } from "../common/Button";
+import { DialogCard } from "../common/DialogCard";
+import { integrationPaths } from "../integration/agentFiles";
+import { useAction } from "../useAction";
 import { runSetup, type SetupServices } from "./setupOffer";
 
 export function SetupDialog({
   projectId,
   name,
   services,
+  trust,
 }: {
   projectId: string;
   name: string;
   services: SetupServices;
+  trust: ProjectTrustStore;
 }) {
+  const trusted = useStore(trust, (s) => isTrusted(s.byProject[projectId]));
   const offer = useStore(services.offers, (s) => s.byProject[projectId] ?? null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  if (!offer) return null;
-  const notNow = () => services.offers.getState().dismiss(projectId);
-  const setUp = () => {
-    setBusy(true);
-    setError(null);
-    runSetup(projectId, offer, services).then(
+  const agent = useStore(services.projectSettings, (s) => chosenAgent(s, projectId));
+  const { busy, error, run } = useAction();
+  if (!offer || !trusted) return null;
+  const inLayout = integrationPaths(true).agentMd[agent];
+  const own = integrationPaths(false).agentMd[agent];
+  const later = () => services.offers.getState().later(projectId);
+  const setUp = () =>
+    run(
+      () => runSetup(projectId, offer, services),
       (done) => {
         services.offers.getState().dismiss(projectId);
-        services.notify(done);
-      },
-      (e: unknown) => {
-        setBusy(false);
-        setError(toIpcError(e).message);
+        services.notify(done, {
+          label: "Fill it in…",
+          run: () => services.fillIn(projectId),
+          stays: true,
+        });
       },
     );
-  };
   return (
     <DialogCard
       tone="info"
       className="setup-offer"
-      title={`Set ${name} up for Kodare?`}
-      onEscape={notNow}
+      title={`Set up “${name}” for Kodare?`}
+      onEscape={later}
       actions={
         <>
-          <DialogButton kind="success" disabled={busy} onClick={setUp}>
+          <Button kind="primary" busy={busy} onClick={setUp}>
             Set up
-          </DialogButton>
-          <DialogButton disabled={busy} onClick={notNow}>
+          </Button>
+          <Button busy={busy} onClick={later}>
             Later
-          </DialogButton>
+          </Button>
         </>
       }
-      after={
-        error !== null ? (
-          <p className="dialog-card__error" role="alert">
-            Could not set it up: {visible(error)}
-          </p>
-        ) : null
-      }
+      error={error && `Could not set it up: ${error}`}
     >
       {offer.kind === "new" ? (
         <p>
-          This folder is new to Kodare. Kodare can set up its AI workspace in <code>.kodare/</code>:
-          the folders for requirements and plans, decisions, tasks, memory, documentation, the
-          worklog and the changelog, each with a short <code>INDEX.md</code>, and KODARE.md with
-          Kodare&apos;s block for Claude Code in <code>.claude/CLAUDE.md</code>. Nothing else in the
-          project is changed, and nothing of it goes to Git until you share it.
+          {agentInfo(agent).name} then keeps the project&apos;s tasks here, asks you for decisions,
+          and writes a worklog, so that the next session knows where the last one stopped. Kodare
+          adds them to <code>.kodare/</code>
+          {inLayout && (
+            <>
+              , and a few lines to <code>{inLayout}</code>
+            </>
+          )}
+          . Your own files are not changed, and nothing goes to Git until you share it. After Later
+          you find it in Settings › Project.
         </p>
       ) : (
         <p>
-          The project&apos;s AI workspace <code>{visible(offer.shown)}</code> does not exist. Kodare
-          can create it with its folders and files, and KODARE.md and the CLAUDE.md block where they
-          do not exist. Nothing that exists is changed.
+          The project&apos;s settings keep its tasks, decisions and worklog in{" "}
+          <code>{visible(offer.shown)}</code>, which does not exist. Kodare creates it, and{" "}
+          {own ? `KODARE.md and ${own} where they are` : "KODARE.md where it is"} missing. Nothing
+          that exists is changed.
         </p>
       )}
     </DialogCard>

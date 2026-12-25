@@ -1,0 +1,20 @@
+[
+  "-c",
+  "hooks.SessionStart=[{hooks=[{type=\"command\",command='/bin/sh -c \"$KODARE_HOOK\"',timeout=10}]}]",
+  "-c",
+  "hooks.UserPromptSubmit=[{hooks=[{type=\"command\",command='/bin/sh -c \"$KODARE_HOOK\"',timeout=10}]}]",
+  "-c",
+  "hooks.PreToolUse=[{hooks=[{type=\"command\",command='/bin/sh -c \"$KODARE_HOOK\"',timeout=10}]}]",
+  "-c",
+  "hooks.PostToolUse=[{hooks=[{type=\"command\",command='/bin/sh -c \"$KODARE_HOOK\"',timeout=10}]}]",
+  "-c",
+  "hooks.SubagentStart=[{hooks=[{type=\"command\",command='/bin/sh -c \"$KODARE_HOOK\"',timeout=10}]}]",
+  "-c",
+  "hooks.SubagentStop=[{hooks=[{type=\"command\",command='/bin/sh -c \"$KODARE_HOOK\"',timeout=10}]}]",
+  "-c",
+  "hooks.Stop=[{hooks=[{type=\"command\",command='/bin/sh -c \"$KODARE_HOOK\"',timeout=10}]}]",
+  "-c",
+  "hooks.Interrupt=[{hooks=[{type=\"command\",command='/bin/sh -c \"$KODARE_HOOK\"',timeout=3}]}]",
+  "-c",
+  "hooks.SessionEnd=[{hooks=[{type=\"command\",command='/bin/sh -c \"$KODARE_HOOK\"',timeout=3}]}]"
+]

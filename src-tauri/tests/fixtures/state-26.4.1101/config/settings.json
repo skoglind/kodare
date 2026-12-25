@@ -1,0 +1,112 @@
+{
+  "terminal": {
+    "fontSize": 15,
+    "scrollback": 20000,
+    "shell": "/bin/bash",
+    "prompt": "% ",
+    "focusReturn": false,
+    "fontFamily": "Fira Code",
+    "cursorStyle": "bar",
+    "cursorBlink": false
+  },
+  "explorer": {
+    "exclude": [
+      "*.log"
+    ],
+    "showExcluded": true,
+    "showKodareFolder": true
+  },
+  "aiWorkspace": {
+    "defaultDirectory": "ai"
+  },
+  "claude": {
+    "autoStart": false,
+    "autoInstall": false,
+    "path": "/opt/claude/claude",
+    "args": [
+      "--verbose"
+    ],
+    "resumeFromWorklog": false,
+    "pollSeconds": 10,
+    "pollUnfocusedSeconds": 90,
+    "notifyWaiting": true,
+    "followTheme": false,
+    "models": [
+      "default",
+      "opus"
+    ],
+    "efforts": [
+      "low",
+      "high"
+    ]
+  },
+  "workspace": {
+    "widgets": [
+      {
+        "id": "claude",
+        "visible": true
+      },
+      {
+        "id": "changelog",
+        "visible": true
+      },
+      {
+        "id": "git",
+        "visible": false
+      },
+      {
+        "id": "tasksTab",
+        "visible": false
+      }
+    ],
+    "agents": {
+      "max": 5,
+      "showCompleted": true
+    }
+  },
+  "jira": {
+    "url": "https://example.atlassian.net",
+    "email": "user@example.com",
+    "statusCategories": [
+      "To Do"
+    ],
+    "projects": [
+      "KOD"
+    ],
+    "refreshMinutes": 10
+  },
+  "keyboard": {
+    "shortcuts": {
+      "quickOpen": "Ctrl+Shift+O"
+    }
+  },
+  "documents": {
+    "keepDrafts": true,
+    "fontFamily": "Fira Code",
+    "fontSize": 14,
+    "defaultMode": "edit",
+    "indentWith": "tabs",
+    "tabWidth": 2,
+    "inlineBlame": false,
+    "scrollPastEnd": false,
+    "minimap": false,
+    "openIn": "window"
+  },
+  "appearance": {
+    "theme": "dark",
+    "zoom": 110
+  },
+  "updates": {
+    "check": true
+  },
+  "integration": {
+    "autoInstall": true
+  },
+  "decisions": {
+    "archiveAfterDays": 60,
+    "tellClaude": false
+  },
+  "tasks": {
+    "archiveAfterDays": 14
+  }
+}

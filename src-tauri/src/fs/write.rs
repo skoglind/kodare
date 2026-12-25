@@ -1,5 +1,5 @@
-//! `fs_write_file` (AC-M3-08, ADR-0004, D-029): save with a baseline check, atomically, through links, never
-//! overwriting what the caller has not seen.
+//! Saving: with a baseline check, atomically, through links, never overwriting what the caller has
+//! not seen.
 
 use std::fs;
 use std::io::Write;
@@ -14,7 +14,7 @@ use super::read::{baseline_of, Baseline, READ_MAX};
 use crate::error::{AppError, AppResult};
 use kodare_core::platform::os::Canonical;
 
-/// The baseline the frontend last read or wrote (what it believes is on disk).
+/// What the frontend believes is on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExpectedBaseline {
@@ -26,25 +26,19 @@ pub struct ExpectedBaseline {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum WriteOutcome {
-    /// Written; the new baseline describes exactly the bytes written.
+    /// Describes exactly the bytes written.
     Saved { baseline: Baseline },
-    /// Nothing was written: the file on disk is not the one the caller expected. `current` is what is there now
-    /// (null when there is no file).
+    /// Nothing was written; `current` is what is there now, null when there is no file.
     Conflict { current: Option<Baseline> },
 }
 
-/// Links followed when a link's target is to be (re)created.
-const MAX_LINK_HOPS: u32 = 40;
+use kodare_core::platform::beneath::MAX_LINK_HOPS;
 
-/// Writes `content` to `rel`.
+/// - `expected = Some(b)`: the file must still match `b`, else `Conflict`, also when it is gone.
+/// - `expected = None`: a new document; nothing that appears meanwhile is replaced.
+/// - `force`: written regardless, after the user confirmed.
 ///
-/// - `expected = Some(b)`: the file must still match `b` (size + SHA-256), else `Conflict` (also when it is gone).
-/// - `expected = None`: the file must not exist yet (a new or untitled document): created without replacing anything
-///   that appears meanwhile, else `Conflict` (F-T-M3-02-05).
-/// - `force`: written regardless (after the user confirmed overwriting, or to recreate a deleted file).
-///
-/// A link is written through to its target, which stays a link — also when the target is missing and recreated
-/// (F-T-M3-02-04). The target's directory must exist inside the root.
+/// A link is written through to its target and stays a link, also when the target is missing.
 pub fn write_file(
     root: &Path,
     rel: &Path,
@@ -55,9 +49,8 @@ pub fn write_file(
     write_file_backed_up(root, rel, content, expected, force, None)
 }
 
-/// [`write_file`], first copying an existing file that is about to be replaced into `backups` (REQ-DOC-25). A backup
-/// that cannot be made is a `BackupFailed` error: nothing is written (J15: the caller may then save with
-/// `backups = None`, once the user confirmed saving without a backup).
+/// Copies the file about to be replaced into `backups` first. When that fails nothing is written;
+/// the caller may save with `None` once the user has confirmed it.
 pub fn write_file_backed_up(
     root: &Path,
     rel: &Path,
@@ -84,7 +77,9 @@ pub fn write_file_backed_up(
     };
     let saved = match existing {
         Some(path) => {
+            let mut seen = None;
             if !force {
+                seen = stamp_of(root, &path);
                 let current = current_baseline(root, &path, rel)?;
                 let matches = match (expected, &current) {
                     (Some(e), Some(c)) => c.size == e.size && c.sha256 == e.sha256,
@@ -100,20 +95,20 @@ pub fn write_file_backed_up(
                     .backup_open(&super::backup::project_scope(root), rel, source)
                     .map_err(|e| backup_failed(rel, &e))?;
             }
-            save(root, &path, content.as_bytes(), false)
+            save(root, &path, content.as_bytes(), Replace::Unchanged(seen))
         }
         None => {
             if expected.is_some() && !force {
                 return Ok(WriteOutcome::Conflict { current: None });
             }
             let path = new_file_target(root, rel)?;
-            save(root, &path, content.as_bytes(), true)
+            save(root, &path, content.as_bytes(), Replace::Never)
         }
     };
     let meta = match saved {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Created by someone else between the check and the save.
+            // By someone else, between the check and the save.
             let current = current_baseline(root, &resolve_in_root(root, rel)?, rel)?;
             return Ok(WriteOutcome::Conflict { current });
         }
@@ -124,8 +119,7 @@ pub fn write_file_backed_up(
     })
 }
 
-/// Where a missing `rel` is created: in its (existing, guarded) directory; if `rel` is a dangling link inside the
-/// root, at the link's target, so the link survives.
+/// For a dangling link inside the root the link's target, so the link survives.
 fn new_file_target(root: &Path, rel: &Path) -> AppResult<PathBuf> {
     let name = rel
         .file_name()
@@ -164,17 +158,31 @@ fn new_file_target(root: &Path, rel: &Path) -> AppResult<PathBuf> {
     )))
 }
 
-/// Atomic save: a temp file in the target's directory (short fixed name, so long file names still work), the old
-/// file's permission bits, fsync, then rename over the target — or, for a new file, a rename that never replaces
-/// (`create_only`). The temp file is removed on failure. The directory is opened beneath `root` (J16) and every step
-/// acts on its descriptor, so a directory swapped for a link since the guard's check cannot redirect the save.
-/// Returns the metadata of the written file.
-fn save(
-    root: &Path,
-    path: &Path,
-    bytes: &[u8],
-    create_only: bool,
-) -> std::io::Result<fs::Metadata> {
+/// Inode, size, modification time: a file version without reading it.
+type Stamp = (u64, i64, i64, i64);
+
+enum Replace {
+    /// The rename fails with `AlreadyExists` if a file appears.
+    Never,
+    /// With a stamp, only if the target still has it just before the rename, else `AlreadyExists`.
+    Unchanged(Option<Stamp>),
+}
+
+fn stamp_of(root: &Path, path: &Path) -> Option<Stamp> {
+    let Parent { dir, name } = beneath::parent(root, path).ok()?;
+    let st = beneath::lstat_at(dir.as_fd(), &name).ok()?;
+    Some(stamp(&st))
+}
+
+fn stamp(st: &sys::stat) -> Stamp {
+    (st.st_ino, st.st_size, st.st_mtime, st.st_mtime_nsec)
+}
+
+/// A temporary file in the target's folder (a short fixed name, so long file names still work),
+/// then a rename; the old permission bits are kept. The folder is opened beneath `root`, so a
+/// swapped one cannot redirect the save.
+fn save(root: &Path, path: &Path, bytes: &[u8], replace: Replace) -> std::io::Result<fs::Metadata> {
+    let create_only = matches!(replace, Replace::Never);
     let Parent { dir, name } = beneath::parent(root, path)?;
     let dir = dir.as_fd();
     let tmp = std::ffi::OsString::from(format!(
@@ -188,14 +196,24 @@ fn save(
     let result = (|| {
         let mut f = beneath::create_new(dir, &tmp, sys::O_WRONLY, 0o666)?;
         if let Some(mode) = mode {
-            // fchmod with the `mode_t` itself (u32 on Linux, u16 on macOS).
+            // `mode_t` is u32 on Linux, u16 on macOS.
             beneath::fchmod(f.as_fd(), mode)?;
         }
         f.write_all(bytes)?;
         f.sync_all()?;
         let meta = f.metadata()?;
         drop(f);
-        beneath::rename_at(dir, &tmp, dir, &name, create_only)?;
+        if let Replace::Unchanged(Some(seen)) = replace {
+            let now = beneath::lstat_at(dir, &name).map(|st| stamp(&st));
+            if !matches!(now, Ok(now) if now == seen) {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+        }
+        if create_only {
+            beneath::move_new(dir, &tmp, dir, &name)?;
+        } else {
+            beneath::rename_at(dir, &tmp, dir, &name, false)?;
+        }
         Ok(meta)
     })();
     if result.is_err() {
@@ -206,16 +224,15 @@ fn save(
     result
 }
 
-/// No backup of `rel` could be made (J15): `e` (from [`super::backup`]) names the backup folder when that is the
-/// cause, never `rel` again (F-T-M4-07-02).
-pub(crate) fn backup_failed(rel: &Path, e: &AppError) -> AppError {
+/// `e` never names `rel` again.
+fn backup_failed(rel: &Path, e: &AppError) -> AppError {
     AppError::BackupFailed(format!(
         "Kodare could not make a backup of {} before saving, so nothing was saved: {e}",
         shown(rel)
     ))
 }
 
-pub(crate) fn save_error(rel: &Path, e: std::io::Error) -> AppError {
+fn save_error(rel: &Path, e: std::io::Error) -> AppError {
     match e.kind() {
         _ if beneath::is_escape(&e) => AppError::OutsideRoot(shown(rel)),
         std::io::ErrorKind::PermissionDenied => AppError::NotWritable(format!(
@@ -226,7 +243,7 @@ pub(crate) fn save_error(rel: &Path, e: std::io::Error) -> AppError {
     }
 }
 
-/// The baseline of the file now on disk, or `None` when it is gone (opened beneath `root`, J16).
+/// `None` when the file is gone.
 fn current_baseline(root: &Path, path: &Path, rel: &Path) -> AppResult<Option<Baseline>> {
     use std::io::Read;
     let file = match open_existing(root, path) {
@@ -250,11 +267,36 @@ fn current_baseline(root: &Path, path: &Path, rel: &Path) -> AppResult<Option<Ba
     Ok(Some(baseline_of(&bytes, &meta)))
 }
 
-/// The existing file at canonical `path`, for reading without blocking (beneath `root`, J16).
+/// `path` is canonical; opened beneath `root`, without blocking.
 fn open_existing(root: &Path, path: &Path) -> std::io::Result<fs::File> {
     beneath::open_file(
         root,
         path,
         sys::O_RDONLY | sys::O_NONBLOCK | sys::O_NOFOLLOW,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_after_the_check_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("a.txt");
+        fs::write(&file, "one\n").unwrap();
+        let seen = stamp_of(&root, &file);
+        assert!(seen.is_some());
+
+        fs::write(&file, "two, written by someone else\n").unwrap();
+        let err = save(&root, &file, b"mine\n", Replace::Unchanged(seen)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&file).unwrap(), b"two, written by someone else\n");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "temp file left");
+
+        let seen = stamp_of(&root, &file);
+        save(&root, &file, b"mine\n", Replace::Unchanged(seen)).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"mine\n");
+    }
 }

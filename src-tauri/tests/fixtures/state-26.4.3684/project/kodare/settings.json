@@ -1,0 +1,19 @@
+{
+  "explorer": {
+    "exclude": [
+      "target"
+    ]
+  },
+  "jira": {
+    "jql": "assignee = currentUser()"
+  },
+  "terminal": {
+    "agent": "opencode"
+  },
+  "tasks": {
+    "inProgressPerAgent": 2
+  },
+  "aiWorkspace": {
+    "directory": "~/notes/my-project-ai"
+  }
+}

@@ -1,20 +1,17 @@
-//! Claude's input files (moved from `kodare-decision` for Kodare's own setup decision, TASK-000081): a decision draft for `new` (without `id` and `created_at`) and the answers for `answer`
-//! (`answers` and `rationale` only). The CLI owns the fields it fills in: a draft that has one of them is refused
-//! (D-175), so a stale `id` in a copied draft can never collide.
-//!
-//! The fields are added as lines just above the draft's first top-level key, with its indentation, so every byte
-//! Claude wrote — comments, block scalars, key order, quoting — is kept. Problems found in the result are reported at
-//! their place in the draft (the added lines shifted out; a problem on an added line has no position).
+//! Claude's input files: a decision draft, and the answers for `kodare-decision answer`. A draft
+//! that holds a field the CLI fills in is refused, so a stale `id` in a copied draft can never
+//! collide. The fields are added as lines above the first key, so every byte Claude wrote is kept,
+//! and problems are reported at their place in the draft.
 
-use super::validate::{self, Code, Problem};
-use super::yaml::Value;
+use crate::records::check::{parse, Code, Problem};
+use crate::records::yaml::Value;
 
-/// A parsed input with the place where the CLI's fields go.
+/// With the place where the CLI's fields go.
 pub struct Draft {
     bytes: Vec<u8>,
-    /// Byte offset of the line of the first top-level key (after a BOM on line 1).
+    /// Of the line of the first top-level key, after a BOM on line 1.
     at: usize,
-    /// That line (1-based).
+    /// 1-based.
     line: u32,
     indent: String,
 }
@@ -37,9 +34,9 @@ fn problem(code: Code, path: &str, message: String, pos: Option<(u32, u32)>) -> 
 }
 
 impl Draft {
-    /// Parses `bytes` as a block mapping without any of the keys in `owned` (`what` names the input in messages).
+    /// `owned`: keys the draft must not have; `what` names the input in messages.
     pub fn parse(bytes: Vec<u8>, owned: &[&str], what: &str) -> Result<Draft, Vec<Problem>> {
-        let root = validate::parse(&bytes)?;
+        let root = parse(&bytes)?;
         let Value::Map(entries) = &root.value else {
             return Err(vec![problem(
                 Code::WrongType,
@@ -109,7 +106,7 @@ impl Draft {
         })
     }
 
-    /// The bytes with `fields` (key, value as YAML text) added above the first key.
+    /// `fields`: key, value as YAML text.
     pub fn with(&self, fields: &[(&str, String)]) -> (Vec<u8>, Shift) {
         let mut out = Vec::with_capacity(self.bytes.len() + 160);
         out.extend_from_slice(&self.bytes[..self.at]);
@@ -125,12 +122,12 @@ impl Draft {
     }
 }
 
-/// `s` as a YAML double-quoted scalar (only for the CLI's own values: IDs, times, hashes).
+/// Only for the CLI's own values: IDs, times, hashes.
 pub fn quoted(s: &str) -> String {
     format!("\"{s}\"")
 }
 
-/// Problems of the result mapped back to the draft.
+/// Mapped back to the draft; a problem on an added line has no position.
 pub fn unshift(problems: Vec<Problem>, shift: Shift) -> Vec<Problem> {
     problems
         .into_iter()
@@ -146,64 +143,4 @@ pub fn unshift(problems: Vec<Problem>, shift: Shift) -> Vec<Problem> {
             p
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn draft(text: &str) -> Result<Draft, Vec<Problem>> {
-        Draft::parse(text.as_bytes().to_vec(), &["id", "created_at"], "the draft")
-    }
-
-    #[test]
-    fn fields_go_above_the_first_key_keeping_everything_else() {
-        let text = "# a comment\n---\nschema_version: 1 # one\ntitle: |\n  Two\n  lines\n";
-        let d = draft(text).unwrap();
-        let (out, shift) = d.with(&[("id", "DEC-000001".into()), ("created_at", quoted("t"))]);
-        assert_eq!(
-            String::from_utf8(out).unwrap(),
-            "# a comment\n---\nid: DEC-000001\ncreated_at: \"t\"\nschema_version: 1 # one\ntitle: |\n  Two\n  lines\n"
-        );
-        let p = |line| Problem {
-            code: Code::MissingField,
-            path: String::new(),
-            message: String::new(),
-            line: Some(line),
-            column: Some(1),
-        };
-        let back = unshift(vec![p(2), p(3), p(4), p(6)], shift);
-        let lines: Vec<_> = back.iter().map(|p| p.line).collect();
-        assert_eq!(lines, [Some(2), None, None, Some(4)]);
-    }
-
-    #[test]
-    fn an_indented_root_and_a_bom_are_kept() {
-        let d = draft("\u{FEFF}  a: 1\n  b: 2\n").unwrap();
-        let (out, _) = d.with(&[("id", "X".into())]);
-        assert_eq!(
-            String::from_utf8(out).unwrap(),
-            "\u{FEFF}  id: X\n  a: 1\n  b: 2\n"
-        );
-    }
-
-    #[test]
-    fn refused_inputs() {
-        let codes = |t: &str| -> Vec<&'static str> {
-            draft(t)
-                .err()
-                .unwrap()
-                .iter()
-                .map(|p| p.code.as_str())
-                .collect()
-        };
-        assert_eq!(
-            codes("id: DEC-000001\ncreated_at: x\ntitle: t\n"),
-            ["field_not_allowed", "field_not_allowed"]
-        );
-        assert_eq!(codes("{title: t}\n"), ["wrong_type"]);
-        assert_eq!(codes("- a\n"), ["wrong_type"]);
-        assert_eq!(codes(""), ["wrong_type"]);
-        assert_eq!(codes("a: [\n"), ["yaml_syntax"]);
-    }
 }

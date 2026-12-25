@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "projects": [
+    "/home/user/code/my-project",
+    "/home/user/code/other"
+  ],
+  "active": 1,
+  "window": {
+    "width": 1720.0,
+    "height": 1010.0,
+    "maximized": true,
+    "fullscreen": false
+  },
+  "recent": [
+    "/home/user/code/other",
+    "/home/user/code/my-project",
+    "/home/user/code/old"
+  ],
+  "inbox": {
+    "width": 1200.0,
+    "height": 800.0,
+    "x": 10,
+    "y": 40,
+    "monitor": "DP-2",
+    "maximized": false,
+    "open": true,
+    "reopen": true,
+    "alwaysOnTop": true
+  },
+  "tasksWindow": {
+    "width": 1200.0,
+    "height": 800.0,
+    "x": 20,
+    "y": 40,
+    "monitor": "DP-2",
+    "maximized": false,
+    "open": false,
+    "reopen": true,
+    "alwaysOnTop": false
+  },
+  "documentsWindow": {
+    "width": 1200.0,
+    "height": 800.0,
+    "x": 30,
+    "y": 40,
+    "monitor": "DP-2",
+    "maximized": false,
+    "open": true,
+    "reopen": true,
+    "alwaysOnTop": false
+  },
+  "documentsTerminal": {
+    "visible": true,
+    "split": 0.4
+  },
+  "guideSeen": true
+}

@@ -1,17 +1,7 @@
-//! `wait <id> [--timeout <time>] [--json]` (T-DEC-07, DEC-000014 `wait_cmd`, WB-21, D-293): waits until the decision
-//! has an active answer, then prints it as `show` does and exits 0 — so an agent that wants to wait for the user can
-//! do so on purpose (for example as a background task it is told about when it ends), without Kodare typing into its
-//! prompt. Read-only, like `show`: it writes nothing.
-//!
-//! - Answered already (also an archived one): printed at once.
-//! - Closed (withdrawn or superseded) without an answer, missing, or invalid for longer than [`INVALID_GRACE`] (a file
-//!   still being copied by Git, say, is given that long): refused, exit 1.
-//! - Still pending when `--timeout` runs out: exit [`TIMED_OUT`] (3). Without `--timeout` it waits until the decision
-//!   is settled (or the command is stopped).
-//!
-//! The folder is looked at every [`POLL`]: its entries' names, sizes and times; the decisions are derived again only
-//! when those changed (and while the decision is invalid). A folder that cannot be read for [`READ_GRACE`] after the
-//! start is refused.
+//! `wait`: until the decision has an active answer, so an agent can wait for the user on purpose,
+//! for example as a background task. Read-only. Looks at the folder's names, sizes and times, and
+//! derives the decisions again only when those changed, or when a file has got too old to be one that is
+//! still being written.
 
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
@@ -24,14 +14,14 @@ use crate::show;
 
 /// How often the folder is looked at.
 pub const POLL: Duration = Duration::from_millis(500);
-/// How long an invalid decision is waited on before `wait` gives up on it.
+/// How long an invalid decision is waited on: Git may still be copying a file.
 pub const INVALID_GRACE: Duration = Duration::from_secs(5);
-/// How long an unreadable folder is waited on (after a good first read) before `wait` gives up.
+/// How long an unreadable folder is waited on after a good first read.
 pub const READ_GRACE: Duration = Duration::from_secs(5);
-/// The longest `--timeout`: a week.
+/// A week.
 pub const TIMEOUT_MAX: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// `--timeout`'s value: whole seconds, or a number with `s`, `m` or `h` (`90`, `90s`, `15m`, `2h`); `0` looks once.
+/// Whole seconds, or a number with `s`, `m` or `h`; `0` looks once.
 pub fn parse_timeout(text: &str) -> Result<Duration, String> {
     let (digits, unit) = match text.char_indices().last() {
         Some((i, c @ ('s' | 'm' | 'h'))) => (&text[..i], c),
@@ -60,7 +50,7 @@ pub fn parse_timeout(text: &str) -> Result<Duration, String> {
 /// What one look at the decision says.
 #[derive(Debug, PartialEq, Eq)]
 enum Seen {
-    /// It has an active answer: print it.
+    /// It has an active answer.
     Answered,
     Pending,
     Invalid,
@@ -92,7 +82,7 @@ fn seen(d: &DecisionState) -> Seen {
     }
 }
 
-/// The decision in `inbox`, or in the archive; `Over` when neither has it.
+/// Or in the archive; `Over` when neither has it.
 fn look(ctx: &Ctx, inbox: &Inbox, id: &str) -> Result<Seen, String> {
     if let Some(d) = inbox.decision(id).filter(|d| d.file.is_some()) {
         return Ok(seen(d));
@@ -106,8 +96,8 @@ fn look(ctx: &Ctx, inbox: &Inbox, id: &str) -> Result<Seen, String> {
     Ok(Seen::Over(ctx.no_decision(inbox, id)))
 }
 
-/// The folder's entries (name, size, change time, inode), sorted, as a cheap sign that something changed; `None`
-/// when it cannot be listed.
+/// Name, size, change time and inode, sorted: a cheap sign that something changed. None when the
+/// folder cannot be listed.
 fn fingerprint(dir: &Path) -> Option<Vec<(std::ffi::OsString, u64, SystemTime, u64)>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir).ok()? {
@@ -131,15 +121,22 @@ pub fn run(ctx: &Ctx, id: &str, timeout: Option<Duration>, json: bool) -> u8 {
     let mut announced = false;
     let mut invalid_since: Option<Instant> = None;
     let mut unreadable_since: Option<Instant> = None;
+    let mut recheck: Option<Instant> = None;
     loop {
         let print = fingerprint(ctx.decisions());
-        // Derived again on a change, and on every look while the decision is invalid or the folder unreadable.
+        // Also on every look while the decision is invalid or the folder unreadable.
         let changed = print.is_none()
             || print != last
             || invalid_since.is_some()
-            || unreadable_since.is_some();
+            || unreadable_since.is_some()
+            || recheck.is_some_and(|at| at <= Instant::now());
         if first || changed {
-            match ctx.derive().and_then(|inbox| look(ctx, &inbox, id)) {
+            let found = ctx.derive().and_then(|inbox| {
+                let after = inbox.recheck_after_ms.map(Duration::from_millis);
+                recheck = after.map(|after| Instant::now() + after);
+                look(ctx, &inbox, id)
+            });
+            match found {
                 Err(why) => {
                     if first {
                         return report::refuse(&why);
@@ -198,32 +195,5 @@ pub fn run(ctx: &Ctx, id: &str, timeout: Option<Duration>, json: bool) -> u8 {
             None => None,
         };
         std::thread::sleep(left.map_or(POLL, |l| l.min(POLL)));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn timeouts() {
-        assert_eq!(parse_timeout("90"), Ok(Duration::from_secs(90)));
-        assert_eq!(parse_timeout("90s"), Ok(Duration::from_secs(90)));
-        assert_eq!(parse_timeout("15m"), Ok(Duration::from_secs(900)));
-        assert_eq!(parse_timeout("2h"), Ok(Duration::from_secs(7200)));
-        assert_eq!(parse_timeout("0"), Ok(Duration::ZERO));
-        assert_eq!(parse_timeout("168h"), Ok(TIMEOUT_MAX));
-        for bad in [
-            "",
-            "s",
-            "-1",
-            "1.5",
-            "1d",
-            "10 m",
-            "169h",
-            "99999999999999999999h",
-        ] {
-            assert!(parse_timeout(bad).is_err(), "{bad}");
-        }
     }
 }

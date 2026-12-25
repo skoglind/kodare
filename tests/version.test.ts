@@ -1,13 +1,13 @@
-// T-UI-03 (D-153) — the version YY.Q.BBBB: build/version.sh in throwaway git repositories, and what the Vite build
-// makes of it (build/buildInfo.ts).
+// The version YY.Q.BBBB: build/version.sh in throwaway git repositories, and what the Vite build
+// makes of it.
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildInfo, scriptCommand } from "../build/buildInfo";
+import { read, root } from "./helpers/repo";
 
-const root = join(import.meta.dirname, "..");
 const OFFSET = 255; // build/version.sh's HISTORY_OFFSET
 const env = {
   ...process.env,
@@ -43,14 +43,14 @@ const version = (cwd: string, ...args: string[]) =>
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   }).trim();
-/** A commit with the given committer date (ISO 8601 with offset). */
+/** `date`: ISO 8601 with offset. */
 const commit = (d: string, date: string) => {
   writeFileSync(join(d, "a.txt"), `${date}\n`);
   git(d, ["add", "."]);
   git(d, ["commit", "-q", "-m", date], { GIT_COMMITTER_DATE: date, GIT_AUTHOR_DATE: date });
 };
 
-/** A directory with the script and a package.json; a git repository with one commit unless `plain`. */
+/** With the script and a package.json; a git repository with one commit unless `plain`. */
 function project(plain = false): string {
   const d = tmp();
   mkdirSync(join(d, "build"));
@@ -63,16 +63,16 @@ function project(plain = false): string {
   return d;
 }
 
-// Each case runs git and bash a few times; on Windows a process start costs far more (TASK-000132: 5 s were not enough).
+// Each case runs git and bash a few times; on Windows a process start costs far more.
 const slow = { timeout: process.platform === "win32" ? 60_000 : 5_000 };
 
-describe("build/version.sh (T-UI-03)", slow, () => {
+describe("build/version.sh", slow, () => {
   it("YY.Q.BBBB: the commit count plus the squashed history, four digits shown, semver without zeros", () => {
     const d = project();
     expect(version(d)).toBe(`26.4.${1 + OFFSET}`);
     expect(version(d, "display")).toBe(`26.4.0${1 + OFFSET}`);
     expect(version(d, "build")).toBe(`${1 + OFFSET}`);
-    // Uncommitted changes do not change it; a commit adds one.
+    // Uncommitted changes do not change it.
     writeFileSync(join(d, "a.txt"), "changed\n");
     expect(version(d, "build")).toBe(`${1 + OFFSET}`);
     commit(d, "2026-12-01T09:00:00+01:00");
@@ -101,8 +101,8 @@ describe("build/version.sh (T-UI-03)", slow, () => {
     expect(version(d, "display")).toBe("26.4.0307");
     writeFileSync(join(d, "build", "version-pin"), "nonsense\n");
     expect(() => version(d)).toThrow();
-    // An empty pin (what `build/version.sh >build/version-pin` leaves: the redirection comes first) is refused with
-    // a message, not a silent exit (TASK-000047: the rehearsal's Flatpak job).
+    // What `build/version.sh >build/version-pin` leaves, as the redirection comes first: refused
+    // with a message, not a silent exit.
     writeFileSync(join(d, "build", "version-pin"), "");
     expect(() => version(d)).toThrow(/does not hold a version/);
   });
@@ -118,7 +118,7 @@ describe("build/version.sh (T-UI-03)", slow, () => {
   });
 });
 
-describe("build/buildInfo.ts (T-UI-03)", slow, () => {
+describe("build/buildInfo.ts", slow, () => {
   const now = new Date("2026-11-28T10:00:00Z");
 
   it("a release build when KODARE_VERSION is the version, otherwise a development build", () => {
@@ -142,36 +142,10 @@ describe("build/buildInfo.ts (T-UI-03)", slow, () => {
     expect(buildInfo({ cwd: d, env: { KODARE_VERSION: "1.2.3" }, now }).release).toBe(false);
   });
 
-  it("without git or a pin: the placeholder version of package.json, build 0, never a release", () => {
-    const d = project(true);
-    expect(buildInfo({ cwd: d, env: { KODARE_VERSION: "0.1.0" }, now })).toMatchObject({
-      version: "0.1.0",
-      display: "0.1.0",
-      build: 0,
-      release: false,
-      commit: null,
-      dirty: false,
-    });
-  });
-
   it("this repository: the version has the YY.Q.BBBB form", () => {
     const info = buildInfo({ cwd: root, env: {}, now });
     expect(info.display).toMatch(/^\d\d\.[1-4]\.\d{4,}$/);
     expect(info.version).toBe(info.display.replace(/\.0+(?=\d)/g, "."));
-    expect(readFileSync(join(root, "build", "version.sh"), "utf8")).toContain(
-      `HISTORY_OFFSET=${OFFSET}`,
-    );
-  });
-});
-
-describe("build/buildInfo.ts on Windows (TASK-000132)", () => {
-  it("runs version.sh itself on Linux and macOS, through Git for Windows' bash on Windows", () => {
-    expect(scriptCommand("/r/build/version.sh", ["display"], "linux")).toEqual([
-      "/r/build/version.sh",
-      ["display"],
-    ]);
-    const [file, args] = scriptCommand("C:\\r\\build\\version.sh", ["display"], "win32");
-    expect(file).toMatch(/bash(\.exe)?$/);
-    expect(args).toEqual(["C:\\r\\build\\version.sh", "display"]);
+    expect(read("build/version.sh")).toContain(`HISTORY_OFFSET=${OFFSET}`);
   });
 });

@@ -1,6 +1,6 @@
 """Drives `claude` in a PTY with a fresh HOME (never logged in) and records the screen and the hooks that fire.
 
-The Claude Code compatibility run's harness (T-INV-31, `.kodare/workspace/quality/claude-code-compat-2026-11-30.md`). It
+The harness that tries Kodare's hooks and typed lines against a new version of Claude Code. It
 never uses the user's account: HOME, CLAUDE_CONFIG_DIR and XDG_* point into <run-dir>, CLAUDE*/KODARE*/ANTHROPIC*
 are dropped. To reach the REPL without a login or a model, run the local fake API first and pass it:
 
@@ -11,8 +11,8 @@ are dropped. To reach the REPL without a login or a model, run the local fake AP
 
 (Down + Enter answers the folder-trust question with "Yes"; the fake's keywords are in fakeapi.py.) Each key (Python
 escapes allowed) is sent after the previous step, "WAIT:<s>" waits; the raw output after each step is
-<run-dir>/raw-<n>.bin (render.py prints its screen), the hooks fired are <run-dir>/hooks.jsonl (hooklog.py).
-KODARE_HOOK=<path to kodare-statusline> also registers Kodare's own hook with a runtime folder like Kodare's
+<run-dir>/raw-<n>.bin (agent-compat/screen.py prints its screen), the hooks fired are <run-dir>/hooks.jsonl (hooklog.py).
+KODARE_HOOK=<path to kodare-statusline> also registers Kodare's own hooks (hooks.json) with a runtime folder like Kodare's
 (<run-dir>/rt/kodare/pty/compat-test.state.json).
 """
 import json, os, pty, select, sys, time, signal
@@ -31,29 +31,27 @@ if not os.path.exists(seed):
         json.dump({"hasCompletedOnboarding": True, "theme": "dark", "numStartups": 5,
                    "customApiKeyResponses": {"approved": ["-for-the-compat-test"], "rejected": []}}, f)
 here = os.path.dirname(os.path.abspath(__file__))
-events = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PermissionDenied", "PostToolUse",
-          "PostToolUseFailure", "Notification", "Elicitation", "ElicitationResult", "Stop", "StopFailure",
-          "SessionEnd", "Setup", "PreCompact", "PostCompact"]
-cmd = f"python3 -I {here}/hooklog.py"
+# What Kodare registers: a Rust test keeps it equal to `agent::claude::hooks::settings_value`.
+with open(os.path.join(here, "hooks.json")) as f:
+    kodare = f.read()
+log = {"hooks": [{"type": "command", "command": f"python3 -I {here}/hooklog.py", "timeout": 2}]}
 settings = os.path.join(run, "settings.json")
 if os.environ.get("KODARE_HOOK"):
     # Kodare's own hook binary, as Kodare registers it: a runtime folder with the terminal's settings file.
+    # A heavy command waits: put costs in <run-dir>/rt/kodare/heavy.json.
     rt = os.path.join(run, "rt")
     os.makedirs(os.path.join(rt, "kodare", "pty"), mode=0o700, exist_ok=True)
     os.chmod(rt, 0o700); os.chmod(os.path.join(rt, "kodare"), 0o700); os.chmod(os.path.join(rt, "kodare", "pty"), 0o700)
     settings = os.path.join(rt, "kodare", "pty", "compat-test.settings.json")
     os.environ["XDG_RUNTIME_DIR"] = rt
-    kcmd = os.environ["KODARE_HOOK"] + " hook"
-    kevents = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PermissionDenied",
-               "PostToolUse", "PostToolUseFailure", "Notification", "Elicitation", "ElicitationResult", "Stop",
-               "StopFailure", "SessionEnd"]
-    with open(settings, "w") as f:
-        json.dump({"hooks": {e: [{"hooks": [{"type": "command", "command": c, "timeout": 2} for c in (kcmd, cmd)]}]
-                             for e in kevents}}, f)
-    os.chmod(settings, 0o600)
+    hooks = json.loads(kodare.replace("KODARE_HOOK", os.environ["KODARE_HOOK"]))["hooks"]
+    for groups in hooks.values():
+        groups.append(log)
 else:
-    with open(settings, "w") as f:
-        json.dump({"hooks": {e: [{"hooks": [{"type": "command", "command": cmd, "timeout": 2}]}] for e in events}}, f)
+    hooks = {e: [log] for e in [*json.loads(kodare)["hooks"], "Setup", "PreCompact", "PostCompact"]}
+with open(settings, "w") as f:
+    json.dump({"hooks": hooks}, f)
+os.chmod(settings, 0o600)
 
 env = {k: v for k, v in os.environ.items()
        if not k.startswith("CLAUDE") and not k.startswith("KODARE") and not k.startswith("ANTHROPIC")}

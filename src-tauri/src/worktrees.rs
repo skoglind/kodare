@@ -1,14 +1,7 @@
-//! The project repository's Git worktrees (T-UX-02, D-195, DEC-000017 `wt_*`): `git worktree list --porcelain`
-//! through the safe Git runner ([`crate::git`]: its flags, environment, preflight and `PATH` rule), each worktree with
-//! its branch (or detached / bare), main or linked, locked and prunable, and where it is relative to the project.
-//!
-//! The Files tab lists them in one "Worktrees" list (TASK-000088, DEC-000039: a list, no file trees); a worktree
-//! outside the project is shown in the file manager with [`git_worktree_reveal`]. That takes the worktree's path, but
-//! only as a key: it must be one `git worktree list` names for the project's repository *now*, outside the project, and the
-//! folder must claim to be that worktree itself — its `.git` the repository's git directory (main) or a file
-//! `gitdir: <common>/worktrees/<name>` (linked). A repository's metadata alone (a `.git/worktrees/x/gitdir` naming any
-//! folder) cannot make Kodare show a folder. A path below the worktree goes through the guard as under a project root
-//! (links leading out are not followed).
+//! The Git worktrees of the project's repository, listed in the Files tab. One outside the project
+//! can be shown in the file manager: its path is only a key, and must be one that `git worktree
+//! list` names now, whose folder claims to be that worktree by its own `.git`. A repository's
+//! metadata alone (a `.git/worktrees/x/gitdir` naming any folder) cannot make Kodare show a folder.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -20,19 +13,21 @@ use crate::error::{AppError, AppResult};
 use crate::fs::relpath;
 use crate::git::{self, GitError, GitVersion, Ready};
 use crate::os_bytes;
+use crate::proc::blocking_result;
 use crate::proc::ProcError;
 use crate::project::registry::Registry;
 
-/// At most this many worktrees are listed (`limited` says more exist).
+/// `limited` says more exist.
 pub const MAX_WORKTREES: usize = 256;
-/// `git worktree list -z` (NUL-separated, a path or lock reason with a newline survives) came with Git 2.36.
+/// `git worktree list -z`, so that a path or lock reason with a newline survives.
 const Z_GIT: GitVersion = GitVersion(2, 36, 0);
 
-/// One record of `git worktree list --porcelain` as Git wrote it.
+/// One of `git worktree list --porcelain`, as Git wrote it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Record {
     pub path: PathBuf,
-    /// The commit checked out (absent in a bare repository or before the first commit of an orphan branch).
+    /// The commit checked out; absent in a bare repository or before the first commit of an orphan
+    /// branch.
     pub head: Option<String>,
     /// The full ref (`refs/heads/main`); absent when detached or bare.
     pub branch: Option<String>,
@@ -40,13 +35,13 @@ pub struct Record {
     pub detached: bool,
     /// Locked, with the reason ("" without one).
     pub locked: Option<String>,
-    /// Prunable (its folder is gone), with Git's reason.
+    /// Its folder is gone; Git's reason.
     pub prunable: Option<String>,
 }
 
-/// Parses `git worktree list --porcelain` output: with `-z` (`z`) every field ends in NUL and a record in an empty
-/// field; without, fields are lines and records end in an empty line. The first record is the main worktree. Unknown
-/// fields are skipped; at most [`MAX_WORKTREES`] + 1 records are kept (the caller says "limited").
+/// With `z` every field ends in NUL and a record in an empty field; without, in newlines. The first
+/// record is the main worktree. Unknown fields are skipped; at most [`MAX_WORKTREES`] + 1 records
+/// are kept, so that the caller can say "limited".
 pub fn parse_porcelain(out: &[u8], z: bool) -> Vec<Record> {
     let sep = if z { b'\0' } else { b'\n' };
     let mut records = Vec::new();
@@ -89,28 +84,27 @@ pub fn parse_porcelain(out: &[u8], z: bool) -> Vec<Record> {
     records
 }
 
-/// A worktree as the Files tab shows it.
+/// As the Files tab shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Worktree {
-    /// Absolute, as Git names it (shown and used as the key of the outside-worktree commands).
+    /// Absolute, as Git names it; the key of the outside-worktree commands.
     pub path: String,
-    /// The branch's short name (`main`, `feature/x`); absent when detached or bare.
+    /// The short name (`main`, `feature/x`); absent when detached or bare.
     pub branch: Option<String>,
-    /// The commit checked out (full hash).
+    /// The full hash.
     pub head: Option<String>,
     pub detached: bool,
     pub bare: bool,
-    /// The main worktree (Git lists it first); every other one is linked.
+    /// Git lists it first; every other one is linked.
     pub main: bool,
     pub locked: Option<String>,
     pub prunable: Option<String>,
-    /// The worktree the project is in (the project folder or a folder above it).
+    /// The worktree the project is in: the project folder or one above it.
     pub current: bool,
-    /// The wire path inside the project ("" for the project folder itself); absent outside it, and for one in the
-    /// project's `.kodare/` (browsed as its own, TASK-000082).
+    /// The wire path inside the project ("" for the project folder); absent outside it.
     pub inside: Option<String>,
-    /// It can be browsed: an existing folder that is this worktree by its own `.git` (see the module), not bare.
+    /// An existing folder that is this worktree by its own `.git`, not bare.
     pub browsable: bool,
 }
 
@@ -126,9 +120,8 @@ pub enum WorktreeList {
     },
 }
 
-/// Whether folder `dir` is a worktree of the repository whose common git directory is `common` (canonical) by its
-/// own `.git`: the main worktree's `.git` folder is `common`; a linked one's `.git` is a small file
-/// `gitdir: <common>/worktrees/<name>` (relative to `dir` or absolute).
+/// By its own `.git`: the main worktree's is the folder `common` (canonical), a linked one's a
+/// small file `gitdir: <common>/worktrees/<name>`, relative to `dir` or absolute.
 pub fn claims_worktree(dir: &Path, common: &Path, main: bool) -> bool {
     let dot = dir.join(".git");
     let Ok(meta) = std::fs::symlink_metadata(&dot) else {
@@ -138,22 +131,16 @@ pub fn claims_worktree(dir: &Path, common: &Path, main: bool) -> bool {
         return meta.is_dir()
             && kodare_core::platform::os::canonicalize(&dot).is_ok_and(|c| c == common);
     }
-    if !meta.is_file() || meta.len() > 4096 {
+    if !meta.is_file() {
         return false;
     }
-    let Ok(text) = std::fs::read_to_string(&dot) else {
-        return false;
-    };
-    let Some(target) = text.lines().next().and_then(|l| l.strip_prefix("gitdir:")) else {
-        return false;
-    };
-    kodare_core::platform::os::canonicalize(dir.join(target.trim()))
-        .ok()
+    kodare_core::gitdir::git_dir(dir)
+        .and_then(|git| kodare_core::platform::os::canonicalize(git).ok())
         .and_then(|g| g.parent().map(Path::to_path_buf))
         .is_some_and(|parent| parent == common.join("worktrees"))
 }
 
-/// The worktrees of the repository canonical `root` (the project folder) is in, with `git` from `PATH`.
+/// `root`: canonical.
 pub fn worktrees(root: &Path) -> Result<WorktreeList, GitError> {
     match git::find_git() {
         Some(program) => worktrees_using(program.as_os_str(), root),
@@ -161,9 +148,9 @@ pub fn worktrees(root: &Path) -> Result<WorktreeList, GitError> {
     }
 }
 
-/// [`worktrees`] with the given git executable (tests).
+/// With the given Git, for the tests.
 pub fn worktrees_using(program: &OsStr, root: &Path) -> Result<WorktreeList, GitError> {
-    // No objects are read: the refs and the worktree records only.
+    // Reads no objects, only the refs and the worktree records.
     if git::preflight(program, root, false)? == Ready::GitMissing {
         return Ok(WorktreeList::GitMissing);
     }
@@ -211,7 +198,6 @@ pub fn worktrees_using(program: &OsStr, root: &Path) -> Result<WorktreeList, Git
     })
 }
 
-/// The records as the Files tab shows them, relative to canonical `root`.
 pub fn describe(records: Vec<Record>, root: &Path, common: &Path) -> Vec<Worktree> {
     let mut out: Vec<Worktree> = Vec::with_capacity(records.len());
     let mut canonical: Vec<Option<PathBuf>> = Vec::with_capacity(records.len());
@@ -220,12 +206,9 @@ pub fn describe(records: Vec<Record>, root: &Path, common: &Path) -> Vec<Worktre
         let real = kodare_core::platform::os::canonicalize(&r.path)
             .ok()
             .filter(|p| p.is_dir());
-        // A worktree in the project's own `.kodare/` (the Kodare layout's `worktrees/`, TASK-000082) is browsed as
-        // one of its own, like one outside: `.kodare/` is Kodare's folder, hidden from the Files tab.
         let inside = real
             .as_deref()
             .and_then(|p| p.strip_prefix(root).ok())
-            .filter(|rel| !rel.starts_with(crate::project::registry::KODARE_DIR))
             .map(relpath::encode);
         let browsable = !r.bare
             && r.prunable.is_none()
@@ -251,7 +234,7 @@ pub fn describe(records: Vec<Record>, root: &Path, common: &Path) -> Vec<Worktre
             browsable,
         });
     }
-    // The project is in the deepest worktree that holds it (a linked worktree inside the main one is deeper).
+    // The deepest worktree that holds the project: a linked one inside the main one is deeper.
     let current = canonical
         .iter()
         .enumerate()
@@ -264,8 +247,7 @@ pub fn describe(records: Vec<Record>, root: &Path, common: &Path) -> Vec<Worktre
     out
 }
 
-/// The canonical folder of worktree `worktree` (its path as [`Worktree::path`]) of the repository canonical `root` is
-/// in, when it is browsable and outside the project; refused otherwise (see the module).
+/// `worktree`: its [`Worktree::path`]. Refused unless it is browsable and outside the project.
 pub fn outside_worktree(root: &Path, worktree: &str) -> AppResult<PathBuf> {
     let refused = || {
         AppError::Invalid(format!(
@@ -283,23 +265,13 @@ pub fn outside_worktree(root: &Path, worktree: &str) -> AppResult<PathBuf> {
     kodare_core::platform::os::canonicalize(&found.path).map_err(|_| refused())
 }
 
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> AppResult<T> + Send + 'static,
-) -> AppResult<T> {
-    tauri::async_runtime::spawn_blocking(work)
-        .await
-        .map_err(|e| AppError::Io(e.to_string()))?
-}
-
-/// The project repository's worktrees (`git_worktrees`), off the async runtime.
 #[tauri::command]
 pub async fn git_worktrees(registry: State<'_, Registry>, id: String) -> AppResult<WorktreeList> {
     let root = registry.root(&id)?;
-    blocking(move || worktrees(&root).map_err(|e| AppError::Unavailable(e.0))).await
+    blocking_result(move || worktrees(&root).map_err(|e| AppError::Unavailable(e.0))).await
 }
 
-/// Shows entry `path` (a wire path, "" = the worktree folder) of worktree `worktree` outside the project in the file
-/// manager: the worktree is checked as [`outside_worktree`], the path goes through the guard under it.
+/// `path`: a wire path in the worktree, "" for its folder; it goes through the guard there.
 #[tauri::command]
 pub async fn git_worktree_reveal(
     registry: State<'_, Registry>,
@@ -308,10 +280,10 @@ pub async fn git_worktree_reveal(
     path: String,
 ) -> AppResult<()> {
     let root = registry.root(&id)?;
-    let (target, folder) = blocking(move || {
+    let (target, folder) = blocking_result(move || {
         let base = outside_worktree(&root, &worktree)?;
-        crate::fs::reveal::locate(&base, &path)
+        crate::files::reveal::locate(&base, &path)
     })
     .await?;
-    crate::fs::reveal::show(target, folder).await
+    crate::files::reveal::show(target, folder).await
 }

@@ -1,0 +1,101 @@
+{
+  "tools": {
+    "DOBGAGENT": [
+      "task",
+      {
+        "agent_type": "explore",
+        "description": "look around",
+        "prompt": "DOSLEEP",
+        "name": "looker",
+        "mode": "background"
+      }
+    ],
+    "DOECHO": [
+      "bash",
+      {
+        "command": "echo made",
+        "description": "made up",
+        "mode": "sync",
+        "initial_wait": 60
+      }
+    ],
+    "DOTOUCH": [
+      "bash",
+      {
+        "command": "touch made",
+        "description": "made up",
+        "mode": "sync",
+        "initial_wait": 60
+      }
+    ],
+    "DOREFUSED": [
+      "bash",
+      {
+        "command": "touch refused",
+        "description": "made up",
+        "mode": "sync",
+        "initial_wait": 60
+      }
+    ],
+    "DOFAIL": [
+      "view",
+      {
+        "path": "/box/project/not-there"
+      }
+    ],
+    "DOSLEEP": [
+      "bash",
+      {
+        "command": "sleep 20",
+        "description": "made up",
+        "mode": "sync",
+        "initial_wait": 60
+      }
+    ],
+    "DOLATER": [
+      "bash",
+      {
+        "command": "sleep 5",
+        "description": "made up",
+        "mode": "async",
+        "initial_wait": 60
+      }
+    ],
+    "DOASK": [
+      "ask_user",
+      {
+        "message": "Red or blue?",
+        "requestedSchema": {
+          "properties": {
+            "colour": {
+              "type": "string",
+              "title": "Colour",
+              "enum": ["Red", "Blue"]
+            }
+          },
+          "required": ["colour"]
+        }
+      }
+    ],
+    "DOAGENT": [
+      "task",
+      {
+        "agent_type": "explore",
+        "description": "look around",
+        "prompt": "SUBPROMPT",
+        "name": "looker",
+        "mode": "sync"
+      }
+    ]
+  },
+  "errors": {
+    "DOQUOTA": [
+      402,
+      {
+        "message": "Made up",
+        "type": "quota_exceeded",
+        "code": "quota_exceeded"
+      }
+    ]
+  }
+}

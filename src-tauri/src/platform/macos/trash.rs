@@ -1,33 +1,23 @@
-//! `fs_trash` on macOS (TASK-000023, PLAT-13; AC-M3-05): moves an entry to the Trash with
-//! `NSFileManager.trashItemAtURL`, the system's own move — the user's `~/.Trash`, or the volume's `.Trashes/<uid>` for
-//! another volume, with Finder's "Put Back". Never deletes: when the move fails, the entry stays.
-//!
-//! The Linux module renames from a directory descriptor opened beneath the root (J16), so a folder swapped for a link
-//! cannot carry the move out of the project. `trashItemAtURL` takes a path, so here the entry's folder is opened
-//! beneath the root first, its path is read back from that descriptor (`fcntl(F_GETPATH)`) and must still lie inside
-//! the root, and the entry at that path must be the one the guard looked at (same device and inode). The system is
-//! then handed a file reference URL (the item's file system and inode, not its path), made right after that check,
-//! and the kernel's own path for that reference must still be the checked one (TASK-000122): a folder swapped for a
-//! link after the check makes the reference name another item, whose path is not the checked one, and nothing is
-//! moved. What is left: a swap in the moment between the check and making the reference, and inside the system's
-//! own move — narrowed, not closed as Linux's descriptor-based rename closes it (said in the stage-1 report). The
-//! guard's checks before it are the same as on Linux.
-//!
-//! A link is trashed as the link itself (the system does not follow the last component).
+//! Moves an entry to the Trash with `trashItemAtURL`. Never deletes: when the move fails the entry
+//! stays. The call takes a path, not a descriptor. So the folder's path is read back from its
+//! descriptor opened beneath the root, the entry there must be the one the guard looked at, and the
+//! system is handed a file reference URL (file system and inode) whose path must still be the
+//! checked one. What is left is a swap between that check and the system's own move: narrowed, not
+//! closed.
 
 use std::ffi::OsString;
 use std::os::fd::{AsFd, AsRawFd};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use objc2_foundation::{NSFileManager, NSString, NSURL};
 
-use crate::error::{AppError, AppResult};
-use crate::fs::guard::{refuse_kodare_dir, resolve_entry, shown};
+use crate::error::AppResult;
+use crate::fs::guard::{refuse_kodare_dir, resolve_entry};
+use crate::platform::trash_errors::not_moved;
 
-/// Moves `rel` of `root` to the Trash. `_home` is the user's home folder ([`data_home`]); the system finds the Trash
-/// itself.
+/// The system finds the Trash itself. A link is trashed as the link itself.
 pub fn trash(root: &Path, rel: &Path, _home: &Path) -> AppResult<()> {
     let entry = resolve_entry(root, rel)?;
     refuse_kodare_dir(root, &entry)?;
@@ -53,8 +43,8 @@ pub fn trash(root: &Path, rel: &Path, _home: &Path) -> AppResult<()> {
         .to_str()
         .ok_or_else(|| not_moved(rel, std::io::Error::from_raw_os_error(libc::EILSEQ)))?;
     let url = NSURL::fileURLWithPath(&NSString::from_str(text));
-    // From here on the item is named by its file system and inode (a file reference URL), not by its path; the
-    // kernel's path of that item must still be the one checked above (TASK-000122).
+    // From here on the item is named by its file system and inode, not by its path; the kernel's
+    // path of it must still be the one checked above.
     let reference = url.fileReferenceURL().ok_or_else(|| {
         not_moved(
             rel,
@@ -81,13 +71,12 @@ pub fn trash(root: &Path, rel: &Path, _home: &Path) -> AppResult<()> {
         })
 }
 
-/// Whether the reference's path `now` is the checked path `checked` (a trailing `/` aside: a folder's URL may carry
-/// one).
+/// A trailing `/` aside: a folder's URL may carry one.
 pub(crate) fn same_path(now: Option<&str>, checked: &str) -> bool {
     now.is_some_and(|p| p.trim_end_matches('/') == checked.trim_end_matches('/'))
 }
 
-/// The path the descriptor `fd` names now (`fcntl(F_GETPATH)`).
+/// The path the descriptor `fd` names now.
 fn fd_path(fd: libc::c_int) -> std::io::Result<PathBuf> {
     let mut buf = vec![0u8; libc::PATH_MAX as usize];
     // SAFETY: F_GETPATH writes a NUL-terminated path of at most MAXPATHLEN (PATH_MAX) bytes into `buf`.
@@ -99,45 +88,9 @@ fn fd_path(fd: libc::c_int) -> std::io::Result<PathBuf> {
     Ok(PathBuf::from(OsString::from_vec(buf)))
 }
 
-// The messages, worded as the Linux module's ("<path>: <reason>; nothing was deleted", F-T-M4-07-02).
-
-/// The volume's own trash cannot be used.
-#[cfg_attr(not(test), allow(dead_code))] // the messages' tests word every one
-pub(crate) fn no_trash(rel: &Path, e: std::io::Error) -> AppError {
-    AppError::Io(format!(
-        "{}: no usable trash on its file system ({e}); nothing was deleted",
-        shown(rel)
-    ))
-}
-
-/// The trash folder cannot be written.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn unwritable_trash(rel: &Path, trash_dir: &Path, e: std::io::Error) -> AppError {
-    AppError::Io(format!(
-        "{}: the trash {} cannot be written ({e}); nothing was deleted",
-        shown(rel),
-        trash_dir.display()
-    ))
-}
-
-/// The move into the trash failed.
-pub(crate) fn not_moved(rel: &Path, e: std::io::Error) -> AppError {
-    AppError::Io(format!("{}: {e}; nothing was deleted", shown(rel)))
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn no_free_name(rel: &Path) -> AppError {
-    AppError::Io(format!(
-        "{}: no free name in the trash; nothing was deleted",
-        shown(rel)
-    ))
-}
-
-/// The user's home folder (`$HOME`, absolute): where the Trash is.
+/// The home folder: where the Trash is.
 pub fn data_home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute() && p.as_os_str().as_bytes() != b"/")
+    kodare_core::xdg::home().filter(|p| p.parent().is_some())
 }
 
 #[cfg(test)]

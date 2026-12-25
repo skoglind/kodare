@@ -1,12 +1,7 @@
-//! Terminals: PTY sessions (`session`) owned per project (`manager`). The only module that starts processes for the
-//! user.
+//! The terminals (`kodare_terminals::pty`) with the commands the page calls.
 
 pub mod cd;
-pub mod claude;
 pub mod commands;
-pub mod documents;
-pub mod hooks;
-#[cfg(target_os = "linux")]
-pub mod host_pty;
-pub mod manager;
-pub mod session;
+pub mod service;
+
+pub use kodare_terminals::pty::*;

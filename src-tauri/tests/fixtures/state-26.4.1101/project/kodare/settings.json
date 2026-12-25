@@ -1,0 +1,25 @@
+{
+  "explorer": {
+    "exclude": [
+      "target"
+    ]
+  },
+  "jira": {
+    "jql": "assignee = currentUser()"
+  },
+  "search": {
+    "includeIgnored": true
+  },
+  "workspace": {
+    "github": {
+      "notifications": false,
+      "showOwner": false,
+      "repos": [
+        "octocat/hello-world"
+      ]
+    }
+  },
+  "aiWorkspace": {
+    "directory": "~/notes/my-project-ai"
+  }
+}

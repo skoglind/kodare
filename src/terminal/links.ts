@@ -1,42 +1,42 @@
-// Links in terminal output (T-INV-58, UX-09, D-198): web addresses and project paths open on Ctrl+click only, through
-// the same gate as links in documents. Terminal output is untrusted text: a web address goes through `classifyLink`
-// (http, https and mailto only; the backend's `open_url` checks it again), and a path opens as a document only when it
-// lies inside the project (the backend's path guard checks it again in `fs_stat`). A plain click never opens
-// anything, so selecting text keeps working. OSC 8 hyperlinks (a program's own links, whose visible text may differ
-// from their target) take the same way through `xterm`'s `linkHandler`; the hover shows the real target.
+// Links in terminal output, opened by Ctrl+click only. The output is untrusted text: an address goes through
+// `classifyLink`, and a path opens only inside the project; the backend checks both again. OSC 8 links, whose text
+// may differ from their target, take the same way, the hover shows the real target, and one whose text is another
+// site's address asks first.
+import { joinRelative } from "../state/paths";
+import { keyText } from "../state/shortcuts";
 import type { IBufferLine, IBufferRange, ILink, ILinkHandler, Terminal } from "@xterm/xterm";
-import { classifyLink } from "../ui/documents/markdown/links";
+import { classifyLink, namesOtherSite } from "../state/links";
+import { visible } from "../text/visible";
+import { monotonic } from "../text/when";
 
 export type TerminalLinkTarget =
-  /** A web address (http, https, mailto), opened by the desktop. */
   | { kind: "url"; url: string }
-  /** A project file (a wire path relative to the root), opened in Documents at the line and column when given. */
+  /** A wire path relative to the root. */
   | { kind: "file"; path: string; line: number | null; column: number | null };
 
-/** What the terminal's links need from the app. */
-export interface TerminalLinkDeps {
-  /** The project root (absolute). */
+interface TerminalLinkDeps {
   root(): string | undefined;
-  /** The shell's directory, relative to the root ("." for the root). */
+  /** Relative to the root ("." for the root). */
   cwd(): string | null;
-  /** Whether `path` (a wire path) is a file of the project; links are shown only for files that exist. */
+  /** Links are shown only for files that exist. */
   isFile(path: string): Promise<boolean>;
   open(target: TerminalLinkTarget): void;
-  /** A link that is not followed: the user hears why. */
+  /** Opens the address once the user agrees. */
+  ask(url: string): void;
   refuse(reason: string): void;
-  /** The hover text for a link (the pane's tooltip), or null when the pointer leaves it. */
+  /** Null when the pointer leaves the link. */
   hint(text: string | null): void;
 }
 
-/** A link found in a line of text: `[start, end)` in UTF-16 units. */
-export interface FoundLink {
+/** `[start, end)` in UTF-16 units. */
+interface FoundLink {
   start: number;
   end: number;
   text: string;
 }
 
-export interface FoundPath extends FoundLink {
-  /** The path as written (without its `:line:column`). */
+interface FoundPath extends FoundLink {
+  /** Without its `:line:column`. */
   path: string;
   line: number | null;
   column: number | null;
@@ -44,7 +44,7 @@ export interface FoundPath extends FoundLink {
 
 const URL_RE = /\b(?:https?:\/\/|mailto:)[^\s<>"'`]+/gi;
 
-/** Removes punctuation that ends a sentence rather than the address; a closing bracket stays when it is balanced. */
+/** Removes punctuation that ends a sentence rather than the address; a balanced closing bracket stays. */
 function trimTrailing(text: string): string {
   let t = text;
   for (;;) {
@@ -64,8 +64,7 @@ function trimTrailing(text: string): string {
   }
 }
 
-/** Web addresses (http, https, mailto) in `text`. */
-export function findUrls(text: string): FoundLink[] {
+function findUrls(text: string): FoundLink[] {
   const out: FoundLink[] = [];
   for (const m of text.matchAll(URL_RE)) {
     const url = trimTrailing(m[0]);
@@ -75,7 +74,7 @@ export function findUrls(text: string): FoundLink[] {
   return out;
 }
 
-/** Words that may be paths: no blanks, quotes or brackets; a compiler's `(12,3)` stays attached. */
+/** No blanks, quotes or brackets; a compiler's `(12,3)` stays attached. */
 const TOKEN_RE = /[^\s"'`<>|;,=()[\]{}]+(?:\(\d+,\d+\))?/g;
 /** `path:line`, `path:line:column` or `path(line,column)` (TypeScript's format). */
 const POSITION_RE = /^(.+?)(?::(\d+)(?::(\d+))?|\((\d+),(\d+)\))$/;
@@ -86,15 +85,11 @@ const positive = (s: string | undefined): number | null => {
   return Number.isSafeInteger(n) && n > 0 ? n : null;
 };
 
-/**
- * Words in `text` that look like file paths: with a `/`, or a name with an extension (`main.rs`), optionally followed
- * by `:line[:column]`. Whether the file exists is checked later; web addresses are left to `findUrls`.
- */
-export function findPaths(text: string): FoundPath[] {
+/** Words that look like file paths; whether the file exists is checked later. */
+function findPaths(text: string): FoundPath[] {
   const out: FoundPath[] = [];
   for (const m of text.matchAll(TOKEN_RE)) {
     let word = m[0];
-    // Leading punctuation such as a quote's remains or a list marker is not part of the path.
     const lead = /^[:.,!?*]+(?=[^./])/.exec(word)?.[0].length ?? 0;
     word = trimTrailing(word.slice(lead));
     const start = m.index + lead;
@@ -123,23 +118,7 @@ export function findPaths(text: string): FoundPath[] {
   return out;
 }
 
-/** Joins `ref` to the folder `base` (both relative to the root); null when it would leave the root. */
-function join(base: string, ref: string): string | null {
-  const parts = base.split("/").filter((s) => s !== "" && s !== ".");
-  for (const seg of ref.split("/")) {
-    if (seg === "" || seg === ".") continue;
-    if (seg === "..") {
-      if (parts.length === 0) return null;
-      parts.pop();
-    } else parts.push(seg);
-  }
-  return parts.length === 0 ? null : parts.join("/");
-}
-
-/**
- * The wire path of `written` (a path printed in the terminal) inside the project, or null when it lies outside: an
- * absolute path under `root`, a `file://` address of one, or a path relative to the shell's directory `cwd`.
- */
+/** The wire path of a path printed in the terminal, or null when it lies outside the project. */
 export function resolveTerminalPath(
   root: string | undefined,
   cwd: string | null,
@@ -156,16 +135,15 @@ export function resolveTerminalPath(
       return null;
     }
   }
-  if (path.startsWith("~")) return null; // the home folder is not known here
+  if (path.startsWith("~")) return null;
   const base = root.replace(/\/+$/, "");
   if (path.startsWith("/")) {
     if (path !== base && !path.startsWith(`${base}/`)) return null;
-    return join("", path.slice(base.length));
+    return joinRelative("", path.slice(base.length)) || null;
   }
-  return join(cwd ?? ".", path);
+  return joinRelative(cwd ?? "", path) || null;
 }
 
-/** What a Ctrl+click on an OSC 8 hyperlink `uri` opens, or why it is refused. */
 export function classifyUri(
   root: string | undefined,
   uri: string,
@@ -184,14 +162,13 @@ export function classifyUri(
   };
 }
 
-/** The text of a terminal line and where each of its UTF-16 units is drawn (1-based cells). */
-export interface LineText {
+/** The text of a line and where each of its UTF-16 units is drawn (1-based cells). */
+interface LineText {
   text: string;
-  /** Per UTF-16 unit: its first cell (`x`, `y`) and how many cells it covers. */
   cells: { x: number; y: number; width: number }[];
 }
 
-/** Rows read at most for one logical line (a wrapped line of more is cut there). */
+/** Rows read at most for one wrapped line. */
 const MAX_ROWS = 16;
 
 type BufferLike = {
@@ -199,10 +176,7 @@ type BufferLike = {
   getNullCell?: () => unknown;
 };
 
-/**
- * The logical line through buffer row `y` (0-based): the row with its wrapped neighbours, so a long address that
- * wrapped is one link.
- */
+/** Row `y` (0-based) with its wrapped neighbours, so a long address that wrapped is one link. */
 export function logicalLine(buffer: BufferLike, y: number): LineText & { first: number } {
   let first = y;
   while (first > 0 && y - first < MAX_ROWS && buffer.getLine(first)?.isWrapped) first--;
@@ -227,29 +201,39 @@ export function logicalLine(buffer: BufferLike, y: number): LineText & { first: 
   return { text: text.join(""), cells, first };
 }
 
-/** The buffer range of `[start, end)` in `line` (end inclusive, as xterm wants it). */
+/** The end is inclusive, as xterm wants it. */
 export function rangeOf(line: LineText, start: number, end: number): IBufferRange {
   const a = line.cells[start]!;
   const b = line.cells[end - 1]!;
   return { start: { x: a.x, y: a.y }, end: { x: b.x + b.width - 1, y: b.y } };
 }
 
-/** Whether a mouse event asks to follow a link: Ctrl (or Cmd) held, the primary button. */
-export const followsLink = (e: Pick<MouseEvent, "ctrlKey" | "metaKey" | "button">): boolean =>
+/** What a link of a program's own shows. xterm gives one row of it: a row that began further up is read from there. */
+export function textIn(buffer: BufferLike, range: IBufferRange): string {
+  const line = logicalLine(buffer, range.start.y - 1);
+  const at = (x: number, y: number) => line.cells.findIndex((c) => c.y === y && c.x >= x);
+  let start = at(range.start.x, range.start.y);
+  if (start < 0) return "";
+  if (range.start.x === 1) while (start > 0 && !/\s/.test(line.text[start - 1]!)) start--;
+  const after = line.cells.findIndex(
+    (c) => c.y > range.end.y || (c.y === range.end.y && c.x > range.end.x),
+  );
+  return line.text.slice(start, after < 0 ? undefined : after);
+}
+
+const followsLink = (e: Pick<MouseEvent, "ctrlKey" | "metaKey" | "button">): boolean =>
   (e.ctrlKey || e.metaKey) && e.button === 0;
 
-const HINT = "Ctrl+click to open";
+const HINT = keyText("Mod+click to open");
 
-/** Paths whose existence was checked recently (hovering a line asks again and again). */
+/** Hovering a line asks for the same paths again and again. */
 const CHECK_TTL_MS = 5000;
 
-/**
- * Registers the terminal's link provider and returns its removal; also sets `linkHandler` for OSC 8 hyperlinks.
- */
+/** Returns the removal; also sets `linkHandler` for OSC 8 links. */
 export function attachLinks(t: Terminal, deps: TerminalLinkDeps): () => void {
   const checked = new Map<string, { ok: Promise<boolean>; at: number }>();
   const isFile = (path: string) => {
-    const now = Date.now();
+    const now = monotonic();
     const hit = checked.get(path);
     if (hit && now - hit.at < CHECK_TTL_MS) return hit.ok;
     const ok = deps.isFile(path).catch(() => false);
@@ -263,7 +247,7 @@ export function attachLinks(t: Terminal, deps: TerminalLinkDeps): () => void {
     activate: (e) => {
       if (followsLink(e)) deps.open(target);
     },
-    hover: () => deps.hint(`${HINT}: ${text}`),
+    hover: () => deps.hint(`${HINT}: ${visible(text)}`),
     leave: () => deps.hint(null),
   });
 
@@ -325,17 +309,19 @@ export function attachLinks(t: Terminal, deps: TerminalLinkDeps): () => void {
   const handler: ILinkHandler = {
     // file:// links reach the handler too; everything else is refused there.
     allowNonHttpProtocols: true,
-    activate: (e, uri) => {
+    activate: (e, uri, range) => {
       if (!followsLink(e)) return;
       const target = classifyUri(deps.root(), uri);
       if (target.kind === "blocked") deps.refuse(target.reason);
-      else if (target.kind === "url") deps.open(target);
-      else
+      else if (target.kind === "url") {
+        if (namesOtherSite(textIn(t.buffer.active, range), target.url)) deps.ask(target.url);
+        else deps.open(target);
+      } else
         void isFile(target.path).then((ok) =>
           ok ? deps.open(target) : deps.refuse("it is not a file of the project"),
         );
     },
-    hover: (_e, uri) => deps.hint(`${HINT}: ${uri}`),
+    hover: (_e, uri) => deps.hint(`${HINT}: ${visible(uri)}`),
     leave: () => deps.hint(null),
   };
   t.options.linkHandler = handler;

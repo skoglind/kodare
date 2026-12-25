@@ -1,10 +1,8 @@
-// CSS as a tree (REQ-DOC-21, AC-M4-19, D-058): rules with their selectors, declarations, at-rules holding their
-// rules (also nested rules), colour swatches, `!important`. Tolerant like a browser: what cannot be read is skipped,
-// an unclosed block ends at the end of the file. A parser of its own (no dependency): it only needs to find
-// statements, blocks and their lines, not to understand values.
+// Tolerant like a browser: what cannot be read is skipped, an unclosed block ends at the end of the
+// file.
 import type { Tree, TreeNode } from "./model";
 
-/** 1-based line of each offset, by binary search over the line starts. */
+/** 1-based. */
 export function lineIndex(text: string): (pos: number) => number {
   const starts = [0];
   for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) starts.push(i + 1);
@@ -20,12 +18,11 @@ export function lineIndex(text: string): (pos: number) => number {
   };
 }
 
-/** Parses a style sheet; never fails. */
 export function parseCss(text: string): Tree {
   const lineAt = lineIndex(text);
   let pos = 0;
 
-  /** Skips a comment or a string starting at `pos`, if there is one; returns whether it did. */
+  /** Returns whether there was a comment or a string at `pos`. */
   const skipOpaque = (): boolean => {
     const c = text[pos];
     if (c === "/" && text[pos + 1] === "*") {
@@ -43,7 +40,7 @@ export function parseCss(text: string): Tree {
     return false;
   };
 
-  /** Reads a statement's start up to `{`, `;` or `}` outside parentheses, brackets, strings and comments. */
+  /** Up to `{`, `;` or `}` outside parentheses, brackets, strings and comments. */
   const prelude = (): { start: number; end: number; stop: string | undefined } => {
     while (
       pos < text.length &&
@@ -55,7 +52,7 @@ export function parseCss(text: string): Tree {
     while (pos < text.length) {
       if (skipOpaque()) continue;
       const c = text[pos]!;
-      // An unquoted url(…) is one token: no comments or strings inside it (F-T-M4-11-06).
+      // An unquoted url(…) is one token: no comments or strings inside it.
       if (c === "(" && /url$/i.test(text.slice(Math.max(0, pos - 3), pos))) {
         let q = pos + 1;
         while (q < text.length && /\s/.test(text[q]!)) q++;
@@ -85,7 +82,7 @@ export function parseCss(text: string): Tree {
       const { start, end, stop } = prelude();
       const head = clean(text.slice(start, end));
       if (stop === undefined) {
-        // The end of the file: a last declaration without ';' still counts.
+        // A last declaration without ';' still counts.
         if (head) out.push(...statement(head, start, end));
         return out;
       }
@@ -100,7 +97,6 @@ export function parseCss(text: string): Tree {
         if (head) out.push(...statement(head, start, pos));
         continue;
       }
-      // '{': a rule or an at-rule with a block.
       pos++;
       const children = depth < 64 ? block(depth + 1) : skipBlock();
       if (!head) continue;
@@ -125,7 +121,6 @@ export function parseCss(text: string): Tree {
     return [];
   };
 
-  /** A statement without a block: an at-rule (`@import …;`) or a declaration; anything else is skipped. */
   const statement = (head: string, start: number, end: number): TreeNode[] => {
     const line = lineAt(start);
     if (head.startsWith("@")) return [{ key: head, type: "atrule", line, range: [start, end] }];
@@ -152,7 +147,6 @@ export function parseCss(text: string): Tree {
   return { kind: "css", root: { key: "", type: "rule", children: block(0) } };
 }
 
-/** Whether a property is a custom property (`--x`). */
 export const isCustomProperty = (name: string): boolean => name.startsWith("--");
 
 const NAMED =
@@ -175,9 +169,8 @@ const NAMED_SET = new Set(NAMED.split(" "));
 const COLOR =
   /#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3,4})\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\([^()]*\)|\b[a-zA-Z]+\b/g;
 
-/** The colours written in a value (at most 4), for swatches: hex, colour functions and named colours. */
+/** At most 4: hex, colour functions and named colours. */
 export function colorsIn(value: string): string[] {
-  // Not inside url(…) or a string.
   const plain = value.replace(/url\([^)]*\)|"[^"]*"|'[^']*'/gi, " ");
   const out: string[] = [];
   for (const m of plain.matchAll(COLOR)) {

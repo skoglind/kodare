@@ -1,14 +1,12 @@
-//! Hooks on WebKitGTK's view (T-INV-84, PLAT-01): drags that start in Kodare's own page (F-T-M3-03-01) and the web
-//! process's crash and responsiveness (T-INV-16, STAB-03). Both reach the `WebKitWebView` through GTK's object
-//! system. A macOS port (WKWebView) needs its own hooks; the callers already cope with none (drops are then turned
-//! off, crashes not reloaded).
+//! Hooks on WebKitGTK's view through GTK's signals: drags that start in Kodare's own page, and the
+//! web process's crash and hang.
 
-use tauri::{Runtime, WebviewWindow};
+use tauri::WebviewWindow;
 
-/// Calls `dragging(true)` when a drag begins in `window`'s web view and `dragging(false)` when it ends or fails
-/// (GTK `drag-begin` / `drag-end` / `drag-failed` on the WebKitWebView). The error: the view cannot be reached.
-pub fn watch_drags<R: Runtime>(
-    window: &WebviewWindow<R>,
+/// `dragging(true)` when a drag begins in `window`'s web view, `dragging(false)` when it ends or
+/// fails. The error: the view cannot be reached.
+pub fn watch_drags(
+    window: &WebviewWindow,
     dragging: impl Fn(bool) + Clone + Send + 'static,
 ) -> tauri::Result<()> {
     window.with_webview(move |platform| {
@@ -25,12 +23,11 @@ pub fn watch_drags<R: Runtime>(
     })
 }
 
-/// Watches `window`'s web process on the main thread: `terminated` gets WebKit's reason (`crashed`,
-/// `exceeded-memory-limit`, …; `unknown`) each time the process ends (`web-process-terminated`), `responsive` each
-/// change of `is-web-process-responsive`. A WebKitGTK too old for the signal calls `unwatchable` instead (and for the
-/// property, nothing). The error: the view cannot be reached.
-pub fn watch_web_process<R: Runtime>(
-    window: &WebviewWindow<R>,
+/// On the main thread. `terminated` gets WebKit's reason (`crashed`, `exceeded-memory-limit`, …;
+/// `unknown`), `responsive` each change. A WebKitGTK too old for the signal calls `unwatchable`
+/// instead. The error: the view cannot be reached.
+pub fn watch_web_process(
+    window: &WebviewWindow,
     terminated: impl Fn(&str) + Send + 'static,
     responsive: impl Fn(bool) + Send + 'static,
     unwatchable: impl FnOnce() + Send + 'static,

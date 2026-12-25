@@ -1,18 +1,17 @@
-// Run with `node --import ./tests/frozen/register.mjs tests/frozen/grammars.mjs` (tests/frozenPrototypeRuntime.test.ts):
-// freezes Object.prototype like Tauri's `freezePrototype`, loads every editor grammar (src/ui/documents/grammars.ts,
-// the lazily imported stream modes included; T-INV-62) and parses a sample with each. Prints JSON: the grammars that
-// parsed and the failures caused by the frozen prototype.
+// `node --import ./tests/frozen/register.mjs tests/frozen/grammars.mjs`: freezes Object.prototype
+// like Tauri's `freezePrototype`, loads every editor grammar and parses a sample with each. Prints
+// JSON: what parsed, and the failures the frozen prototype caused.
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
-// A file URL for import(): Windows' absolute paths are no module specifiers ("d:" reads as a scheme).
+// import() reads Windows' "d:" as a scheme.
 const url = (...parts) => pathToFileURL(join(...parts)).href;
 
 Object.freeze(Object.prototype); // exactly what Tauri injects
 
 const { GRAMMAR_KEYS, loadGrammar } = await import(url(root, "src/ui/documents/grammars.ts"));
-// Something of every family: C-like, markup, CSS, shell, diff, INI; with names that are Object.prototype's own.
+// Every family (C-like, markup, CSS, shell, diff, INI), with names that are Object.prototype's own.
 const SAMPLE = [
   "package main // constructor toString",
   'class A { constructor() { this.valueOf = 1; } } int main(void) { return "x"; }',

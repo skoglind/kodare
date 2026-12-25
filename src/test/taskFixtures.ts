@@ -1,4 +1,3 @@
-// Task fixtures for the tasks store, the Tasks widget and tab tests (T-TASK-d).
 import { vi } from "vitest";
 import type {
   TaskDetail,
@@ -9,13 +8,14 @@ import type {
   TasksSummary,
   TasksUpdate,
 } from "../ipc/types";
-import { createTasksStore, type TasksServices } from "../state/tasks";
+import { createTasksStore, type TasksServices } from "../features/tasks/store";
 
 export const taskEntry = (over: Partial<TaskEntry> = {}): TaskEntry => ({
   id: "TASK-000001",
   title: "A task",
   status: "todo",
   assignee: "claude",
+  agent: null,
   labels: [],
   blockedReason: null,
   refs: [],
@@ -28,7 +28,6 @@ export const taskEntry = (over: Partial<TaskEntry> = {}): TaskEntry => ({
   ...over,
 });
 
-/** A summary of `entries` as given (open ones first in order, then done): counts and ranks follow. */
 export function tasksSummary(entries: TaskEntry[], over: Partial<TasksSummary> = {}): TasksSummary {
   const n = (s: TaskStatus) => entries.filter((e) => e.status === s).length;
   let rank = 0;
@@ -52,10 +51,8 @@ export function tasksSummary(entries: TaskEntry[], over: Partial<TasksSummary> =
   };
 }
 
-/** Task `n`'s id (`TASK-00000n`). */
 export const tid = (n: number): string => `TASK-${String(n).padStart(6, "0")}`;
 
-/** Entries with the given statuses, ids TASK-000001… in that order, titled "Task n". */
 export const tasksOf = (...statuses: TaskStatus[]): TaskEntry[] =>
   statuses.map((status, i) =>
     taskEntry({
@@ -80,6 +77,7 @@ export const taskDetail = (entry: TaskEntry, over: Partial<TaskDetail> = {}): Ta
   updatedAt: entry.updatedAt,
   createdBy: entry.createdBy,
   assignee: entry.assignee,
+  agent: entry.agent,
   labels: entry.labels,
   blockedReason: entry.blockedReason,
   blockedFrom: null,
@@ -91,9 +89,10 @@ export const taskDetail = (entry: TaskEntry, over: Partial<TaskDetail> = {}): Ta
   ...over,
 });
 
-/** A tasks store over fake services: project "p1" lists `first`; `push` sends a newer summary over the channel.
- * `show` answers a task the latest summary lists (or any task before a second summary), else NotFound — or, when
- * `archived` holds it, the task as archived (TASK-000050). */
+/**
+ * `show` answers a task the latest summary lists (or any task before a second summary), else
+ * NotFound.
+ */
 export function fakeTasks(first: TasksSummary) {
   let onUpdate: ((u: TasksUpdate) => void) | null = null;
   let revision = first.revision;
@@ -124,6 +123,10 @@ export function fakeTasks(first: TasksSummary) {
     comment: vi.fn(
       (_p: string, _t: string, _text: string) => new Promise<TaskDetail>(() => undefined),
     ),
+    sendBack: vi.fn(async (_p: string, taskId: string, _comment: string) => ({
+      task: taskDetail(taskEntry({ id: taskId, status: "in_progress" })),
+      queued: true,
+    })),
     create: vi.fn(async (_p: string, title: string, _top?: boolean) =>
       taskDetail(taskEntry({ title })),
     ),
@@ -144,7 +147,6 @@ export function fakeTasks(first: TasksSummary) {
     latest = s;
     onUpdate?.({ id, summary: { ...s, revision } });
   };
-  /** Puts tasks into the fake archive (`show` answers them as archived, `archived` lists them). */
   const archive = (...entries: TaskEntry[]) => archived.push(...entries);
   return { tasks, services, push, archive, revision: () => revision };
 }

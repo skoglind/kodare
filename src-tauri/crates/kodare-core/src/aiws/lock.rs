@@ -1,28 +1,12 @@
-//! The write gate of an AI workspace (H9, AIWS-W, REQ-AIW-07, T-M5-06, D-136): one AI workspace serves one project.
-//! Kodare writes into it (the worklog's files, Create's owner marker, Initialize structure) only when both hold:
-//!
-//! - **Owner**: its owner record ([`super::marker`]) names this project, or there is none yet (it is written then), or
-//!   it names this project's own folder with another id (the project's `.kodare/project.json` was deleted or could
-//!   not be read: one folder holds one project, so nothing is shared). Another project's record, or one that cannot
-//!   be read, blocks every write until the user takes ownership.
-//! - **Lock**: Kodare holds `<aiws>/.kodare/lock` with `flock(LOCK_EX | LOCK_NB)` for the project while the project is
-//!   open ([`Locks`]). A second project — in this Kodare or another Kodare process — cannot take it, so two open
-//!   projects never both write one AI workspace. `flock` belongs to the open file: the kernel drops it when the
-//!   process ends (also on a crash), so a lock is never stale; the file stays, holding the last holder's
-//!   `{ projectId, projectRoot, pid }`, which is read only to name a current holder in the notice. The file is opened
-//!   close-on-exec, so Claude Code and the shells Kodare starts never inherit it.
-//!
-//! Claude Code writes into the worklog itself; Kodare cannot stop that, but a project that is refused gets no resume
-//! line (and no save line) naming that AI workspace.
-//!
-//! `kodare-decision` (T-M6-03, AC-M5-15) cannot hold the lock Kodare holds for an open project, and creates nothing
-//! outside `decisions/`: its gate ([`gate_external`], [`gate_external_folder`]) reads the owner record, and takes the
-//! lock (shared, for one write) only where the lock file exists and is free; held by a living Kodare for this same
-//! project also passes. Tauri-free: [`Locks::global`] is the process's set, tests make
-//! their own (each one acts like another Kodare process).
+//! The write gate of an AI workspace: one AI workspace serves one project. Kodare writes there only
+//! when the owner record ([`super::marker`]) allows it and Kodare holds the lock, a `flock` on
+//! `<aiws>/.kodare/lock` that the kernel drops when the process ends, so it is never stale. The
+//! CLIs create nothing outside their folder and use [`gate_external`] and [`gate_external_folder`].
+//! A test's own [`Locks`] acts like another Kodare process.
 
 use crate::platform::os;
 use crate::platform::sys::{self, AsFd};
+use crate::sync::lock;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -32,17 +16,16 @@ use std::sync::{LazyLock, Mutex};
 use serde::{Deserialize, Serialize};
 
 use super::marker::{self, Owner};
-use super::resolve::State;
 use super::AiwsStatus;
 use crate::error::{AppError, AppResult};
+use crate::fs::guard::Access;
 use crate::project::registry::{prepare_records_dir, records_dir, records_rel};
 
-/// `<aiws>/.kodare/lock`.
+/// In the AI workspace's records folder.
 pub const LOCK_FILE: &str = "lock";
-/// The largest holder record read.
 const MAX_HOLDER_BYTES: u64 = 4096;
 
-/// Who holds the lock (written into the lock file by its holder).
+/// Written into the lock file by its holder, only to name it in a notice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Holder {
@@ -51,14 +34,13 @@ pub struct Holder {
     pub pid: u32,
 }
 
-/// Who holds an AI workspace's lock when it is not this project (`AiwsStatus.heldBy`, T-M5-08): shown so the user
-/// knows which project to close. `this_project`: the same project, open in another Kodare process.
+/// The holder when it is not this project, so the user knows which project to close.
+/// `this_project`: the same project, open in another Kodare process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HeldBy {
-    /// The holder's project root; None when its record cannot be read (an older Kodare, a failed write).
+    /// None when its record cannot be read (an older Kodare, a failed write).
     pub project_root: Option<String>,
-    /// The root's last name, for the text.
     pub name: Option<String>,
     /// The Kodare process holding it; None when unknown.
     pub pid: Option<u32>,
@@ -72,24 +54,21 @@ fn last_name(root: &str) -> String {
         .unwrap_or_else(|| root.to_owned())
 }
 
-/// One held lock: the AI workspace (canonical) and the open file the `flock` belongs to.
 struct Held {
     aiws: PathBuf,
     file: File,
 }
 
 impl Drop for Held {
-    /// Unlocks before the file closes. Closing alone frees the `flock` only when no other descriptor of the open file
-    /// is left, and a child process being started by another thread (`git`, a terminal, a test's `flock(1)`) holds
-    /// a copy of every descriptor between its fork and its exec (close-on-exec acts only then): the lock would stay
-    /// held for that moment, and a project reopened at once would find its own AI workspace busy. `LOCK_UN` frees
-    /// it for every copy at once.
+    /// Closing alone frees the `flock` only when no other copy of the descriptor is left, and a
+    /// child process being started by another thread holds one between its fork and its exec
+    /// (close-on-exec acts only then). `LOCK_UN` frees it for every copy at once.
     fn drop(&mut self) {
         os::unlock(&self.file);
     }
 }
 
-/// The AI workspace locks one Kodare process holds, one per open project (by its canonical root).
+/// One per open project, by its canonical root.
 #[derive(Default)]
 pub struct Locks {
     held: Mutex<HashMap<PathBuf, Held>>,
@@ -97,12 +76,11 @@ pub struct Locks {
 
 static GLOBAL: LazyLock<Locks> = LazyLock::new(Locks::default);
 
-/// Why Kodare does not write into an AI workspace for a project.
 #[derive(Debug)]
 pub enum Refusal {
-    /// The folder cannot be written now (missing, unconfirmed, read-only, …): the error says why.
+    /// The folder cannot be written now: the error says why.
     State(AppError),
-    /// Its owner record names another project, or cannot be read (said at project open, `aiws::on_open`).
+    /// Its owner record names another project, or cannot be read.
     Owner(String),
     /// Another open project holds its lock.
     Held(String),
@@ -124,7 +102,6 @@ impl Refusal {
     }
 }
 
-/// What [`Locks::acquire`] found.
 enum Taken {
     Now,
     Busy(Option<Holder>),
@@ -137,34 +114,32 @@ fn holder_of(file: &mut File) -> Option<Holder> {
     let usable = Path::new(&holder.project_root).is_absolute()
         && holder.project_root.len() <= 4096
         && !holder.project_root.chars().any(char::is_control);
-    // A record whose process is gone is left from an earlier holder: whoever holds the lock now did not write it.
+    // A record whose process is gone is from an earlier holder: whoever holds the lock now did not
+    // write it.
     let alive = os::process_alive(holder.pid);
     (usable && alive).then_some(holder)
 }
 
 impl Locks {
-    /// The lock set of this Kodare process.
     pub fn global() -> &'static Locks {
         &GLOBAL
     }
 
-    /// The AI workspace (canonical) whose lock the project at `root` holds.
     pub fn held_by(&self, root: &Path) -> Option<PathBuf> {
-        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let held = lock(&self.held);
         held.get(root).map(|h| h.aiws.clone())
     }
 
-    /// Who holds the lock of the AI workspace at `aiws` (canonical) when the project at `root` does not: another
-    /// project of this process (from the set), or one of another process (the record names a living other process
-    /// and a shared `flock` probe fails). The probe runs under the set's mutex, so it never races this process's own
-    /// [`Self::acquire`]; it takes no lock it keeps and creates nothing.
+    /// Another project of this process, or of another process: its record names a living one and a
+    /// shared `flock` probe fails. The probe runs under the set's mutex, so it never races this
+    /// process's own [`Self::acquire`]; it keeps no lock and creates nothing.
     pub fn holder_other(
         &self,
         root: &Path,
         project_id: &uuid::Uuid,
         aiws: &Path,
     ) -> Option<HeldBy> {
-        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let held = lock(&self.held);
         if held.get(root).is_some_and(|h| h.aiws == aiws) {
             return None;
         }
@@ -187,11 +162,10 @@ impl Locks {
         if !file.metadata().ok()?.is_file() {
             return None;
         }
-        // Only a record naming a living process is worth the probe (a lock is held only by a living process; this
-        // process's own holders were found in the set above, so the probe never races its own `acquire`).
+        // Only a record naming a living process is worth the probe: a lock is held only by one.
         let holder = holder_of(&mut file)?;
         match os::try_lock(&file, false) {
-            // Free: the probe's shared lock is dropped at once (closing the file would drop it too).
+            // Free: the probe's shared lock is dropped at once.
             Ok(true) => {
                 os::unlock(&file);
                 return None;
@@ -207,26 +181,24 @@ impl Locks {
         })
     }
 
-    /// Releases the lock the project at `root` holds (project close, or its AI workspace is refused).
     pub fn release(&self, root: &Path) {
-        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = lock(&self.held);
         held.remove(root);
     }
 
-    /// Releases the lock the project at `root` holds on an AI workspace other than `aiws` (canonical): its AI
-    /// workspace changed (a setting, a revoked trust), so the folder it used before is free for another project at
-    /// once, also when the new one cannot be written (F-M5-02).
+    /// Its AI workspace changed (a setting, a revoked trust), so the folder it used before is free
+    /// for another project at once, also when the new one cannot be written.
     pub fn release_other(&self, root: &Path, aiws: &Path) {
-        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = lock(&self.held);
         if held.get(root).is_some_and(|h| h.aiws != aiws) {
             held.remove(root);
         }
     }
 
-    /// Takes the lock of the AI workspace at `aiws` (canonical, an existing, writable folder) for the project at
-    /// `root`; a lock it held on another AI workspace is released. Already held by this project: nothing changes.
+    /// `aiws`: canonical, existing and writable. A lock the project held on another AI workspace is
+    /// released.
     fn acquire(&self, root: &Path, project_id: &uuid::Uuid, aiws: &Path) -> AppResult<Taken> {
-        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = lock(&self.held);
         if held.get(root).is_some_and(|h| h.aiws == aiws) {
             return Ok(Taken::Now);
         }
@@ -251,7 +223,7 @@ impl Locks {
                 path.display()
             )));
         }
-        // The holder record truncates the file: a hard link there would truncate another file too (F-M5-03).
+        // The holder record truncates the file: a hard link there would truncate another file too.
         let links = crate::fs::beneath::fstat(file.as_fd())
             .map_err(|e| AppError::io_at(&path, e))?
             .st_nlink;
@@ -283,19 +255,15 @@ impl Locks {
     }
 }
 
-/// The notice for an AI workspace another project's record names (AC-M5-06, H9).
+/// For an AI workspace another project's record names.
 pub fn owner_text(status: &AiwsStatus, name: &str, project_root: &str) -> String {
     format!(
-        "The AI workspace {} is already used by the project {name} ({project_root}), which its owner record ({}) \
-         names. One AI workspace serves one project (their worklog, decisions and resumption would collide): Kodare \
-         writes nothing there for this project and starts Claude Code without the resume line. Give this project \
-         its own AI workspace, or take ownership if {name} no longer uses it.",
-        status.path,
-        marker::owner_path(Path::new(&status.path)).display()
+        "The AI workspace {} belongs to the project {name} ({project_root}). Kodare writes nothing there for this \
+         project. Give this project its own folder, or take ownership if {name} no longer uses it.",
+        status.path
     )
 }
 
-/// Who holds the lock, for a notice: this project (in another Kodare), another project, or unknown.
 fn holder_who(holder: Option<&Holder>, project_id: Option<&uuid::Uuid>) -> String {
     match holder {
         Some(h) if Some(&h.project_id) == project_id => {
@@ -314,14 +282,13 @@ fn holder_who(holder: Option<&Holder>, project_id: Option<&uuid::Uuid>) -> Strin
 
 fn held_text(status: &AiwsStatus, holder: Option<&Holder>, project_id: &uuid::Uuid) -> String {
     format!(
-        "The AI workspace {} is in use by {}. One AI workspace serves one open project: Kodare writes nothing \
-         there for this project and starts Claude Code without the resume line until that project is closed.",
+        "The AI workspace {} is in use by {}. Kodare writes nothing there for this project until that one is \
+         closed.",
         status.path,
         holder_who(holder, Some(project_id))
     )
 }
 
-/// Whether the owner record lets this project write (see the module documentation); the refusal otherwise.
 fn owner_allows(owner: Option<&Owner>, status: &AiwsStatus, root: &Path) -> Result<(), Refusal> {
     match owner {
         None => Err(Refusal::State(AppError::Invalid(format!(
@@ -334,54 +301,33 @@ fn owner_allows(owner: Option<&Owner>, status: &AiwsStatus, root: &Path) -> Resu
             project_root, name, ..
         }) => Err(Refusal::Owner(owner_text(status, name, project_root))),
         Some(Owner::Unreadable { reason }) => Err(Refusal::Owner(format!(
-            "The owner record of the AI workspace {} cannot be used ({reason}): Kodare writes nothing there and starts \
-             Claude Code without the resume line until you take ownership of it.",
+            "Kodare writes nothing in the AI workspace {}: it cannot read which project the folder belongs to \
+             ({reason}). Take ownership if it is this project's.",
             status.path
         ))),
     }
 }
 
-/// Only an AI workspace in state `ok` is written: the refusal for any other state.
 fn state_allows(status: &AiwsStatus) -> Result<(), Refusal> {
-    match status.state {
-        State::Ok => Ok(()),
-        State::NotWritable => Err(Refusal::State(AppError::NotWritable(format!(
-            "the AI workspace {} is read-only",
-            status.path
-        )))),
-        state => Err(Refusal::State(AppError::Unavailable(format!(
-            "the AI workspace {} cannot be used ({})",
-            status.path,
-            match (state, status.caution.as_deref()) {
-                (State::Refused, Some(why)) => why,
-                _ => marker::state_text(state),
-            }
-        )))),
-    }
+    status.usable(Access::Write).map_err(Refusal::State)
 }
 
-/// The AI workspace's path must still lead where it was resolved (and confirmed, D-112) before anything is written.
+/// The path must still lead where it was resolved and confirmed before anything is written.
 fn unchanged(status: &AiwsStatus) -> Result<(), Refusal> {
-    match crate::platform::os::canonicalize(&status.abs) {
-        Ok(c) if c == status.canonical => Ok(()),
-        _ => Err(Refusal::State(AppError::Unavailable(format!(
-            "the AI workspace {} changed while it was opened; try again",
-            status.path
-        )))),
-    }
+    status.still_there().map_err(Refusal::State)
 }
 
-/// The gate (see the module documentation) for the project `project_id` at `root` (canonical) and its AI workspace
-/// `status`, with the lock set `locks`: Ok when Kodare may write there now — the lock is then held and the owner
-/// record written where D-117 says so. A refused project holds no lock on it.
+/// Ok when Kodare may write there now: the lock is then held and the owner record written. A
+/// refused project holds no lock on it.
 pub fn gate_with(
     locks: &Locks,
     status: &AiwsStatus,
     project_id: &uuid::Uuid,
     root: &Path,
 ) -> Result<(), Refusal> {
-    // A lock still held on the AI workspace used before is given up first, whatever this one's answer (F-M5-02).
+    // Given up first, whatever this one's answer.
     locks.release_other(root, &status.canonical);
+    crate::project::held::check(root).map_err(Refusal::State)?;
     state_allows(status)?;
     let refuse = |r: Refusal| {
         if locks.held_by(root).as_deref() == Some(status.canonical.as_path()) {
@@ -396,7 +342,7 @@ pub fn gate_with(
     ) {
         return refuse(r);
     }
-    // The path must still lead where it was resolved (and confirmed, D-112) before anything is written there.
+    // Checked before the lock file is made there.
     if let Err(r) = unchanged(status) {
         return refuse(r);
     }
@@ -411,8 +357,8 @@ pub fn gate_with(
         }
         Err(e) => return refuse(Refusal::State(e)),
     }
-    // Under the lock: the record is written when there is none (D-117), and read once more — a project that wrote
-    // its record before this one took the lock wins.
+    // Read again under the lock: a project that wrote its record before this one took the lock
+    // wins.
     match marker::ensure(status, project_id, root) {
         Ok(outcome) => match owner_allows(outcome.owner.as_ref(), status, root) {
             Ok(()) => Ok(()),
@@ -422,9 +368,8 @@ pub fn gate_with(
     }
 }
 
-/// Takes the AI workspace's lock for the project before "Take ownership" rewrites its owner record (T-M5-08): the
-/// record is never changed under another open project that holds the lock — the user closes that project first.
-/// Only the lock: the owner record is what is about to be replaced. `status` must be `ok`.
+/// Only the lock, before "Take ownership" replaces the owner record: a record is never changed
+/// under another open project that holds the lock. `status` must be `ok`.
 pub fn claim_with(
     locks: &Locks,
     status: &AiwsStatus,
@@ -443,13 +388,7 @@ pub fn claim_with(
     }
 }
 
-/// Who else holds the lock of the AI workspace `status` (looked at only where its owner is, `ok` and `notWritable`
-/// outside the project folder), with this process's locks (`aiws_status`, T-M5-08).
-pub fn held_elsewhere(status: &AiwsStatus, project_id: &uuid::Uuid, root: &Path) -> Option<HeldBy> {
-    held_elsewhere_with(Locks::global(), status, project_id, root)
-}
-
-/// [`held_elsewhere`] with the lock set `locks`.
+/// Looked at only where its owner is: `ok` and `notWritable`, outside the project folder.
 pub fn held_elsewhere_with(
     locks: &Locks,
     status: &AiwsStatus,
@@ -460,36 +399,27 @@ pub fn held_elsewhere_with(
     locks.holder_other(root, project_id, &status.canonical)
 }
 
-/// [`gate_with`] with this process's locks.
 pub fn gate(status: &AiwsStatus, project_id: &uuid::Uuid, root: &Path) -> Result<(), Refusal> {
     gate_with(Locks::global(), status, project_id, root)
 }
 
-/// The lock file of the AI workspace at `dir` (in `dir` itself for the Kodare layout's `.kodare/`, TASK-000078).
+/// In `dir` itself for the Kodare layout's `.kodare/`.
 pub fn lock_path(dir: &Path) -> PathBuf {
     records_dir(dir).join(LOCK_FILE)
 }
 
-// The gate of a writer that is not Kodare (T-M6-03, AC-M5-15): `kodare-decision`. It cannot hold the `flock` Kodare
-// holds for an open project and must create nothing outside `decisions/` (not `.kodare/`, not the lock file, not the
-// owner record: J7), so it reads the owner record and the lock and takes the lock only where it already exists.
-
-/// How the CLI's gate ([`gate_external`], [`gate_external_folder`]) found the lock.
+/// How the CLI's gate found the lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalAccess {
-    /// The lock was free: the CLI holds it, shared, until the [`ExternalHold`] is dropped. Shared, so two CLI runs
-    /// for the same project do not refuse each other, while Kodare's exclusive lock (any project) cannot be taken
-    /// meanwhile.
+    /// Held by the CLI, shared, until the [`ExternalHold`] is dropped: two CLI runs do not refuse
+    /// each other, and Kodare's exclusive lock cannot be taken meanwhile.
     Taken,
-    /// A living Kodare process holds it for this project (its holder record names it): the project is open there,
-    /// and that Kodare's gate covers the AI workspace.
+    /// The project is open in a living Kodare, whose gate covers the AI workspace.
     HeldByThisProject { pid: u32 },
-    /// There is no lock file (no Kodare has written into this AI workspace yet): there is nothing to take, and the
-    /// CLI creates none.
+    /// No Kodare has written here yet. The CLI creates no lock file.
     NoLockFile,
 }
 
-/// What the CLI's gate holds for one write; the lock (when taken) is released when it is dropped.
 #[derive(Debug)]
 pub struct ExternalHold {
     file: Option<File>,
@@ -504,8 +434,8 @@ impl Drop for ExternalHold {
     }
 }
 
-/// How often a lock held without a readable holder record is looked at again: its holder may have taken it a moment
-/// ago and not written its record yet (Kodare truncates the file, then writes).
+/// How often a lock without a readable holder record is looked at again: its holder may have taken
+/// it a moment ago and not written its record yet.
 const HOLDER_TRIES: u32 = 5;
 const HOLDER_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
 
@@ -515,31 +445,28 @@ fn external_held_text(
     project_id: Option<&uuid::Uuid>,
 ) -> String {
     format!(
-        "The AI workspace {path} is in use by {}. One AI workspace serves one open project: kodare-decision writes \
-         nothing there until that project is closed.",
+        "The AI workspace {path} is in use by {}. Nothing is written there until that project is \
+         closed.",
         holder_who(holder, project_id)
     )
 }
 
 fn external_owner_text(path: &str, name: &str, project_root: &str) -> String {
     format!(
-        "The AI workspace {path} is used by the project {name} ({project_root}), which its owner record ({}) names. \
-         One AI workspace serves one project: kodare-decision writes nothing there for this project. Give this project \
-         its own AI workspace, or take ownership in Kodare if {name} no longer uses it.",
-        marker::owner_path(Path::new(path)).display()
+        "The AI workspace {path} belongs to the project {name} ({project_root}). Nothing is written there \
+         for this project. Give this project its own folder, or take ownership in Kodare if {name} no longer uses it."
     )
 }
 
 fn external_unreadable_text(path: &str, reason: &str) -> String {
     format!(
-        "The owner record of the AI workspace {path} cannot be used ({reason}): kodare-decision writes nothing there \
-         until you take ownership of it in Kodare."
+        "Nothing is written in the AI workspace {path}: it cannot be read which project the folder belongs to \
+         ({reason}). Take ownership in Kodare if it is this project's."
     )
 }
 
-/// Takes the lock of the AI workspace at `aiws` (canonical; `shown` names it) for the CLI, read-only: the lock file
-/// is opened beneath the folder without being created or followed, and locked shared. `project`: the project the
-/// writer acts for (None: nobody is known, so only a free lock passes).
+/// Takes the lock shared, without creating the file or following a link. `aiws`: canonical; `shown`
+/// names it. `project`: the one the writer acts for; None: only a free lock passes.
 fn take_external(
     aiws: &Path,
     shown: &str,
@@ -599,7 +526,6 @@ fn take_external(
     }
 }
 
-/// Whether the owner record lets the CLI write for this project (as [`owner_allows`], with the CLI's texts).
 fn owner_allows_external(
     owner: Option<&Owner>,
     status: &AiwsStatus,
@@ -621,12 +547,9 @@ fn owner_allows_external(
     }
 }
 
-/// The CLI's gate for the project `project_id` at `root` (canonical) — its id read without creating anything
-/// (`project::lookup`) — and its AI workspace `status` (T-M6-03, AC-M5-15): Ok when `kodare-decision` may write there
-/// now. The folder must be in state `ok`; its owner record must name this project (or this project's folder) or be
-/// absent; and its lock must be free — then the CLI holds it, shared, for as long as the returned hold lives — or held
-/// by a living Kodare process whose holder record names this project (Kodare has the project open). Another project's
-/// record or holder refuses. Creates and writes nothing (the owner record is not written: that is Kodare's, D-117).
+/// The CLI's gate: the folder must be `ok`, its owner record must name this project or be absent,
+/// and its lock must be free or held by a living Kodare for this project. Creates and writes
+/// nothing, not even the owner record.
 pub fn gate_external(
     status: &AiwsStatus,
     project_id: &uuid::Uuid,
@@ -649,11 +572,8 @@ pub fn gate_external(
     Ok(hold)
 }
 
-/// The CLI's gate for an AI workspace named without a project (`kodare-decision --dir <folder>/decisions`, or
-/// `$KODARE_AIWS` from a Kodare terminal): `aiws` is the folder holding `decisions/`. The project it acts for is the
-/// one its owner record names: an unusable record refuses; the lock must be free (then taken, shared, as in
-/// [`gate_external`]) or held by a living Kodare process for the record's project. Without a record only a free lock
-/// passes. Creates and writes nothing.
+/// The CLI's gate for an AI workspace named without a project: it acts for the one the owner record
+/// names. Without a record only a free lock passes. Creates and writes nothing.
 pub fn gate_external_folder(aiws: &Path) -> Result<ExternalHold, Refusal> {
     let shown = aiws.display().to_string();
     let canonical = match crate::platform::os::canonicalize(aiws) {
@@ -688,8 +608,7 @@ pub fn gate_external_folder(aiws: &Path) -> Result<ExternalHold, Refusal> {
 mod tests {
     use super::*;
 
-    // T-P10-07 (a flaky `a_project_with_a_new_id_at_the_same_root_keeps_writing`): a copy of the lock's descriptor
-    // (a child process between fork and exec holds one) must not keep the lock after the project released it.
+    // A child process between fork and exec holds such a copy.
     #[test]
     fn a_released_lock_is_free_although_a_copy_of_its_descriptor_lives() {
         let t = tempfile::tempdir().unwrap();

@@ -1,6 +1,5 @@
-// Which folder a drop at a point lands in (AC-M3-30): the directory row under the pointer, the folder of a file row,
-// or the project root over the tree's empty area. Outside the tree there is no target (the drop is discarded).
-// Positions arrive in CSS pixels (the backend converts from physical pixels), so `elementFromPoint` applies directly.
+// Outside the tree there is no target (the drop is discarded). Positions arrive in CSS pixels: the
+// backend converts from physical ones.
 import { parentOf } from "../../state/explorer";
 
 export function dropFolderAt(el: Element | null, tree: Element | null): string | null {

@@ -1,0 +1,505 @@
+.activity__filter {
+  display: flex;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  width: fit-content;
+}
+
+.activity__choice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border-right: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+}
+
+.activity__choice:last-child {
+  border-right: none;
+}
+
+.activity__choice[aria-checked="true"] {
+  box-shadow: inset 0 -2px 0 var(--accent);
+  background: var(--border);
+  color: var(--text);
+}
+
+.activity__choice[aria-checked="true"] .activity__count {
+  color: var(--text);
+}
+
+.activity__count {
+  font-size: 0.85em;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.activity__choice:focus-visible {
+  outline-offset: -2px;
+}
+
+.agent-log {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.agent-log__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+}
+
+.remote-bar__end {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.remote-bar__age {
+  font-size: var(--size-xs);
+}
+
+.github__group + .github__group {
+  margin-top: 6px;
+}
+
+.github__heading {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 0 2px;
+}
+
+.github__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.github__row {
+  padding: 2px 0;
+}
+
+.github__open {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  color: var(--text);
+  text-align: left;
+}
+
+.github__open:hover:not([aria-disabled="true"]) {
+  color: var(--accent-2);
+}
+
+.github__open[aria-disabled="true"] {
+  cursor: default;
+}
+
+.github__line {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.github__kind {
+  vertical-align: 1px;
+}
+
+.github__meta {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--size-xs);
+  color: var(--muted);
+}
+
+.github__repo {
+  font-family: var(--font-mono);
+}
+
+.github__unread {
+  color: var(--accent-2);
+}
+
+.github__row:has(.github__mark) {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.github__row:has(.github__mark) .github__open {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.github__mark {
+  flex: none;
+  align-self: flex-start;
+}
+
+/* The button reaches into the space around it, so the heading keeps its height. */
+.github__mark-all {
+  position: relative;
+  margin: -4px 0 -4px auto;
+  font-weight: normal;
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+.pr {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+
+.pr__head {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.pr__title {
+  margin: 0 0 4px;
+  font-size: var(--size-xl);
+}
+
+.pr__number,
+.pr__meta {
+  color: var(--muted);
+}
+
+.pr__meta,
+.pr__actions {
+  margin: 4px 0;
+}
+
+.pr__state--open,
+.pr__verdict--approved,
+.pr__check--passed {
+  background: var(--success);
+  color: var(--on-fill);
+}
+
+.pr__state--merged {
+  background: var(--info);
+  color: var(--on-fill);
+}
+
+.pr__state--closed,
+.pr__verdict--changes_requested,
+.pr__check--failed {
+  background: var(--danger);
+  color: var(--on-fill);
+}
+
+.pr__tag {
+  margin-left: 6px;
+}
+
+.pr__section {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.pr__section > h3 {
+  margin: 0 0 6px;
+  font-size: var(--size-m);
+}
+
+.pr__facts {
+  margin: 6px 0;
+}
+
+.pr__check--running {
+  background: color-mix(in srgb, var(--warning) 35%, var(--panel));
+}
+
+.pr__merge--conflicts {
+  color: var(--danger);
+}
+
+.pr__merge--unknown {
+  color: var(--muted);
+}
+
+.pr__checks,
+.pr__commits {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pr__check-row,
+.pr__commit {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  padding: 2px 0;
+}
+
+.pr__check-name,
+.pr__commit-subject {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pr__check-row .pr__check {
+  flex: none;
+  min-width: 5em;
+  text-align: center;
+}
+
+.pr__commits + button {
+  margin-top: 4px;
+}
+
+.pr__added {
+  color: var(--diff-add-fg);
+}
+
+.pr__removed {
+  color: var(--diff-del-fg);
+}
+
+.pr__file-stat {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: var(--size-s);
+}
+
+.pr__clone {
+  margin: 4px 0;
+}
+
+.pr__clone > summary {
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.pr__comment .reply {
+  margin-top: 10px;
+}
+
+.comment {
+  margin: 8px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-box);
+  background: var(--panel);
+  overflow: hidden;
+}
+
+.comment__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-2);
+  font-size: var(--size-s);
+}
+
+.comment__avatar {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--accent) 25%, var(--panel));
+  color: var(--text);
+  font-size: var(--size-xs);
+  font-weight: 600;
+}
+
+.comment__author {
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comment__time {
+  margin-left: auto;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.comment__body {
+  padding: 8px 12px 10px;
+}
+
+.comment__head:last-child {
+  border-bottom: none;
+}
+
+.comment--flat {
+  margin: 0;
+  border: none;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: none;
+}
+
+.comment--flat .comment__head {
+  padding-bottom: 0;
+  border-bottom: none;
+  background: none;
+}
+
+.pr__thread {
+  margin: 10px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-box);
+  background: var(--panel);
+  overflow: hidden;
+}
+
+.pr__thread--resolved {
+  border-style: dashed;
+}
+
+.pr__where {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--panel-2);
+  font-size: var(--size-s);
+}
+
+.pr__where .pr__tag {
+  margin-left: 0;
+}
+
+.pr__spacer {
+  flex: 1;
+}
+
+.pr__file {
+  color: var(--accent-2);
+  font-family: var(--font-mono);
+  font-size: var(--size-s);
+}
+
+.pr__file:hover {
+  text-decoration: underline;
+}
+
+.pr__file--plain {
+  color: var(--text);
+  cursor: auto;
+}
+
+.pr__file--plain:hover {
+  text-decoration: none;
+}
+
+.pr__tag--resolved {
+  background: color-mix(in srgb, var(--success) 30%, var(--panel));
+}
+
+.pr__hunk {
+  margin: 0;
+  max-height: 240px;
+  overflow: auto;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.pr__thread .reply {
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--panel-2);
+}
+
+.reply {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.reply__text {
+  min-height: 3.5em;
+  font: inherit;
+  line-height: 1.5;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius);
+  padding: 6px 8px;
+  resize: vertical;
+}
+
+.reply__text:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.reply__actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.reply__preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.reply__preview:focus {
+  outline: none;
+}
+
+.reply__plain {
+  margin: 0;
+  white-space: pre-wrap;
+  font: inherit;
+}
+
+.reply__confirm {
+  margin: 6px 0;
+}
+
+.reply__preview-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--size-s);
+}
+
+.comment--preview {
+  margin: 0;
+  border-style: dashed;
+  border-color: var(--accent);
+}
+
+.reply__warning,
+.reply__status {
+  margin: 0;
+  font-size: var(--size-s);
+}
+
+.reply__warning,
+.reply__status--unknown,
+.reply__status--failed {
+  color: var(--warning);
+}

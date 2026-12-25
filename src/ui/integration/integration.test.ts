@@ -1,153 +1,113 @@
-// TASK-000071 (AC-M8-07 / -08): the integration status, and the check at project open — at most one notice; with
-// auto-install off nothing is written; with it on only files that do not exist are created.
 import { describe, expect, it, vi } from "vitest";
-import type { AiwsStatus, Baseline, BlockPlan, BlockState } from "../../ipc/types";
-import type { ManagedFileServices } from "./ClaudeMdSection";
-import { attention, integrationStatus, onProjectOpen, type OpenDeps } from "./integration";
+import { aiwsStatus, managedFile } from "../../test/aiwsFixtures";
+import type { AiwsStatus, BlockState } from "../../ipc/types";
+import { integrationPaths } from "./agentFiles";
+import { onProjectOpen, type OpenDeps } from "./integration";
 
-const base: Baseline = { mtimeNs: "1", size: 1, sha256: "a" };
+const aiws = (patch: Partial<AiwsStatus> = {}) =>
+  aiwsStatus({
+    configured: "workspace",
+    path: "/p/workspace",
+    wirePath: "workspace",
+    owner: null,
+    ...patch,
+  });
 
-const aiws = (patch: Partial<AiwsStatus> = {}): AiwsStatus => ({
-  configured: "workspace",
-  source: "builtin",
-  path: "/p/workspace",
-  wirePath: "workspace",
-  homePath: null,
-  insideRoot: true,
-  state: "ok",
-  needsConfirmation: false,
-  caution: null,
-  owner: null,
-  previous: null,
-  heldBy: null,
-  ...patch,
-});
+const FINE: BlockState = { kind: "upToDate" };
+const NONE: BlockState = { kind: "notInstalled" };
+const OLD: BlockState = { kind: "updateAvailable", installed: 0 };
 
-/** A file that is `text` (null: missing) whose block is `state`. */
-function file(text: string | null, state: BlockState) {
-  let now = text;
-  const services: ManagedFileServices = {
-    read: vi.fn(async () => (now === null ? null : { text: now, baseline: base })),
-    write: vi.fn(async (_id: string, t: string) => {
-      now = t;
-      return { kind: "saved" as const, baseline: base };
-    }),
-    plan: vi.fn(async (): Promise<BlockPlan> => ({
-      state: now === null ? { kind: "notInstalled" } : state,
-      next: "BLOCK\n",
-      refused: null,
-    })),
-  };
-  return services;
-}
-
-function deps(kodareMd: ManagedFileServices, claudeMd: ManagedFileServices, auto: boolean) {
+/** Of a project whose parts are all up to date, but for `over`. */
+function deps(over: Partial<OpenDeps> = {}) {
+  const files = { kodareMd: managedFile("K", FINE), claude: managedFile("C", FINE) };
+  const codex = managedFile("A", OLD);
   const notify = vi.fn();
   const d: OpenDeps = {
     aiwsStatus: async () => aiws(),
-    kodareMd,
-    claudeMd,
-    autoInstall: async () => auto,
-    names: async () => ({ kodareMd: "KODARE.md", claudeMd: "CLAUDE.md" }),
+    kodareMd: files.kodareMd,
+    agentMd: { claude: files.claude, codex },
+    names: async () => integrationPaths(false),
+    agent: "claude",
     projectName: () => "alpha",
     notify,
+    ...over,
   };
   return { d, notify };
 }
+const unreadable = () => {
+  const file = managedFile("K", FINE);
+  file.read = vi.fn(async () => Promise.reject(new Error("no permission")));
+  return file;
+};
+const rulesWith = (...paths: string[]) => {
+  const root = "project" as const;
+  const old = { root, onDisk: 3, bundled: 4, edited: false, sha256: "a", content: "x" };
+  const updates = vi.fn(async () => paths.map((path) => ({ path, ...old })));
+  return { updates, read: vi.fn(), write: vi.fn(), render: vi.fn() };
+};
 
-describe("the integration check at project open (AC-M8-08)", () => {
-  it("says nothing when every part is up to date", async () => {
-    const { d, notify } = deps(
-      file("K", { kind: "upToDate" }),
-      file("C", { kind: "upToDate" }),
-      true,
+describe("the one notice at project open", () => {
+  it.each<[string, Partial<OpenDeps>, string | null]>([
+    ["every part up to date", {}, null],
+    [
+      "nothing there: a project that has not opted in",
+      { kodareMd: managedFile(null, NONE), agentMd: { claude: managedFile("my own", NONE) } },
+      null,
+    ],
+    [
+      "a KODARE.md that the agent's file does not point to",
+      { agentMd: { claude: managedFile("my own", NONE) } },
+      "CLAUDE.md: No Kodare part",
+    ],
+    [
+      "the same, and the agent has no file",
+      { agent: "codex", agentMd: { codex: managedFile(null, NONE) } },
+      "AGENTS.md: Not created yet",
+    ],
+    [
+      "an older part; a missing file is the view's, not named here",
+      { kodareMd: managedFile(null, NONE), agentMd: { claude: managedFile("mine", OLD) } },
+      "CLAUDE.md: Update available",
+    ],
+    [
+      "one changed by hand",
+      { agentMd: { claude: managedFile("mine", { kind: "userModified", installed: 1 }) } },
+      "CLAUDE.md: Update available · changed by hand",
+    ],
+    ["the file of the project's own agent", { agent: "codex" }, "AGENTS.md: Update available"],
+    ["an agent that reads none that Kodare knows", { agent: "unknown" }, null],
+    [
+      "older rule files",
+      { rules: rulesWith("workspace/tasks/README.md") },
+      "an update of workspace/tasks/README.md",
+    ],
+    [
+      "a missing AI workspace: the set-up asks about it",
+      { aiwsStatus: async () => aiws({ state: "missing" }) },
+      null,
+    ],
+    [
+      "an AI workspace that cannot be used",
+      { aiwsStatus: async () => aiws({ state: "notADirectory" }) },
+      "the AI workspace workspace is not a folder",
+    ],
+    ["a file that cannot be read: the view says why", { kodareMd: unreadable() }, null],
+    [
+      "an AI workspace that cannot be read",
+      { aiwsStatus: async () => Promise.reject(new Error("gone")) },
+      null,
+    ],
+  ])("%s", async (_name, over, said) => {
+    const { d, notify } = deps(over);
+    await onProjectOpen("p1", d);
+    expect(notify.mock.calls).toEqual(
+      said === null
+        ? []
+        : [[`Kodare in alpha: ${said} (Settings › Project › Kodare in this project).`]],
     );
-    await onProjectOpen("p1", d);
-    expect(notify).not.toHaveBeenCalled();
-  });
-
-  it("with auto-install off writes nothing and shows one notice for what is outdated", async () => {
-    const k = file(null, { kind: "notInstalled" });
-    const c = file("mine", { kind: "updateAvailable", installed: 1 });
-    const { d, notify } = deps(k, c, false);
-    await onProjectOpen("p1", d);
-    expect(k.write).not.toHaveBeenCalled();
-    expect(c.write).not.toHaveBeenCalled();
-    expect(notify).toHaveBeenCalledTimes(1);
-    const text = notify.mock.calls[0]![0] as string;
-    // A missing file is the view's (Create), not the notice's (D-324).
-    expect(text).not.toContain("KODARE.md");
-    expect(text).toContain("CLAUDE.md: an update of Kodare's part is available");
-    expect(text).toContain("Settings › This project › Kodare in this project");
-  });
-
-  it("says nothing when the files are simply not there", async () => {
-    const { d, notify } = deps(
-      file(null, { kind: "notInstalled" }),
-      file("my own", { kind: "notInstalled" }),
-      false,
-    );
-    await onProjectOpen("p1", d);
-    expect(notify).not.toHaveBeenCalled();
-  });
-
-  it("with auto-install on creates only missing files and leaves user-modified ones alone", async () => {
-    const k = file(null, { kind: "notInstalled" });
-    const c = file("mine", { kind: "userModified", installed: 1 });
-    const { d, notify } = deps(k, c, true);
-    await onProjectOpen("p1", d);
-    expect(k.write).toHaveBeenCalledWith("p1", "BLOCK\n", null);
-    expect(c.write).not.toHaveBeenCalled();
-    expect(notify).toHaveBeenCalledTimes(1);
-    const text = notify.mock.calls[0]![0] as string;
-    expect(text).toContain("created KODARE.md");
-    expect(text).toContain("changed by hand");
-    // An existing file without Kodare's block is not touched either (its change is previewed in its section).
-    const plain = file("my own CLAUDE.md", { kind: "notInstalled" });
-    const again = deps(file("K", { kind: "upToDate" }), plain, true);
-    await onProjectOpen("p1", again.d);
-    expect(plain.write).not.toHaveBeenCalled();
-  });
-
-  it("creates nothing into an AI workspace that cannot be used, and says why", async () => {
-    const k = file(null, { kind: "notInstalled" });
-    const { d, notify } = deps(k, file(null, { kind: "notInstalled" }), true);
-    d.aiwsStatus = async () => aiws({ state: "missing" });
-    await onProjectOpen("p1", d);
-    expect(k.write).not.toHaveBeenCalled();
-    expect(notify.mock.calls[0]![0]).toContain("the AI workspace workspace does not exist yet");
-  });
-
-  it("a read that fails is not announced at open (the view says why), never thrown", async () => {
-    const k = file("K", { kind: "upToDate" });
-    k.read = vi.fn(async () => {
-      throw new Error("no permission");
-    });
-    const { d, notify } = deps(k, file("C", { kind: "upToDate" }), false);
-    await onProjectOpen("p1", d);
-    expect(notify).not.toHaveBeenCalled();
-    d.aiwsStatus = async () => {
-      throw new Error("gone");
-    };
-    await onProjectOpen("p1", d);
-    expect(notify).not.toHaveBeenCalled();
-    const status = await integrationStatus("p1", { ...d, aiwsStatus: async () => aiws() });
-    expect(status.kodareMd).toEqual({ kind: "error", message: "no permission" });
-  });
-});
-
-describe("the integration status (AC-M8-07)", () => {
-  it("names each state; another project's AI workspace is a conflict; a newer Kodare's part is left alone", async () => {
-    const names = { kodareMd: ".kodare/KODARE.md", claudeMd: ".claude/CLAUDE.md" };
-    const status = await integrationStatus("p1", {
-      aiwsStatus: async () =>
-        aiws({ owner: { kind: "other", projectId: "x", projectRoot: "/q", name: "q" } }),
-      kodareMd: file("K", { kind: "newer", installed: 9 }),
-      claudeMd: file("C", { kind: "malformed", reason: "no end marker" }),
-    });
-    expect(attention(status, names)).toEqual([
-      "the AI workspace workspace is used by another project (q)",
-      ".claude/CLAUDE.md: Kodare's markers are broken (no end marker)",
-    ]);
+    // Changes are previewed where they are made: opening a project writes nothing.
+    for (const file of [d.kodareMd, ...Object.values(d.agentMd)])
+      expect(file.write).not.toHaveBeenCalled();
+    if (d.rules) expect(d.rules.write).not.toHaveBeenCalled();
   });
 });

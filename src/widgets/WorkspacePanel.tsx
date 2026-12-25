@@ -1,40 +1,22 @@
-// The left panel's Workspace tab (REQ-WS-01..04): the visible widgets in the configured order, each a collapsible
-// section (WidgetFrame). The order and visibility follow the project's settings live (AC-M9-05, D-109). + Add widget
-// at the end lists the widgets not shown and puts the chosen one last (TASK-000109, DEC-000051): with ⋯ › Remove and
-// Move up / down, the Workspace is arranged where it is, not in Settings.
-import { useRef, useState } from "react";
-import { useStore } from "zustand";
-import { createStore } from "zustand/vanilla";
-import { DEFAULT_WIDGETS } from "../state/settingsStore";
-import type { ProjectSettingsState } from "../state/projectSettingsStore";
-import { NO_TASKS, tasksAvailable } from "../state/tasks";
-import {
-  isOwnTab,
-  shownWidgets,
-  TAB_WIDGETS,
-  WIDGET_SUMMARY,
-  type WidgetDefinition,
-} from "./registry";
-import type { WidgetId, WidgetSetting } from "../ipc/types";
-import type { ViewId } from "../state/documents";
+import { useMemo, useRef, type ReactNode } from "react";
+import { useAgent } from "../state/agents";
+import { useKeptScroll } from "../ui/useKept";
+import { shownWidgets, WIDGET_INFO, widgetsOf, type WidgetDefinition } from "./registry";
+import type { WidgetId } from "../ipc/types";
 import { WidgetFrame } from "./WidgetFrame";
-import type { WorkspaceServices } from "./WorkspaceHost";
-import { showWidget, widgetMenuActions } from "./headerMenu";
-import { ContextMenu } from "../ui/ContextMenu";
+import { hasOwnTab } from "./leftTabs";
+import { openersOf, useConfiguredWidgets, type WorkspaceServices } from "./WorkspaceHost";
+import { AbsentWidget, useAbsentWidgets, useAddedWidgets } from "./absentWidgets";
+import { showWidget, widgetMenuActions, type WidgetsChange } from "./headerMenu";
+import { MenuButton } from "../ui/MenuButton";
 
-export interface WorkspacePanelProps {
+interface WorkspacePanelProps {
   projectId: string;
   services: WorkspaceServices;
-  /** Ids of collapsed widgets (project.json). */
   collapsed: readonly string[];
-  /** The panel is on screen (active project, Workspace tab, panel open). */
   shown: boolean;
   onCollapse(widget: string, collapsed: boolean): void;
-  /** Widgets shown elsewhere (in left-panel tabs of their own, F14-04). */
-  exclude?: readonly WidgetId[];
 }
-
-const NO_PROJECTS = createStore<ProjectSettingsState>(() => ({ byProject: {} }));
 
 export function WorkspacePanel({
   projectId,
@@ -42,48 +24,46 @@ export function WorkspacePanel({
   collapsed,
   shown,
   onCollapse,
-  exclude = [],
 }: WorkspacePanelProps) {
-  const global = useStore(services.settings, (s) => s.settings?.workspace.widgets);
-  const own = useStore(
-    services.projectSettings ?? NO_PROJECTS,
-    (s) => s.byProject[projectId]?.settings?.workspace.widgets,
-  );
-  const configured = own ?? global;
-  // The Tasks widget shows only while the AI workspace has a `tasks/` folder (T-TASK-d).
-  const tasksShown = useStore(services.tasks?.store ?? NO_TASKS, (s) =>
-    services.tasks ? tasksAvailable(s, projectId) : true,
-  );
-  const list = configured ?? DEFAULT_WIDGETS;
-  const widgets = shownWidgets(list, services.widgets).filter(
-    (w) => !exclude.includes(w.id) && (w.id !== "tasks" || tasksShown),
-  );
-  const openView = services.openView
-    ? (view: ViewId) => services.openView!(projectId, view)
-    : undefined;
+  const list = useConfiguredWidgets(services, projectId);
+  const agent = useAgent(projectId);
+  const known = useMemo(() => widgetsOf(services.widgets, agent), [services.widgets, agent]);
+  const chosen = shownWidgets(list, known).filter((w) => !hasOwnTab(w.id));
+  const [added, addByHand] = useAddedWidgets(projectId);
+  const absent = useAbsentWidgets(projectId, chosen);
+  const isAway = (w: WidgetDefinition) => absent.includes(w.id) && !added.includes(w.id);
+  const widgets = chosen.filter((w) => !isAway(w));
+  const away = shown
+    ? chosen
+        .filter(isAway)
+        .map((w) => <AbsentWidget key={w.id} projectId={projectId} definition={w} />)
+    : null;
+  const openers = openersOf(services, projectId);
   const writeWidgets = services.writeWidgets
-    ? (next: readonly WidgetSetting[]) => void services.writeWidgets!(projectId, next)
+    ? (change: WidgetsChange) => void services.writeWidgets!(projectId, change)
     : undefined;
-  // The Workspace's widgets that are not shown (those in tabs of their own are chosen at the tab row's ⌄).
-  const addable = services.widgets.filter(
-    (w) =>
-      !exclude.includes(w.id) &&
-      !TAB_WIDGETS.includes(w.id) &&
-      !isOwnTab(w.id) &&
-      !list.some((x) => x.id === w.id && x.visible),
-  );
+  const addable = known.filter((w) => !hasOwnTab(w.id) && !widgets.some((x) => x.id === w.id));
   const add = writeWidgets ? (
-    <AddWidget addable={addable} onAdd={(id) => writeWidgets(showWidget(list, id))} />
+    <AddWidget
+      agent={agent.name}
+      addable={addable}
+      onAdd={(id) => {
+        addByHand(id);
+        // One that was away is in the list already.
+        if (!chosen.some((w) => w.id === id)) writeWidgets((now) => showWidget(now, id));
+      }}
+    />
   ) : null;
   if (widgets.length === 0)
     return (
       <div className="widgets__empty">
-        <p>No widgets in the Workspace.</p>
+        <p>No widgets</p>
         {add}
+        {away}
       </div>
     );
   return (
-    <div className="widgets">
+    <WidgetList projectId={projectId}>
       {widgets.map((definition, k) => (
         <WidgetFrame
           key={definition.id}
@@ -92,75 +72,60 @@ export function WorkspacePanel({
           collapsed={collapsed.includes(definition.id)}
           shown={shown}
           onCollapse={(c) => onCollapse(definition.id, c)}
-          openFile={(path) => services.openFile(projectId, path)}
-          openView={openView}
-          // The header menu (T-INV-52): Move swaps with the widget shown before or after it.
+          {...openers}
           menu={widgetMenuActions({
             projectId,
-            id: definition.id,
-            configured: list,
+            definition,
             neighbours: {
               before: widgets[k - 1]?.id ?? null,
               after: widgets[k + 1]?.id ?? null,
             },
-            openView,
+            openers,
             writeWidgets,
           })}
-          openDiff={
-            services.openDiff
-              ? (path, options) => services.openDiff!(projectId, path, options)
-              : undefined
-          }
         />
       ))}
       {add}
+      {away}
+    </WidgetList>
+  );
+}
+
+function WidgetList({ projectId, children }: { projectId: string; children: ReactNode }) {
+  const list = useRef<HTMLDivElement>(null);
+  useKeptScroll(projectId, "workspace.scroll", list);
+  return (
+    <div ref={list} className="widgets">
+      {children}
     </div>
   );
 }
 
-/** + Add widget and its menu: each widget not shown, with a line on what it shows. None left: nothing. */
 function AddWidget({
+  agent,
   addable,
   onAdd,
 }: {
+  agent: string;
   addable: readonly WidgetDefinition[];
   onAdd(id: WidgetId): void;
 }) {
-  const button = useRef<HTMLButtonElement>(null);
-  const [open, setOpen] = useState<{ x: number; y: number; keyboard: boolean } | null>(null);
   if (addable.length === 0) return null;
   return (
-    <>
-      <button
-        ref={button}
-        type="button"
-        className="widgets__add"
-        aria-haspopup="menu"
-        aria-expanded={open !== null}
-        onClick={(e) => {
-          const r = e.currentTarget.getBoundingClientRect();
-          // `detail` is 0 for Enter / Space (no pointer click).
-          setOpen(open ? null : { x: r.left, y: r.bottom, keyboard: e.detail === 0 });
-        }}
-      >
-        + Add widget
-      </button>
-      {open && (
-        <ContextMenu
-          x={open.x}
-          y={open.y}
-          label="Add widget"
-          items={addable.map((w) => ({
-            label: w.title,
-            detail: WIDGET_SUMMARY[w.id],
-            onSelect: () => onAdd(w.id),
-          }))}
-          onClose={() => {
-            setOpen(null);
-            if (open.keyboard) button.current?.focus();
-          }}
-        />
-      )}
-    </>
+    <MenuButton
+      kind="quiet"
+      className="widgets__add"
+      menu="Add widget"
+      items={addable.map((w) => {
+        const { summary } = WIDGET_INFO[w.id];
+        return {
+          label: w.title,
+          detail: typeof summary === "string" ? summary : summary(agent),
+          onSelect: () => onAdd(w.id),
+        };
+      })}
+    >
+      + Add widget
+    </MenuButton>
   );
 }

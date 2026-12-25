@@ -1,16 +1,7 @@
-//! Explorer exclude globs (`explorer.exclude`, REQ-EXP-04; semantics D-027).
-//!
-//! - A pattern without `/` matches an entry's **name** at any depth (`node_modules`, `*.log`).
-//! - A pattern with `/` matches the **path relative to the root** (`docs/build`, `src/**/*.snap`); a leading `/`
-//!   only anchors (it is dropped).
-//! - A trailing `/` restricts the pattern to directories (`build/`).
-//! - `*` and `?` never cross `/`; `**` does. Matching is case-sensitive (Linux file names are).
-//! - An entry is excluded when it or any of its parent directories matches, so everything below an excluded
-//!   directory is excluded too.
-//! - "Directory" means a directory or a link to one inside the root; a link pointing outside the root is never
-//!   resolved, so only name/path patterns without a trailing `/` match it.
-//! - `settings.rs` drops invalid patterns and bounds the list (500 patterns of ≤ 500 characters) with a notice; if
-//!   compiling a set still fails, nothing is excluded (with a notice).
+//! Explorer exclude globs (`explorer.exclude`). A pattern without `/` matches a name at any depth,
+//! one with `/` the path from the root (a leading `/` only anchors); a trailing `/` means folders
+//! only. `*` and `?` never cross `/`, `**` does. What lies below an excluded folder is excluded
+//! too. A link that leads outside the root is never resolved, so it does not count as a folder.
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -19,7 +10,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 
-/// Compiled exclude patterns.
+use crate::sync::lock;
+
 #[derive(Debug)]
 pub struct Exclude {
     name_any: GlobSet,
@@ -29,7 +21,7 @@ pub struct Exclude {
     empty: bool,
 }
 
-/// Why a pattern cannot be used, for the settings notice.
+/// For the settings notice.
 pub fn check_pattern(pattern: &str) -> Result<(), String> {
     compile(split(pattern).0)
         .map(|_| ())
@@ -54,19 +46,18 @@ fn compile(pattern: &str) -> Result<Glob, globset::Error> {
 }
 
 impl Exclude {
-    /// Compiles `patterns`; unusable ones are skipped (settings reports them, see [`check_pattern`]).
+    /// Unusable ones are skipped; settings reports them.
     pub fn new<S: AsRef<str>>(patterns: &[S]) -> Self {
         Self::build(patterns).0
     }
 
-    /// Why the patterns cannot be used together (a set too large or complex to build), if so; settings reports it
-    /// instead of excluding nothing silently (F-M3-S-09).
+    /// Why they cannot be used together (a set too large to build): reported instead of silently
+    /// excluding nothing.
     pub fn problem<S: AsRef<str>>(patterns: &[S]) -> Option<String> {
         compiled(patterns).1.clone()
     }
 
-    /// `patterns` compiled once per distinct list (T-M4-05): every listing and search reads the settings again, so a
-    /// changed exclude list applies at once, but the same list is not compiled again.
+    /// Compiled once per distinct list: every listing and search reads the settings again.
     pub fn shared<S: AsRef<str>>(patterns: &[S]) -> Arc<Self> {
         Arc::clone(&compiled(patterns).0)
     }
@@ -86,7 +77,7 @@ impl Exclude {
                 continue;
             }
             let Ok(glob) = compile(p) else { continue };
-            // Anchored by a slash anywhere but at the end → path pattern; else name pattern.
+            // Anchored by a slash anywhere but at the end: a path pattern; else a name pattern.
             let by_path = raw.trim_end_matches('/').contains('/');
             let i = usize::from(by_path) * 2 + usize::from(dir_only);
             sets[i].add(glob);
@@ -99,8 +90,7 @@ impl Exclude {
                 GlobSet::empty()
             })
         });
-        // One set that cannot be built empties them all, so what is excluded is all or nothing, as the notice says
-        // (F-T-M4-05-11).
+        // One set that cannot be built empties them all: all or nothing, as the notice says.
         if problem.is_some() {
             let none = Exclude {
                 name_any: GlobSet::empty(),
@@ -125,7 +115,7 @@ impl Exclude {
         self.empty
     }
 
-    /// Whether `rel` (relative to the root; `is_dir` says what it is) or any directory above it is excluded.
+    /// `rel` or any directory above it. `is_dir` says what `rel` is.
     pub fn is_excluded(&self, rel: &Path, is_dir: bool) -> bool {
         if self.empty {
             return false;
@@ -155,20 +145,20 @@ impl Exclude {
     }
 }
 
-/// Compiled pattern lists by their patterns; a few are kept (one per project's effective list, typically).
+/// By their patterns; a few are kept.
 type Compiled = Arc<(Arc<Exclude>, Option<String>)>;
 static COMPILED: LazyLock<Mutex<HashMap<Vec<String>, Compiled>>> = LazyLock::new(Default::default);
 const KEPT_LISTS: usize = 16;
 
 fn compiled<S: AsRef<str>>(patterns: &[S]) -> Compiled {
     let key: Vec<String> = patterns.iter().map(|p| p.as_ref().to_owned()).collect();
-    if let Some(hit) = COMPILED.lock().expect("exclude cache poisoned").get(&key) {
+    if let Some(hit) = lock(&COMPILED).get(&key) {
         return Arc::clone(hit);
     }
-    // Compiled outside the lock: a large list must not hold up other listings.
+    // Outside the lock: a large list must not hold up other listings.
     let (exclude, problem) = Exclude::build(&key);
     let value: Compiled = Arc::new((Arc::new(exclude), problem));
-    let mut cache = COMPILED.lock().expect("exclude cache poisoned");
+    let mut cache = lock(&COMPILED);
     if cache.len() >= KEPT_LISTS {
         cache.clear();
     }

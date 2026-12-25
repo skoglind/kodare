@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Writes Kodare's signed apt repository (T-INV-24, PLAT-04, DEC-000013):
+# Writes Kodare's signed apt repository:
 #
 #   build/apt-repo.sh [--keep <n>] <deb dir> <out dir>
 #
@@ -7,25 +7,23 @@
 # `dists/` repository with one suite and one component (sources line: URIs https://kodare.app/apt/, Suites stable,
 # Components main):
 #
-#   <out dir>/dists/stable/main/binary-<arch>/Packages, Packages.gz   the newest <n> versions per architecture
+#   <out dir>/dists/stable/main/binary-<arch>/Packages, Packages.gz   the newest <n> versions per architecture (default 5)
 #   <out dir>/dists/stable/Release, InRelease, Release.gpg            signed (clear-signed and detached, SHA512)
 #   <out dir>/kodare.asc                                              the public key (armoured; apt's Signed-By)
 #   <out dir>/kodare.sources                                          the deb822 sources file for users
 #
-# The packages are not copied. Each one's Filename is pool/v<v>/<file>, relative to the repository base as apt
-# requires (it takes no absolute URLs there); the site answers /apt/pool/:tag/:file with a 302 to
-# https://github.com/skoglind/kodare/releases/download/:tag/:file, the asset of the GitHub release of tag v<v> (the
-# release workflow writes that rule to the site's _redirects). apt follows the redirect and GitHub's own; it checks
-# each package's SHA256 from the signed Packages, so the .deb files need no signature of their own.
-# The newest <n> versions are listed (default 5), so `apt install kodare=<version>` reaches the older ones.
+# The packages are not copied. apt takes no absolute URLs, so each Filename is pool/v<v>/<file>, and the site answers
+# /apt/pool/:tag/:file with a 302 to https://github.com/skoglind/kodare/releases/download/:tag/:file, the asset of the
+# GitHub release (the release workflow writes that rule to the site's _redirects). apt checks each package's SHA256 from
+# the signed Packages, so the .deb files need no signature of their own.
 #
-# The key is the dnf repository's (DEC-000013): RPM_SIGN_KEY (fingerprint, key ID or user ID of a secret key in the
-# GnuPG keyring) is required; RPM_SIGN_PASSPHRASE_FILE, when set, is a file with the key's passphrase (CI); otherwise
-# gpg-agent asks for it. Needs dpkg-deb (dpkg), gpg, gpgv, gzip and coreutils.
+# The key is the dnf repository's: RPM_SIGN_KEY (fingerprint, key ID or user ID of a secret key in the GnuPG keyring) is
+# required; RPM_SIGN_PASSPHRASE_FILE, when set, is a file with the key's passphrase (CI); otherwise gpg-agent asks for
+# it. Needs dpkg-deb (dpkg), gpg, gpgv, gzip and coreutils.
 set -euo pipefail
 
 usage() {
-  sed -n '3,4p' "$0" | sed 's/^# *//' >&2
+  sed -n '4p' "$0" | sed 's/^# *//' >&2
   exit 2
 }
 key=${RPM_SIGN_KEY:?RPM_SIGN_KEY must name the signing key}
@@ -62,7 +60,7 @@ for arch in "${archs[@]}"; do
   dir=$dist/$component/binary-$arch
   mkdir -p "$dir"
   : >"$dir/Packages"
-  # Newest first by version (sort -V on the file names), at most $keep of them.
+  # Newest first by version (sort -V on the file names).
   mapfile -t files < <(find "$src" -maxdepth 1 -name "kodare_*_$arch.deb" -printf '%f\n' | sort -rV | head -n "$keep")
   for f in "${files[@]}"; do
     v=${f#kodare_}
@@ -103,7 +101,7 @@ gpg --batch --yes --local-user "$key" "${extra[@]}" --digest-algo SHA512 --clear
   "$dist/Release"
 gpg --batch --yes --local-user "$key" "${extra[@]}" --digest-algo SHA512 --armor --detach-sign \
   --output "$dist/Release.gpg" "$dist/Release"
-# Checked the way apt checks them: gpgv against a keyring of only the public key.
+# As apt checks them: gpgv against a keyring of only the public key.
 gpgv --quiet --keyring "$tmp/kodare.kbx" "$dist/InRelease" 2>/dev/null || { echo "InRelease: signature check failed" >&2; exit 1; }
 gpgv --quiet --keyring "$tmp/kodare.kbx" "$dist/Release.gpg" "$dist/Release" 2>/dev/null ||
   { echo "Release.gpg: signature check failed" >&2; exit 1; }

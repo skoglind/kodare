@@ -1,4 +1,3 @@
-// Task checkboxes toggled from the preview.
 import { describe, expect, it } from "vitest";
 import { toggleTask } from "./tasks";
 
@@ -10,6 +9,11 @@ describe("toggleTask", () => {
     expect(toggleTask(text, 4)).toBe(text.replace("* [X] nested", "* [ ] nested"));
     expect(toggleTask(text, 5)).toBe(text.replace("1. [ ] numbered", "1. [x] numbered"));
     expect(toggleTask(text, 6)).toBe(text.replace("> - [ ] quoted", "> - [x] quoted"));
+  });
+
+  it("counts a lone CR as a line end, as the preview does", () => {
+    expect(toggleTask("a\r- [ ] x\n- [ ] y", 1)).toBe("a\r- [x] x\n- [ ] y");
+    expect(toggleTask("a\r- [ ] x\n- [ ] y", 2)).toBe("a\r- [ ] x\n- [x] y");
   });
 
   it("answers null where there is no task, and keeps CRLF line ends", () => {

@@ -1,0 +1,463 @@
+{
+  "questions": [
+    {
+      "id": "single",
+      "header": "Single",
+      "prompt": "One?",
+      "type": "single",
+      "allow_other": true,
+      "options": [
+        {
+          "id": "json",
+          "label": "JSON"
+        },
+        {
+          "id": "csv",
+          "label": "CSV"
+        }
+      ]
+    },
+    {
+      "id": "closed",
+      "header": "Closed",
+      "prompt": "One of these?",
+      "type": "single",
+      "allow_other": false,
+      "options": [
+        {
+          "id": "json",
+          "label": "JSON"
+        },
+        {
+          "id": "csv",
+          "label": "CSV"
+        }
+      ]
+    },
+    {
+      "id": "spare",
+      "header": "Spare",
+      "prompt": "One, if you like?",
+      "type": "single",
+      "required": false,
+      "allow_other": true,
+      "options": [
+        {
+          "id": "json",
+          "label": "JSON"
+        },
+        {
+          "id": "csv",
+          "label": "CSV"
+        }
+      ]
+    },
+    {
+      "id": "several",
+      "header": "Several",
+      "prompt": "Two or three?",
+      "type": "multiple",
+      "allow_other": true,
+      "min_select": 2,
+      "max_select": 3,
+      "options": [
+        {
+          "id": "a",
+          "label": "A"
+        },
+        {
+          "id": "b",
+          "label": "B"
+        },
+        {
+          "id": "c",
+          "label": "C"
+        },
+        {
+          "id": "d",
+          "label": "D"
+        }
+      ]
+    },
+    {
+      "id": "some",
+      "header": "Some",
+      "prompt": "Two, if any?",
+      "type": "multiple",
+      "required": false,
+      "allow_other": false,
+      "min_select": 2,
+      "max_select": 2,
+      "options": [
+        {
+          "id": "a",
+          "label": "A"
+        },
+        {
+          "id": "b",
+          "label": "B"
+        },
+        {
+          "id": "c",
+          "label": "C"
+        }
+      ]
+    },
+    {
+      "id": "yes_no",
+      "header": "Yes or no",
+      "prompt": "Yes?",
+      "type": "yes_no"
+    },
+    {
+      "id": "line",
+      "header": "Line",
+      "prompt": "One line?",
+      "type": "text",
+      "multiline": false,
+      "max_length": 10
+    },
+    {
+      "id": "lines",
+      "header": "Lines",
+      "prompt": "Some lines?",
+      "type": "text",
+      "required": false,
+      "multiline": true,
+      "max_length": 10
+    }
+  ],
+  "cases": [
+    {
+      "name": "a required question that is left alone",
+      "question": "single",
+      "answer": null,
+      "ok": false
+    },
+    {
+      "name": "an optional question that is left alone",
+      "question": "spare",
+      "answer": null,
+      "ok": true
+    },
+    {
+      "name": "one option",
+      "question": "single",
+      "answer": {
+        "option_ids": ["json"]
+      },
+      "ok": true
+    },
+    {
+      "name": "the user's own answer",
+      "question": "single",
+      "answer": {
+        "other_text": "YAML"
+      },
+      "ok": true
+    },
+    {
+      "name": "an own answer of spaces",
+      "question": "single",
+      "answer": {
+        "other_text": "  "
+      },
+      "ok": false
+    },
+    {
+      "name": "an option and an own answer to a single choice",
+      "question": "single",
+      "answer": {
+        "option_ids": ["json"],
+        "other_text": "YAML"
+      },
+      "ok": false
+    },
+    {
+      "name": "the same where the question is optional",
+      "question": "spare",
+      "answer": {
+        "option_ids": ["json"],
+        "other_text": "YAML"
+      },
+      "ok": false
+    },
+    {
+      "name": "two options of a single choice",
+      "question": "single",
+      "answer": {
+        "option_ids": ["json", "csv"]
+      },
+      "ok": false
+    },
+    {
+      "name": "a comment alone, required",
+      "question": "single",
+      "answer": {
+        "comment": "hm"
+      },
+      "ok": false
+    },
+    {
+      "name": "a comment alone, optional",
+      "question": "spare",
+      "answer": {
+        "comment": "hm"
+      },
+      "ok": true
+    },
+    {
+      "name": "too few options",
+      "question": "several",
+      "answer": {
+        "option_ids": ["a"]
+      },
+      "ok": false
+    },
+    {
+      "name": "enough options",
+      "question": "several",
+      "answer": {
+        "option_ids": ["a", "b"]
+      },
+      "ok": true
+    },
+    {
+      "name": "as many options as may be chosen",
+      "question": "several",
+      "answer": {
+        "option_ids": ["a", "b", "c"]
+      },
+      "ok": true
+    },
+    {
+      "name": "too many options",
+      "question": "several",
+      "answer": {
+        "option_ids": ["a", "b", "c", "d"]
+      },
+      "ok": false
+    },
+    {
+      "name": "an own answer alone where several may be chosen",
+      "question": "several",
+      "answer": {
+        "other_text": "e"
+      },
+      "ok": true
+    },
+    {
+      "name": "an own answer with fewer options than asked for",
+      "question": "several",
+      "answer": {
+        "option_ids": ["a"],
+        "other_text": "e"
+      },
+      "ok": true
+    },
+    {
+      "name": "an own answer beside as many options as may be chosen",
+      "question": "several",
+      "answer": {
+        "option_ids": ["a", "b", "c"],
+        "other_text": "e"
+      },
+      "ok": true
+    },
+    {
+      "name": "an own answer beside too many options",
+      "question": "several",
+      "answer": {
+        "option_ids": ["a", "b", "c", "d"],
+        "other_text": "e"
+      },
+      "ok": false
+    },
+    {
+      "name": "too few options where none is needed",
+      "question": "some",
+      "answer": {
+        "option_ids": ["a"]
+      },
+      "ok": false
+    },
+    {
+      "name": "too few options and a comment where none is needed",
+      "question": "some",
+      "answer": {
+        "option_ids": ["a"],
+        "comment": "hm"
+      },
+      "ok": false
+    },
+    {
+      "name": "yes",
+      "question": "yes_no",
+      "answer": {
+        "option_ids": ["yes"]
+      },
+      "ok": true
+    },
+    {
+      "name": "both yes and no",
+      "question": "yes_no",
+      "answer": {
+        "option_ids": ["yes", "no"]
+      },
+      "ok": false
+    },
+    {
+      "name": "a line",
+      "question": "line",
+      "answer": {
+        "text": "r-{date}"
+      },
+      "ok": true
+    },
+    {
+      "name": "a text of spaces",
+      "question": "line",
+      "answer": {
+        "text": "   "
+      },
+      "ok": false
+    },
+    {
+      "name": "a text as long as it may be, in characters",
+      "question": "line",
+      "answer": {
+        "text": [
+          ["å", 9],
+          ["😀", 1]
+        ]
+      },
+      "ok": true
+    },
+    {
+      "name": "a text one character too long",
+      "question": "line",
+      "answer": {
+        "text": [["x", 11]]
+      },
+      "ok": false
+    },
+    {
+      "name": "a line break in a line",
+      "question": "line",
+      "answer": {
+        "text": "a\nb"
+      },
+      "ok": false
+    },
+    {
+      "name": "a line that ends with a line break",
+      "question": "line",
+      "answer": {
+        "text": "a\n"
+      },
+      "ok": true
+    },
+    {
+      "name": "line breaks where they may be",
+      "question": "lines",
+      "answer": {
+        "text": "a\nb"
+      },
+      "ok": true
+    },
+    {
+      "name": "a tab",
+      "question": "line",
+      "answer": {
+        "text": "a\tb"
+      },
+      "ok": true
+    },
+    {
+      "name": "a carriage return",
+      "question": "lines",
+      "answer": {
+        "text": "a\rb"
+      },
+      "ok": false
+    },
+    {
+      "name": "a control character",
+      "question": "line",
+      "answer": {
+        "text": "a\u0007b"
+      },
+      "ok": false
+    },
+    {
+      "name": "DEL",
+      "question": "line",
+      "answer": {
+        "text": "ab"
+      },
+      "ok": false
+    },
+    {
+      "name": "a C1 control character",
+      "question": "line",
+      "answer": {
+        "text": "ab"
+      },
+      "ok": false
+    },
+    {
+      "name": "a control character in an own answer",
+      "question": "single",
+      "answer": {
+        "other_text": "a\u0007b"
+      },
+      "ok": false
+    },
+    {
+      "name": "a control character in a comment",
+      "question": "single",
+      "answer": {
+        "option_ids": ["json"],
+        "comment": "a\u0007b"
+      },
+      "ok": false
+    },
+    {
+      "name": "a comment as long as it may be, in bytes",
+      "question": "single",
+      "answer": {
+        "option_ids": ["json"],
+        "comment": [["å", 8192]]
+      },
+      "ok": true
+    },
+    {
+      "name": "a comment that is too long in bytes",
+      "question": "single",
+      "answer": {
+        "option_ids": ["json"],
+        "comment": [
+          ["å", 8192],
+          ["x", 1]
+        ]
+      },
+      "ok": false
+    },
+    {
+      "name": "an own answer as long as it may be",
+      "question": "single",
+      "answer": {
+        "other_text": [["x", 16384]]
+      },
+      "ok": true
+    },
+    {
+      "name": "an own answer that is too long",
+      "question": "single",
+      "answer": {
+        "other_text": [["x", 16385]]
+      },
+      "ok": false
+    }
+  ]
+}

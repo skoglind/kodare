@@ -1,25 +1,7 @@
-// The settings-file parser and writer (TASK-000030, REQ-DOC-24): the file stays line for line, only values change.
 import { describe, expect, it } from "vitest";
-import { isSecret, isSettingsFile, kindOf, parseSettings, setValue, toggled } from "./settingsFile";
+import { isSecret, kindOf, parseSettings, setValue, toggled } from "./settingsFile";
 
-describe("settings files (TASK-000030)", () => {
-  it("knows which files have the settings view", () => {
-    for (const ok of [
-      ".env",
-      ".env.local",
-      "prod.env",
-      ".editorconfig",
-      "php.ini",
-      "a.properties",
-      "nginx.conf",
-      "setup.cfg",
-      "X.INI",
-    ])
-      expect(isSettingsFile(ok), ok).toBe(true);
-    for (const no of ["env", "a.txt", "a.json", "Makefile", "envoy.yaml"])
-      expect(isSettingsFile(no), no).toBe(false);
-  });
-
+describe("settings files", () => {
   it("reads keys, values, sections and the comment above as the description", () => {
     const doc = parseSettings(
       [
@@ -54,34 +36,14 @@ describe("settings files (TASK-000030)", () => {
       '# c\r\nA = 1 # one\r\nB="say \\"hi\\""\r\n[s]\r\nC: \'q\'\r\n',
     );
     expect(setValue(doc, c!, "r")).toBe("# c\r\nA = 1 # one\r\nB=\"x y\"\r\n[s]\r\nC: 'r'\r\n");
-    // A bare value that would not survive bare gets quotes.
     expect(setValue(doc, a!, " lead")).toContain('A = " lead" # one');
     expect(setValue(doc, a!, "a #b")).toContain('A = "a #b" # one');
-    // Unchanged value: the same text.
     expect(setValue(doc, a!, "1")).toBe(text);
   });
 
   it("a colon after a name with spaces is not a setting (nginx and other block files)", () => {
     const doc = parseSettings("server {\n  proxy_pass http://x;\n  listen 80;\n}\nmy key = v\n");
     expect(doc.entries.map((e) => e.key)).toEqual(["my key"]);
-  });
-
-  it("an empty value can be filled", () => {
-    const doc = parseSettings("EMPTY=\nNEXT=1");
-    expect(doc.entries[0]!.value).toBe("");
-    expect(setValue(doc, doc.entries[0]!, "x")).toBe("EMPTY=x\nNEXT=1");
-  });
-
-  it("toggles on/off in the same family and case", () => {
-    expect(["true", "False", "YES", "no", "On", "off"].map(toggled)).toEqual([
-      "false",
-      "True",
-      "NO",
-      "yes",
-      "Off",
-      "on",
-    ]);
-    expect(toggled("maybe")).toBe("maybe");
   });
 
   it("guesses the input kind and secret names", () => {

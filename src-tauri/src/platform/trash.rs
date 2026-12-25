@@ -1,37 +1,33 @@
-//! `fs_trash` (AC-M3-05): moves an entry to the desktop trash per the freedesktop.org Trash specification 1.0, so
-//! Dolphin and other file managers can restore it (D-029). Never deletes: when no trash on the entry's file system can
-//! be used, the operation fails and the entry stays.
-//!
-//! - The home trash `$XDG_DATA_HOME/Trash` is used when the entry is on the same file system.
-//! - Otherwise the file system's own trash: `$topdir/.Trash/$uid` (only if `.Trash` is a real directory with the
-//!   sticky bit), else `$topdir/.Trash-$uid` (created 0700; refused if it is a link or not ours).
-//! - `info/NAME.trashinfo` is created exclusively first (reserving NAME), then the entry is renamed into `files/NAME`
-//!   without replacing anything; on failure the info file is removed again.
-//! - A file-system trash may lie inside an untrusted repository (a project opened at a drive's top): it, `files/` and
-//!   `info/` must be real directories owned by the user — never links — before anything is created in them
-//!   (F-T-M3-02-01). Names in the trash are shortened when needed (the original name is in `Path=`).
-//!
-//! A link is trashed as the link itself.
+//! Moves an entry to the desktop's trash (freedesktop.org Trash 1.0). Never deletes: when no trash
+//! can be used the entry stays.
+//! - The home trash on the same file system, else the file system's own: `$topdir/.Trash/$uid` when
+//!   `.Trash` is a real folder with the sticky bit, else `$topdir/.Trash-$uid`.
+//! - That one may lie inside an untrusted repository (a project at a drive's top): it, `files/` and
+//!   `info/` must be real folders of the user's, never links, before anything is created in them.
 
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-use crate::error::{AppError, AppResult};
-use crate::fs::guard::{refuse_kodare_dir, resolve_entry, shown};
+use kodare_core::{files, time, xdg};
+
+use crate::error::AppResult;
+use crate::fs::guard::{refuse_kodare_dir, resolve_entry};
+use crate::platform::trash_errors::{no_free_name, no_trash, not_moved, unwritable_trash};
 
 /// Which trash to use.
 pub enum Target<'a> {
-    /// The home trash under `$XDG_DATA_HOME` when on the same file system, else the file system's own trash.
+    /// The home trash when on the same file system, else the file system's own.
     Auto { data_home: &'a Path },
-    /// The trash of the file system whose top directory is this (tests).
+    /// The trash of the file system with this top folder, for the tests.
     Topdir(&'a Path),
 }
 
-/// Moves `rel` of `root` to the trash. `data_home` is `$XDG_DATA_HOME` (absolute).
+/// `data_home` is `$XDG_DATA_HOME`. A link is trashed as the link itself.
 pub fn trash(root: &Path, rel: &Path, data_home: &Path) -> AppResult<()> {
     trash_to(root, rel, Target::Auto { data_home })
 }
@@ -66,7 +62,7 @@ pub fn trash_to(root: &Path, rel: &Path, target: Target<'_>) -> AppResult<()> {
             (dir, relative)
         }
     };
-    let info = trash_info(&info_path, &local_time_now());
+    let info = trash_info(&info_path, &time::local_date_time(SystemTime::now()));
     // `NAME.N.trashinfo` must fit NAME_MAX (255 bytes).
     let mut name = entry.name.as_bytes().to_vec();
     name.truncate(MAX_TRASH_NAME);
@@ -94,9 +90,9 @@ pub fn trash_to(root: &Path, rel: &Path, target: Target<'_>) -> AppResult<()> {
             return Err(unwritable_trash(rel, &trash_dir, e));
         }
         let dest = trash_dir.join("files").join(&candidate);
-        // From the entry's directory opened beneath the root (J16) to the trash (outside it, by its path).
-        // Only the open's EXDEV is an escape: the rename's own EXDEV means another mount (a bind mount of the same
-        // file system), not a path outside the root (PR-A-03).
+        // From the entry's folder opened beneath the root to the trash, by its path. Only the
+        // open's EXDEV is an escape: the rename's own means another mount (a bind mount of the same
+        // file system), not a path outside the root.
         let at = match crate::fs::beneath::open_dir(root, &entry.parent) {
             Ok(at) => at,
             Err(e) => {
@@ -104,12 +100,11 @@ pub fn trash_to(root: &Path, rel: &Path, target: Target<'_>) -> AppResult<()> {
                 return Err(crate::fs::guard::beneath_error(rel, e));
             }
         };
-        let moved = crate::fs::beneath::rename_at(
+        let moved = crate::fs::beneath::move_new(
             at.as_fd(),
             &entry.name,
             crate::fs::beneath::cwd(),
             dest.as_os_str(),
-            true,
         );
         match moved {
             Ok(()) => return Ok(()),
@@ -125,82 +120,26 @@ pub fn trash_to(root: &Path, rel: &Path, target: Target<'_>) -> AppResult<()> {
     Err(no_free_name(rel))
 }
 
-// What failed, each naming the entry once, first, as "<path>: <reason>; nothing was deleted": the notice around it
-// ("Could not move a.md to the trash: …") names the operation and drops the leading path when it names the entry
-// itself (F-T-M4-07-02).
-
-/// The file system's own trash cannot be used.
-pub(crate) fn no_trash(rel: &Path, e: std::io::Error) -> AppError {
-    AppError::Io(format!(
-        "{}: no usable trash on its file system ({e}); nothing was deleted",
-        shown(rel)
-    ))
-}
-
-/// The trash's record of the entry (`info/NAME.trashinfo`) could not be written; the trash folder is named, not the
-/// record (whose name repeats the entry's).
-pub(crate) fn unwritable_trash(rel: &Path, trash_dir: &Path, e: std::io::Error) -> AppError {
-    AppError::Io(format!(
-        "{}: the trash {} cannot be written ({e}); nothing was deleted",
-        shown(rel),
-        trash_dir.display()
-    ))
-}
-
-/// The move into the trash failed (another mount, no permission).
-pub(crate) fn not_moved(rel: &Path, e: std::io::Error) -> AppError {
-    AppError::Io(format!("{}: {e}; nothing was deleted", shown(rel)))
-}
-
-pub(crate) fn no_free_name(rel: &Path) -> AppError {
-    AppError::Io(format!(
-        "{}: no free name in the trash; nothing was deleted",
-        shown(rel)
-    ))
-}
-
-/// Longest name used inside the trash (room for `.NNNNN.trashinfo`).
+/// Leaves room for `.NNNNN.trashinfo`.
 const MAX_TRASH_NAME: usize = 230;
 
-/// `$XDG_DATA_HOME` (absolute), else `$HOME/.local/share`; the host's in a Flatpak (`crate::xdg::base_var`), so a file
-/// goes to the user's own trash, not one inside `~/.var/app` (TASK-000045).
+/// `$XDG_DATA_HOME`, else `~/.local/share`.
 pub fn data_home() -> Option<PathBuf> {
-    crate::xdg::base_var("XDG_DATA_HOME")
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|h| h.join(".local/share"))
-        })
+    xdg::base_dir("XDG_DATA_HOME", &[".local", "share"])
 }
 
 /// The home trash is the user's own: links there (dotfile setups) are followed.
 fn ensure_home_trash(dir: &Path) -> std::io::Result<()> {
-    let mut b = std::fs::DirBuilder::new();
-    b.recursive(true).mode(0o700);
-    b.create(dir.join("files"))?;
-    b.create(dir.join("info"))
+    files::create_private_dir(&dir.join("files"))?;
+    files::create_private_dir(&dir.join("info"))
 }
 
-/// A file-system trash directory and its `files/` and `info/`: each created (0700) if missing, else required to be a
-/// real directory owned by `uid` — checked before anything inside is touched.
-fn ensure_strict_trash(dir: &Path, uid: u32) -> std::io::Result<()> {
+/// The folder and its `files/` and `info/`: created 0700 if missing, else required to be a real
+/// folder of this user's, whatever its mode, before anything inside is touched.
+fn ensure_strict_trash(dir: &Path) -> std::io::Result<()> {
     for d in [dir.to_path_buf(), dir.join("files"), dir.join("info")] {
-        match std::fs::symlink_metadata(&d) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let mut b = std::fs::DirBuilder::new();
-                b.mode(0o700);
-                match b.create(&d) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            Err(e) => return Err(e),
-        }
-        if !is_own_real_dir(&d, uid) {
+        files::create_private_dir(&d)?;
+        if !is_own_real_dir(&d) {
             return Err(std::io::Error::other(format!(
                 "{} is not a directory owned by you",
                 d.display()
@@ -214,7 +153,7 @@ fn same_device(path: &Path, dev: u64) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.dev() == dev)
 }
 
-/// The top directory of the file system holding `dir` (canonical).
+/// Of the file system holding `dir` (canonical).
 fn topdir(dir: &Path, dev: u64) -> PathBuf {
     let mut top = dir.to_path_buf();
     while let Some(parent) = top.parent() {
@@ -226,8 +165,7 @@ fn topdir(dir: &Path, dev: u64) -> PathBuf {
     top
 }
 
-/// The trash of the file system whose top directory is `top`: `.Trash/$uid` when `.Trash` is a real sticky
-/// directory, else `.Trash-$uid`.
+/// `top`: the top folder of the file system.
 pub fn topdir_trash(top: &Path) -> std::io::Result<PathBuf> {
     // SAFETY: getuid never fails.
     let uid = unsafe { libc::getuid() };
@@ -235,50 +173,22 @@ pub fn topdir_trash(top: &Path) -> std::io::Result<PathBuf> {
     if let Ok(m) = std::fs::symlink_metadata(&shared) {
         if m.is_dir() && m.mode() & 0o1000 != 0 {
             let dir = shared.join(uid.to_string());
-            if ensure_strict_trash(&dir, uid).is_ok() {
+            if ensure_strict_trash(&dir).is_ok() {
                 return Ok(dir);
             }
         }
     }
     let own = top.join(format!(".Trash-{uid}"));
-    ensure_strict_trash(&own, uid)?;
+    ensure_strict_trash(&own)?;
     Ok(own)
 }
 
-fn is_own_real_dir(dir: &Path, uid: u32) -> bool {
-    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == uid)
+fn is_own_real_dir(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && files::is_own(&m, 0))
 }
 
-/// The `.trashinfo` content: `Path` percent-encoded (bytes outside the unreserved set and `/`), local time.
+/// `Path` percent-encoded, but for the unreserved set and `/`; local time.
 pub fn trash_info(path: &Path, deletion_date: &str) -> String {
-    let mut encoded = String::new();
-    for &b in path.as_os_str().as_bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) {
-            encoded.push(b as char);
-        } else {
-            encoded.push_str(&format!("%{b:02X}"));
-        }
-    }
+    let encoded = crate::percent::encode(path.as_os_str().as_bytes(), |_, _| false);
     format!("[Trash Info]\nPath={encoded}\nDeletionDate={deletion_date}\n")
-}
-
-/// Local time as `YYYY-MM-DDThh:mm:ss`.
-fn local_time_now() -> String {
-    // SAFETY: time(NULL) and localtime_r with valid pointers.
-    unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&now, &mut tm).is_null() {
-            return "1970-01-01T00:00:00".into();
-        }
-        format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-            tm.tm_year + 1900,
-            tm.tm_mon + 1,
-            tm.tm_mday,
-            tm.tm_hour,
-            tm.tm_min,
-            tm.tm_sec
-        )
-    }
 }

@@ -1,21 +1,12 @@
-//! Desktop notifications on Windows (TASK-000132): toast notifications (`Windows.UI.Notifications`, WinRT) shown
-//! under Kodare's AppUserModelID (`platform::app_id`), silent (`<audio silent="true"/>`); Focus assist (do not
-//! disturb) applies as for any app. A click on a toast while Kodare runs calls its `on_click` (the toast's
-//! `Activated` event), so it opens the decision as on Linux.
-//!
-//! An unpackaged app's toasts need its id known to the shell: the installer's Start menu shortcut carries it, and
-//! Kodare also registers it for the user (`HKCU\Software\Classes\AppUserModelId\app.kodare.Kodare`, `DisplayName`
-//! "Kodare") before the first toast, so a portable copy or a development build shows its toasts too.
-//!
-//! Not on Windows: a click on a toast in the notification centre after Kodare has quit does nothing (that needs a COM
-//! activator registered for the app). The text given here is already plain with `&`, `<` and `>` escaped
-//! (`decisions/notify.rs`), which is what the toast's XML needs; a stray `&` is escaped here.
-//!
-//! Not run on Windows yet (built and checked without it).
+//! Toast notifications under Kodare's AppUserModelID, which an unpackaged app must make known to
+//! the shell: the installer's shortcut carries it, and Kodare registers it for the user before the
+//! first toast, for a portable copy. A click after Kodare has quit does nothing: that needs a
+//! registered COM activator. No toast has been tried on Windows.
 
+use kodare_core::sync::lock;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, Once, PoisonError};
+use std::sync::{Mutex, Once};
 
 use windows::core::HSTRING;
 use windows::Data::Xml::Dom::XmlDocument;
@@ -24,14 +15,13 @@ use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 
 use super::win::wide;
 
-/// How many shown toasts are kept alive (their click handlers with them); older ones are let go (the notification
-/// centre keeps only a few per app anyway).
+/// Shown toasts kept alive, with their click handlers.
 const KEEP: usize = 64;
 
-/// The toasts shown, newest last: a toast's `Activated` handler lives as long as its object.
+/// Newest last: a toast's `Activated` handler lives as long as its object.
 static SHOWN: Mutex<VecDeque<ToastNotification>> = Mutex::new(VecDeque::new());
 
-/// The text of a toast's XML element: `<` and `>` escaped, and `&` unless it starts an entity the caller already wrote.
+/// Escapes `<` and `>`, and `&` unless it starts an entity the caller already wrote.
 pub fn xml_text(text: &str) -> String {
     const ENTITIES: [&str; 5] = ["&amp;", "&lt;", "&gt;", "&quot;", "&apos;"];
     let mut out = String::with_capacity(text.len());
@@ -47,7 +37,7 @@ pub fn xml_text(text: &str) -> String {
     out
 }
 
-/// The toast's XML: the summary as its title, the body's lines below it, no sound.
+/// The summary as its title, the body's lines below it, no sound.
 pub fn toast_xml(summary: &str, body: &str) -> String {
     let lines: String = body
         .lines()
@@ -62,7 +52,7 @@ pub fn toast_xml(summary: &str, body: &str) -> String {
     )
 }
 
-/// Registers the AppUserModelID for the user's shell (see the module); once per process, best effort.
+/// Once per process, best effort.
 fn register_app_id() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -86,15 +76,15 @@ fn register_app_id() {
     });
 }
 
-/// Shows toasts; one counter for their ids.
+/// One counter for the ids.
 #[derive(Default)]
 pub struct Notifier {
     next: AtomicU32,
 }
 
 impl Notifier {
-    /// Shows one notification; its id (a counter). `on_click` is called when the user clicks it while Kodare runs.
-    /// The error says why it could not be shown.
+    /// Returns the notification's id. `on_click` is called while Kodare runs. The error says why it
+    /// could not be shown.
     pub fn send(
         &self,
         summary: &str,
@@ -125,7 +115,7 @@ fn show(
     }))?;
     ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(crate::identity::APP_ID))?
         .Show(&toast)?;
-    let mut shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut shown = lock(&SHOWN);
     if shown.len() >= KEEP {
         shown.pop_front();
     }
@@ -142,11 +132,8 @@ mod tests {
         assert_eq!(xml_text("a &amp; b &lt;c&gt;"), "a &amp; b &lt;c&gt;");
         assert_eq!(xml_text("R&D <x>"), "R&amp;D &lt;x&gt;");
         assert_eq!(xml_text("bell\u{7}"), "bell");
-        let xml = toast_xml(
-            "DEC-000012 needs your decision",
-            "Pick one\nin kodare\n\nthird\nfourth",
-        );
-        assert!(xml.contains("<text>DEC-000012 needs your decision</text><text>Pick one</text><text>in kodare</text></binding>"), "{xml}");
+        let xml = toast_xml("DEC-000012 is open", "Pick one\nin kodare\n\nthird\nfourth");
+        assert!(xml.contains("<text>DEC-000012 is open</text><text>Pick one</text><text>in kodare</text></binding>"), "{xml}");
         assert!(xml.contains("<audio silent=\"true\"/>"));
         assert!(!xml.contains("third"));
     }

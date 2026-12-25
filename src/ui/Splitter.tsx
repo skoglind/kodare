@@ -5,36 +5,26 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 
-/** One arrow key's step, and with Shift (T-INV-46, UX-12). */
-export const KEY_STEP = 16;
-export const KEY_STEP_LARGE = 64;
+const KEY_STEP = 16;
+const KEY_STEP_LARGE = 64;
 
-export interface SplitterProps {
-  /** "vertical" separates columns (drag left/right); "horizontal" separates rows (drag up/down). */
+interface SplitterProps {
+  /** "vertical" separates columns, "horizontal" rows. */
   orientation: "vertical" | "horizontal";
   label: string;
-  /** Called once when a drag starts. */
   onDragStart(): void;
-  /** Pointer movement since the drag started, in CSS pixels. */
+  /** Since the drag started, in CSS pixels. */
   onDrag(dx: number, dy: number): void;
   className?: string;
-  /** Enter or a double click: the boundary back at its default place (a collapsed panel shown again). */
   onReset?(): void;
-  /** Where the boundary is, in percent of the area it divides (aria-valuenow of a focusable separator). */
+  /** In percent of the area it divides. */
   valueNow?: number;
 }
 
 /**
- * A drag handle that reports movement relative to where the drag started. Callers compute sizes from the layout
- * captured in onDragStart, so the result never depends on intermediate updates (see src/state/layout.ts).
- *
- * Moves are tracked on `window` for the whole gesture, so the gesture survives re-renders that restyle the handle
- * (e.g. a panel collapsing mid-drag turns its splitter into an edge handle). Callers must keep one Splitter
- * instance per boundary; unmounting ends the gesture.
- *
- * From the keyboard (T-INV-46, UX-12, D-271) it is one tab stop: the arrow keys across it move it by KEY_STEP px
- * (Shift: KEY_STEP_LARGE), each press a drag of its own — so a side panel moved below its minimum collapses and an
- * edge handle's arrow opens its panel, as with the pointer; Enter (and a double click) puts it back at its default.
+ * Callers compute sizes from the layout captured in onDragStart and keep one Splitter per boundary:
+ * the gesture is tracked on `window` and survives re-renders that restyle the handle, not an
+ * unmount.
  */
 export function Splitter({
   orientation,
@@ -58,7 +48,7 @@ export function Splitter({
     const x0 = e.clientX;
     const y0 = e.clientY;
     const move = (ev: PointerEvent) => {
-      // A move without the primary button means the release was missed (e.g. lost focus): end the gesture.
+      // The release was missed (e.g. lost focus).
       if ((ev.buttons & 1) === 0) return stop();
       onDragRef.current(ev.clientX - x0, ev.clientY - y0);
     };

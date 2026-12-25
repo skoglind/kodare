@@ -1,0 +1,277 @@
+{
+  "screens": [
+    {
+      "name": "folder trust, numbered",
+      "in": " Do you trust the files in this folder?\n\n ❯ 1. Yes, proceed\n   2. No, exit\n\n Enter to confirm · Esc to exit",
+      "asks": true
+    },
+    { "name": "the prompt", "in": "> type here\n? for shortcuts", "asks": false },
+    {
+      "name": "folder trust of 2.1.332, no numbers",
+      "in": " Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source\n project, or work from your team). If not, take a moment to review what's in this folder first.\n Claude Code'll be able to read, edit, and execute files here.\n Security guide\n ❯ No, exit\n   Yes, I trust this folder\n Enter to confirm · Esc to cancel",
+      "asks": true
+    },
+    {
+      "name": "folder trust of 2.1.358, its footer in lower case",
+      "in": " Trust this folder?\n\n /box/project\n\n Files here can run code without asking. Learn more: https://code.claude.com/docs/en/permissions\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel",
+      "asks": true
+    },
+    {
+      "name": "an MCP server's form, on a field",
+      "in": "  MCP server “elicit” requests your input\n  Which colour?\n  ❯ * Colour: Type something…\n    Accept    Decline\n  Esc to cancel · ↑/↓ to navigate · Backspace to unset",
+      "asks": true
+    },
+    {
+      "name": "the question tool",
+      "in": "Pick one?\n❯ 1. Alpha\n     first\n  2. Beta\n     second\n  3. Type something.\n  4. Chat about this\nEnter to select · ↑/↓ to navigate · Esc to cancel",
+      "asks": true
+    },
+    {
+      "name": "idle, with a draft",
+      "in": "● OK\n✻ Cogitated for 0s · done 12:03\n────────────────\n❯ half a prompt\n────────────────\n  ⏸ manual mode on · ? for shortcuts",
+      "asks": false
+    },
+    {
+      "name": "busy",
+      "in": "❯ DOLONG\n· Warping…\n────────────────\n❯\n────────────────\n  ⏸ plan mode on (shift+tab to cycle) · esc to interrupt",
+      "asks": false
+    },
+    {
+      "name": "Claude's own numbered answer that ends in a question",
+      "in": "● State: TASK-000009 in progress, branch main.\n  Next steps:\n  1. Run the full suite.\n  2. Tag the release.\n  Do you want me to continue with TASK-000009, or something else? (y/n)\n\n╭──────────────────────────────╮\n│ >                            │\n╰──────────────────────────────╯\n  ? for shortcuts",
+      "asks": false
+    },
+    { "name": "no-break spaces around the choices", "in": " ❯ 1. Yes\n  2. No", "asks": true },
+    { "name": "an empty screen", "in": "", "asks": false, "empty": false },
+    {
+      "name": "Copilot CLI: a command",
+      "agent": "copilot",
+      "in": "│ Do you want to run this command?\n│\n│ ❯ 1. Yes\n│   2. Yes, and don't ask again for `touch` in this repo (/trial/proj)\n│   3. No, and tell Copilot what to do differently (Esc to stop)\n│\n│ ↑/↓ to navigate · enter to select · esc to cancel\n╰────────────",
+      "asks": true,
+      "empty": false
+    },
+    {
+      "name": "Copilot CLI: a question of its own",
+      "agent": "copilot",
+      "in": "────────────\n Copilot needs information.\n Red or blue?\n Colour:\n ❯ Red\n   Blue\n   Other (type your answer)\n ↑/↓ select · enter accept · ctrl+d decline · esc cancel\n────────────",
+      "asks": true
+    },
+    {
+      "name": "Copilot CLI: the prompt beside the sidebar",
+      "agent": "copilot",
+      "in": "                    │ /trial/proj [⎇ main%]\n  ●  hello in second │╻▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄\n  ●  hello in second │┃\n  ●  hello in second │╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n  ●  hello in second │ ← use sidebar",
+      "asks": false,
+      "empty": true
+    },
+    {
+      "name": "Copilot CLI: a draft",
+      "agent": "copilot",
+      "in": " /trial/proj [⎇ main%]\n╻▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄\n┃ some text\n╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n Interactive · Manual Approval · @ files/sessions · # issues",
+      "asks": false,
+      "empty": false
+    },
+    {
+      "name": "Copilot CLI: a question over an earlier prompt",
+      "agent": "copilot",
+      "in": " /trial/proj [⎇ main%]\n╻▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄\n┃\n╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n ← open sidebar · Interactive · Manual Approval · / commands · ? help\n│ Do you want to run this command?\n│\n│ ❯ 1. Yes\n│   2. Yes, and don't ask again for `touch` in this repo (/trial/proj)\n│   3. No, and tell Copilot what to do differently (Esc to stop)\n│\n│ ↑/↓ to navigate · enter to select · esc to cancel\n╰────────────\n╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+      "asks": true
+    },
+    {
+      "name": "Copilot CLI, no colours: the prompt",
+      "agent": "copilot",
+      "in": " /box/project\n────────────────────\n❯\n────────────────────\n ← open sidebar · Interactive · Manual Approval · / commands · ? help",
+      "asks": false,
+      "empty": true
+    },
+    {
+      "name": "Copilot CLI, no colours: a draft",
+      "agent": "copilot",
+      "in": " /box/project\n────────────────────\n❯ some text\n────────────────────\n Interactive",
+      "asks": false,
+      "empty": false
+    },
+    {
+      "name": "Copilot CLI, no colours: the list of a question",
+      "agent": "copilot",
+      "in": " /box/project\n────────────────────\n ❯ Red\n   Blue\n────────────────────\n",
+      "asks": true
+    },
+    {
+      "name": "Antigravity CLI: a command",
+      "agent": "antigravity",
+      "in": "────────────────────────\n> DOTOUCH\n\n● Ran (touch made) (ctrl+o to expand)\n\nCommand\n────────────────────────────────────────\n\nRequesting permission for:\n   touch made\n\nRun this command?\n> 1. Yes, run command\n  2. Yes, and always allow in this conversation for commands that start with 'touch made'\n  4. No, cancel\n\n  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command",
+      "asks": true,
+      "empty": false
+    },
+    {
+      "name": "Antigravity CLI: a new folder",
+      "agent": "antigravity",
+      "in": "Accessing workspace:\n\n/tmp/project\n\nDo you trust the contents of this project?\n\n> Yes, I trust this folder\n  No, exit\n\n  ↑/↓ Navigate · enter Confirm",
+      "asks": true,
+      "empty": false
+    },
+    {
+      "name": "Antigravity CLI: a menu under the prompt takes the keys",
+      "agent": "antigravity",
+      "in": "────────────────────────\n> hello there\n\n  OK\n\n────────────────────────────────────────\n>\n────────────────────────────────────────\nSwitch Model\n\n  Search:\n\n> Gemini 4 Neon     (current · 512K)\n  Gemini 4 Carbon\n\nKeyboard: ↑/↓ Navigate  ←/→ Effort  enter Select  esc Go Back",
+      "asks": true
+    },
+    {
+      "name": "Antigravity CLI: the prompt with its own line below",
+      "agent": "antigravity",
+      "in": "────────────────────────\n> hello there\n\n  OK\n\n────────────────────────────────────────\n>\n────────────────────────────────────────\n? for shortcuts        Gemini 4 Neon · high",
+      "asks": false,
+      "empty": true
+    },
+    {
+      "name": "Antigravity CLI: a draft",
+      "agent": "antigravity",
+      "in": "────────────────────────\n> hello there\n\n  OK\n\n────────────────────────────────────────\n> half a te\n────────────────────────────────────────",
+      "asks": false,
+      "empty": false
+    },
+    {
+      "name": "empty",
+      "in": "x\n ────────────────────────────────────────\n ❯ \n ────────────────────────────────────────\n  ⏵⏵ auto",
+      "empty": true
+    },
+    {
+      "name": "a draft whose first line is empty",
+      "in": "x\n ────────────────────────────────────────\n ❯ \n   more\n ────────────────────────────────────────",
+      "empty": false
+    },
+    {
+      "name": "a greyed suggestion is text",
+      "in": "x\n ────────────────────────────────────────\n ❯ Try \"fix lint errors\"\n ────────────────────────────────────────",
+      "empty": false
+    },
+    {
+      "name": "13 lines",
+      "in": " ────────────────────────────────────────\n ❯\n\n\n\n\n\n\n\n\n\n\n\n ────────────────────────────────────────",
+      "empty": false
+    },
+    {
+      "name": "the last prompt counts",
+      "in": " ────────────────────────────────────────\n ❯ \n ────────────────────────────────────────\n ❯ more\n ────────────────────────────────────────",
+      "empty": false
+    },
+    {
+      "name": "Antigravity CLI: its shell mode",
+      "agent": "antigravity",
+      "in": "────────────────────────\n> hello there\n\n  OK\n\n────────────────────────────────────────\n!\n────────────────────────────────────────",
+      "empty": false
+    }
+  ],
+  "classifyInput": [
+    { "name": "a letter", "in": "a", "out": "draft" },
+    { "name": "text and Enter", "in": "hello\r", "out": "submit" },
+    { "name": "Shift+Enter: a new line in the prompt", "in": "\u001b\r", "out": "draft" },
+    { "name": "Enter inside a paste", "in": "\u001b[200~a\rb\r", "out": "draft" },
+    { "name": "a paste and Enter", "in": "\u001b[200~ab\u001b[201~\r", "out": "submit" },
+    { "name": "focus in", "in": "\u001b[I", "out": "none" },
+    { "name": "mouse", "in": "\u001b[<0;10;5M", "out": "none" },
+    { "name": "mouse, X10, a line break among its bytes", "in": "\u001b[M \n!", "out": "none" },
+    {
+      "name": "a colour, ended by ST",
+      "in": "\u001b]11;rgb:0000/0000/0000\u001b\\",
+      "out": "none"
+    },
+    { "name": "focus and a letter", "in": "\u001b[Ia", "out": "draft" },
+    {
+      "name": "Codex: what sends its prompt is not known",
+      "agent": "codex",
+      "in": "fix it\r",
+      "out": "draft"
+    },
+    {
+      "name": "Copilot CLI: a new line does not",
+      "agent": "copilot",
+      "in": "fix it\n",
+      "out": "draft"
+    }
+  ],
+  "submitConfirmed": [
+    {
+      "name": "a prompt",
+      "in": { "idle": false, "claude": { "state": "busy", "event": "UserPromptSubmit" } },
+      "out": true
+    },
+    {
+      "name": "a tool call says nothing when busy",
+      "in": { "idle": false, "claude": "busy" },
+      "out": false
+    },
+    {
+      "name": "not at the same time",
+      "in": { "idle": false, "claude": { "state": "busy", "event": "UserPromptSubmit", "at": 0 } },
+      "out": false
+    },
+    { "name": "any event when idle", "in": { "idle": true, "claude": "busy" }, "out": true },
+    {
+      "name": "not the end of the session",
+      "in": { "idle": true, "claude": "ended" },
+      "out": false
+    },
+    {
+      "name": "another Claude Code",
+      "in": {
+        "idle": true,
+        "claude": { "state": "unknown", "event": "UserPromptSubmit", "unhooked": true }
+      },
+      "out": false
+    }
+  ],
+  "lineDir": [
+    { "name": "three down", "in": { "cwd": "src/my dir/x" }, "out": "../../../workspace/worklog" },
+    { "name": "a sibling", "in": { "cwd": "workspace/notes" }, "out": "../worklog" },
+    { "name": "itself", "in": { "cwd": "workspace/worklog" }, "out": "." },
+    {
+      "name": "a name that begins the same",
+      "in": { "cwd": "workspaces" },
+      "out": "../workspace/worklog"
+    },
+    {
+      "name": "an absolute folder",
+      "in": { "dir": "/home/u/ai/worklog", "cwd": "src" },
+      "out": "/home/u/ai/worklog"
+    },
+    { "name": "not below the root", "in": { "cwd": "/elsewhere" }, "out": "workspace/worklog" },
+    { "name": "a cwd with ..", "in": { "cwd": "../x" }, "out": "workspace/worklog" }
+  ],
+  "sendable": [
+    { "in": "/compact", "out": true },
+    { "in": "/model a\nb", "out": false },
+    { "in": "hello", "out": false },
+    { "in": "/effort \u001b[2J", "out": false },
+    { "in": "/compact\n", "out": false },
+    { "in": "/limit-reset", "out": false }
+  ],
+  "tellable": [
+    { "in": "Kodare: go on", "out": true },
+    { "in": "kodare: x", "out": false },
+    { "in": "Kodare: a\nb", "out": false },
+    { "in": "Kodare: a\u001bb", "out": false }
+  ],
+  "typeable": [
+    { "name": "the standard folder", "in": ".kodare/worklog", "out": true },
+    {
+      "name": "the standard folder, from below the root",
+      "in": "../../.kodare/worklog",
+      "out": true
+    },
+    { "in": "", "out": false },
+    { "in": "/home/u/my notes/worklog", "out": false },
+    { "in": "a/../b", "out": false },
+    { "in": "a\n", "out": false },
+    { "in": "-a", "out": false }
+  ],
+  "promptable": [
+    { "in": "Read .kodare/prompts/init.md and follow it.", "out": true },
+    { "in": "/clear", "out": false },
+    { "in": "!rm -rf ~", "out": false },
+    { "in": "a\nb", "out": false },
+    { "in": "a\u001b[2J", "out": false },
+    { "in": "ab", "out": false },
+    { "name": "4001 long", "in": "", "repeat": 4001, "out": false }
+  ]
+}

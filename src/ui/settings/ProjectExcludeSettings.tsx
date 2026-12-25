@@ -1,59 +1,44 @@
-// Settings › Project › Files and search (T-INV-76, SET-07, D-198, DEC-000040 `files_search`): the project's own
-// `explorer.exclude` patterns, which extend the global list. They describe the repository, so they are shareable: a project that sets them nowhere
-// gets them in `.kodare/config.json` (committed with the project); a list `.kodare/settings.json` sets stays there and
-// wins over config.json's (Q2, D-147). Saved when the field is left, against the files as last read; an emptied field
-// removes the key from the file that holds it.
+// The patterns describe the repository, so they go in the shareable `.kodare/config.json`; a list
+// `.kodare/settings.json` sets stays there and wins. An emptied field removes the key from the file
+// that holds it.
 import { useStore } from "zustand";
-import { failedMessage, Field, lines, type OnState, type SaveState } from "./GeneralSettings";
+import {
+  createProjectAutosave,
+  Field,
+  lines,
+  type OnState,
+  type SaveState,
+  withState,
+} from "./fields";
 import type { ProjectSettingsServices } from "./ProjectSettings";
 
-/** Where the save's outcome is said (SET-03): apart from the Global tab's `explorer.exclude`. */
-export const PROJECT_EXCLUDE_AT = "project:explorer.exclude";
+/** Where the save's outcome is said. */
+const PROJECT_EXCLUDE_AT = "project:explorer.exclude";
 
 export function ProjectExcludeSettings({
   projectId,
   services,
-  global,
   onState,
 }: {
   projectId: string;
   services: ProjectSettingsServices;
-  /** The global patterns, which apply too (shown, not edited here). */
-  global: readonly string[];
   onState: OnState;
 }) {
   const shared = useStore(services.store, (s) => s.byProject[projectId]?.shared ?? null);
   if (!shared) return null;
-  // An older backend sends no list (an IPC sample predating SET-07): nothing set.
+  // An older backend sends no list: nothing set.
   const own = shared.exclude ?? [];
-  const save = async (text: string): Promise<SaveState> => {
+  const write = createProjectAutosave(services, projectId);
+  const save = (text: string): Promise<SaveState> => {
     const patterns = lines(text);
-    onState({ kind: "saving" }, PROJECT_EXCLUDE_AT);
-    let state: SaveState;
-    try {
-      await services.write(
-        projectId,
-        [{ key: "explorer.exclude", value: patterns.length > 0 ? patterns : null }],
-        services.store.getState().byProject[projectId]?.version ?? null,
-      );
-      state = { kind: "saved" };
-    } catch (e) {
-      state = { kind: "failed", message: failedMessage(e) };
-    }
-    onState(state, PROJECT_EXCLUDE_AT);
-    return state;
+    return withState(onState, PROJECT_EXCLUDE_AT, () =>
+      write("explorer.exclude", patterns.length > 0 ? patterns : null),
+    );
   };
-  // DEC-000051: the global list is shown read-only in the row above (TASK-000112), no "Now: …" sentence (where the
-  // value comes from is in Advanced › Where each value comes from).
   return (
     <Field
-      label="Excluded patterns in this project"
-      hint={global.length > 0 ? "One glob per line, added to the ones above" : "One glob per line"}
-      more={
-        "Excluded from the Files tab, search and Ctrl+P like the global patterns (Global › Files), in addition " +
-        "to them. Shared with the project in .kodare/config.json unless this machine sets its own in " +
-        ".kodare/settings.json."
-      }
+      label="Excluded files"
+      hint="One glob per line, such as *.log"
       multiline
       at={PROJECT_EXCLUDE_AT}
       value={own.join("\n")}

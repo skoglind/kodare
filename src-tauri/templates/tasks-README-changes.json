@@ -1,0 +1,106 @@
+[
+  {
+    "version": 5,
+    "rewritten": [
+      "the introduction's words about the Tasks tab, the widget and the window",
+      "`## Rules in short`: now `## Rules`, much shorter",
+      "`## Files` with its table, and `## A task file`",
+      "`## Statuses` as a table: now one paragraph",
+      "`## The command` with its list of commands and options: `kodare-task --help` says it"
+    ]
+  },
+  {
+    "version": 6,
+    "changes": [
+      {
+        "from": "is archived to `archive/<year>/` after the days set in Settings)",
+        "to": "is archived to `archive/<year>/` after 30 days)"
+      }
+    ]
+  },
+  {
+    "version": 7,
+    "changes": [
+      {
+        "from": "- Never reorder the backlog (the user's priority); `new --top` only for urgent work the user asked for.",
+        "to": "- Never reorder the backlog (the user's priority) unless the user lets you: then `move` does it. `new --top` only for\n  urgent work the user asked for."
+      },
+      {
+        "at": "after that rule",
+        "added": "- What the command refuses is the user's setting (tasks in progress, changing a task in review, `move`): tell the user,\n  never work around it."
+      }
+    ]
+  },
+  {
+    "version": 8,
+    "changes": [
+      {
+        "from": "Kodare creates this file when it is missing and never changes it.",
+        "to": "Kodare creates this file when it is missing and changes it only when the user asks."
+      },
+      {
+        "at": "in `## Rules`, before the rule about reordering the backlog",
+        "added": "- A line `Kodare: TASK-… sent back` means the user reviewed that task and wants changes: read the last lines of its log\n  with `kodare-task show` and go on with it."
+      }
+    ]
+  },
+  {
+    "version": 9,
+    "changes": [
+      {
+        "at": "before `## A draft for `new``",
+        "added": "## Two tasks with one number\n\nWhen two branches made the same one, `validate` names the next free one. In this folder (`backlog.yaml`: keep either):\n\n```bash\ngit show :3:./TASK-000003.md | sed s/TASK-000003/TASK-000004/g > TASK-000004.md\ngit checkout --ours TASK-000003.md\ngit add TASK-00000[34].md\n```"
+      }
+    ]
+  },
+  {
+    "version": 10,
+    "changes": [
+      {
+        "from": "The folder is found from `--dir`, else `$KODARE_PROJECT`, else\n`$KODARE_AIWS/tasks`.",
+        "to": "`kodare-task --help` says how the folder is found."
+      }
+    ]
+  },
+  {
+    "version": 11,
+    "changes": [
+      {
+        "at": "in `## Rules`, after the rule about a task sent back",
+        "added": "- A line `Kodare: TASK-… moved to …` means the user set that status: work on it only while `in_progress`."
+      },
+      {
+        "from": "means the user reviewed that task and wants changes: read the last lines of its log with `kodare-task show` and go on with it.",
+        "to": "means the user wants changes: read the last lines of its log with `kodare-task show` and go on with it."
+      }
+    ]
+  },
+  {
+    "version": 12,
+    "changes": [
+      {
+        "from": "`start` refuses beyond the project's limit of tasks in progress.",
+        "to": "`start` refuses beyond the user's limit of tasks in progress. It is per agent: the main\n  session and each parallel agent have their own (3 per agent and 5 at work: up to 15 at the same time). Start a\n  parallel agent's task with `--agent <its worktree>`."
+      },
+      {
+        "from": "- What the command refuses is the user's setting (tasks in progress, changing a task in review, `move`): tell the user,\n  never work around it.",
+        "to": "- What the command refuses is the user's setting: tell the user, never work around it."
+      },
+      {
+        "from": "to any status; that is logged as `user`.",
+        "to": "to any status."
+      },
+      {
+        "from": "Task files have no fields of your own; a `## ` line inside\nthe description starts a section, so use `###` there.",
+        "to": "In the description use `###`, as `## `\nstarts a section."
+      },
+      {
+        "from": "- Every piece of planned work and every follow-up you find becomes a task",
+        "to": "- Planned work and every follow-up you find become tasks"
+      },
+      {
+        "removed": "`kodare-task --help` says how the folder is found."
+      }
+    ]
+  }
+]

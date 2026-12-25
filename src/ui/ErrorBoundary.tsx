@@ -1,8 +1,3 @@
-// Error boundaries (T-INV-08, STAB-01): a render exception shows an error card in the area that threw — the window,
-// a panel, a document view, the statusbar, a widget — instead of React unmounting the whole page. The card offers
-// "Reload" (the area is drawn anew) and "Copy diagnostics" (the same show-then-copy dialog as About Kodare, D-154);
-// the error and its component stack go to the local log first, so the copied text contains them. The stores live
-// outside React, so the close flow keeps working: the window's boundary keeps the close questions beside its card.
 import {
   Component,
   createContext,
@@ -14,31 +9,24 @@ import {
 import { describe } from "../diagnostics";
 import type { CloseFlowStoreApi } from "../state/closeFlow";
 import { CloseDialog } from "./CloseDialog";
-import { DialogButton, DialogCard } from "./common/DialogCard";
+import { Button } from "./common/Button";
+import { DialogCard } from "./common/DialogCard";
 import { DiagnosticsDialog, type DiagnosticsServices } from "./DiagnosticsDialog";
 
-/** What the boundaries need from the composition root (src/main.tsx); without it (tests) nothing is logged. */
 export interface CrashServices {
-  /** Writes to Kodare's local log (best effort). */
   log(message: string): void;
-  /** "Copy diagnostics"; absent where the window cannot gather the report (the Decision Inbox window). */
+  /** Absent where the window cannot gather the report. */
   diagnostics?: DiagnosticsServices;
 }
 
 export const CrashHost = createContext<CrashServices | null>(null);
 
-export interface ErrorBoundaryProps {
-  /** What stopped, as the card names it: "The Explorer", "Documents", "The window". */
+interface ErrorBoundaryProps {
   area: string;
-  /** "card": a card in the middle of the area (the window, panels, views); "line": one line (statusbar, widget). */
   look?: "card" | "line";
-  /** The reload button's text: "Reload" (widgets keep their "Retry", AC-M9-06). */
   reloadLabel?: string;
-  /** More text on the card: what Reload does where that matters (the window). */
   note?: ReactNode;
-  /** Shown beside the card only, outside what threw: the window's close questions. */
   alongside?: ReactNode;
-  /** Classes on the line (`look="line"`) or on the card's centring host. */
   className?: string;
   children?: ReactNode;
 }
@@ -49,7 +37,6 @@ interface BoundaryState {
   attempt: number;
 }
 
-/** The first line of the error, for the card (the whole text goes to the log). */
 const headline = (e: unknown): string =>
   e instanceof Error ? e.message || e.name : describe(e).split("\n")[0]!;
 
@@ -116,14 +103,8 @@ function CrashCard({
         <span className="crash-line__text" title={error}>
           {title}: {error}
         </span>
-        <button type="button" className="crash-line__button" onClick={onReload}>
-          {reloadLabel}
-        </button>
-        {diagnostics && (
-          <button type="button" className="crash-line__button" onClick={open}>
-            Copy diagnostics
-          </button>
-        )}
+        <Button onClick={onReload}>{reloadLabel}</Button>
+        {diagnostics && <Button onClick={open}>Copy diagnostics</Button>}
         {dialog}
       </div>
     );
@@ -136,37 +117,24 @@ function CrashCard({
         title={title}
         actions={
           <>
-            <DialogButton kind="accent" onClick={onReload}>
+            <Button kind="primary" onClick={onReload}>
               {reloadLabel}
-            </DialogButton>
-            {diagnostics && (
-              <DialogButton kind="neutral" onClick={open}>
-                Copy diagnostics
-              </DialogButton>
-            )}
+            </Button>
+            {diagnostics && <Button onClick={open}>Copy diagnostics</Button>}
           </>
         }
       >
         <p className="crash-card__error">{error}</p>
         {note && <p>{note}</p>}
-        <p>
-          {diagnostics
-            ? "The error is in Kodare's local log; Copy diagnostics shows what to add to a bug report."
-            : "The error is in Kodare's local log."}
-        </p>
       </DialogCard>
       {dialog}
     </div>
   );
 }
 
-const WINDOW_NOTE =
-  "Reload draws the window again; the terminals start anew, so a program running in them ends. Closing the window still asks about unsaved documents first.";
+const WINDOW_NOTE = "Reload ends the programs running in the terminals.";
 
-/**
- * The main window's root boundary: its card fills the window, and the close questions stay beside it — the close
- * flow runs from the stores, so the window's close button still asks about unsaved documents and running jobs.
- */
+/** The close flow runs from the stores, so its questions still work beside the window's card. */
 export function WindowBoundary({
   closeFlow,
   children,

@@ -1,12 +1,10 @@
-// CSV for the table view (REQ-DOC-09, AC-M3-24): RFC 4180 — fields separated by a delimiter, records by CRLF or LF
-// (a lone CR too), quoted fields with `""` for a quote and embedded delimiters and line breaks. Lenient where the RFC
-// is strict: a quote inside an unquoted field is kept as text, text after a closing quote is appended, an unclosed
-// quote runs to the end; blank lines are not records (F-T-M3-10-06). Parsing stops after `maxRows` records and keeps
-// at most `maxColumns` fields per record, so a large or very wide file costs only what is shown (F-T-M3-10-03).
+// RFC 4180, lenient: a quote inside an unquoted field is text, text after a closing quote is
+// appended, an unclosed quote runs to the end, a lone CR ends a record; blank lines are not
+// records.
 
 export interface CsvTable {
   rows: string[][];
-  /** Where each record of `rows` starts in the text (a document position, for the scroll position). */
+  /** Where each record of `rows` starts in the text. */
   starts: number[];
   /** More records follow the ones in `rows`. */
   truncated: boolean;
@@ -14,15 +12,12 @@ export interface CsvTable {
   widerThanShown: boolean;
 }
 
-/** Data rows shown in the table view, below the header (AC-M3-24, F-T-M3-10-07). */
+/** Below the header. */
 export const CSV_MAX_ROWS = 5000;
-/** Columns shown in the table view. */
 export const CSV_MAX_COLUMNS = 200;
 
-/** The delimiter a file name suggests: tab for `.tsv` / `.tab`, otherwise a comma. */
-export const delimiterOf = (name: string): string => (/\.(tsv|tab)$/i.test(name) ? "\t" : ",");
+const delimiterOf = (name: string): string => (/\.(tsv|tab)$/i.test(name) ? "\t" : ",");
 
-/** The delimiters the table view knows, in the order it offers them (T-INV-67, DOC-22). */
 export const CSV_DELIMITERS = [
   { delimiter: ",", label: "Comma" },
   { delimiter: ";", label: "Semicolon" },
@@ -30,17 +25,13 @@ export const CSV_DELIMITERS = [
   { delimiter: "|", label: "Pipe" },
 ] as const;
 
-/** Records the delimiter is chosen from: enough to see a pattern, cheap on any file. */
 const SNIFF_RECORDS = 50;
-/** Characters the delimiter is chosen from. */
 const SNIFF_CHARS = 64 * 1024;
 
 /**
- * The delimiter of a CSV file, from its first records (T-INV-67, DOC-22): `,` `;` tab or `|`, quote-aware (a delimiter
- * inside a quoted field does not count). Each candidate splits the sample into records; the one that gives the most
- * records with the same number of fields (more than one) wins — a `;` file whose numbers have decimal commas, as
- * Excel writes it in most European locales, splits evenly by `;` only. A tie, or a single column, keeps what the
- * file name suggests (`delimiterOf`), then the order of `CSV_DELIMITERS`.
+ * The candidate that splits the most records into the same number of fields (more than one) wins: a
+ * `;` file with decimal commas splits evenly by `;` only. A tie, or a single column, keeps what the
+ * file name suggests.
  */
 export function sniffDelimiter(text: string, name: string): string {
   const suggested = delimiterOf(name);
@@ -107,7 +98,6 @@ export function parseCsv(
     const c = text[i]!;
     if (recordStart < 0) recordStart = i;
     if (c === '"' && field === "" && !quoted) {
-      // A quoted field: up to the closing quote; `""` is one quote.
       quoted = true;
       i++;
       for (;;) {
@@ -145,7 +135,6 @@ export function parseCsv(
   return { rows, starts, truncated: false, widerThanShown };
 }
 
-/** Whether anything but line breaks follows position `from`. */
 function hasData(text: string, from: number): boolean {
   for (let i = from; i < text.length; i++) {
     const c = text.charCodeAt(i);

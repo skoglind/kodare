@@ -1,10 +1,5 @@
-// The Explorer panel (REQ-SRCH-01, -03..05; AC-M3-38, -39; D-045): the search field above the tree. A query of 2+
-// characters searches file contents 250 ms after the last keystroke; while it shows results the tree is hidden (it
-// stays mounted, so its expansion and listings survive) and the results take its place as the tree filtered to the
-// folders with hits, one row per hit. Esc or ✕ ends the search; files opened from hits are revealed in the tree.
-// Ctrl+F in the tree and the global `searchInFiles` shortcut (UX-14) focus the field (`data-search-in-files`).
-// The search covers one folder of the project, the whole project by default (TASK-000102): the scope bar below the
-// field shows it while there is a query or a folder is chosen; "Search in folder…" on a folder in the tree sets it.
+// While a search shows its results the tree is hidden but stays mounted, so its expansion and
+// listings survive.
 import {
   memo,
   useCallback,
@@ -15,15 +10,17 @@ import {
   useSyncExternalStore,
   type KeyboardEvent,
 } from "react";
+import { Button } from "../common/Button";
+import { FindToggle } from "../common/FindToggle";
+import { useKept } from "../useKept";
+import { isFlag, isText } from "../../state/keptView";
 import { shownPath } from "../../state/wirePath";
 import { toIpcError } from "../../ipc/errors";
-import type { SearchDone, SearchHit } from "../../ipc/types";
+import type { SearchDone, SearchHit, SearchQuery } from "../../ipc/types";
 import {
   DEBOUNCE_MS,
-  mergeUnsaved,
   runnable,
   searchItems,
-  searchUnsaved,
   snippetParts,
   type SearchItem,
 } from "../../state/search";
@@ -46,24 +43,20 @@ import {
 import { SearchScopeBar } from "./SearchScope";
 
 interface Search {
-  query: string;
-  /** The folder searched ("" = the whole project, TASK-000102). */
+  query: SearchQuery;
+  /** "" = the whole project. */
   scope: string;
   hits: SearchHit[];
   done: SearchDone | null;
   error: string | null;
-  /**
-   * Files open with unsaved changes when the search started, with the hits in their text (T-INV-65, DOC-29): these
-   * replace the disk's hits of those files.
-   */
-  unsaved: ReadonlyMap<string, readonly SearchHit[]>;
+  /** The files that were searched in their unsaved text. */
+  unsaved: ReadonlySet<string>;
 }
 
 const INDENT = 12;
 
 export function ExplorerPanel(props: ExplorerTreeProps) {
   const { projectId, explorer, services } = props;
-  // The AI workspace (T-M5-07): its own node when it is outside the project, a badge on its folder inside.
   const aiwsStatus = useAiwsStatus(services.aiws, projectId);
   const badgePath = insideBadgePath(aiwsStatus);
   const aiwsBadges = useMemo<BadgeMap>(
@@ -73,29 +66,27 @@ export function ExplorerPanel(props: ExplorerTreeProps) {
         : new Map([[badgePath, [{ label: "AI workspace", tone: "plain" } as const]]]),
     [badgePath],
   );
-  // The repository's worktrees (T-UX-02, TASK-000088): their list below the tree, and a badge on each worktree folder
-  // inside it.
   const worktrees = useWorktrees(services.worktrees, projectId);
   const worktreeBadges = useMemo(() => insideBadges(worktrees), [worktrees]);
   const badges = useMemo(
     () => mergeBadges(aiwsBadges, worktreeBadges),
     [aiwsBadges, worktreeBadges],
   );
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useKept(projectId, "search", isText, "");
+  const [matchCase, setMatchCase] = useKept(projectId, "search.case", isFlag, false);
+  const [wholeWord, setWholeWord] = useKept(projectId, "search.word", isFlag, false);
+  const [regex, setRegex] = useKept(projectId, "search.regex", isFlag, false);
   const [search, setSearch] = useState<Search | null>(null);
   const [revealRequest, setRevealRequest] = useState<{ path: string; seq: number } | null>(null);
   const field = useRef<HTMLInputElement>(null);
   // The newest search: older channels are ignored, and its id is cancelled when the search ends.
   const current = useRef<{ gen: number; id: string | null }>({ gen: 0, id: null });
-  const active = runnable(query);
-  // The folder searched, kept per project for the session (TASK-000102).
+  // A search that came back after a restart waits until its project is shown.
+  const active = runnable(query) && (search !== null || (props.active ?? true));
   const scope = useSyncExternalStore(subscribeSearchScopes, () => searchScope(projectId));
   const setScope = useCallback((s: string) => setSearchScope(projectId, s), [projectId]);
-  const listFiles = useCallback(
-    () => services.ipc.fsListFiles(projectId, explorer.showExcluded),
-    [services, projectId, explorer.showExcluded],
-  );
-  // A folder renamed or moved in the tree takes the scope along (the tree tells documents the same way).
+  const listFiles = useCallback(() => services.ipc.fsListFiles(projectId), [services, projectId]);
+  // A folder renamed or moved in the tree takes the scope along.
   const treeServices = useMemo(
     () => ({
       ...services,
@@ -111,8 +102,8 @@ export function ExplorerPanel(props: ExplorerTreeProps) {
   const searchInFolder = useCallback(
     (path: string) => {
       setScope(path);
-      // After the menu has closed: closing it gives the focus back to the tree in a timeout of its own (seen in
-      // WebKitGTK, where the clicked item held the focus), and this one runs after that.
+      // After the menu has closed: closing it gives the focus back to the tree in a timeout of its
+      // own (seen in WebKitGTK), and this one runs after that.
       setTimeout(() => {
         field.current?.focus();
         field.current?.select();
@@ -137,22 +128,23 @@ export function ExplorerPanel(props: ExplorerTreeProps) {
       stop();
       const gen = current.current.gen;
       const mine = () => current.current.gen === gen;
-      // Open documents with unsaved changes are searched in their text, as it is now (DOC-29); those in the scope.
-      const unsaved = searchUnsaved(
-        query,
-        (services.unsavedTexts?.(projectId) ?? []).filter((d) => inScope(d.path, scope)),
+      // Open documents with unsaved changes are searched in their text as it is now.
+      const texts = (services.unsavedTexts?.(projectId) ?? []).filter((d) =>
+        inScope(d.path, scope),
       );
-      setSearch({ query, scope, hits: [], done: null, error: null, unsaved });
+      const asked = { text: query, matchCase, wholeWord, regex };
+      const unsaved = new Set(texts.map((d) => d.path));
+      setSearch({ query: asked, scope, hits: [], done: null, error: null, unsaved });
       services.ipc
         .searchStart(
           projectId,
-          query,
-          explorer.showExcluded,
+          asked,
           {
             onHits: (hits) => mine() && setSearch((s) => s && { ...s, hits: [...s.hits, ...hits] }),
             onDone: (done) => mine() && setSearch((s) => s && { ...s, done }),
           },
           scope,
+          texts,
         )
         .then(
           (id) => {
@@ -163,14 +155,14 @@ export function ExplorerPanel(props: ExplorerTreeProps) {
         );
     }, DEBOUNCE_MS);
     return () => clearTimeout(timer);
+    // The search restarts on its inputs only; `stop` and `services` change identity without
+    // changing what is searched.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, active, scope, explorer.showExcluded, projectId, services]);
+  }, [query, matchCase, wholeWord, regex, active, scope, projectId, services]);
 
-  // The active document's file: its row is selected when visible (D-038, F-M3-R-05).
   const [activePath, setActivePath] = useState<string | null>(null);
   useEffect(() => services.activeFiles?.subscribe(projectId, setActivePath), [services, projectId]);
 
-  // Reveal requests from Ctrl+P (D-038).
   useEffect(
     () =>
       services.reveals?.subscribe(projectId, (path) =>
@@ -179,16 +171,16 @@ export function ExplorerPanel(props: ExplorerTreeProps) {
     [services, projectId],
   );
 
-  // A search still running when the panel goes is cancelled.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  useEffect(() => stop, []);
+  const stopRef = useRef(stop);
+  stopRef.current = stop;
+  useEffect(() => () => stopRef.current(), []);
 
   const clear = () => {
     setQuery("");
     field.current?.focus();
   };
 
-  // Revealed only once the file is known to exist (F-T-M3-11-04).
+  // Revealed only once the file is known to exist.
   const openHit = (hit: SearchHit) => {
     void services.openHit(projectId, hit).then((opened) => {
       if (opened) setRevealRequest((r) => ({ path: hit.path, seq: (r?.seq ?? 0) + 1 }));
@@ -221,15 +213,15 @@ export function ExplorerPanel(props: ExplorerTreeProps) {
           }}
         />
         {query !== "" && (
-          <button
-            type="button"
+          <Button
+            kind="icon"
             className="search-field__clear"
             aria-label="Clear search"
             title="Clear search (Esc)"
             onClick={clear}
           >
-            ✕
-          </button>
+            ×
+          </Button>
         )}
       </div>
       {(query !== "" || scope !== "") && (
@@ -238,7 +230,17 @@ export function ExplorerPanel(props: ExplorerTreeProps) {
           scope={scope}
           onChange={setScope}
           listFiles={listFiles}
-        />
+        >
+          <FindToggle title="Match case" on={matchCase} onChange={setMatchCase}>
+            Aa
+          </FindToggle>
+          <FindToggle title="Whole word" on={wholeWord} onChange={setWholeWord}>
+            <u>ab</u>
+          </FindToggle>
+          <FindToggle title="Regular expression" on={regex} onChange={setRegex}>
+            .*
+          </FindToggle>
+        </SearchScopeBar>
       )}
       <ExplorerTree
         {...props}
@@ -250,9 +252,8 @@ export function ExplorerPanel(props: ExplorerTreeProps) {
         onSearchInFolder={searchInFolder}
         replacement={
           search && (
-            // A new query or folder starts with a fresh selection (F-T-M3-11-08).
             <SearchResults
-              key={`${search.scope}\0${search.query}`}
+              key={JSON.stringify([search.scope, search.query])}
               projectId={projectId}
               search={search}
               onOpen={openHit}
@@ -286,7 +287,7 @@ export function ExplorerPanel(props: ExplorerTreeProps) {
   );
 }
 
-/** One hit row; memoised, so moving the selection re-renders two rows, not all (F-T-M3-11-10). */
+/** Memoised, so moving the selection re-renders two rows, not all. */
 const HitRow = memo(function HitRow({
   id,
   index,
@@ -299,7 +300,7 @@ const HitRow = memo(function HitRow({
   index: number;
   item: Extract<SearchItem, { kind: "hit" }>;
   selected: boolean;
-  /** Found in the unsaved text of the file's open document (T-INV-65). */
+  /** Found in the unsaved text of the file's open document. */
   unsaved: boolean;
   onPick(index: number): void;
 }) {
@@ -328,7 +329,7 @@ const HitRow = memo(function HitRow({
       <span className="search-results__name">{item.name}</span>
       <span className="search-results__line">:{item.hit.line}</span>
       {unsaved && (
-        <span className="search-results__unsaved" aria-hidden="true">
+        <span className="search-results__unsaved tag" aria-hidden="true">
           unsaved
         </span>
       )}
@@ -352,16 +353,13 @@ function SearchResults({
   onOpen(hit: SearchHit): void;
   onClose(): void;
 }) {
-  const hits = useMemo(
-    () => mergeUnsaved(search.hits, search.unsaved),
-    [search.hits, search.unsaved],
-  );
+  const { hits } = search;
   const items = useMemo(() => searchItems(hits), [hits]);
   const hitIndexes = useMemo(
     () => items.flatMap((item, i) => (item.kind === "hit" ? [i] : [])),
     [items],
   );
-  // The selection by hit key (stable while batches arrive); ids and lookups by index (F-T-M3-11-07).
+  // By hit key: stable while batches arrive.
   const [selected, setSelected] = useState<string | null>(null);
   const list = useRef<HTMLDivElement>(null);
   const pointerFocus = useRef(false);
@@ -380,7 +378,7 @@ function SearchResults({
     if (selectedIndex < 0) return;
     list.current
       ?.querySelector(`[data-index="${selectedIndex}"]`)
-      ?.scrollIntoView?.({ block: "nearest" });
+      ?.scrollIntoView({ block: "nearest" });
   }, [selectedIndex]);
 
   const move = (to: number) => {
@@ -419,25 +417,25 @@ function SearchResults({
     }
   };
 
-  const count = `${hits.length.toLocaleString("en-US")} ${hits.length === 1 ? "hit" : "hits"}`;
+  const count = `${hits.length.toLocaleString("en-US")} ${hits.length === 1 ? "match" : "matches"}`;
   const status = search.error
     ? `Could not search: ${search.error}`
     : search.done === null
       ? "Searching…"
-      : search.done.cancelled
-        ? `The search was stopped: ${count} so far.`
-        : hits.length === 0
-          ? "No results"
-          : search.done.limited
-            ? `The search stopped at its limit: ${count} are shown. Refine the query to see the rest.`
-            : count;
-  // Files open with unsaved changes were searched in their tab's text (DOC-29): said once, the rows are marked.
-  const open = search.unsaved.size;
-  const unsavedNote =
-    open === 0 || search.error || search.done === null
-      ? ""
-      : ` ${open === 1 ? "1 open document was" : `${open} open documents were`} searched with ${open === 1 ? "its" : "their"} unsaved changes.`;
-  const notice = search.error || search.done?.limited || search.done?.cancelled;
+      : search.done.tooSlow
+        ? `Stopped, this regular expression is too slow: ${count}`
+        : search.done.cancelled
+          ? `Stopped: ${count}`
+          : hits.length === 0
+            ? "No matches"
+            : search.done.limited
+              ? `First ${count}`
+              : count;
+  const large = search.error ? 0 : (search.done?.tooLarge ?? 0);
+  const left =
+    large === 0 ? "" : ` · ${large === 1 ? "1 file" : `${large} files`} over 5 MB not searched`;
+  const notice =
+    search.error || search.done?.limited || search.done?.tooSlow || search.done?.cancelled;
 
   return (
     <div className="search-results">
@@ -445,7 +443,8 @@ function SearchResults({
         className={`search-results__status${notice ? " search-results__status--notice" : ""}`}
         role="status"
       >
-        {unsavedNote === "" ? status : `${status.replace(/\.?$/, ".")}${unsavedNote}`}
+        {status}
+        {left}
       </p>
       {items.length > 0 && (
         <div
@@ -458,7 +457,7 @@ function SearchResults({
           aria-activedescendant={selectedIndex >= 0 ? idOf(selectedIndex) : undefined}
           onKeyDown={onKeyDown}
           onMouseDown={() => {
-            // Focus from a click selects the clicked hit, not the first one (F-T-M3-11-01).
+            // Focus from a click selects the clicked hit, not the first one.
             pointerFocus.current = true;
             setTimeout(() => (pointerFocus.current = false), 0);
           }}

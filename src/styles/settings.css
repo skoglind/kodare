@@ -1,0 +1,546 @@
+/* No container-type here: its layout containment would make the view the containing block of the modal questions
+   asked in it (position: fixed). */
+.settings {
+  height: 100%;
+  overflow-y: auto;
+  padding: 12px 16px;
+  overflow-wrap: break-word;
+}
+
+.settings code {
+  overflow-wrap: anywhere;
+}
+
+/* `:where` keeps them easy to refine (.settings__keys). */
+.settings :where(input, textarea) {
+  max-width: 100%;
+}
+
+.settings :where(textarea) {
+  padding: 4px 8px;
+  font: inherit;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius);
+}
+
+.settings :where(input, textarea):focus-visible {
+  border-color: var(--accent);
+}
+
+.settings :where(input, textarea):disabled {
+  opacity: 0.5;
+}
+
+/* In a narrow panel the control goes below the label. */
+.settings__row {
+  display: flex;
+  flex-wrap: wrap; /* a save's outcome takes a line of its own */
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 16px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings__row:last-child {
+  border-bottom: none;
+}
+
+.settings__label {
+  display: flex;
+  flex: 1 1 180px;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings__label-line {
+  display: flex;
+  align-items: center;
+}
+
+.settings__hint {
+  color: var(--muted);
+  font-size: var(--size-xs);
+}
+
+.settings__control {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.settings__control :where(input[type="text"], input:not([type]), textarea) {
+  width: 240px;
+}
+
+.settings__control :where(input[type="number"]) {
+  width: 90px;
+}
+
+.settings__sub-head {
+  display: flex;
+  align-items: center;
+}
+
+.settings__sub-head .settings__subtitle {
+  margin: 0;
+}
+
+.settings__sub-head + * {
+  margin-top: 4px;
+}
+
+.settings__row--attention {
+  margin: 6px 0;
+  padding: 7px 10px;
+  border: none;
+  border-left: 3px solid var(--warning);
+  border-radius: var(--radius-m);
+  background: color-mix(in srgb, var(--warning) 8%, transparent);
+}
+
+.settings__title {
+  margin: 0 0 4px;
+  font-size: var(--size-2xl);
+}
+
+/* The section something else led to; seen for a moment, also without movement. */
+.settings__asked {
+  border-radius: var(--radius);
+  animation: settings-asked 2.4s;
+}
+
+.settings__tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin: 8px 0 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+/* No ellipsis: with overflow: hidden WebDriver reads the tab's text as empty. */
+.settings__tab {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: left;
+  padding: 5px 12px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: var(--radius) var(--radius) 0 0;
+  color: var(--muted);
+}
+
+.settings__tab:hover {
+  color: var(--text);
+}
+
+.settings__tab[aria-selected="true"] {
+  margin-bottom: -1px;
+  border-color: var(--border);
+  background: var(--bg);
+  color: var(--text);
+}
+
+.settings__section {
+  margin-top: 16px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.settings__section h3 {
+  margin: 0 0 4px;
+  font-size: var(--size-m);
+}
+
+.settings__group > h3 {
+  font-size: var(--size-l);
+}
+
+.settings__sub,
+.settings__widget {
+  min-width: 0;
+  margin: 8px 0 12px;
+  padding: 8px 12px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-box);
+  background: var(--panel);
+}
+
+.settings__subtitle {
+  margin: 0 0 4px;
+  font-size: var(--size-m);
+}
+
+.settings__widget-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+}
+
+.settings__widget-head .settings__subtitle {
+  flex: none;
+  max-width: 100%;
+  margin: 2px 0;
+}
+
+.settings__widget-head label {
+  cursor: pointer;
+}
+
+.settings__keys-box {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+}
+
+.settings__keys {
+  width: 190px;
+  padding: 3px 20px 3px 8px;
+  font-family: var(--font-mono);
+  cursor: pointer;
+}
+
+.settings__keys-reset {
+  --control-height: 18px;
+  position: absolute;
+  top: 50%;
+  right: 3px;
+  transform: translateY(-50%);
+}
+
+.settings__keys-suggest {
+  margin-left: 6px;
+}
+
+.settings__keys:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.settings__keys--clash {
+  border-color: var(--warning);
+}
+
+.settings__kodare-text {
+  margin: 4px 0 8px;
+}
+
+.settings__section-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.settings__steps {
+  display: flex;
+  flex-direction: column;
+}
+
+.settings__step {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings__step:last-child {
+  border-bottom: none;
+}
+
+.settings__step-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.settings__step-mark {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--accent);
+  border-radius: 50%;
+  color: var(--accent);
+  font-size: var(--size-xs);
+  font-weight: 600;
+}
+
+.settings__step--done .settings__step-mark {
+  border-color: var(--success);
+  background: color-mix(in srgb, var(--success) 15%, transparent);
+  color: var(--success);
+}
+
+.settings__step-line {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  min-width: 0;
+}
+
+.settings__step-title {
+  margin: 0;
+  font-size: inherit;
+  font-weight: 600;
+}
+
+.settings__step-state {
+  min-width: 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.settings__step-head > button {
+  flex: none;
+}
+
+.settings__step-body {
+  margin: 6px 0 0 30px;
+}
+
+.settings__step-body > .settings__kodare-text {
+  margin: 4px 0 8px;
+}
+
+.settings__line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.settings__dialog-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.settings__note {
+  margin: 4px 0;
+  color: var(--muted);
+}
+
+.settings__unseen {
+  margin: 4px 0 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.settings__unseen li {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+}
+
+.settings__widgets {
+  margin: 4px 0 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.settings__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 6px 0;
+}
+
+.settings__status {
+  color: var(--muted);
+}
+
+.settings__row-status {
+  display: block;
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+}
+
+.settings__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 4px 12px;
+  margin: 8px 0 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings__head .settings__tabs {
+  flex: 1 1 auto;
+  margin: 0;
+  border-bottom: none;
+}
+
+/* A part of a subgroup: a smaller heading, no card. */
+.settings__sub.settings__sub--nested {
+  margin: 6px 0 0;
+  padding: 8px 0 0;
+  border: none;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+}
+
+.settings__row + .settings__sub--nested {
+  margin-top: 0;
+  border-top: none;
+}
+
+.settings__sub--nested .settings__subtitle {
+  font-size: var(--size-s);
+  color: var(--muted);
+}
+
+.settings__advanced-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings__advanced-toggle::before {
+  content: "▸";
+  width: 1em;
+  color: var(--muted);
+}
+
+.settings__advanced-toggle[aria-expanded="true"]::before {
+  content: "▾";
+}
+
+.settings__path {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+  max-width: 100%;
+}
+
+.settings__path-text {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.settings__preview pre {
+  margin: 2px 0 8px;
+  padding: 6px 8px;
+  background: var(--sunken);
+  border-radius: var(--radius);
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* The value goes below its name where the panel leaves it less than 10em; then it takes the whole line, so the
+   next name starts one of its own. */
+.settings__values {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 12px;
+  margin: 4px 0;
+}
+
+.settings__values dt {
+  flex: 0 0 8em;
+  min-width: 0;
+  color: var(--muted);
+}
+
+.settings__values dd {
+  flex: 1 1 max(calc(100% - 8em - 12px), 10em);
+  min-width: 0;
+  margin: 0;
+}
+
+.settings__form {
+  display: grid;
+  gap: 8px;
+  max-width: 440px;
+  margin: 6px 0;
+}
+
+.settings__form label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  color: var(--muted);
+}
+
+.settings__form label > :where(input, textarea) {
+  width: 100%;
+}
+
+.settings__form fieldset {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 4px 8px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--muted);
+}
+
+.settings__form fieldset label {
+  flex: none;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  min-width: auto;
+  white-space: nowrap;
+}
+
+.settings__aiws-note--warning {
+  color: var(--warning);
+}
+
+.settings__aiws-note--error {
+  color: var(--danger);
+}
+
+.settings__confirm {
+  margin: 8px 0;
+}
+
+.settings__aiws-previous,
+.settings__report {
+  margin: 8px 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.settings__report-list {
+  margin: 2px 0 6px;
+  padding-left: 18px;
+}
+
+.settings__ask {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-right: 8px;
+  color: var(--text);
+}
+
+.settings p.error-line {
+  margin: 4px 0;
+}

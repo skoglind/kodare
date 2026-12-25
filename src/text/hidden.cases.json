@@ -1,0 +1,74 @@
+{
+  "hidden": [
+    "0000-0008",
+    "000b-001f",
+    "007f-009f",
+    "00ad",
+    "061c",
+    "180e",
+    "200b",
+    "200e-200f",
+    "2028-202e",
+    "2060-206f",
+    "feff",
+    "fff9-fffb",
+    "e0000-e007f"
+  ],
+  "shown": [
+    {
+      "name": "ordinary text, with tab and line feed",
+      "in": "a\tb\nåäö 漢字 🙂",
+      "out": "a\tb\nåäö 漢字 🙂"
+    },
+    {
+      "name": "a direction override in a file name",
+      "in": "x\u202egnp.sh",
+      "out": "x\ufffdgnp.sh"
+    },
+    {
+      "name": "a zero width space",
+      "in": "READ\u200bME.md",
+      "out": "READ\ufffdME.md"
+    },
+    {
+      "name": "a soft hyphen",
+      "in": "pass\u00adword",
+      "out": "pass\ufffdword"
+    },
+    {
+      "name": "an Arabic letter mark",
+      "in": "a\u061cb",
+      "out": "a\ufffdb"
+    },
+    {
+      "name": "the 8-bit CSI",
+      "in": "\u009b31mred",
+      "out": "\ufffd31mred"
+    },
+    {
+      "name": "a line separator",
+      "in": "a\u2028b",
+      "out": "a\ufffdb"
+    },
+    {
+      "name": "letters as tag characters",
+      "in": "ok\udb40\udc72\udb40\udc6d",
+      "out": "ok\ufffd\ufffd"
+    },
+    {
+      "name": "a joiner that joins nothing",
+      "in": "ad\u200dmin\u200c",
+      "out": "ad\ufffdmin\ufffd"
+    },
+    {
+      "name": "a joiner in Persian",
+      "in": "می\u200cخواهم",
+      "out": "می\u200cخواهم"
+    },
+    {
+      "name": "an emoji made of several",
+      "in": "👩\u200d💻 x",
+      "out": "👩\u200d💻 x"
+    }
+  ]
+}

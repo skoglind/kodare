@@ -1,0 +1,24 @@
+.TH KODARE\-SERVICE 1 "" "Kodare" "User Commands"
+.SH NAME
+kodare\-service \- the process that holds Kodare's terminals when it is turned on
+.SH SYNOPSIS
+.nf
+kodare\-service NAME
+.fi
+.SH DESCRIPTION
+The text of \fBkodare\-service \-\-help\fR:
+.PP
+.nf
+usage: kodare\-service NAME
+
+Runs Kodare's terminals in a process of their own, so that they go on when Kodare's window does not. Kodare starts it
+when Settings says so, you do not. It ends when no terminal and no window is left. NAME is the Kodare it belongs to.
+
+options:
+  \-h, \-\-help     this text
+  \-V, \-\-version  the version
+.fi
+.SH SEE ALSO
+kodare(1), kodare\-decision(1), kodare\-task(1), kodare\-statusline(1)
+.PP
+The manual: https://kodare.app/manual

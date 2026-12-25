@@ -1,17 +1,176 @@
-// Helpers shared by the E2E specs. Not a spec itself: wdio.conf.ts only runs specs/*.e2e.ts.
+// Helpers the specs share.
+import { execFileSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  readFileSync,
+  readdirSync,
+  readlinkSync,
+  writeFileSync,
+  mkdirSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+import { E2E_APPLICATION, E2E_BIN, E2E_SERVICE, E2E_TMP } from "./paths";
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__: { invoke: (cmd: string, args?: unknown) => Promise<unknown> };
+  }
+}
+
+/** Kodare started anew with these folders; without any it opens those it had. */
+export const openKodare = (...folders: string[]) =>
+  browser.reloadSession({
+    "tauri:options": { application: E2E_APPLICATION, args: folders },
+  } as WebdriverIO.Capabilities);
+
+/** One key at a time: WebKitWebDriver drops keys from longer sequences. */
+export async function typeKeys(text: string) {
+  for (const ch of text) await browser.keys([ch]);
+}
+
+const BETA = "[aria-label='beta']";
+/** Of the Files tree. */
+export const row = (path: string, project = BETA) =>
+  $(`${project} [role='tree'][aria-label='Files'] [data-path='${path}']`);
+/** Of a document in the panel. */
+export const tab = (id: string, project = BETA) =>
+  $(`${project} [role='tab'][data-doc-id='${id}']`);
+/** The text of an editor. */
+export const contents = (title: string, project = BETA) =>
+  $(`${project} .cm-content[aria-label='Contents of ${title}']`);
+
+/** Its folders are made. */
+export function writeIn(root: string, rel: string, content: string | Buffer = "") {
+  const path = join(root, rel);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+}
+
+/** A program that Kodare finds before the user's own; without a script it ends at once. */
+export function standIn(program: string, script = "#!/bin/sh\nexit 0\n") {
+  writeFileSync(join(E2E_BIN, program), script);
+  chmodSync(join(E2E_BIN, program), 0o755);
+}
+
+/** As Kodare's terminals give it to its commands, with the app's own folders. */
+export function cliEnv(aiws: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: join(E2E_TMP, "home"),
+    XDG_CONFIG_HOME: join(E2E_TMP, "config"),
+    XDG_DATA_HOME: join(E2E_TMP, "data"),
+    XDG_STATE_HOME: join(E2E_TMP, "state"),
+    KODARE_AIWS: aiws,
+  };
+  delete env.DBUS_SESSION_BUS_ADDRESS;
+  return env;
+}
+
+/** The environment a process was started with: a second Kodare finds the first one's bus and folders in it. */
+export const environOf = (pid: number): Record<string, string> =>
+  Object.fromEntries(
+    readFileSync(`/proc/${pid}/environ`, "utf8")
+      .split("\0")
+      .filter((v) => v.includes("="))
+      .map((v) => [v.slice(0, v.indexOf("=")), v.slice(v.indexOf("=") + 1)]),
+  );
+
+/** One pixel. */
+export const PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+  "base64",
+);
 
 /**
- * A run on a locked host screen (`E2E_DISPLAY=host E2E_ALLOW_LOCKED=1`, D-048): WebDriver pointer actions and
- * screenshots hang there, so a double click is dispatched as a DOM event instead, and checks that need a pointer drag
- * or a screenshot are skipped. Never set on the default virtual display (D-156), which has no lock screen.
+ * Of this build, started with this shard's folders. The other shards run the same program: never
+ * look for it, or end it, by its path alone (`pkill -f`).
+ */
+export const appPids = () => ownPids((pid) => readlinkSync(`/proc/${pid}/exe`) === E2E_APPLICATION);
+
+/** The terminals' service of this shard. */
+export const servicePids = () => ownPids((pid) => readlinkSync(`/proc/${pid}/exe`) === E2E_SERVICE);
+
+/** `command`: its words, one space apart, typed into a terminal of the app. */
+export const waitForJob = (command: string) =>
+  browser.waitUntil(
+    () =>
+      ownPids(
+        (pid) =>
+          readFileSync(`/proc/${pid}/cmdline`, "utf8") === `${command.replaceAll(" ", "\0")}\0`,
+      ).length > 0,
+    { timeout: 5_000, interval: 50, timeoutMsg: `${command} did not start` },
+  );
+
+/** Started with this shard's folders. */
+function ownPids(wanted: (pid: string) => boolean): number[] {
+  const own = `XDG_CONFIG_HOME=${join(E2E_TMP, "config")}`;
+  return readdirSync("/proc")
+    .filter((entry) => /^\d+$/.test(entry))
+    .filter((pid) => {
+      try {
+        return (
+          wanted(pid) && readFileSync(`/proc/${pid}/environ`, "latin1").split("\0").includes(own)
+        );
+      } catch {
+        return false; // gone meanwhile, or another user's process
+      }
+    })
+    .map(Number);
+}
+
+export function killApp(signal: NodeJS.Signals) {
+  for (const pid of appPids())
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // Gone meanwhile.
+    }
+}
+
+/**
+ * Kodare closes in order, its terminals with it. A new WebDriver session only kills it: terminals in the service go on
+ * then.
+ */
+export async function closeApp() {
+  killApp("SIGTERM");
+  await browser.waitUntil(() => appPids().length + servicePids().length === 0, {
+    timeout: 15_000,
+    timeoutMsg: "Kodare or its terminals' service did not end",
+  });
+}
+
+/** WebKit's web processes below this app's own, found by the parents: they run in a sandbox. */
+export function webPids(): number[] {
+  const own = appPids();
+  const parents = new Map<number, number>();
+  const web: number[] = [];
+  for (const entry of readdirSync("/proc").filter((e) => /^\d+$/.test(e)))
+    try {
+      const status = readFileSync(`/proc/${entry}/status`, "utf8");
+      parents.set(Number(entry), Number(/^PPid:\s*(\d+)/m.exec(status)?.[1]));
+      // The kernel keeps 15 characters.
+      if (/^Name:\s*WebKitWebProces/m.test(status)) web.push(Number(entry));
+    } catch {
+      // Gone meanwhile.
+    }
+  return web.filter((pid) => {
+    let at: number | undefined = pid;
+    while (at && !own.includes(at)) at = parents.get(at);
+    return !!at;
+  });
+}
+
+/**
+ * A run on a locked host screen (`E2E_DISPLAY=host E2E_ALLOW_LOCKED=1`): WebDriver's pointer
+ * actions and screenshots hang there, so checks that need them are skipped.
  */
 export const LOCKED = process.env.E2E_DISPLAY === "host" && !!process.env.E2E_ALLOW_LOCKED;
 
-/** Double-clicks `el`: a real pointer double click, or the DOM event on a locked screen. */
+/** A real pointer double click, or the DOM event on a locked screen. */
 export async function doubleClick(el: ChainablePromiseElement) {
   const node = await el;
-  // WebKitWebDriver does not scroll for pointer actions ("move target out of bounds" for a row below the fold of a
-  // long tree, TASK-000093): bring it into view first.
+  // WebKitWebDriver does not scroll for pointer actions ("move target out of bounds").
   await browser.execute(
     (target: HTMLElement) => target.scrollIntoView({ block: "center" }),
     node as unknown as HTMLElement,
@@ -31,10 +190,8 @@ export async function doubleClick(el: ChainablePromiseElement) {
 }
 
 /**
- * Opens the context menu of `el` (a focusable element whose menu Shift+F10 opens) with the keyboard, not a right
- * click: after a right-button pointer action WebKitWebDriver drops Shift from every key it types for the rest of the
- * session ("Added" arrives as "added", in any field — seen in T-TASK-g; neither `releaseActions` nor a left click
- * restores it), so a later `setValue` with capitals would type the wrong text.
+ * With Shift+F10, not a right click: after one, WebKitWebDriver drops Shift from every key it types
+ * for the rest of the session ("Added" arrives as "added"), and nothing restores it.
  */
 export async function openContextMenu(el: ChainablePromiseElement) {
   await browser.execute((target) => (target as unknown as HTMLElement).focus(), await el);
@@ -42,10 +199,20 @@ export async function openContextMenu(el: ChainablePromiseElement) {
   await $("[role='menu']").waitForDisplayed({ timeout: 5_000 });
 }
 
-/**
- * Presses keys that close the current window (Ctrl+W in a secondary window): the window can be gone before the key
- * action ends, which WebKitWebDriver answers with "no such window" — that is the expected outcome here.
- */
+/** Waits until Kodare has that many windows. */
+export const windows = (count: number, otherwise = `there are not ${count} windows`) =>
+  browser.waitUntil(async () => (await browser.getWindowHandles()).length === count, {
+    timeout: 15_000,
+    timeoutMsg: otherwise,
+  });
+
+/** The handle of the window that opens beside `main`. */
+export async function secondWindow(main: string, otherwise: string): Promise<string> {
+  await windows(2, otherwise);
+  return (await browser.getWindowHandles()).find((h) => h !== main)!;
+}
+
+/** The window can be gone before the key action ends: "no such window" is the expected answer. */
 export async function keysClosingWindow(keys: string[]) {
   try {
     await browser.keys(keys);
@@ -55,9 +222,42 @@ export async function keysClosingWindow(keys: string[]) {
 }
 
 /**
- * Drags the element's centre by (dx, dy) CSS pixels with an explicit pointer sequence moved in steps
- * (`dragAndDrop` is unreliable with WebKitWebDriver).
+ * The window manager closes the app's window with this title, as its × does. Only on the hidden KWin
+ * (not E2E_DISPLAY=host, x11 or gnome), over its private bus.
  */
+export function closeAsTheUserDoes(title: string) {
+  const bus = readFileSync(
+    join(process.env.XDG_RUNTIME_DIR!, `${process.env.WAYLAND_DISPLAY}.bus`),
+    "utf8",
+  );
+  if (!bus.startsWith("unix:path=/tmp/")) throw new Error("not a private bus");
+  const script = join(E2E_TMP, "close-window.js");
+  writeFileSync(
+    script,
+    `workspace.windowList().filter((w) => w.caption === ${JSON.stringify(title)}).forEach((w) => w.closeWindow());`,
+  );
+  const call = (path: string, method: string, ...args: string[]) =>
+    execFileSync(
+      "gdbus",
+      [
+        "call",
+        "--session",
+        "--dest",
+        "org.kde.KWin",
+        "--object-path",
+        path,
+        "--method",
+        method,
+      ].concat(args),
+      { env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: bus }, encoding: "utf8", timeout: 10_000 },
+    );
+  const id = /-?\d+/.exec(
+    call("/Scripting", "org.kde.kwin.Scripting.loadScript", script, `close-${Date.now()}`),
+  )?.[0];
+  call(`/Scripting/Script${id}`, "org.kde.kwin.Script.run");
+}
+
+/** By CSS pixels, in steps: `dragAndDrop` is unreliable with WebKitWebDriver. */
 export async function drag(selector: string, dx: number, dy = 0) {
   const el = await $(selector);
   const at = await el.getLocation();
@@ -87,65 +287,7 @@ export async function drag(selector: string, dx: number, dy = 0) {
   await browser.releaseActions();
 }
 
-/**
- * The RGB colour at (x, y) of a PNG screenshot (base64, as WebDriver returns it): 8-bit RGB or RGBA, not interlaced.
- * Enough to tell what a frame paints, which no script can read.
- */
-export async function pngPixel(
-  base64: string,
-  x: number,
-  y: number,
-): Promise<[number, number, number]> {
-  const { inflateSync } = await import("node:zlib");
-  const png = Buffer.from(base64, "base64");
-  let width = 0;
-  let channels = 0;
-  const idat: Buffer[] = [];
-  for (let at = 8; at < png.length;) {
-    const length = png.readUInt32BE(at);
-    const type = png.toString("ascii", at + 4, at + 8);
-    const data = png.subarray(at + 8, at + 8 + length);
-    if (type === "IHDR") {
-      width = data.readUInt32BE(0);
-      const [depth, colour, , , interlace] = [data[8], data[9], data[10], data[11], data[12]];
-      if (depth !== 8 || (colour !== 2 && colour !== 6) || interlace !== 0)
-        throw new Error(
-          `unsupported PNG (depth ${depth}, colour ${colour}, interlace ${interlace})`,
-        );
-      channels = colour === 6 ? 4 : 3;
-    } else if (type === "IDAT") idat.push(data);
-    at += 12 + length;
-  }
-  const raw = inflateSync(Buffer.concat(idat));
-  const stride = width * channels;
-  let prev = Buffer.alloc(stride);
-  let line = prev;
-  for (let row = 0; row <= y; row++) {
-    const start = row * (stride + 1);
-    const filter = raw[start]!;
-    line = Buffer.from(raw.subarray(start + 1, start + 1 + stride));
-    for (let i = 0; i < stride; i++) {
-      const a = i >= channels ? line[i - channels]! : 0;
-      const b = prev[i]!;
-      const c = i >= channels ? prev[i - channels]! : 0;
-      const p = a + b - c;
-      const paeth =
-        Math.abs(p - a) <= Math.abs(p - b) && Math.abs(p - a) <= Math.abs(p - c)
-          ? a
-          : Math.abs(p - b) <= Math.abs(p - c)
-            ? b
-            : c;
-      const add = [0, a, b, (a + b) >> 1, paeth][filter];
-      if (add === undefined) throw new Error(`bad PNG filter ${filter}`);
-      line[i] = (line[i]! + add) & 0xff;
-    }
-    prev = line;
-  }
-  const i = x * channels;
-  return [line[i]!, line[i + 1]!, line[i + 2]!];
-}
-
-/** Lists the Files tree of the project region `scope` again (F5 in the tree; there is no toolbar button, F14-10). */
+/** F5 in the tree of the project region `scope`. */
 export async function refreshFiles(scope: string) {
   const tree = await $(`${scope} [role='tree'][aria-label='Files']`);
   await browser.execute((el) => (el as unknown as HTMLElement).focus(), tree);
@@ -153,78 +295,8 @@ export async function refreshFiles(scope: string) {
 }
 
 /**
- * Waits until the rows of the Files tree in `scope` stay where they are (the same rows at the same places on two reads
- * `quietMs` apart), before a pointer action is aimed at a row's measured place (TASK-000093). F5 lists the root first
- * and each expanded folder a moment later (a move likewise re-lists its folders), so a row inserted above the measured
- * one shifts it and the press lands on another row: WebDriver measures and acts in separate requests.
- */
-export async function settledTree(scope: string, quietMs = 400) {
-  const tree = `${scope} [role='tree'][aria-label='Files']`;
-  let last = "";
-  await browser.waitUntil(
-    async () => {
-      const now = await browser.execute(
-        (sel: string) =>
-          [...document.querySelectorAll(`${sel} [data-path]`)]
-            .map(
-              (e) => `${e.getAttribute("data-path")}@${Math.round(e.getBoundingClientRect().top)}`,
-            )
-            .join("|"),
-        tree,
-      );
-      const same = now === last;
-      last = now;
-      return same;
-    },
-    { timeout: 10_000, interval: quietMs, timeoutMsg: "the Files tree kept changing" },
-  );
-}
-
-/**
- * Waits for a success notice with `text` in the toast at the bottom right ("Saved.", "KODARE.md created.";
- * TASK-000085): Settings says a success there, a refusal as an alert next to the control (T-INV-55, D-229), so the
- * wait fails on a refusal. Read by the page itself: the notice counts down and goes, and an element handle to it can
- * go stale between WebDriver's find and its read.
- */
-export async function expectSaved(text = "Saved.", timeout = 5_000) {
-  await browser.waitUntil(
-    () =>
-      browser.execute(
-        (t: string) =>
-          [...document.querySelectorAll(".notices .notice--success .notice__text")].some(
-            (e) => e.textContent === t,
-          ),
-        text,
-      ),
-    { timeout, timeoutMsg: `no success notice "${text}" within ${timeout} ms` },
-  );
-}
-
-/**
- * The text of the first element matching `selector` with the text of every shadow root below it: Markdown previews
- * (pull-request and Jira comments, descriptions) render into one, which WebDriver's element text leaves out. "" when
- * nothing matches.
- */
-export function deepText(selector: string): Promise<string> {
-  return browser.execute((sel: string) => {
-    const el = document.querySelector(sel);
-    if (!el) return "";
-    let text = el.textContent ?? "";
-    const walk = (node: Element | ShadowRoot) => {
-      for (const e of Array.from(node.querySelectorAll("*")))
-        if (e.shadowRoot) {
-          text += ` ${e.shadowRoot.textContent ?? ""}`;
-          walk(e.shadowRoot);
-        }
-    };
-    walk(el);
-    return text;
-  }, selector);
-}
-
-/**
- * Clicks `el` itself (its `click()`), not the point where WebDriver measured it: the notice strip at the top pushes
- * the panels down (TASK-000085), so an item appearing or going there just before a click moves its target.
+ * Not at the point WebDriver measured: a notice coming or going at the top moves the panels just
+ * before the click.
  */
 export async function clickElement(el: ChainablePromiseElement) {
   await el.waitForExist({ timeout: 10_000 });
@@ -232,12 +304,12 @@ export async function clickElement(el: ChainablePromiseElement) {
 }
 
 /**
- * Turns the optional left tab `label` (Tasks, Decisions, Activity, Jira, Changelog) on in project region `region`
- * through the tab row's ⌄ menu (TASK-000109: Jira, Activity and Changelog start off), then selects it.
+ * Turns the optional tab (Tasks, Decisions, Jira) on through the tab row's ⌄ menu, then selects it.
  */
 export async function showLeftTab(region: string, label: string) {
-  // The tab's id ends with its name in lower case (left-tab-<project>-activity).
-  const tab = $(region).$(`[id^='left-tab-'][id$='-${label.toLowerCase()}']`);
+  const tab = $(region).$(
+    `.//*[starts-with(@id, 'left-tab-')][.//span[@class='panel__tab-label'][.='${label}']]`,
+  );
   if (!(await tab.isExisting())) {
     await $(region).$("button.panel__tabs-more").click();
     const items = await $$("[role='menu'][aria-label='Tabs'] [role='menuitemcheckbox']");
@@ -252,12 +324,23 @@ export async function showLeftTab(region: string, label: string) {
     if (!found) throw new Error(`no "${label}" in the tab row's menu`);
     await tab.waitForExist({ timeout: 10_000, timeoutMsg: `the ${label} tab did not appear` });
   }
-  // A tab that does not fit in the row is opened from the same menu.
-  if ((await tab.getAttribute("class"))?.includes("panel__tab--out")) {
-    await $(region).$("button.panel__tabs-more").click();
-    await $("[role='menu'][aria-label='Tabs']").$(`button=Open ${label}`).click();
-    await expect(tab).toHaveAttribute("aria-selected", "true");
-    return;
-  }
   await tab.click();
+}
+
+/** A global setting, as a person or another program would write it. */
+export function setGlobal(section: string, key: string, value: unknown) {
+  const settingsFile = join(E2E_TMP, "config/kodare/settings.json");
+  const settings = existsSync(settingsFile)
+    ? (JSON.parse(readFileSync(settingsFile, "utf8")) as Record<string, unknown>)
+    : {};
+  const own = (settings[section] ?? {}) as Record<string, unknown>;
+  writeFileSync(settingsFile, JSON.stringify({ ...settings, [section]: { ...own, [key]: value } }));
+}
+
+/** A picture of the current window, in `$E2E_SHOTS` when it is set. */
+export async function shot(name: string) {
+  const dir = process.env.E2E_SHOTS;
+  if (!dir) return;
+  mkdirSync(dir, { recursive: true });
+  await browser.saveScreenshot(join(dir, `${name}.png`));
 }

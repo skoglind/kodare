@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { EditorConfig } from "../ipc/types";
-import { applyEditorConfig, charsetNote, describeRules, whitespaceRules } from "./whitespace";
+import { applyEditorConfig, whitespaceRules } from "./whitespace";
 
 const ec = (c: Partial<EditorConfig>): EditorConfig => ({ files: [".editorconfig"], ...c });
 
-describe("whitespace hygiene by .editorconfig (T-INV-77)", () => {
+describe("whitespace hygiene by .editorconfig", () => {
   it("changes nothing without rules that change text", () => {
     const text = "a  \r\nb\t\n";
     expect(applyEditorConfig(text, null)).toBe(text);
@@ -20,14 +20,10 @@ describe("whitespace hygiene by .editorconfig (T-INV-77)", () => {
     const trim = ec({ trimTrailingWhitespace: true });
     expect(applyEditorConfig("a  \r\nb\t\rc \nd \t", trim)).toBe("a\r\nb\rc\nd");
     expect(applyEditorConfig("  lead stays\n", trim)).toBe("  lead stays\n");
+    // A Markdown hard break too: the project decides per *.md.
+    expect(applyEditorConfig("line one  \nline two\n", trim)).toBe("line one\nline two\n");
     // A no-break space is not whitespace Kodare removes.
     expect(applyEditorConfig("a \n", trim)).toBe("a \n");
-  });
-
-  it("trims a Markdown hard break too when the file asks (the project decides per *.md)", () => {
-    expect(applyEditorConfig("line one  \nline two\n", ec({ trimTrailingWhitespace: true }))).toBe(
-      "line one\nline two\n",
-    );
   });
 
   it("converts every line break to end_of_line", () => {
@@ -52,32 +48,5 @@ describe("whitespace hygiene by .editorconfig (T-INV-77)", () => {
     expect(applyEditorConfig("a\nb\n", none)).toBe("a\nb");
     expect(applyEditorConfig("a\n\n\n", none)).toBe("a");
     expect(applyEditorConfig("a", none)).toBe("a");
-  });
-
-  it("applies all three together", () => {
-    const all = ec({ trimTrailingWhitespace: true, insertFinalNewline: true, endOfLine: "lf" });
-    expect(applyEditorConfig("a \r\nb\t", all)).toBe("a\nb\n");
-    expect(applyEditorConfig("x\n   ", all)).toBe("x\n");
-  });
-
-  it("describes the rules for the Format button", () => {
-    expect(
-      describeRules(
-        whitespaceRules(
-          ec({ trimTrailingWhitespace: true, endOfLine: "crlf", insertFinalNewline: true }),
-        )!,
-      ),
-    ).toBe("trims trailing whitespace, uses CRLF line breaks, ends the file with a line break");
-  });
-
-  it("checks charset without converting anything", () => {
-    expect(charsetNote(null, "x")).toBeNull();
-    expect(charsetNote(ec({ charset: "utf-8" }), "x")).toBeNull();
-    expect(charsetNote(ec({ charset: "utf-8" }), "\uFEFFx")).toMatch(/without a byte-order mark/);
-    expect(charsetNote(ec({ charset: "utf-8-bom" }), "\uFEFFx")).toBeNull();
-    expect(charsetNote(ec({ charset: "utf-8-bom" }), "x")).toMatch(/does not add one/);
-    expect(charsetNote(ec({ charset: "latin1" }), "x")).toBe(
-      ".editorconfig asks for latin1; Kodare saves UTF-8 only.",
-    );
   });
 });

@@ -1,13 +1,6 @@
-//! The first-seen cache (T-M6-02, ADR-0009, AC-M6-11): `<root>/.kodare/decisions-seen.json`,
-//! `{"version": 1, "seen": {"DEC-NNNNNN": {"sha256": …, "firstSeen": …}}}` — the hash of each decision file when this
-//! Kodare first derived it as a valid decision, so a pending decision edited afterwards is flagged
-//! ([`super::status::DecisionState::edited_after_seen`]).
-//!
-//! Advisory and rebuildable: a missing, unreadable or malformed cache is an empty one (and is overwritten by the
-//! next [`save`]; one of a newer version is read as empty and never overwritten: T-INV-21, D-199); deleting it
-//! changes nothing but that flag's history. Written only by the app — atomically
-//! ([`crate::persist`]), in the project's own `.kodare/` (a real folder, never through a link) — never by the
-//! `kodare-decision` CLI, which creates no `.kodare/` (AC-M6-09) and derives with the cache read-only or without it.
+//! `.kodare/decisions-seen.json`: the hash of each decision file when this Kodare first saw it, so
+//! a pending decision edited afterwards is flagged. Advisory: deleting it loses only that flag.
+//! Written by the app alone; the CLI creates no `.kodare/`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,15 +9,15 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use super::model::is_decision_id;
-use super::status::{rfc3339_utc, Inbox};
+use super::status::Inbox;
 use crate::error::AppResult;
-use crate::persist::{self, Source, Versioned};
-use crate::project::registry::{prepare_project_kodare_dir, KODARE_DIR};
+use crate::persist::{self, Loaded, Source, Versioned};
+use crate::project::registry::KODARE_DIR;
+use crate::time::rfc3339_utc;
 
-/// The cache's file name in `<root>/.kodare/`.
+/// In `<root>/.kodare/`.
 pub const FILE: &str = "decisions-seen.json";
 
-/// The cache.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SeenCache {
@@ -32,7 +25,6 @@ pub struct SeenCache {
     pub seen: BTreeMap<String, Seen>,
 }
 
-/// One decision as first seen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Seen {
@@ -58,13 +50,12 @@ impl Versioned for SeenCache {
 }
 
 impl SeenCache {
-    /// The first-seen record of `id`.
     pub fn get(&self, id: &str) -> Option<&Seen> {
         self.seen.get(id)
     }
 
-    /// Records every decision of `inbox` with a valid decision file not seen before, at `now`; true when anything
-    /// was added (then [`save`] it). A decision already recorded keeps its first hash and time.
+    /// Only decisions with a valid file, which keep their first hash and time. True when anything
+    /// was added; then [`save`] it.
     pub fn record(&mut self, inbox: &Inbox, now: SystemTime) -> bool {
         let mut changed = false;
         for d in inbox.decisions() {
@@ -85,7 +76,7 @@ impl SeenCache {
         changed
     }
 
-    /// Only well-formed entries (a decision ID, a 64-digit lowercase hash); the rest is dropped.
+    /// Only well-formed entries: a decision ID and a 64-digit lowercase hash.
     fn sanitised(mut self) -> Self {
         self.seen.retain(|id, s| {
             is_decision_id(id)
@@ -98,13 +89,11 @@ impl SeenCache {
     }
 }
 
-/// `<root>/.kodare/decisions-seen.json` of the project at `root`.
 pub fn path(root: &Path) -> PathBuf {
     root.join(KODARE_DIR).join(FILE)
 }
 
-/// The cache of the project at `root`; empty when it is missing, unreadable (a link, not a regular file, over
-/// 4 MiB), not JSON or of another version. Never moves or changes the file.
+/// Empty when it cannot be used. Never moves or changes the file.
 pub fn load(root: &Path) -> SeenCache {
     persist::read_json_file(&path(root), Source::Project)
         .ok()
@@ -114,9 +103,25 @@ pub fn load(root: &Path) -> SeenCache {
         .unwrap_or_default()
 }
 
-/// Writes the cache of the project at `root` atomically, into `.kodare/` (created as a real folder if missing; a
-/// link there is refused). The app's only; the CLI never calls it.
+/// For recording and [`save`]: `writable` is false when the file there must not be replaced
+/// (unreadable, or newer); a damaged one is moved aside first. `notice` says which.
+pub fn open(root: &Path) -> Loaded<SeenCache> {
+    // Nothing is moved through a linked `.kodare`, nor in a folder the user has not trusted.
+    if root.join(KODARE_DIR).is_symlink() || crate::project::held::is_held(root) {
+        return Loaded {
+            value: load(root),
+            notice: None,
+            writable: false,
+            salvage: None,
+        };
+    }
+    let mut loaded = persist::load_app_state::<SeenCache>(&path(root), Source::Project);
+    loaded.value = std::mem::take(&mut loaded.value).sanitised();
+    loaded
+}
+
+/// Atomic; `.kodare/` is created as a real folder, and a link there is refused.
 pub fn save(root: &Path, cache: &SeenCache) -> AppResult<()> {
-    prepare_project_kodare_dir(root)?;
+    crate::project::layout::prepare(root)?;
     persist::save_versioned(&path(root), cache)
 }

@@ -1,24 +1,18 @@
-// Markdown → sanitized HTML for the preview (REQ-DOC-07, REQ-SEC-05..08; AC-M3-20..22; D-043).
-//
-// Layer 1: markdown-it; raw HTML is reduced to a fixed subset (htmlSubset.ts, DEC-000015 `md_html`): an allowed tag
-// is written anew with its allowed attributes only, anything else — `<script>`, `<img onerror>` — becomes text.
-// Layer 2: DOMPurify with a strict allowlist on the generated HTML.
-// Layer 3: the app's CSP (no inline script, no event-handler attributes, no `javascript:`); the preview itself is a
-// shadow root in the main page (MarkdownPreview.tsx; D-043, B-003). HTML that lands in the main page itself (the
-// editable preview's raw blocks) uses a stricter profile: no ids, DOM-clobbering checks on, own classes only (BL-06).
-// Remote images are never requested (a placeholder shows the URL); project images get a `data-src-path` the preview
-// fills with a `blob:` URL; Mermaid fences become placeholders rendered later, their SVG sanitized separately. Front
-// matter, footnotes and GitHub alerts: extensions.ts (T-INV-66).
+// Three layers: raw HTML reduced to a fixed subset (htmlSubset.ts), DOMPurify with a strict
+// allowlist, the app's CSP. Remote images are never requested; Mermaid's SVG is sanitized
+// separately.
 import { classHighlighter, highlightCode, tagHighlighter, tags } from "@lezer/highlight";
 import DOMPurify from "dompurify";
 import MarkdownIt from "markdown-it";
-import type Token from "markdown-it/lib/token.mjs";
+import type { Token } from "markdown-it";
 import { grammarArriving, grammarNow } from "../grammars";
-import { languageOfFence } from "../languages";
+import { languageOfFence } from "../../../state/languages";
 import { hiddenChars, markHiddenInHtml } from "../specialChars";
+import { escapeHtml } from "./escapeHtml";
 import { alerts, footnotes, frontMatter } from "./extensions";
 import { ALIGN, htmlSubset } from "./htmlSubset";
-import { classifyImage } from "./links";
+import { visible } from "../../../text/visible";
+import { classifyImage, DATA_IMAGE } from "../../../state/links";
 
 export interface Heading {
   level: number;
@@ -27,17 +21,17 @@ export interface Heading {
 }
 
 export interface Rendered {
-  /** Sanitized HTML for the preview body. */
   html: string;
   headings: Heading[];
-  /** Sources of the `mermaid` fences, by `data-mermaid-index`. */
+  /** By `data-mermaid-index`. */
   mermaid: string[];
-  /** Set when a fence's grammar is still loading (T-INV-62): those fences are plain until it resolves; rendering
-   * again then highlights them. */
+  /**
+   * Set when a fence's grammar is still loading: rendering again once it resolves highlights it.
+   */
   pending?: Promise<void>;
 }
 
-/** Classes `classHighlighter` does not give: markup (HTML / XML fences) and built-ins. */
+/** `classHighlighter` gives none for markup and built-ins. */
 const extraClasses = tagHighlighter([
   { tag: tags.tagName, class: "tok-tagName" },
   { tag: tags.attributeName, class: "tok-attributeName" },
@@ -45,26 +39,20 @@ const extraClasses = tagHighlighter([
   { tag: tags.standard(tags.variableName), class: "tok-standard" },
 ]);
 
-const escape = (s: string) =>
-  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-
-/**
- * Code highlighted with the same grammars as the editor (`tok-*` classes; grammars.ts). A grammar loaded on first use
- * that has not arrived yet gives plain text, and its loading is handed to `pending`.
- */
+/** A grammar that has not arrived yet gives plain text, and its loading is handed to `pending`. */
 export function highlightFence(
   code: string,
   lang: string,
   pending?: (loading: Promise<unknown>) => void,
 ): string {
   const key = languageOfFence(lang);
-  if (!key) return escape(code);
+  if (!key) return escapeHtml(code);
   const grammar = grammarNow(key);
   if (!grammar) {
     // Not reported once its chunk has failed: rendering again would not change anything.
     const arriving = grammarArriving(key);
     if (arriving) pending?.(arriving);
-    return escape(code);
+    return escapeHtml(code);
   }
   let out = "";
   highlightCode(
@@ -72,16 +60,18 @@ export function highlightFence(
     grammar.language.parser.parse(code),
     [classHighlighter, extraClasses],
     (text, classes) => {
-      out += classes ? `<span class="${classes}">${escape(text)}</span>` : escape(text);
+      out += classes ? `<span class="${classes}">${escapeHtml(text)}</span>` : escapeHtml(text);
     },
     () => (out += "\n"),
   );
   return out;
 }
 
-/** GitHub-like heading ids: lower case, spaces to `-`, punctuation dropped; repeats get `-1`, `-2`, never an id
- * already given (`a`, `a`, `a-1` → `a`, `a-1`, `a-1-1`; F-T-M3-09-08). */
-export function slugger() {
+/**
+ * As GitHub: repeats get `-1`, `-2`, never an id already given (`a`, `a`, `a-1` → `a`, `a-1`,
+ * `a-1-1`).
+ */
+function slugger() {
   const used = new Set<string>();
   const next = new Map<string, number>();
   return (text: string) => {
@@ -100,39 +90,32 @@ export function slugger() {
   };
 }
 
-/** How a text is rendered. */
-export interface RenderOptions {
-  /** Task-list checkboxes can be clicked (an editable document). */
+interface RenderOptions {
+  /** The checkboxes can be clicked. */
   tasks?: boolean;
-  /** `mermaid` fences become diagrams (default); false shows them as code: text written by others (pull requests,
-   * Jira, decision text) never reaches Mermaid (SEC-02, as F-M11-S-04). */
+  /**
+   * False for text written by others (pull requests, Jira, decisions): it never reaches Mermaid.
+   */
   diagrams?: boolean;
-  /** The HTML lands in Kodare's own document, not a shadow root (the editable preview): the main-document sanitize
-   * profile (BL-06, `sanitizeForPage`); footnotes are labelled, and every definition is shown (extensions.ts). */
-  page?: boolean;
-  /** Footnote definitions are shown (default). False for a block rendered with the document's definitions appended
-   * (the editable preview's raw blocks that use them): those show as blocks of their own. */
-  notes?: boolean;
-  /** Raw HTML is read and reduced to the allowed subset (htmlSubset.ts). Default: as `diagrams` — text written by
-   * others (pull requests, Jira, decisions) shows all raw HTML as text, as before DEC-000015. */
+  /** Default: as `diagrams`; text written by others shows all raw HTML as text. */
   html?: boolean;
 }
 
 function createParser(
   docPath: string | null,
   out: { headings: Heading[]; mermaid: string[]; loading: Promise<unknown>[] },
-  { tasks, diagrams, page, notes, html }: Required<RenderOptions>,
+  { tasks, diagrams, html }: Required<RenderOptions>,
 ) {
-  // linkify: GFM autolinks (`www.…`, bare URLs); their hrefs pass the same filters (F-T-M3-09-12). Raw HTML is read
-  // as HTML and reduced to the allowed subset by the rules below (DEC-000015 `md_html`).
   const md = new MarkdownIt({ html, linkify: true, typographer: false });
+  // linkify-it 6 turned both off: without them a bare `www.example.com` stays text, and
+  // `https://user@host` links `https://user` only.
+  md.linkify.set({ fuzzyLink: true, urlAuth: true });
   frontMatter(md);
-  footnotes(md, page ? "page" : "read", notes);
+  footnotes(md);
   alerts(md);
   const slug = slugger();
 
-  // Headings get ids for the outline; task-list items get a disabled checkbox; blocks carry their source line
-  // (`data-line`, 0-based) for the preview's scroll position (F-T-M3-13-02).
+  // `data-line` (0-based) is for the preview's scroll position.
   md.core.ruler.push("kodare", (state) => {
     const tokens = state.tokens;
     for (let i = 0; i < tokens.length; i++) {
@@ -140,9 +123,9 @@ function createParser(
       if (t.map && t.block && (t.nesting === 1 || t.type === "hr" || t.type === "code_block")) {
         t.attrSet("data-line", String(t.map[0]));
       }
-      // Table column alignment as `align` (markdown-it writes `style`, which the sanitizer drops).
+      // markdown-it writes `style`, which the sanitizer drops.
       if (t.type === "th_open" || t.type === "td_open") {
-        const align = /text-align:(\w+)/.exec(t.attrGet("style") ?? "")?.[1];
+        const align = /text-align:(\w+)/.exec(String(t.attrGet("style") ?? ""))?.[1];
         t.attrs = (t.attrs ?? []).filter(([name]) => name !== "style");
         if (align) t.attrSet("align", align);
       }
@@ -166,10 +149,15 @@ function createParser(
           // Its own token: raw HTML goes through the subset filter, which allows no inputs.
           const box = new state.Token("task_box", "", 0);
           const itemLine = tokens[i - 2]!.map?.[0];
-          // Clickable when the document can be changed (`tasks`): the item's source line says which marker to toggle.
+          // The item's source line says which marker to toggle.
           const where =
             tasks && itemLine !== undefined ? ` data-task-line="${itemLine}"` : " disabled";
-          box.content = `<input type="checkbox"${where}${m[1] === " " ? "" : " checked"}> `;
+          // A list item does not name the box in it.
+          const name = t
+            .children!.filter((c) => c.type !== "html_inline")
+            .map((c) => (c.type === "softbreak" || c.type === "hardbreak" ? " " : c.content))
+            .join("");
+          box.content = `<input type="checkbox" aria-label="${escapeHtml(visible(name))}"${where}${m[1] === " " ? "" : " checked"}> `;
           t.children!.unshift(box);
           tokens[i - 2]!.attrJoin("class", "task-list-item");
         }
@@ -185,12 +173,11 @@ function createParser(
       out.mermaid.push(t.content);
       return `<div class="md-mermaid" data-mermaid-index="${out.mermaid.length - 1}"${line}></div>\n`;
     }
-    const cls = lang ? ` class="language-${escape(lang)}"` : "";
+    const cls = lang ? ` class="language-${escapeHtml(lang)}"` : "";
     return `<pre class="md-code"${line}><code${cls}>${highlightFence(t.content, lang, (p) => out.loading.push(p))}</code></pre>\n`;
   };
 
-  // Raw HTML (DEC-000015 `md_html`): the allowed subset; a block without any allowed tag shows as a paragraph of
-  // text, as before; comments show nothing.
+  // A block without any allowed tag shows as a paragraph of text; comments show nothing.
   md.renderer.rules.html_block = (tokens: Token[], idx: number) => {
     const t = tokens[idx]!;
     const { html, tags } = htmlSubset(t.content, docPath);
@@ -202,7 +189,6 @@ function createParser(
   md.renderer.rules.html_inline = (tokens: Token[], idx: number) =>
     htmlSubset(tokens[idx]!.content, docPath).html;
 
-  // Front matter (DOC-18): a labelled, highlighted block, not a rule and a heading.
   md.renderer.rules.front_matter = (tokens: Token[], idx: number) => {
     const t = tokens[idx]!;
     const code = highlightFence(t.content.replace(/\n$/, ""), t.info, (p) => out.loading.push(p));
@@ -214,15 +200,15 @@ function createParser(
 
   md.renderer.rules.image = (tokens: Token[], idx: number) => {
     const t = tokens[idx]!;
-    const alt = escape(t.content);
-    const src = classifyImage(docPath, t.attrGet("src") ?? "");
+    const alt = escapeHtml(t.content);
+    const src = classifyImage(docPath, String(t.attrGet("src") ?? ""));
     switch (src.kind) {
       case "remote":
-        return `<span class="md-remote-image" title="${escape(src.url)}">Remote image not loaded: ${escape(src.url)}</span>`;
+        return `<span class="md-remote-image" title="${escapeHtml(src.url)}">Remote image not loaded: ${escapeHtml(src.url)}</span>`;
       case "data":
-        return `<img src="${escape(src.url)}" alt="${alt}">`;
+        return `<img src="${escapeHtml(src.url)}" alt="${alt}">`;
       case "file":
-        return `<img data-src-path="${escape(src.path)}" alt="${alt}">`;
+        return `<img data-src-path="${escapeHtml(src.path)}" alt="${alt}">`;
       case "blocked":
         return `<span class="md-blocked-image">[image: ${alt}]</span>`;
     }
@@ -263,7 +249,6 @@ const ALLOWED_TAGS = [
   "s",
   "sup",
   "sub",
-  // The raw-HTML subset (htmlSubset.ts) and footnotes.
   "details",
   "summary",
   "kbd",
@@ -288,35 +273,17 @@ const ALLOWED_ATTR = [
   "open",
 ];
 
-/** Classes the preview itself gives (the markdown-it rules above, the editor's `tok-*` highlighting): the only ones
- * the main-document profile keeps (BL-06). */
-const PAGE_CLASS =
-  /^(md-code|md-mermaid|md-remote-image|md-blocked-image|task-list-item|tok-[A-Za-z0-9]+|language-[A-Za-z0-9_+#.-]+|md-front-matter|md-front-matter-label|md-alert|md-alert-(note|tip|important|warning|caution)|md-alert-title|footnotes|footnote-item|footnote-ref|footnote-label)$/;
-
-/** Set while `sanitizeForPage` runs (DOMPurify's hooks are global; sanitizing is synchronous). */
-let pageProfile = false;
+/** DOMPurify's hooks are global. */
 let hooked = false;
 function hookOnce() {
   if (hooked) return;
   hooked = true;
   DOMPurify.addHook("uponSanitizeAttribute", (node, data) => {
-    // In Kodare's own page a document cannot borrow the app's classes (BL-06).
-    if (pageProfile && data.attrName === "class") {
-      data.attrValue = data.attrValue
-        .split(/\s+/)
-        .filter((c) => PAGE_CLASS.test(c))
-        .join(" ");
-      if (data.attrValue === "") data.keepAttr = false;
-    }
-    // Images only from data:image/… (project images get their blob: URL later, remote ones never).
-    if (
-      node.nodeName === "IMG" &&
-      data.attrName === "src" &&
-      !/^data:image\/(png|gif|jpe?g|webp);/i.test(data.attrValue)
-    ) {
+    // Only data:image/…; project images get their blob: URL later, remote ones never.
+    if (node.nodeName === "IMG" && data.attrName === "src" && !DATA_IMAGE.test(data.attrValue)) {
       data.keepAttr = false;
     }
-    // Links only to http(s), mailto, anchors and relative paths.
+    // Only http(s), mailto, anchors and relative paths.
     if (
       data.attrName === "href" &&
       /^[a-z][a-z0-9+.-]*:/i.test(data.attrValue.trim()) &&
@@ -324,7 +291,6 @@ function hookOnce() {
     ) {
       data.keepAttr = false;
     }
-    // Alignment only as a direction (htmlSubset.ts already writes nothing else).
     if (data.attrName === "align" && !ALIGN.test(data.attrValue)) data.keepAttr = false;
     // Inputs only as the task-list checkboxes.
     if (node.nodeName === "INPUT" && data.attrName === "type" && data.attrValue !== "checkbox")
@@ -332,7 +298,6 @@ function hookOnce() {
   });
 }
 
-/** Strict HTML sanitizing for the preview body. */
 export function sanitizeHtml(html: string): string {
   hookOnce();
   return DOMPurify.sanitize(html, {
@@ -340,75 +305,44 @@ export function sanitizeHtml(html: string): string {
     ALLOWED_ATTR,
     ALLOW_DATA_ATTR: false,
     ALLOW_UNKNOWN_PROTOCOLS: false,
-    // DOMPurify would drop ids such as "cookie" or "images" that name document properties (DOM clobbering). The
-    // preview lives in a shadow root, whose ids never reach `document` or `window`, so heading ids stay
-    // (F-T-M3-09-04).
+    // DOMPurify would drop ids such as "cookie" or "images" that name document properties. The
+    // preview's ids stay in its shadow root and never reach `document` or `window`.
     SANITIZE_DOM: false,
   });
 }
 
 /**
- * The profile for HTML that lands in Kodare's own document (the editable preview's raw blocks; BL-06, gap M3-08):
- * no `id` or `name` at all, DOMPurify's DOM-clobbering checks on (`SANITIZE_DOM`, and `SANITIZE_NAMED_PROPS` as a
- * second line), and classes only from the preview's own set (`PAGE_CLASS`), so a document can shadow neither
- * `document` / `window` properties nor the app's elements and styles.
+ * No foreignObject, scripts, event handlers or javascript: links. No style sheets either: they could restyle the app, and
+ * Mermaid writes none for a drawing in one theme.
  */
-export function sanitizeForPage(html: string): string {
-  hookOnce();
-  pageProfile = true;
-  try {
-    return DOMPurify.sanitize(html, {
-      ALLOWED_TAGS,
-      ALLOWED_ATTR: ALLOWED_ATTR.filter((a) => a !== "id"),
-      ALLOW_DATA_ATTR: false,
-      ALLOW_UNKNOWN_PROTOCOLS: false,
-      SANITIZE_DOM: true,
-      SANITIZE_NAMED_PROPS: true,
-    });
-  } finally {
-    pageProfile = false;
-  }
-}
-
-/** Mermaid's SVG, sanitized before insertion (ADR-0006, AC-M3-22): SVG profile, no foreignObject, no scripts,
- * event handlers or javascript: links. */
 export function sanitizeSvg(svg: string): string {
   return DOMPurify.sanitize(svg, {
     USE_PROFILES: { svg: true, svgFilters: true },
-    FORBID_TAGS: ["foreignObject", "script", "iframe", "a"],
+    FORBID_TAGS: ["foreignObject", "script", "iframe", "a", "style"],
     FORBID_ATTR: ["href", "xlink:href"],
   });
 }
 
-/** Renders a document for the preview. */
 export function renderMarkdown(
   source: string,
   docPath: string | null,
-  {
-    tasks = false,
-    diagrams = true,
-    page = false,
-    notes = true,
-    html = diagrams,
-  }: RenderOptions = {},
+  { tasks = false, diagrams = true, html = diagrams }: RenderOptions = {},
 ): Rendered {
   const out = {
     headings: [] as Heading[],
     mermaid: [] as string[],
     loading: [] as Promise<unknown>[],
   };
-  const rendered = createParser(docPath, out, { tasks, diagrams, page, notes, html }).render(
-    source,
-  );
+  const rendered = createParser(docPath, out, { tasks, diagrams, html }).render(source);
   return {
-    // Bidirectional and invisible characters become visible badges after sanitizing (SEC-16, specialChars.ts).
-    html: markHiddenInHtml(page ? sanitizeForPage(rendered) : sanitizeHtml(rendered)),
+    // After sanitizing.
+    html: markHiddenInHtml(sanitizeHtml(rendered)),
     headings: out.headings.map((h) => ({ ...h, text: h.text.replace(hiddenChars(), "\uFFFD") })),
     mermaid: out.mermaid,
     ...(out.loading.length > 0 && { pending: settled(out.loading) }),
   };
 }
 
-/** Resolves once every promise has settled (a grammar that failed to load leaves its fences plain). */
+/** A grammar that failed to load leaves its fences plain. */
 export const settled = (loading: Promise<unknown>[]): Promise<void> =>
   Promise.allSettled(loading).then(() => undefined);

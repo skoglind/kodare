@@ -1,9 +1,7 @@
-//! What kind of file system a folder is on (T-INV-84, PLAT-01): Linux's `statfs` type numbers. A macOS port reads
-//! `statfs`'s `f_fstypename` instead.
+//! What kind of file system a folder is on, by `statfs`'s type number.
 
-/// The kind of network or user-space file system `path` is on, by `statfs`'s type (BL-12, gap M4-09): NFS, SMB /
-/// CIFS, 9p, Ceph, AFS or FUSE (sshfs, rclone, gvfs …). There inotify sees only this machine's own changes, so
-/// Documents and the Explorer may miss what another computer changes. None: a local file system, or unknown.
+/// A network or user-space file system (NFS, SMB, 9p, Ceph, AFS, FUSE): inotify sees only this
+/// machine's own changes there. None: local, or unknown.
 pub fn network_fs(path: &std::path::Path) -> Option<&'static str> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
@@ -17,7 +15,7 @@ pub fn network_fs(path: &std::path::Path) -> Option<&'static str> {
     network_fs_kind(kind)
 }
 
-/// [`network_fs`] for a `statfs` type number.
+/// `kind`: `statfs`'s type number.
 pub fn network_fs_kind(kind: u64) -> Option<&'static str> {
     match kind {
         0x6969 => Some("NFS"),

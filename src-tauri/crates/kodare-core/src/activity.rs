@@ -1,62 +1,48 @@
-//! The authenticated record format of a project's Activity files (D-083, D-086) and the provenance of decision
-//! answers read from them (T-DEC-05, D-159): the line format, the per-install key, the files opened relative to
-//! `<root>/.kodare` without following a link, and the `decision.answered` records. Moved here from the app
-//! (`kodare_lib::activity` re-exports it) so the `kodare-decision` CLI can mark answers the same way the decision UI
-//! does (T-INV-49, SEC-12, DEC-000013 `cli_provenance`) — read-only: the CLI loads the key with [`Key::load`], which
-//! never creates or changes it, and writes no record.
+//! The authenticated line format of a project's Activity files, and where decision answers came
+//! from as far as this machine can tell. The `kodare-decision` CLI reads the key ([`Key::load`])
+//! but never creates or changes it, and writes no signed line; it only notes an answer given in the
+//! chat ([`record_chat_answer`]).
 
+use crate::decisions::model::is_decision_id;
+use crate::files;
 use crate::fs::beneath;
 use crate::platform::os;
 use crate::platform::sys::{self, AsFd};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::project::registry::KODARE_DIR;
+use crate::hex::hex;
+pub use crate::hex::sha256_hex;
+use crate::paths::KODARE_DIR;
+use crate::time::now_ms;
 
 pub const FILE: &str = "activity.jsonl";
 pub const ROTATED: &str = "activity.1.jsonl";
-/// The cap of one activity file.
 pub const MAX_BYTES: u64 = 1024 * 1024;
-/// The line format's version; lines of another version are skipped by the reader.
+/// Lines of another version are skipped by the reader.
 pub const VERSION: u32 = 1;
 /// A longer line (an event with oversized data) is not written.
 pub const MAX_LINE: usize = 16 * 1024;
-/// Text values in event data are cut to this many characters.
-/// Session observations are kept in their own pair of files, so frequent status changes never rotate Kodare's own
-/// events out of the budget (F-M12-R-02, D-085).
-pub const SESSIONS_FILE: &str = "sessions.jsonl";
-pub const SESSIONS_ROTATED: &str = "sessions.1.jsonl";
 
-/// The current and the rotated file of a source.
-pub fn files(source: EventSource) -> (&'static str, &'static str) {
-    match source {
-        EventSource::Kodare => (FILE, ROTATED),
-        EventSource::Session => (SESSIONS_FILE, SESSIONS_ROTATED),
-    }
-}
-
-/// Who produced the event: Kodare itself, or an observation of a Claude Code session.
+/// A line of another source fails to parse and is skipped: older versions wrote some.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EventSource {
     Kodare,
-    Session,
 }
 
-/// One stored event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     pub version: u32,
-    /// Milliseconds since the epoch; for a session observation, when Kodare observed it (REQ-ACT-02).
+    /// Milliseconds since the epoch.
     pub ts: i64,
     pub source: EventSource,
-    /// `document.saved`, `jira.transition`, `session.appeared`, `session.changed`, `session.disappeared`, …
+    /// `document.saved`, `jira.transition`, `decision.answered`, …
     pub kind: String,
     pub data: serde_json::Value,
 }
@@ -73,28 +59,18 @@ impl Event {
     }
 }
 
-pub fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-// --- Authenticity (F-M12-S-02, D-086) ---
-
-/// The per-install key lines are authenticated with (HMAC-SHA256). Kept in Kodare's config folder (0600), never in
-/// the project: a line a repository ships, or anything else writes, without the key is not shown.
+/// HMAC-SHA256, kept in Kodare's config folder (0600) and never in the project: a line a repository
+/// ships is not shown.
 #[derive(Clone)]
 pub struct Key([u8; 32]);
 
 pub const KEY_FILE: &str = "activity.key";
 
 impl Key {
-    /// A fresh random key (the system's random source).
     pub fn random() -> Self {
         let mut k = [0u8; 32];
         if let Ok(mut f) = fs::File::open("/dev/urandom") {
-            let _ = std::io::Read::read_exact(&mut f, &mut k);
+            let _ = f.read_exact(&mut k);
         }
         if k == [0u8; 32] {
             // Never an all-zero key, even if the random source failed.
@@ -106,10 +82,8 @@ impl Key {
         Key(k)
     }
 
-    /// The key in `<config>/activity.key`, read-only (the `kodare-decision` CLI, T-INV-49): never created, never
-    /// made private. Ok(None): there is none (Kodare has not run on this machine as this user). Err: it is not
-    /// Kodare's key file (a link, another size or owner) or others can read or write it — a key that is not private
-    /// is not believed here; Kodare tightens it at its next start (SEC-09).
+    /// Never creates or tightens the key. Ok(None): there is none. Err: not Kodare's key file (a
+    /// link, another size or owner), or others can read or write it, and then it is not believed.
     pub fn load(config_dir: &Path) -> std::io::Result<Option<Self>> {
         let path = config_dir.join(KEY_FILE);
         let mut f = match os::nofollow(OpenOptions::new().read(true), 0o600).open(&path) {
@@ -127,23 +101,28 @@ impl Key {
             return Err(std::io::Error::other("activity.key is readable by others"));
         }
         let mut k = [0u8; 32];
-        std::io::Read::read_exact(&mut f, &mut k)?;
+        f.read_exact(&mut k)?;
         Ok(Some(Key(k)))
     }
 
-    /// The key in `<config>/activity.key` (created 0600 when missing). Err: it cannot be read or written; the
-    /// caller then uses a key for this run only.
+    /// Err: the caller then uses a key for this run only.
     pub fn load_or_create(config_dir: &Path) -> std::io::Result<Self> {
         let path = config_dir.join(KEY_FILE);
         match os::nofollow(OpenOptions::new().read(true), 0o600).open(&path) {
             Ok(mut f) => {
                 let meta = f.metadata()?;
-                if !meta.is_file() || meta.len() != 32 || !os::private_owner_ok(&meta) {
+                if !meta.is_file() || meta.len() > 32 || !os::private_owner_ok(&meta) {
                     return Err(std::io::Error::other(
                         "activity.key is not Kodare's key file",
                     ));
                 }
-                // Readable or writable by others: made private on the open file, or not used (SEC-09).
+                // A crash or a full disk while it was made: a short key has signed nothing.
+                if meta.len() < 32 {
+                    drop(f);
+                    fs::remove_file(&path)?;
+                    return Self::load_or_create(config_dir);
+                }
+                // Made private on the open file, or not used.
                 if os::mode_of(&meta) & 0o077 != 0 {
                     os::set_file_mode(&f, 0o600)
                         .map_err(|e| {
@@ -153,16 +132,13 @@ impl Key {
                         })?;
                 }
                 let mut k = [0u8; 32];
-                std::io::Read::read_exact(&mut f, &mut k)?;
+                f.read_exact(&mut k)?;
                 Ok(Key(k))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                crate::paths::create_private_dir(config_dir)?;
+                files::create_private_dir(config_dir)?;
                 let key = Key::random();
-                let mut f = os::nofollow(OpenOptions::new().write(true).create_new(true), 0o600)
-                    .open(&path)?;
-                f.write_all(&key.0)?;
-                f.sync_all()?;
+                files::write_new(&path, &key.0, Some(0o600))?;
                 Ok(key)
             }
             Err(e) => Err(e),
@@ -185,17 +161,17 @@ impl Key {
             .chain_update(opad)
             .chain_update(inner)
             .finalize();
-        outer.iter().map(|b| format!("{b:02x}")).collect()
+        hex(&outer)
     }
 
-    /// One stored line: the event's JSON with its `mac` as the last field.
+    /// The event's JSON with its `mac` as the last field.
     pub fn line(&self, event: &Event) -> std::io::Result<String> {
         let json = serde_json::to_string(event).map_err(std::io::Error::other)?;
         let mac = self.mac(json.as_bytes());
         Ok(format!("{},\"mac\":\"{mac}\"}}\n", &json[..json.len() - 1]))
     }
 
-    /// The event of a stored line when its `mac` is this key's; None otherwise (or not an event).
+    /// None: the `mac` is not this key's, or it is not an event. `Err`: the line's other version.
     pub fn verify(&self, line: &[u8]) -> Option<Result<Event, u32>> {
         let mut v: serde_json::Value = serde_json::from_slice(line).ok()?;
         let version = v.get("version").and_then(serde_json::Value::as_u64);
@@ -206,14 +182,12 @@ impl Key {
         let event: Event = serde_json::from_value(v).ok()?;
         let json = serde_json::to_string(&event).ok()?;
         let expected = self.mac(json.as_bytes());
-        // Compared in full; the MAC is not secret, a timing difference reveals nothing usable.
+        // The MAC is not secret: a timing difference reveals nothing usable.
         (mac.as_str() == Some(expected.as_str())).then_some(Ok(event))
     }
 }
 
-// --- Files: opened relative to `.kodare` itself, never through a link, regular files only (F-M12-S-01, -03) ---
-
-/// `<root>/.kodare` as a directory descriptor (`O_NOFOLLOW`: a link there is refused).
+/// A link there is refused.
 pub fn open_kodare(root: &Path) -> std::io::Result<crate::platform::sys::OwnedFd> {
     beneath::open_path(
         &root.join(KODARE_DIR),
@@ -221,8 +195,8 @@ pub fn open_kodare(root: &Path) -> std::io::Result<crate::platform::sys::OwnedFd
     )
 }
 
-/// Opens `name` in `dir` without following a link and without blocking on a FIFO; anything but a regular file with
-/// one link is refused (a hard link could make the write land in a file elsewhere).
+/// Never waits on a FIFO; a file with more than one link is refused, as a hard link could make the
+/// write land in a file elsewhere.
 fn open_at(
     dir: &crate::platform::sys::OwnedFd,
     name: &str,
@@ -252,16 +226,12 @@ fn rename_at(dir: &crate::platform::sys::OwnedFd, from: &str, to: &str) -> std::
     )
 }
 
-/// Appends one event, authenticated with `key`, to its source's file in `<root>/.kodare/` (`activity.jsonl` or
-/// `sessions.jsonl`), rotating first when the cap would be passed. The caller serialises appends
-/// (the app's `Activity::record`); `.kodare` must exist (Kodare creates it when the project opens).
+/// The caller serialises appends; `.kodare` must exist.
 pub fn append(root: &Path, key: &Key, event: &Event) -> std::io::Result<()> {
-    let (current, rotated) = files(event.source);
-    append_line(root, &key.line(event)?, current, Some(rotated), MAX_BYTES)
+    append_line(root, &key.line(event)?, FILE, Some(ROTATED), MAX_BYTES)
 }
 
-/// Appends a stored line to `<root>/.kodare/<current>`. Past `cap` the file is first renamed to `rotated`, or, for a
-/// file that is never rotated (`None`), the append is refused.
+/// Past `cap` the file is first renamed to `rotated`; without one the append is refused.
 pub fn append_line(
     root: &Path,
     line: &str,
@@ -273,7 +243,7 @@ pub fn append_line(
         return Err(std::io::Error::other("activity event too large"));
     }
     let dir = open_kodare(root)?;
-    let flags = sys::O_WRONLY | sys::O_APPEND | sys::O_CREAT;
+    let flags = sys::O_RDWR | sys::O_APPEND | sys::O_CREAT;
     let mut f = open_at(&dir, current, flags)?;
     let size = f.metadata()?.len();
     if size > 0 && size + line.len() as u64 > cap {
@@ -284,11 +254,19 @@ pub fn append_line(
         rename_at(&dir, current, rotated)?;
         f = open_at(&dir, current, flags)?;
     }
+    // A write cut short left no newline: end that line so this record is not glued to it.
+    if f.seek(SeekFrom::End(0))? > 0 {
+        f.seek(SeekFrom::End(-1))?;
+        let mut last = [0u8];
+        f.read_exact(&mut last)?;
+        if last != *b"\n" {
+            return f.write_all(format!("\n{line}").as_bytes());
+        }
+    }
     f.write_all(line.as_bytes())
 }
 
-/// Calls `each` with every non-blank line of `<.kodare>/<name>`, read up to `limit` bytes. Ok(false): the file does
-/// not exist; Err: it cannot be opened (a link, not a plain file) or read to the end.
+/// Ok(false): the file does not exist.
 pub fn each_line(
     dir: &crate::platform::sys::OwnedFd,
     name: &str,
@@ -300,7 +278,7 @@ pub fn each_line(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
-    let reader = BufReader::new(std::io::Read::take(file, limit));
+    let reader = BufReader::new(file.take(limit));
     for line in reader.split(b'\n') {
         let line = line?;
         if !line.iter().all(|b| b.is_ascii_whitespace()) {
@@ -310,46 +288,29 @@ pub fn each_line(
     Ok(true)
 }
 
-/// A stored time later than this far ahead of now is not believed (F-M12-S-02).
+/// A stored time later than this far ahead of now is not believed.
 pub const FUTURE_SLACK_MS: i64 = 5 * 60 * 1000;
 
-// --- Provenance of decision answers (T-DEC-05, D-159, REQ-DEC-18) ---
-//
-// The answer files in `<aiws>/decisions/` are the source of truth for what was answered; this record only says whether
-// the bytes of an answer file were written through Kodare's UI on this machine. When the answer command (T-M6-04) has
-// created an answer file exclusively, it records `decision.answered` (source `kodare`) with the file's SHA-256 —
-// in `activity.jsonl` (shown in the Activity stream) and in `answers.jsonl`, which is never rotated, so provenance does
-// not age out of the activity budget (D-159). Both lines carry this install's MAC (D-086): a record copied from another
-// machine or shipped with a repository does not verify. An answer file with no verified record of its exact bytes —
-// written by hand or by an agent, answered in Kodare on another machine or in a fresh clone, edited after it was
-// written, or answered while the append failed — is `external`. The CLI records nothing (Q3, D-132).
-
-/// The never-rotated provenance file in `<root>/.kodare/`.
+/// Never rotated, so where an answer came from does not age out with the Activity file.
 pub const ANSWERS_FILE: &str = "answers.jsonl";
-/// `answers.jsonl` is not rotated: past this size an append is refused and reported (about 25 000 answers of
-/// ~330 bytes), so the file stays bounded; later answers then show as external.
+/// Past this size an append is refused and reported, and later answers show as external.
 pub const ANSWERS_MAX_BYTES: u64 = 8 * 1024 * 1024;
-/// The event kind of an answer given in Kodare.
 pub const DECISION_ANSWERED: &str = "decision.answered";
 
-/// The data of a `decision.answered` event (protocol spec §8, T-DEC-05).
+/// The data of a `decision.answered` event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnsweredData {
     /// `DEC-NNNNNN`.
     pub decision_id: String,
-    /// 1 for `DEC-NNNNNN.answer.yaml`, n for the correction `DEC-NNNNNN.answer.<n>.yaml` (D-158).
+    /// 1 for `DEC-NNNNNN.answer.yaml`, n for the correction `DEC-NNNNNN.answer.<n>.yaml`.
     pub answer_version: u32,
-    /// The answer file's name in `decisions/`.
     pub answer_file: String,
-    /// SHA-256 of the answer file's bytes as written (lower-case hex): what the lookup matches.
+    /// Of the answer file's bytes as written: what the lookup matches.
     pub answer_sha256: String,
-    /// SHA-256 of the decision file the answer answered.
     pub decision_sha256: String,
-    /// A correction (`answer_version` > 1).
     pub corrected: bool,
-    /// An accepted proposal in auto mode (D-165, T-M6-04): the countdown that ran out, in seconds. Absent for the
-    /// user's answers (and in records written before it existed).
+    /// Only in records from the time of auto mode; kept so that those signed records still verify.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_countdown_seconds: Option<u32>,
 }
@@ -358,12 +319,7 @@ fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn is_decision_id(s: &str) -> bool {
-    s.len() == 10 && s.starts_with("DEC-") && s[4..].bytes().all(|b| b.is_ascii_digit())
-}
-
 impl AnsweredData {
-    /// The record of answer version `answer_version` of `decision_id`, written as `answer_file`.
     pub fn new(
         decision_id: &str,
         answer_version: u32,
@@ -382,14 +338,7 @@ impl AnsweredData {
         }
     }
 
-    /// The record of an accepted proposal (`answered_by: claude_auto`, version 1) after a countdown of `seconds`.
-    pub fn automatic(mut self, seconds: u32) -> Self {
-        self.auto_countdown_seconds = Some(seconds);
-        self
-    }
-
-    /// Well formed: a decision id, a version ≥ 1 agreeing with `corrected`, a plain file name of that decision, two
-    /// SHA-256 values. Anything else is neither recorded nor believed.
+    /// Anything else is neither recorded nor believed.
     pub fn valid(&self) -> bool {
         let prefix = format!("{}.answer.", self.decision_id);
         is_decision_id(&self.decision_id)
@@ -407,7 +356,6 @@ impl AnsweredData {
     }
 }
 
-/// A verified `decision.answered` record: when it was recorded, and its data.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnsweredRecord {
@@ -417,31 +365,52 @@ pub struct AnsweredRecord {
     pub data: AnsweredData,
 }
 
-/// Where an answer version came from, as far as this machine can tell (D-159). The decision UI (T-M7-03, T-M7-04)
-/// words it as the protocol spec §8 says: `kodare` → "Answered in Kodare" ("Answered automatically by Claude Code"
-/// when the file's `answered_by` is `claude_auto`: Kodare wrote the accepted proposal, D-165); `external` → "External
-/// — no Kodare record on this machine" with "Written by hand or by an agent, or answered in Kodare on another machine
-/// or in another copy of the project." `answered_by` alone is a claim and never shown as provenance.
+/// Where an answer version came from. The file's own `answered_by` is a claim and never shown as
+/// this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Provenance {
     /// This machine's authenticated record matches the file's bytes.
     Kodare,
-    /// No such record here.
+    /// Written by `kodare-decision answer` on this machine.
+    Chat,
+    /// No such record here: written by hand or by an agent, answered on another machine or in a
+    /// fresh clone, or edited since.
     External,
 }
 
-/// Lower-case hex SHA-256 of `bytes`.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+impl Provenance {
+    pub fn or_chat(self, chat: &HashSet<String>, answer_sha256: &str) -> Self {
+        match self {
+            Provenance::External if chat.contains(&answer_sha256.to_ascii_lowercase()) => {
+                Provenance::Chat
+            }
+            other => other,
+        }
+    }
 }
 
-/// The provenance of an answer file whose bytes hash to `answer_sha256`, by the records of
-/// [`answer_records`] (the app: `Activity::answer_records`).
+/// The SHA-256 of each answer given in the chat, one a line, in Kodare's config folder: outside
+/// every project, so an answer file that comes with a repository cannot pass for one, and unsigned,
+/// so the command needs no [`Key`] to write.
+pub const CHAT_ANSWERS_FILE: &str = "chat-answers";
+
+pub fn record_chat_answer(config_dir: &Path, answer_sha256: &str) -> std::io::Result<()> {
+    files::create_private_dir(config_dir)?;
+    let mut options = OpenOptions::new();
+    os::nofollow(options.append(true).create(true), 0o600)
+        .open(config_dir.join(CHAT_ANSWERS_FILE))?
+        .write_all(format!("{answer_sha256}\n").as_bytes())
+}
+
+/// None when the file cannot be read or is not this user's own.
+pub fn chat_answers(config_dir: &Path) -> HashSet<String> {
+    let path = config_dir.join(CHAT_ANSWERS_FILE);
+    let bytes = files::read_own(&path, files::OTHERS, ANSWERS_MAX_BYTES).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    text.lines().map(str::to_owned).collect()
+}
+
 pub fn provenance(records: &HashMap<String, AnsweredRecord>, answer_sha256: &str) -> Provenance {
     if records.contains_key(&answer_sha256.to_ascii_lowercase()) {
         Provenance::Kodare
@@ -450,9 +419,8 @@ pub fn provenance(records: &HashMap<String, AnsweredRecord>, answer_sha256: &str
     }
 }
 
-/// The verified `decision.answered` records of the project at `root`, by answer SHA-256 (the earliest when the same
-/// bytes were recorded twice): from `activity.1.jsonl`, `activity.jsonl` and `answers.jsonl`, each line checked with
-/// `key` as for display. Unreadable files, lines of another key and malformed data are left out.
+/// By answer SHA-256, the earliest when the same bytes were recorded twice. Unreadable files, lines
+/// of another key and malformed data are left out.
 pub fn answer_records(root: &Path, key: &Key) -> HashMap<String, AnsweredRecord> {
     let mut out: HashMap<String, AnsweredRecord> = HashMap::new();
     let Ok(dir) = open_kodare(root) else {
@@ -496,58 +464,61 @@ pub fn answer_records(root: &Path, key: &Key) -> HashMap<String, AnsweredRecord>
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
-    // T-INV-49: the CLI's read-only key load never creates, tightens or believes a key others can read.
-    // Permission bits and links: Unix (on Windows the key lives in the user's own profile folder).
-    #[cfg(unix)]
-    #[test]
-    fn the_read_only_key_load() {
-        let tmp = tempfile::tempdir().unwrap();
-        let config = tmp.path().join("kodare");
-        assert!(Key::load(&config).unwrap().is_none());
-        assert!(!config.exists(), "load created the config folder");
-        let made = Key::load_or_create(&config).unwrap();
-        let read = Key::load(&config).unwrap().unwrap();
-        let event = Event::new(
+    fn event() -> Event {
+        Event::new(
             EventSource::Kodare,
             DECISION_ANSWERED,
             serde_json::json!({}),
-        );
-        let line = made.line(&event).unwrap();
-        assert_eq!(read.line(&event).unwrap(), line);
-        assert!(read
-            .verify(line.trim_end().as_bytes())
-            .is_some_and(|e| e.is_ok()));
-        assert!(Key::random().verify(line.trim_end().as_bytes()).is_none());
+        )
+    }
 
+    #[test]
+    fn a_torn_line_does_not_take_the_next_record_with_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join(KODARE_DIR)).unwrap();
+        let file = tmp.path().join(KODARE_DIR).join(FILE);
+        fs::write(&file, "{\"version\":1,\"ts").unwrap();
+        let key = Key::random();
+        append(tmp.path(), &key, &event()).unwrap();
+        append(tmp.path(), &key, &event()).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        let good = text.lines().filter(|l| key.verify(l.as_bytes()).is_some());
+        assert_eq!(good.count(), 2, "{text}");
+    }
+
+    /// The key proves that an answer was given in Kodare: an agent's own must not take its place.
+    #[test]
+    fn only_a_whole_key_that_nobody_else_can_read_is_used() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("kodare");
         let path = config.join(KEY_FILE);
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        let err = Key::load(&config).err().unwrap();
-        assert!(err.to_string().contains("readable by others"), "{err}");
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o640
-        );
-        // The app's load tightens it.
-        Key::load_or_create(&config).unwrap();
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert!(Key::load(&config).unwrap().is_some());
+        assert!(Key::load(&config).unwrap().is_none());
+        assert!(!config.exists(), "reading makes none");
+        let line = Key::load_or_create(&config)
+            .unwrap()
+            .line(&event())
+            .unwrap();
+        let line = line.trim_end().as_bytes();
+        let read = Key::load(&config).unwrap().unwrap();
+        assert!(read.verify(line).is_some_and(|e| e.is_ok()));
+        assert!(Key::random().verify(line).is_none());
 
-        // A link in its place is not followed; a file of another size is not Kodare's key.
-        fs::remove_file(&path).unwrap();
+        let mode = |mode| fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o640);
+        assert!(Key::load(&config).is_err());
+        mode(0o600);
         let elsewhere = tmp.path().join("elsewhere");
-        fs::write(&elsewhere, [7u8; 32]).unwrap();
-        fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::rename(&path, &elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
         assert!(Key::load(&config).is_err());
+        // Half written: replaced.
         fs::remove_file(&path).unwrap();
-        fs::write(&path, [7u8; 31]).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&path, [7u8; 5]).unwrap();
+        mode(0o600);
         assert!(Key::load(&config).is_err());
+        Key::load_or_create(&config).unwrap();
+        assert!(Key::load(&config).unwrap().is_some());
     }
 }

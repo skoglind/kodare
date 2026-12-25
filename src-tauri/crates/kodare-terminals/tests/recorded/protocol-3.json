@@ -1,0 +1,333 @@
+{
+  "hello": {
+    "protocol": 3,
+    "oldest": 2,
+    "build": "26.5.1"
+  },
+  "window": [
+    {
+      "id": 1,
+      "do": "list"
+    },
+    {
+      "id": 2,
+      "do": "stop",
+      "asked": true
+    },
+    {
+      "id": 3,
+      "do": "lead",
+      "free": true
+    },
+    {
+      "id": 4,
+      "do": "start",
+      "project": {
+        "uuid": "9e107d9d-372b-4b6e-8c1a-0b1e4c9f2d10",
+        "root": "/home/u/proj"
+      },
+      "ask": {
+        "role": "claude",
+        "agent": "codex",
+        "cwd": "src",
+        "size": [80, 24],
+        "install": false,
+        "prompt": "p",
+        "choice": "goOn"
+      },
+      "resume": {
+        "prompt": "p",
+        "notice": null,
+        "withheld": null
+      },
+      "environment": [
+        ["PATH", "/usr/bin"],
+        ["ODD", [255]]
+      ],
+      "started": true,
+      "channel": 1
+    },
+    {
+      "id": 5,
+      "do": "attach",
+      "project": {
+        "uuid": "9e107d9d-372b-4b6e-8c1a-0b1e4c9f2d10",
+        "root": [47, 120, 47, 255]
+      },
+      "role": "personal",
+      "channel": 2
+    },
+    {
+      "id": 6,
+      "do": "detach"
+    },
+    {
+      "id": 7,
+      "do": "closeProject",
+      "project": {
+        "uuid": "9e107d9d-372b-4b6e-8c1a-0b1e4c9f2d10",
+        "root": "/home/u/proj"
+      }
+    },
+    {
+      "id": 8,
+      "do": "kill",
+      "session": "5b0c6a52-8a3f-4c0b-9a55-1f9d6a0f7e11"
+    },
+    {
+      "id": 9,
+      "do": "clear",
+      "session": "5b0c6a52-8a3f-4c0b-9a55-1f9d6a0f7e11"
+    },
+    {
+      "id": 10,
+      "do": "resize",
+      "session": "5b0c6a52-8a3f-4c0b-9a55-1f9d6a0f7e11",
+      "cols": 80,
+      "rows": 24
+    },
+    {
+      "id": 11,
+      "do": "ack",
+      "session": "5b0c6a52-8a3f-4c0b-9a55-1f9d6a0f7e11",
+      "bytes": 4096
+    },
+    {
+      "id": 12,
+      "do": "give",
+      "session": "5b0c6a52-8a3f-4c0b-9a55-1f9d6a0f7e11",
+      "name": "n1",
+      "line": "/compact",
+      "kind": {
+        "kind": "command",
+        "idleOnly": true,
+        "patient": false
+      }
+    },
+    {
+      "id": 13,
+      "do": "callOff",
+      "name": "n1"
+    },
+    {
+      "id": 14,
+      "do": "setLimits",
+      "session": "5b0c6a52-8a3f-4c0b-9a55-1f9d6a0f7e11",
+      "limits": {
+        "version": 1,
+        "enforce": true,
+        "maxAgents": 2,
+        "ownMax": 5,
+        "noNewAgents": false,
+        "agentsFinish": false,
+        "noNewTask": true,
+        "mainStops": false,
+        "because": [["fiveHour", 85, 1766510000000]],
+        "computer": {
+          "level": "short",
+          "resource": "memory",
+          "left": 12,
+          "agents": 3,
+          "projects": 2,
+          "stops": false
+        },
+        "room": {
+          "upTo": 4,
+          "left": 80,
+          "each": 12,
+          "promised": 10
+        },
+        "agents": {
+          "model": "sonnet",
+          "effort": "high"
+        },
+        "switchTo": "opus"
+      }
+    },
+    {
+      "id": 15,
+      "do": "close",
+      "keep": [
+        {
+          "uuid": "9e107d9d-372b-4b6e-8c1a-0b1e4c9f2d10",
+          "root": "/home/u/proj"
+        }
+      ]
+    }
+  ],
+  "service": [
+    {
+      "say": "answer",
+      "id": 1,
+      "answer": "done"
+    },
+    {
+      "say": "answer",
+      "id": 1,
+      "answer": {
+        "terminals": [
+          {
+            "session": "5b0c6a52-8a3f-4c0b-9a55-1f9d6a0f7e11",
+            "project": {
+              "uuid": "9e107d9d-372b-4b6e-8c1a-0b1e4c9f2d10",
+              "root": "/home/u/proj"
+            },
+            "role": "claude",
+            "agent": "claude",
+            "pid": 7,
+            "foreground": "claude",
+            "dir": "/home/u/proj/src",
+            "program": "bash",
+            "claude": {
+              "state": "busy",
+              "event": "UserPromptSubmit",
+              "detail": null,
+              "sessionId": "s1",
+              "backgroundTasks": 2,
+              "scheduled": true,
+              "prompts": 3,
+              "at": 1766500000000,
+              "usage": {
+                "capturedAt": 1766500000000,
+                "sessionId": "s1",
+                "fiveHour": {
+                  "usedPercentage": 12.0,
+                  "resetsAt": 1766510000.0
+                },
+                "sevenDay": null,
+                "model": "m",
+                "effort": "high",
+                "contextUsed": 4.5
+              },
+              "unhooked": false,
+              "startedAt": 1766499000000,
+              "interrupted": {
+                "working": true
+              }
+            },
+            "typed": {
+              "unsent": true,
+              "answered": false,
+              "lastInput": 5
+            },
+            "agents": {
+              "running": {
+                "a1": 1
+              },
+              "stopped": {
+                "a2": 2
+              },
+              "reserved": {
+                "t1": 3
+              },
+              "told": {},
+              "prompts": 0,
+              "resting": false,
+              "prompted": 0,
+              "session": null,
+              "heldBack": false,
+              "ended": false
+            },
+            "quietMs": 1500
+          }
+        ]
+      }
+    },
+    {
+      "say": "answer",
+      "id": 1,
+      "answer": {
+        "started": {
+          "sessionId": "5b0c6a52-8a3f-4c0b-9a55-1f9d6a0f7e11",
+          "agent": "codex",
+          "cwd": ".",
+          "notice": "n",
+          "resumeWithheld": "w",
+          "interrupted": {
+            "working": false
+          },
+          "resumed": true,
+          "outdated": {
+            "version": "2.0.0",
+            "needed": "2.1.0"
+          }
+        }
+      }
+    },
+    {
+      "say": "answer",
+      "id": 1,
+      "answer": "none"
+    },
+    {
+      "say": "answer",
+      "id": 1,
+      "answer": "leads"
+    },
+    {
+      "say": "answer",
+      "id": 1,
+      "answer": {
+        "given": {
+          "why": "Claude Code is busy",
+          "textTyped": false
+        }
+      }
+    },
+    {
+      "say": "failed",
+      "id": 2,
+      "error": {
+        "kind": "Unavailable",
+        "message": "not now"
+      }
+    },
+    {
+      "say": "screen",
+      "channel": 1,
+      "cols": 80,
+      "rows": 24,
+      "bytes": 100
+    },
+    {
+      "say": "exit",
+      "channel": 1,
+      "exit": {
+        "code": 0,
+        "signal": null
+      }
+    },
+    {
+      "say": "refused",
+      "channel": 1,
+      "error": {
+        "kind": "UnknownSession",
+        "message": "x"
+      }
+    },
+    {
+      "say": "led",
+      "by": 7
+    },
+    {
+      "say": "memoryKill",
+      "session": "5b0c6a52-8a3f-4c0b-9a55-1f9d6a0f7e11",
+      "project": {
+        "uuid": "9e107d9d-372b-4b6e-8c1a-0b1e4c9f2d10",
+        "root": "/home/u/proj"
+      },
+      "role": "personal",
+      "programs": ["cargo"]
+    },
+    {
+      "say": "warning",
+      "source": "pty",
+      "text": "x"
+    },
+    {
+      "say": "answer",
+      "id": 1,
+      "answer": "ended"
+    }
+  ]
+}

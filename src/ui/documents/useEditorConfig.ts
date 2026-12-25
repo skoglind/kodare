@@ -1,6 +1,4 @@
-// The project's `.editorconfig` rules for a file tab (T-INV-77, D-285): read when the tab shows the file and again
-// after each save or reload (its `version`), so the indentation, the Format button and the charset check follow it.
-// Saving reads the rules itself (documentsStore), so a save never waits on this.
+// For what is shown; a save reads the rules itself, so it never waits on this.
 import { useEffect, useState } from "react";
 import type { EditorConfig, RootKind } from "../../ipc/types";
 import type { DocumentsServices } from "./DocumentsHost";

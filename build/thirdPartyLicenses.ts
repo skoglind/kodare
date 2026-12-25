@@ -1,21 +1,39 @@
-// Vite plugin (D-047, T-M4-08): the built app embeds npm packages and Rust crates, so their licences ship with it. At
-// build time this emits `third-party-licenses.txt` next to index.html (shown by the About dialog): every npm package
-// that has a module in the bundle, then every crate the backend links (`cargo metadata` for this platform, normal
-// dependencies only), each with its name, version, declared licence and the text of its licence (and notice) files.
+// Vite plugin: emits `third-party-licenses.txt` next to index.html (shown by the About dialog),
+// with the licences of every npm package that has a module in the bundle and every crate the
+// backend links on this platform.
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { Plugin } from "vite";
 
-export const LICENSES_FILE = "third-party-licenses.txt";
+const LICENSES_FILE = "third-party-licenses.txt";
 
-/** The package root of a module id inside node_modules (the innermost one), or null. */
+/** Of a module id inside node_modules (the innermost one), or null. */
 export function packageRoot(id: string): string | null {
   const m = /^(.*\/node_modules\/(?:@[^/]+\/)?[^/]+)\//.exec(id.split("?")[0]!.replace(/\\/g, "/"));
   return m ? m[1]! : null;
 }
 
-/** The licence listing for package roots, sorted by name and version. */
+/** `root` and all that it depends on: a script the package ships ready-made (Mermaid's) holds them, and no module says so. */
+export function withDependencies(root: string, seen = new Set<string>()): Set<string> {
+  if (seen.has(root)) return seen;
+  seen.add(root);
+  const { dependencies = {} } = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
+    dependencies?: Record<string, string>;
+  };
+  for (const name of Object.keys(dependencies)) {
+    // As Node looks for it: beside the package's own files, then further out.
+    for (let at = root; at !== dirname(at); at = dirname(at)) {
+      const found = join(at, "node_modules", name);
+      if (!existsSync(join(found, "package.json"))) continue;
+      withDependencies(found, seen);
+      break;
+    }
+  }
+  return seen;
+}
+
+/** Sorted by name and version. */
 export function licensesText(roots: Iterable<string>): string {
   const entries = new Map<string, string>();
   for (const root of roots) {
@@ -29,7 +47,7 @@ export function licensesText(roots: Iterable<string>): string {
     const key = `${pkg.name ?? root}@${pkg.version ?? "?"}`;
     if (entries.has(key)) continue;
     const texts = readdirSync(root)
-      .filter((f) => /^(licen[cs]e|copying|notice)(\.|$)/i.test(f))
+      .filter((f) => /^(licen[cs]e|copying|notice|third_party_notices)(\.|$)/i.test(f))
       .sort()
       .map((f) => readFileSync(join(root, f), "utf8").trim());
     entries.set(
@@ -37,6 +55,7 @@ export function licensesText(roots: Iterable<string>): string {
       [
         `${pkg.name ?? root} ${pkg.version ?? ""}`.trim(),
         `License: ${pkg.license ?? "see the package"}`,
+        `Source: https://www.npmjs.com/package/${pkg.name ?? ""}/v/${pkg.version ?? ""}`,
         "",
         texts.length > 0 ? texts.join("\n\n") : "(no licence file in the package)",
       ].join("\n"),
@@ -50,14 +69,14 @@ export function licensesText(roots: Iterable<string>): string {
   ].join("\n");
 }
 
-/** Licence and notice files in a directory: LICENSE, LICENSE-MIT, COPYING.txt, NOTICE, … */
+/** LICENSE, LICENSE-MIT, COPYING.txt, NOTICE, … */
 const LICENCE_FILE = /^(licen[cs]e|copying|notice)([-._].*)?$/i;
 
-export interface Crate {
+interface Crate {
   name: string;
   version: string;
   license: string | null;
-  /** The crate's source directory (its Cargo.toml's folder). */
+  /** Its Cargo.toml's folder. */
   dir: string;
 }
 
@@ -77,15 +96,14 @@ interface CargoMetadata {
 }
 
 /**
- * The crates linked into the binary built from `manifestPath` for the host platform: everything reachable from the
- * root through normal dependencies (build scripts' and tests' dependencies are not shipped), workspace members
- * excluded.
+ * Everything reachable from the root of `manifestPath` through normal dependencies for the host
+ * platform. Build scripts' and tests' dependencies are not shipped.
  */
 export function rustCrates(manifestPath: string): Crate[] {
   const host = /^host: (.+)$/m.exec(execFileSync("rustc", ["-vV"], { encoding: "utf8" }))?.[1];
   const args = ["metadata", "--format-version", "1", "--locked", "--manifest-path", manifestPath];
   if (host) args.push("--filter-platform", host);
-  // Not `--offline`: on a fresh clone the crates are fetched here, before `tauri build` runs cargo (F-T-M4-08-02).
+  // Not `--offline`: on a fresh clone the crates are fetched here, before `tauri build` runs cargo.
   let out: string;
   try {
     out = execFileSync("cargo", args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
@@ -118,11 +136,11 @@ export function rustCrates(manifestPath: string): Crate[] {
 }
 
 /**
- * The crates' listing, sorted by name and version. Licence texts are often identical (the Apache-2.0 text in hundreds
- * of crates), so each distinct text is printed once at the end and referenced by number.
+ * Sorted by name and version. Hundreds of crates have the same Apache-2.0 text, so each distinct
+ * text is printed once, at the end, and referenced by number.
  */
 export function cratesText(crates: readonly Crate[]): string {
-  // Compared without regard to whitespace (line wrapping and indentation differ between copies of the same text).
+  // Compared without regard to whitespace: line wrapping and indentation differ between copies.
   const texts: string[] = [];
   const keys = new Map<string, number>();
   const numberOf = (text: string) => {
@@ -148,6 +166,7 @@ export function cratesText(crates: readonly Crate[]): string {
     return [
       `${c.name} ${c.version}`,
       `License: ${c.license ?? "see the crate"}`,
+      `Source: https://crates.io/crates/${c.name}/${c.version}`,
       refs.length > 0
         ? `Text: ${refs.join(" ")}`
         : "(no licence file in the crate: the standard text of its licence applies)",
@@ -162,26 +181,6 @@ export function cratesText(crates: readonly Crate[]): string {
   ].join("\n");
 }
 
-/** Packages bundled into Web Workers (built separately, before the app's chunks are written; T-M4-13). */
-const workerRoots = new Set<string>();
-
-/** Collects the packages of worker bundles (Vite's `worker.plugins`), so their licences ship too. */
-export function workerLicenseCollector(): Plugin {
-  return {
-    name: "kodare-worker-licenses",
-    apply: "build",
-    generateBundle(_options, bundle) {
-      for (const output of Object.values(bundle)) {
-        if (output.type !== "chunk") continue;
-        for (const id of output.moduleIds ?? Object.keys(output.modules ?? {})) {
-          const root = packageRoot(id);
-          if (root) workerRoots.add(root);
-        }
-      }
-    },
-  };
-}
-
 export function thirdPartyLicenses(
   manifestPath = join(import.meta.dirname, "..", "src-tauri", "Cargo.toml"),
 ): Plugin {
@@ -189,16 +188,21 @@ export function thirdPartyLicenses(
     name: "kodare-third-party-licenses",
     apply: "build",
     generateBundle(_options, bundle) {
-      const roots = new Set<string>(workerRoots);
+      const roots = new Set<string>();
       for (const output of Object.values(bundle)) {
-        if (output.type !== "chunk") continue;
+        if (output.type === "asset") {
+          const from = output.originalFileNames.map((f) => packageRoot(resolve(f)));
+          for (const root of from) if (root) for (const r of withDependencies(root)) roots.add(r);
+          continue;
+        }
         const ids = output.moduleIds ?? Object.keys(output.modules ?? {});
         for (const id of ids) {
           const root = packageRoot(id);
           if (root) roots.add(root);
         }
       }
-      // A build without the Rust toolchain fails: the licences of what the app links must ship with it.
+      // A build without the Rust toolchain fails: the licences of what the app links must ship with
+      // it.
       const crates = cratesText(rustCrates(manifestPath));
       this.emitFile({
         type: "asset",

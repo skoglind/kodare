@@ -1,21 +1,7 @@
-//! Renames one file inside a .deb or an .rpm that the Tauri bundler wrote (TASK-000125).
-//!
-//! The bundler installs the desktop entry as `<productName>.desktop` (`Kodare.desktop`) and has no setting for the
-//! name, while the windows' app id is `app.kodare.Kodare` (TASK-000043): KWin looks the app id up as a desktop file
-//! name, so the title bar showed a generic icon. `build/release.sh` runs this on the packages it built, so they install
-//! `/usr/share/applications/app.kodare.Kodare.desktop` instead; an upgrade from a package that had `Kodare.desktop`
-//! removes the old file (the new package no longer owns it).
-//!
-//! Only what the bundler writes is handled; anything else is refused rather than dropped:
-//!
-//! - a .deb: `debian-binary`, `control.tar.gz` and `data.tar.gz` (gzip). The data entry is renamed with its header
-//!   (mode, owner, mtime) unchanged, and its line in `control.tar.gz`'s `md5sums` (the content, so the sum, is the
-//!   same). Every other member is copied byte for byte.
-//! - an .rpm: regular files only (no directories, links, ghosts, config or doc files, capabilities), no scriptlets or
-//!   triggers. It is rebuilt with the same name, epoch, version, release, arch, licence, summary, description, URL,
-//!   vendor, packager, group, build time, dependencies and payload compression, and the same files with the same
-//!   content, permissions, owner and mtime — the one path changed. [`rename_in_rpm`] reads the result back and checks
-//!   all of that. The result is unsigned (the release workflow signs the RPM afterwards, `build/rpm-repo.sh sign`).
+//! Renames the desktop entry in a .deb or .rpm that the Tauri bundler wrote. The bundler names it
+//! after the product with no setting for it, but KWin looks the windows' app id up as a desktop
+//! file name. [`UNUSED`] is dropped too. Only what the bundler writes is handled: anything else is
+//! refused rather than dropped. The .rpm comes back unsigned.
 
 use std::io::{self, Read, Write};
 
@@ -24,14 +10,28 @@ use rpm::{
     PackageBuilder, PackageMetadata,
 };
 
-/// An error with what went wrong, for the command line.
+/// The bundler's GStreamer plugin for `asset://` media, which Kodare does not use, and the folders
+/// the .rpm lists for it.
+const UNUSED: [&str; 3] = [
+    "/usr/lib/Kodare",
+    "/usr/lib/Kodare/gstreamer-1.0",
+    "/usr/lib/Kodare/gstreamer-1.0/libgsttauriasset.so",
+];
+
+/// Relative, as a .deb lists it.
+fn unused(path: &str) -> bool {
+    let plain = path.trim_start_matches("./").trim_end_matches('/');
+    UNUSED.iter().any(|u| u.strip_prefix('/') == Some(plain))
+}
+
+/// The error is what went wrong, for the command line.
 pub type Result<T> = std::result::Result<T, String>;
 
 fn ctx<E: std::fmt::Display>(what: &str) -> impl FnOnce(E) -> String + '_ {
     move |e| format!("{what}: {e}")
 }
 
-/// A path inside a package as given on the command line (`/usr/share/…`), without its leading `/`.
+/// Without its leading `/`.
 fn relative(path: &str) -> Result<&str> {
     let rel = path
         .strip_prefix('/')
@@ -46,7 +46,7 @@ fn relative(path: &str) -> Result<&str> {
     Ok(rel)
 }
 
-/// The .deb `input` with the file `from` renamed to `to` (absolute paths, `/usr/share/applications/Kodare.desktop`).
+/// `from`, `to`: absolute paths.
 pub fn rename_in_deb(input: &[u8], from: &str, to: &str) -> Result<Vec<u8>> {
     let (from, to) = (relative(from)?, relative(to)?);
     let mut archive = ar::Archive::new(input);
@@ -69,7 +69,7 @@ pub fn rename_in_deb(input: &[u8], from: &str, to: &str) -> Result<Vec<u8>> {
                     let content = md5sums
                         .then(|| rename_md5sums(content, from, to))
                         .transpose()?;
-                    Ok((path.to_owned(), content))
+                    Ok(Some((path.to_owned(), content)))
                 })
                 .map_err(ctx("control.tar.gz"))?
             }
@@ -78,16 +78,20 @@ pub fn rename_in_deb(input: &[u8], from: &str, to: &str) -> Result<Vec<u8>> {
                 let mut renamed = 0;
                 let mut clash = false;
                 let out = rewrite_tar_gz(&body, |path, _| {
+                    if unused(path) {
+                        return Ok(None);
+                    }
                     let plain = path.trim_start_matches("./");
                     if plain == to {
                         clash = true;
                     }
                     if plain != from {
-                        return Ok((path.to_owned(), None));
+                        return Ok(Some((path.to_owned(), None)));
                     }
                     renamed += 1;
                     // The same form as the original (the bundler writes no leading "./").
-                    Ok((format!("{}{to}", &path[..path.len() - plain.len()]), None))
+                    let new = format!("{}{to}", &path[..path.len() - plain.len()]);
+                    Ok(Some((new, None)))
                 })
                 .map_err(ctx("data.tar.gz"))?;
                 if clash {
@@ -119,7 +123,7 @@ pub fn rename_in_deb(input: &[u8], from: &str, to: &str) -> Result<Vec<u8>> {
     out.into_inner().map_err(ctx("writing the .deb"))
 }
 
-/// `md5sums` with the line of `from` naming `to` (both relative, as the file lists them).
+/// `from` and `to` relative, as the file lists them. The content, so the sum, is the same.
 fn rename_md5sums(content: &[u8], from: &str, to: &str) -> Result<Vec<u8>> {
     let text = std::str::from_utf8(content).map_err(ctx("md5sums"))?;
     let mut found = 0;
@@ -133,6 +137,7 @@ fn rename_md5sums(content: &[u8], from: &str, to: &str) -> Result<Vec<u8>> {
             Some((_, path)) if path.trim_start_matches("./") == to => {
                 return Err(format!("md5sums already lists {to}"))
             }
+            Some((_, path)) if unused(path) => {}
             _ => {
                 out.push_str(line);
                 out.push('\n');
@@ -145,11 +150,11 @@ fn rename_md5sums(content: &[u8], from: &str, to: &str) -> Result<Vec<u8>> {
     Ok(out.into_bytes())
 }
 
-/// A .tar.gz with each entry passed through `change(path, content)`: its new path, and new content or None to keep
-/// it. Headers (mode, owner, mtime, type) are kept; the size follows the content.
+/// `change(path, content)` gives the new path, and new content or None to keep it; or None to drop
+/// the entry. Headers (mode, owner, mtime, type) are kept; the size follows the content.
 fn rewrite_tar_gz(
     input: &[u8],
-    mut change: impl FnMut(&str, &[u8]) -> Result<(String, Option<Vec<u8>>)>,
+    mut change: impl FnMut(&str, &[u8]) -> Result<Option<(String, Option<Vec<u8>>)>>,
 ) -> Result<Vec<u8>> {
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(input));
     let mut out = tar::Builder::new(flate2::write::GzEncoder::new(
@@ -169,7 +174,9 @@ fn rewrite_tar_gz(
         }
         let mut content = Vec::new();
         entry.read_to_end(&mut content).map_err(|e| e.to_string())?;
-        let (new_path, new_content) = change(&path, &content)?;
+        let Some((new_path, new_content)) = change(&path, &content)? else {
+            continue;
+        };
         let content = new_content.unwrap_or(content);
         let mut header = entry.header().clone();
         header.set_size(content.len() as u64);
@@ -180,7 +187,7 @@ fn rewrite_tar_gz(
     gz.finish().map_err(|e| e.to_string())
 }
 
-/// A file of an .rpm, as [`rename_in_rpm`] compares the package before and after.
+/// As [`rename_in_rpm`] compares the package before and after.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpmFile {
     pub path: String,
@@ -191,7 +198,7 @@ pub struct RpmFile {
     pub content: Vec<u8>,
 }
 
-/// What an .rpm says about itself, as [`rename_in_rpm`] compares the package before and after.
+/// As [`rename_in_rpm`] compares the package before and after.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpmSummary {
     pub nevra: String,
@@ -231,7 +238,7 @@ fn dep_list(deps: std::result::Result<Vec<Dependency>, rpm::Error>) -> Result<Ve
     Ok(list)
 }
 
-/// Reads an .rpm's metadata and files (and refuses what this tool does not rebuild).
+/// Without [`UNUSED`]; refuses what this tool does not rebuild.
 pub fn summarize_rpm(pkg: &Package) -> Result<RpmSummary> {
     let m = &pkg.metadata;
     refuse_unsupported(m)?;
@@ -244,6 +251,9 @@ pub fn summarize_rpm(pkg: &Package) -> Result<RpmSummary> {
             .to_str()
             .ok_or_else(|| format!("a non-UTF-8 path: {}", path.display()))?
             .to_owned();
+        if UNUSED.contains(&path.as_str()) {
+            continue;
+        }
         if meta.mode().file_type() != FileType::Regular {
             return Err(format!("{path}: not a regular file"));
         }
@@ -327,12 +337,13 @@ fn refuse_unsupported(m: &PackageMetadata) -> Result<()> {
     Ok(())
 }
 
-/// The dependencies the builder adds by itself (rpmlib features, the package's own name), left out when copying.
+/// What the builder adds by itself (rpmlib features, the package's own name), left out when
+/// copying.
 fn automatic(dep: &Dependency, name: &str) -> bool {
     dep.name.starts_with("rpmlib(") || dep.name == name || dep.name.starts_with(&format!("{name}("))
 }
 
-/// The .rpm `pkg` rebuilt with the file `from` named `to` (absolute paths), checked against the original.
+/// Rebuilt with `from` named `to` (absolute paths), and checked against the original.
 pub fn rename_in_rpm(pkg: &Package, from: &str, to: &str) -> Result<Package> {
     relative(from)?;
     relative(to)?;
@@ -444,7 +455,7 @@ pub fn rename_in_rpm(pkg: &Package, from: &str, to: &str) -> Result<Package> {
     Ok(written)
 }
 
-/// Renames `from` to `to` in the package file at `path` (an .rpm or a .deb, by its name), replacing the file.
+/// An .rpm or a .deb, by its name; replaces the file.
 pub fn rename_in_file(path: &std::path::Path, from: &str, to: &str) -> Result<()> {
     let name = path.to_string_lossy();
     let bytes = std::fs::read(path).map_err(ctx(&name))?;

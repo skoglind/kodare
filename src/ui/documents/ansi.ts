@@ -1,6 +1,4 @@
-// `.log` files are shown without ANSI escape sequences (REQ-DOC-11, AC-M3-25): colours and cursor control (CSI, also
-// the 8-bit form), titles and hyperlinks (OSC, ended by BEL or ESC \), the other ESC sequences, and leftover control
-// characters except tab, line feed and carriage return.
+// CSI also in the 8-bit form. Tab, line feed and carriage return stay.
 
 const SEQUENCES = new RegExp(
   [
@@ -22,13 +20,11 @@ export function stripAnsi(text: string): string {
   return text.replace(SEQUENCES, "").replace(CONTROLS, "");
 }
 
-/** Whether a file is shown as a log (by name). */
 export const isLog = (name: string): boolean => /\.log(\.\d+)?$/i.test(name);
 
 /**
- * Where column `col` of a raw log line lands in its View line (a search hit's range, F-T-M3-10-05). Line breaks,
- * including the lone carriage returns of progress bars, are kept, so line N of the View is line N of the file as
- * CodeMirror and the search count it (F-M3-Q-01; this replaces the progress-line collapsing of F-T-M3-10-08).
+ * For a search hit's range. Line breaks, including the lone carriage returns of progress bars, are
+ * kept, so line N of the View is line N of the file.
  */
 export function viewColumn(rawLine: string, col: number): number {
   return stripAnsi(rawLine.slice(0, col)).length;

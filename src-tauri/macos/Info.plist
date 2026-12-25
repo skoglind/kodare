@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Merged into the bundle's Info.plist by Tauri on macOS (tauri.macos.conf.json, TASK-000023). macOS asks the user
+  Merged into the bundle's Info.plist by Tauri on macOS (tauri.macos.conf.json). macOS asks the user
   before an app (or a program started in its terminals) reads the protected folders; these are the reasons it shows.
 -->
 <plist version="1.0">

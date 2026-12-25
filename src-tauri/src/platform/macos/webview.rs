@@ -1,44 +1,34 @@
-//! Hooks on the web view on macOS (TASK-000023, TASK-000122, PLAT-13): WKWebView has neither of the GTK signals the
-//! Linux module uses, so each hook takes macOS's own way.
-//!
-//! - Drags that start in Kodare's own page ([`watch_drags`]). wry's `WryWebView` (a WKWebView subclass) answers every
-//!   drag itself as a file drop for Tauri — so an HTML drag inside the page never reached the page, and a dragged
-//!   `<a href="file:///…">` would count as a file from outside (F-T-M3-03-01). AppKit says where a drag comes from:
-//!   `draggingSource` is set only when the drag started in this application. The class's four drag methods
-//!   (`draggingEntered:`, `draggingUpdated:`, `performDragOperation:`, `draggingExited:`) are wrapped once: a drag
-//!   from this application goes to WKWebView's own methods (the page's HTML drag and drop), and `dragging(true)` is
-//!   reported; any other goes to wry's (Tauri's drop events), with `dragging(false)` — at each `draggingEntered:`
-//!   and drop, before wry hands the event on, so the drop gate (`fs::drop`) knows before the event arrives.
-//! - The web process's end ([`watch_web_process`]): WKWebView tells its navigation delegate
-//!   (`webViewWebContentProcessDidTerminate:`), which is wry's; Tauri passes it on to the builder's
-//!   `on_web_content_process_terminate` hook, which `lib.rs` points at [`web_process_terminated`]. WebKit gives no
-//!   reason ("terminated" is reported). Responsiveness has no public signal on WKWebView: `responsive` is never
-//!   called.
-//!
-//! Not run on a Mac yet (built and checked without one).
+//! Hooks on WKWebView.
+//! - wry's view answers every drag itself as a file drop, so an HTML drag never reached the page
+//!   and a dragged `<a href="file:///…">` would count as a file from outside. AppKit's
+//!   `draggingSource` is set only for a drag that started in this application: the class's four
+//!   drag methods are wrapped, and such a drag goes to WKWebView's own ones.
+//! - The web process's end reaches the navigation delegate, which is wry's; Tauri passes it on.
+//!   There is no reason, and no public signal for a hang.
 
+use kodare_core::sync::lock;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock};
 
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{msg_send, sel};
-use tauri::{Runtime, WebviewWindow};
+use tauri::WebviewWindow;
 
 type Dragging = Box<dyn Fn(bool) + Send>;
 
-/// The callbacks of the watched views, by the view's address.
+/// By the view's address.
 static DRAGGING: Mutex<Vec<(usize, Dragging)>> = Mutex::new(Vec::new());
 
-/// The implementations a wrapped drag method chooses between.
+/// What a wrapped drag method chooses between.
 #[derive(Clone, Copy)]
 struct Pair {
-    /// wry's (Tauri's file drops).
+    /// wry's: Tauri's file drops.
     own: Imp,
-    /// WKWebView's (the page's HTML drag and drop).
+    /// WKWebView's: the page's HTML drag and drop.
     page: Imp,
 }
 
-/// The four wrapped drag methods (set once, by the first [`watch_drags`]).
+/// Set once, by the first [`watch_drags`].
 struct Wrapped {
     entered: Pair,
     updated: Pair,
@@ -48,7 +38,7 @@ struct Wrapped {
 
 static WRAPPED: OnceLock<Result<Wrapped, String>> = OnceLock::new();
 
-/// Whether the drag `info` (an `NSDraggingInfo`) started in this application.
+/// `info`: an `NSDraggingInfo`.
 fn from_this_app(info: *mut AnyObject) -> bool {
     if info.is_null() {
         return false;
@@ -61,13 +51,13 @@ fn from_this_app(info: *mut AnyObject) -> bool {
 
 /// Tells the view's callback, if it has one.
 fn report(view: *mut AnyObject, internal: bool) {
-    let callbacks = DRAGGING.lock().unwrap_or_else(PoisonError::into_inner);
+    let callbacks = lock(&DRAGGING);
     if let Some((_, dragging)) = callbacks.iter().find(|(v, _)| *v == view as usize) {
         dragging(internal);
     }
 }
 
-/// The implementation for this drag: the page's for one from this application, else wry's.
+/// The page's for a drag from this application, else wry's.
 fn chosen(pick: fn(&Wrapped) -> Pair, internal: bool) -> Option<Imp> {
     let wrapped = WRAPPED.get()?.as_ref().ok()?;
     let pair = pick(wrapped);
@@ -77,7 +67,7 @@ fn chosen(pick: fn(&Wrapped) -> Pair, internal: bool) -> Option<Imp> {
 type OperationFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize;
 type BoolFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool;
 type VoidFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
-/// The wrappers' own types (safe to call: they check their arguments).
+/// Safe to call: the wrappers check their arguments.
 type OperationWrapper = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize;
 type BoolWrapper = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool;
 type VoidWrapper = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
@@ -136,7 +126,8 @@ unsafe fn wrap(class: &AnyClass, sel: Sel, wrapper: Imp) -> Result<Pair, String>
     let method = class
         .instance_method(sel)
         .ok_or_else(|| format!("{} has no {name}", class.name().to_string_lossy()))?;
-    // Only a method of wry's class itself: replacing WKWebView's would make the page's path call the wrapper.
+    // Only a method of wry's class itself: replacing WKWebView's would make the page's path call
+    // the wrapper.
     if method.implementation() as usize == page as usize {
         return Err(format!(
             "{} does not override {name}",
@@ -148,7 +139,7 @@ unsafe fn wrap(class: &AnyClass, sel: Sel, wrapper: Imp) -> Result<Pair, String>
     Ok(Pair { own, page })
 }
 
-/// Wraps the four drag methods of `view`'s class, once (see the module).
+/// Wraps the four drag methods, once.
 fn wrap_class(view: *mut AnyObject) -> Result<Wrapped, String> {
     if view.is_null() {
         return Err("no web view".into());
@@ -186,20 +177,17 @@ fn wrap_class(view: *mut AnyObject) -> Result<Wrapped, String> {
     }
 }
 
-/// Calls `dragging(true)` when a drag from this application enters `window`'s web view or is dropped there, and
-/// `dragging(false)` for any other drag; drags from this application go to the page (see the module). The error: the
-/// view cannot be reached. Should wrapping wry's class fail (another wry), `dragging(true)` is called once and stays:
-/// dropping files is off, as before, and the log says why.
-pub fn watch_drags<R: Runtime>(
-    window: &WebviewWindow<R>,
+/// Reported before wry hands the event on, so the drop gate knows in time. Should wrapping wry's
+/// class fail (another wry), `dragging(true)` is called once and stays: dropping files is off. The
+/// error: the view cannot be reached.
+pub fn watch_drags(
+    window: &WebviewWindow,
     dragging: impl Fn(bool) + Clone + Send + 'static,
 ) -> tauri::Result<()> {
     window.with_webview(move |platform| {
         let view = platform.inner().cast::<AnyObject>();
         match WRAPPED.get_or_init(|| wrap_class(view)) {
-            Ok(_) => DRAGGING
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+            Ok(_) => lock(&DRAGGING)
                 .push((view as usize, Box::new(dragging))),
             Err(e) => {
                 crate::diag_warn!(
@@ -214,28 +202,25 @@ pub fn watch_drags<R: Runtime>(
 
 type Terminated = Box<dyn Fn(&str) + Send>;
 
-/// The watched windows' callbacks, by label.
+/// By window label.
 static TERMINATED: Mutex<Option<HashMap<String, Terminated>>> = Mutex::new(None);
 
-/// Watches `window`'s web content process: `terminated` gets "terminated" each time it ends (see the module).
-/// `responsive` is never called (no signal), `unwatchable` neither.
-pub fn watch_web_process<R: Runtime>(
-    window: &WebviewWindow<R>,
+/// `terminated` gets "terminated"; `responsive` and `unwatchable` are never called.
+pub fn watch_web_process(
+    window: &WebviewWindow,
     terminated: impl Fn(&str) + Send + 'static,
     _responsive: impl Fn(bool) + Send + 'static,
     _unwatchable: impl FnOnce() + Send + 'static,
 ) -> tauri::Result<()> {
-    TERMINATED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+    lock(&TERMINATED)
         .get_or_insert_with(HashMap::new)
         .insert(window.label().to_owned(), Box::new(terminated));
     Ok(())
 }
 
-/// The web content process of the web view `label` ended (Tauri's `on_web_content_process_terminate`, main thread).
+/// Tauri's `on_web_content_process_terminate`, on the main thread.
 pub fn web_process_terminated(label: &str) {
-    let callbacks = TERMINATED.lock().unwrap_or_else(PoisonError::into_inner);
+    let callbacks = lock(&TERMINATED);
     if let Some(terminated) = callbacks.as_ref().and_then(|c| c.get(label)) {
         terminated("terminated");
     }

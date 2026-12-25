@@ -1,111 +1,60 @@
-//! The tasks state of each open project, kept current from the filesystem and pushed to the frontend (T-TASK-c,
-//! D-200, DEC-000018): the Tasks tab, widget and window show what Claude Code does with `kodare-task`, live.
-//!
-//! - Per project a worker thread derives the AI workspace's `tasks/` folder with
-//!   [`kodare_core::tasks::board::derive`]: at project open, [`DEBOUNCE`] after the last change the permanent watch
-//!   reports (the `tasks` folder watched beside `decisions`, [`crate::fs::watch::Watches::on_tasks`]: the hook only
-//!   wakes the worker) — at most [`MAX_DELAY`] after the first one of a burst, so a change by the CLI shows well
-//!   within 2 s — and again when a file was being written (`recheckAfterMs`). Kodare's own changes derive at once
-//!   ([`TasksCore::refresh_now`]).
-//! - The frontend gets a [`TasksUpdate`] over the channel of `tasks_listen` (one per webview: the main window and the
-//!   Tasks window) whenever anything derived changed (its [`TasksSummary::revision`] grows), the summary from
-//!   `tasks_list`, one task in full from `task_show`. Task text is untrusted and travels as plain strings; the
-//!   frontend renders it as sanitised Markdown.
-//! - The user's changes ([`task_update`] with the version read, [`task_set_status`], [`task_comment`],
-//!   [`task_create`], [`task_reorder`]) go through Kodare's write gate for the AI workspace
-//!   ([`kodare_core::tasks::folder::gate_with`]) and the core's operations, logged as `user`.
-//! - The archive (TASK-000050): after a derivation the project's [`Archiver`] (the app's: [`app_archiver`], Kodare's
-//!   write gate and `tasks.archiveAfterDays`) moves the done tasks that are due into `tasks/archive/<year>/`
-//!   ([`ops::archive_due`]) and the folder is derived again. The user archives a done task by hand
-//!   ([`task_archive`]) and deletes a task ([`task_delete`]: its ID is recorded in `tasks/deleted.yaml`, never used
-//!   again). Archived tasks are read on request ([`tasks_archived`]); `task_show` falls back to the archive.
-//! - The protocol `tasks/README.md` is Kodare's text ([`crate::managed::templates::TASKS_README`]): "Initialize
-//!   structure" writes it with the folder, and [`ensure_readme`] where the folder came without it — after a quick-add
-//!   and with the worklog's ensure (project open, Claude start; T-TASK-f). Create-only.
-//! - [`Unavailable`] when the AI workspace cannot be read, `tasks/` is missing (`noFolder`: the first task creates it)
-//!   or cannot be listed.
+//! The tasks state of each open project: a worker ([`keeper`]) derives the AI workspace's `tasks/`
+//! folder after each change and pushes an update to every page that listens. Task text is untrusted
+//! and travels as plain strings. The user's changes go through Kodare's write gate and are logged
+//! as `user`; archived tasks are read on request.
 
+use kodare_core::sync::lock;
 use std::collections::HashMap;
 use std::io::ErrorKind;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::Arc;
+use std::time::SystemTime;
 
-use kodare_core::decisions::validate::Problem;
-use kodare_core::tasks::archive::{self, ArchiveReport};
+use kodare_core::platform::sys;
+use kodare_core::records::check::Problem;
+use kodare_core::tasks::archive;
 use kodare_core::tasks::backlog::Position;
 use kodare_core::tasks::board::{self, Board, FileProblem, FileStatus, TaskState};
 use kodare_core::tasks::file::Draft;
 use kodare_core::tasks::folder::{self, Folder};
 use kodare_core::tasks::model::{Actor, Assignee, LogEntry, Status, TASKS_DIR};
 use kodare_core::tasks::ops::{self, Change, Edit, TaskError};
+use kodare_core::tasks::rules::TaskRules;
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 
-use crate::aiws::lock::Locks;
-use crate::aiws::resolve;
-use crate::decisions::{app_locator, Listeners, Locator, Place, Unavailable, UnavailableReason};
+use crate::aiws::At;
 use crate::error::{AppError, AppResult};
-use crate::fs::watch::{DecisionsChange, DecisionsHook, Watches};
+use crate::files::watch::Watches;
+use crate::listeners::Listeners;
 use crate::managed::templates;
+use crate::proc::blocking_result;
 use crate::project::registry::Registry;
+use crate::records::keeper::{AfterSend, Keeper, Kind, Pass, Project};
+pub use crate::records::ArchivePass;
+use crate::records::{
+    app_locator, unavailable_sentence, unreadable_detail, Place, Unavailable, UnavailableReason,
+};
 
-/// Derive this long after the last reported change.
-pub const DEBOUNCE: Duration = Duration::from_millis(300);
-/// ... but no later than this after the first change of a burst.
-pub const MAX_DELAY: Duration = Duration::from_secs(1);
-/// Added to `recheckAfterMs`, so the file is no longer young when it is read again.
-const RECHECK_MARGIN: Duration = Duration::from_millis(50);
-/// The longest wait before the worker looks again for done tasks due for the archive by age (a changed setting, a
-/// day passing).
-pub const ARCHIVE_RECHECK: Duration = Duration::from_secs(6 * 3600);
-
-/// One archive pass for a project after a derivation (TASK-000050): given the folder's state, the archived IDs and the
-/// time, it moves the done tasks that are due (or does nothing) and says what it did and when the next one is due.
+/// One archive pass after a derivation: moves the done tasks that are due. Given the folder's
+/// state, the archived IDs and the time.
 pub type Archiver = Arc<dyn Fn(&Board, &[String], SystemTime) -> ArchivePass + Send + Sync>;
 
-/// What an [`Archiver`] did.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ArchivePass {
-    /// What was moved, finished or not moved; `None` when no pass ran (nothing due, archiving off, the gate refused).
-    pub report: Option<ArchiveReport>,
-    /// When the next done task is due by age.
-    pub next_due: Option<Duration>,
-}
-
-/// The app's archiver for project `root` (canonical) with `project_id`: `tasks.archiveAfterDays` from the global
-/// settings, and the pass ([`ops::archive_due`]) through Kodare's write gate only when a task is due or an interrupted
-/// move is left (a task of the folder whose ID the archive holds). A refused gate moves nothing.
-pub fn app_archiver(root: PathBuf, project_id: uuid::Uuid) -> Archiver {
+/// `at`: the project, its root canonical. The write gate is passed only when a task is due or an interrupted move is
+/// left (the folder has a task whose ID the archive holds).
+pub fn app_archiver(at: At<'static>) -> Archiver {
     Arc::new(move |board: &Board, archived: &[String], now: SystemTime| {
-        let config = crate::paths::config_dir();
-        let days = config
-            .as_deref()
-            .map_or(kodare_core::settings::ARCHIVE_DAYS_DEFAULT, |dir| {
-                let mut notices = Vec::new();
-                kodare_core::settings::load_global(
-                    &kodare_core::settings::global_settings_path(dir),
-                    &mut notices,
-                )
-                .tasks
-                .archive_after_days
-            });
+        let days = kodare_core::settings::ARCHIVE_DAYS;
         let next_due = archive::next_due(board, now, days);
         let leftovers = board.tasks.iter().any(|t| archived.contains(&t.task.id));
-        if archive::candidates(board, now, days).is_empty() && !leftovers {
+        let none = archive::candidates(board, now, days).is_empty() && !leftovers;
+        if none || kodare_core::project::held::is_held(&at.root) {
             return ArchivePass {
                 report: None,
                 next_due,
             };
         }
-        let home = resolve::home();
-        let at = At {
-            locks: Locks::global(),
-            root: &root,
-            project_id: &project_id,
-            config_dir: config.as_deref(),
-            home: home.as_deref(),
-        };
         let report = gated(&at, false, |f| {
             ops::archive_due(f, now, days).map_err(|e| TaskError::Io(e.to_string()))
         });
@@ -125,9 +74,6 @@ pub fn app_archiver(root: PathBuf, project_id: uuid::Uuid) -> Archiver {
     })
 }
 
-// ---- What the frontend gets -------------------------------------------------------------------------------------
-
-/// The counts for badges (the Tasks tab's badge is `inProgress`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskCounts {
@@ -136,15 +82,15 @@ pub struct TaskCounts {
     pub in_review: u32,
     pub blocked: u32,
     pub done: u32,
-    /// Task files with a problem (not valid; being written not counted).
+    /// Without those being written.
     pub invalid: u32,
-    /// Task files being written (younger than 2 s and not valid yet).
+    /// Younger than 2 s and not valid yet.
     pub incomplete: u32,
-    /// Tasks in `tasks/archive/` (TASK-000050): listed by `tasks_archived`, not in `entries`.
+    /// Listed by `tasks_archived`, not in `entries`.
     pub archived: u32,
 }
 
-/// One task in the list: the fields, not the description, done-when list or log (those come with `task_show`).
+/// Without description, done-when list and log: those come with `task_show`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskEntry {
@@ -152,17 +98,19 @@ pub struct TaskEntry {
     pub title: String,
     pub status: Status,
     pub assignee: Assignee,
+    /// [`kodare_core::tasks::model::Task::agent`]
+    pub agent: Option<String>,
     pub labels: Vec<String>,
     pub blocked_reason: Option<String>,
     pub refs: Vec<String>,
     pub created_by: Actor,
     pub created_at: String,
     pub updated_at: String,
-    /// The last line of the task's log (the board's cards show it).
+    /// The board's cards show it.
     pub last_log: Option<LogEntry>,
-    /// The place in the backlog's order (0 = top) of an open task; none for a done one.
+    /// Its place in the backlog's order (0: the top); none for a done task.
     pub rank: Option<u32>,
-    /// The SHA-256 of the task file: the version an edit is checked against.
+    /// Of the task file: what an edit is checked against.
     pub sha256: String,
 }
 
@@ -170,20 +118,20 @@ pub struct TaskEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TasksSummary {
-    /// Grows by one with every change of anything derived.
+    /// Grows with every change of anything derived.
     pub revision: u64,
-    /// Set when there is no state; the counts are zero and the lists empty then.
+    /// Set when there is no state; the counts are then zero and the lists empty.
     pub unavailable: Option<Unavailable>,
     pub counts: TaskCounts,
-    /// The open tasks in the backlog's order (top first), then the done tasks newest first.
+    /// The open tasks in the backlog's order, then the done ones, newest first.
     pub entries: Vec<TaskEntry>,
-    /// Task files that are not valid tasks, by name.
+    /// Files that are not valid tasks.
     pub files: Vec<FileProblem>,
-    /// Problems of `backlog.yaml` (its usable entries still count).
+    /// The usable entries of `backlog.yaml` still count.
     pub backlog_problems: Vec<Problem>,
 }
 
-/// What `tasks_listen`'s channel carries: project `id`'s (the session id `project_open` returned) new summary.
+/// `id` is the session id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TasksUpdate {
@@ -191,21 +139,41 @@ pub struct TasksUpdate {
     pub summary: TasksSummary,
 }
 
-/// One task in full (`task_show`, and the answer of every change): the file's name and SHA-256 (passed back with
-/// `task_update`), the fields, description, done-when list, other sections and log.
+/// One task in full, with what `task_update` is given back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskDetail {
     pub revision: u64,
-    /// In `tasks/archive/` (TASK-000050): read-only; `file` is its path in the tasks folder.
+    /// Read-only; `file` is its path in the tasks folder.
     pub archived: bool,
+    /// As in [`TaskEntry`].
+    pub agent: Option<String>,
     #[serde(flatten)]
     pub state: TaskState,
 }
 
-/// The fields `task_update` changes; a missing one stays as it is.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+impl TaskDetail {
+    pub fn of(revision: u64, archived: bool, state: TaskState) -> Self {
+        Self {
+            revision,
+            archived,
+            agent: state.task.agent().map(str::to_owned),
+            state,
+        }
+    }
+}
+
+/// `queued`: Claude Code is told; false: it is not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SentBack {
+    pub task: TaskDetail,
+    pub queued: bool,
+}
+
+/// A missing field stays as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TaskFields {
     pub title: Option<String>,
     pub assignee: Option<Assignee>,
@@ -231,8 +199,8 @@ impl From<TaskFields> for Edit {
     }
 }
 
-/// Where `task_reorder` moves a task: `{ "to": "top" }`, `{ "to": "bottom" }`, or `{ "to": "todo", "index": n }` (the
-/// n-th place among the todo tasks as the Todo list shows them; past the end is after the last one).
+/// `{ "to": "top" }`, `{ "to": "bottom" }`, or `{ "to": "todo", "index": n }`: the n-th place in
+/// the Todo list; past its end is last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(tag = "to", rename_all = "camelCase")]
 pub enum TaskPosition {
@@ -251,13 +219,11 @@ impl From<TaskPosition> for Position {
     }
 }
 
-// ---- The derivation ---------------------------------------------------------------------------------------------
-
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Derived {
+pub struct Derived {
     unavailable: Option<Unavailable>,
     board: Option<Board>,
-    /// The archived task IDs (by name only; TASK-000050).
+    /// By name only.
     archived: Vec<String>,
 }
 
@@ -294,14 +260,7 @@ fn derive(place: Place, now: SystemTime) -> Derived {
         Err(e) if e.kind() == ErrorKind::NotFound => {
             Derived::unavailable(UnavailableReason::NoFolder, None)
         }
-        Err(e) => {
-            let detail = if crate::fs::beneath::is_escape(&e) {
-                "tasks/ is a link leading out of the AI workspace; it is not followed".to_owned()
-            } else {
-                format!("tasks/ cannot be read: {e}")
-            };
-            Derived::unavailable(UnavailableReason::Unreadable, Some(detail))
-        }
+        Err(e) => Derived::unavailable(UnavailableReason::Unreadable, Some(unreadable_detail(&e))),
     }
 }
 
@@ -309,7 +268,7 @@ fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-/// A task as the list shows it, at `rank` in the backlog's order.
+/// `rank`: in the backlog's order.
 fn entry_of(t: &TaskState, rank: Option<u32>) -> TaskEntry {
     let task = &t.task;
     TaskEntry {
@@ -317,6 +276,7 @@ fn entry_of(t: &TaskState, rank: Option<u32>) -> TaskEntry {
         title: task.title.clone(),
         status: task.status,
         assignee: task.assignee,
+        agent: task.agent().map(str::to_owned),
         labels: task.labels.clone(),
         blocked_reason: task.blocked_reason.clone(),
         refs: task.refs.clone(),
@@ -371,260 +331,68 @@ fn summary_of(derived: &Derived, revision: u64) -> TasksSummary {
     }
 }
 
-// ---- Per project ------------------------------------------------------------------------------------------------
+pub struct TasksKind;
 
-#[derive(Default)]
-struct Sched {
-    first: Option<Instant>,
-    due: Option<Instant>,
-    closed: bool,
-}
+impl Kind for TasksKind {
+    const NAME: &'static str = "tasks";
+    type Derived = Derived;
+    type Summary = TasksSummary;
+    type Update = TasksUpdate;
+    type Archiver = Archiver;
 
-struct Latest {
-    derived: Derived,
-    summary: TasksSummary,
-}
-
-struct Project {
-    id: String,
-    locate: Mutex<Locator>,
-    sched: Mutex<Sched>,
-    wake: Condvar,
-    latest: Mutex<Option<Latest>>,
-    /// One derivation at a time: revisions in order.
-    deriving: Mutex<()>,
-    /// The archive pass after each derivation (TASK-000050); none: nothing is archived (tests).
-    archiver: Mutex<Option<Archiver>>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-impl Project {
-    fn poke(&self) {
-        let mut s = lock(&self.sched);
-        let now = Instant::now();
-        let first = *s.first.get_or_insert(now);
-        s.due = Some((now + DEBOUNCE).min(first + MAX_DELAY));
-        self.wake.notify_all();
+    fn derive(&self, place: Place, now: SystemTime) -> (Derived, Option<AfterSend>) {
+        (derive(place, now), None)
     }
 
-    fn schedule_at(&self, at: Instant) {
-        let mut s = lock(&self.sched);
-        if s.due.is_none_or(|d| at < d) {
-            s.due = Some(at);
-        }
-        self.wake.notify_all();
-    }
-
-    fn close(&self) {
-        lock(&self.sched).closed = true;
-        self.wake.notify_all();
-    }
-
-    fn closed(&self) -> bool {
-        lock(&self.sched).closed
-    }
-
-    fn wait_due(&self) -> bool {
-        let mut s = lock(&self.sched);
-        loop {
-            if s.closed {
-                return false;
-            }
-            match s.due {
-                None => s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner()),
-                Some(due) => {
-                    let now = Instant::now();
-                    if now >= due {
-                        s.due = None;
-                        s.first = None;
-                        return true;
-                    }
-                    s = self
-                        .wake
-                        .wait_timeout(s, due - now)
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0;
-                }
-            }
-        }
-    }
-}
-
-type Sink = Box<dyn Fn(TasksUpdate) + Send + Sync>;
-
-struct Shared {
-    projects: Mutex<HashMap<String, Arc<Project>>>,
-    sink: Sink,
-}
-
-impl Shared {
-    fn run(&self, project: &Project) -> (TasksSummary, Option<Duration>) {
-        let _one = lock(&project.deriving);
-        let locate = Arc::clone(&lock(&project.locate));
-        let mut derived = derive(locate(), SystemTime::now());
-        // The archive pass (TASK-000050): what it moved leaves the folder before the update is sent.
-        let mut archive_due = None;
-        let archiver = lock(&project.archiver).clone();
-        if let (Some(archiver), Some(board)) = (archiver, derived.board.as_ref()) {
-            let pass = archiver(board, &derived.archived, SystemTime::now());
-            archive_due = pass.next_due.map(|d| d.min(ARCHIVE_RECHECK));
-            if pass.report.is_some_and(|r| r.changed()) {
-                derived = derive(locate(), SystemTime::now());
-            }
-        }
-        let recheck = derived
-            .board
-            .as_ref()
-            .and_then(|b| b.recheck_after_ms)
-            .map(Duration::from_millis);
-        let recheck = match (recheck, archive_due) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        let (summary, changed) = {
-            let mut latest = lock(&project.latest);
-            match latest.as_ref() {
-                Some(l) if l.derived == derived => (l.summary.clone(), false),
-                previous => {
-                    let revision = previous.map_or(1, |l| l.summary.revision + 1);
-                    let summary = summary_of(&derived, revision);
-                    *latest = Some(Latest {
-                        derived,
-                        summary: summary.clone(),
-                    });
-                    (summary, true)
-                }
-            }
-        };
-        if changed && !project.closed() {
-            (self.sink)(TasksUpdate {
-                id: project.id.clone(),
-                summary: summary.clone(),
-            });
-        }
-        (summary, recheck)
-    }
-
-    fn work(&self, project: &Project) {
-        while project.wait_due() {
-            let (_, recheck) = self.run(project);
-            if let Some(after) = recheck {
-                project.schedule_at(Instant::now() + after + RECHECK_MARGIN);
-            }
-        }
-    }
-}
-
-/// The tasks state of every open project, without Tauri (tested on its own): updates go to `sink`.
-pub struct TasksCore {
-    shared: Arc<Shared>,
-}
-
-impl TasksCore {
-    /// `sink` hears every update (from the workers' threads).
-    pub fn new(sink: impl Fn(TasksUpdate) + Send + Sync + 'static) -> Self {
-        Self {
-            shared: Arc::new(Shared {
-                projects: Mutex::new(HashMap::new()),
-                sink: Box::new(sink),
-            }),
-        }
-    }
-
-    /// Starts keeping project `id`'s state (derived at once, in the background) with `locate`, or gives an open one
-    /// the new locator and derives again. Returns the hook for the watch ([`Watches::on_tasks`]).
-    pub fn open(&self, id: &str, locate: Locator) -> DecisionsHook {
-        let mut projects = lock(&self.shared.projects);
-        let project = match projects.get(id) {
-            Some(p) => {
-                *lock(&p.locate) = locate;
-                Arc::clone(p)
-            }
-            None => {
-                let p = Arc::new(Project {
-                    id: id.to_owned(),
-                    locate: Mutex::new(locate),
-                    sched: Mutex::new(Sched::default()),
-                    wake: Condvar::new(),
-                    latest: Mutex::new(None),
-                    deriving: Mutex::new(()),
-                    archiver: Mutex::new(None),
-                });
-                let (shared, worker) = (Arc::clone(&self.shared), Arc::clone(&p));
-                let spawned = std::thread::Builder::new()
-                    .name("kodare-tasks".into())
-                    .spawn(move || shared.work(&worker));
-                if let Err(e) = spawned {
-                    crate::diag_warn!("tasks", "kodare: the tasks worker did not start: {e}");
-                }
-                projects.insert(id.to_owned(), Arc::clone(&p));
-                p
-            }
-        };
-        drop(projects);
-        project.schedule_at(Instant::now());
-        let weak: Weak<Project> = Arc::downgrade(&project);
-        Arc::new(move |_change: &DecisionsChange| {
-            if let Some(p) = weak.upgrade() {
-                p.poke();
-            }
+    fn archive(&self, archiver: &Archiver, derived: &Derived, now: SystemTime) -> Option<Pass> {
+        let pass = archiver(derived.board.as_ref()?, &derived.archived, now);
+        Some(Pass {
+            next_due: pass.next_due,
+            changed: pass.report.is_some_and(|r| r.changed()),
         })
     }
 
-    /// Gives open project `id` its archive pass (TASK-000050) and derives again. Nothing when it is not open.
-    pub fn set_archiver(&self, id: &str, archiver: Archiver) {
-        if let Some(p) = self.project(id) {
-            *lock(&p.archiver) = Some(archiver);
-            p.schedule_at(Instant::now());
+    fn recheck_after_ms(derived: &Derived) -> Option<u64> {
+        derived.board.as_ref().and_then(|b| b.recheck_after_ms)
+    }
+
+    fn summarise(derived: &Derived, revision: u64) -> TasksSummary {
+        summary_of(derived, revision)
+    }
+
+    fn revision(summary: &TasksSummary) -> u64 {
+        summary.revision
+    }
+
+    fn update(id: &str, summary: TasksSummary) -> TasksUpdate {
+        TasksUpdate {
+            id: id.to_owned(),
+            summary,
+        }
+    }
+}
+
+pub struct TasksCore {
+    keeper: Keeper<TasksKind>,
+}
+
+impl Deref for TasksCore {
+    type Target = Keeper<TasksKind>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.keeper
+    }
+}
+
+impl TasksCore {
+    /// `sink` hears every update, on the workers' threads.
+    pub fn new(sink: impl Fn(TasksUpdate) + Send + Sync + 'static) -> Self {
+        Self {
+            keeper: Keeper::new(TasksKind, sink),
         }
     }
 
-    /// Stops keeping project `id`'s state; its worker ends.
-    pub fn close(&self, id: &str) {
-        if let Some(p) = lock(&self.shared.projects).remove(id) {
-            p.close();
-        }
-    }
-
-    pub fn is_open(&self, id: &str) -> bool {
-        lock(&self.shared.projects).contains_key(id)
-    }
-
-    /// A change in project `id`'s tasks folder: derive after the debounce.
-    pub fn changed(&self, id: &str) {
-        if let Some(p) = self.project(id) {
-            p.poke();
-        }
-    }
-
-    fn project(&self, id: &str) -> Option<Arc<Project>> {
-        lock(&self.shared.projects).get(id).cloned()
-    }
-
-    /// Project `id`'s summary: the latest derivation, or one made now. Blocks: call it off the async runtime.
-    pub fn summary(&self, id: &str) -> AppResult<TasksSummary> {
-        let project = self.project(id).ok_or(AppError::UnknownProject)?;
-        if let Some(l) = lock(&project.latest).as_ref() {
-            return Ok(l.summary.clone());
-        }
-        Ok(self.shared.run(&project).0)
-    }
-
-    /// Derives project `id` now, sends an update if anything changed and returns the summary. Blocks.
-    pub fn refresh_now(&self, id: &str) -> AppResult<TasksSummary> {
-        let project = self.project(id).ok_or(AppError::UnknownProject)?;
-        let (summary, recheck) = self.shared.run(&project);
-        if let Some(after) = recheck {
-            project.schedule_at(Instant::now() + after + RECHECK_MARGIN);
-        }
-        Ok(summary)
-    }
-
-    /// Task `task_id` of project `id` in full, from the latest derivation (made now when there is none); a task the
-    /// folder does not hold is looked for in the archive (read now, marked `archived`).
+    /// From the latest derivation, else from the archive, read now.
     pub fn show(&self, id: &str, task_id: &str) -> AppResult<TaskDetail> {
         self.summary(id)?;
         let project = self.project(id).ok_or(AppError::UnknownProject)?;
@@ -641,37 +409,23 @@ impl TasksCore {
             let revision = l.summary.revision;
             drop(latest);
             let state = self.archived_task(&project, task_id)?;
-            return Ok(TaskDetail {
-                revision,
-                archived: true,
-                state,
-            });
+            return Ok(TaskDetail::of(revision, true, state));
         }
         let Some(b) = &l.derived.board else {
-            return Err(AppError::Unavailable(match &l.derived.unavailable {
-                Some(Unavailable {
-                    detail: Some(d), ..
-                }) => d.clone(),
-                Some(Unavailable {
-                    reason: UnavailableReason::NoFolder,
-                    ..
-                }) => "the AI workspace has no tasks/ folder".to_owned(),
-                _ => "the AI workspace cannot be read".to_owned(),
-            }));
+            return Err(AppError::Unavailable(unavailable_sentence(
+                l.derived.unavailable.as_ref(),
+                TASKS_DIR,
+            )));
         };
         let state = b
             .task(task_id)
             .ok_or_else(|| AppError::NotFound(task_id.to_owned()))?
             .clone();
-        Ok(TaskDetail {
-            revision: l.summary.revision,
-            archived: false,
-            state,
-        })
+        Ok(TaskDetail::of(l.summary.revision, false, state))
     }
 
-    /// The AI workspace of `project` as it resolves now.
-    fn aiws(project: &Project) -> AppResult<PathBuf> {
+    /// As it resolves now.
+    fn aiws(project: &Project<TasksKind>) -> AppResult<PathBuf> {
         let locate = Arc::clone(&lock(&project.locate));
         match locate() {
             Place::Ready { aiws, .. } => Ok(aiws),
@@ -683,8 +437,8 @@ impl TasksCore {
         }
     }
 
-    /// Archived task `task_id` of `project`, read now.
-    fn archived_task(&self, project: &Project, task_id: &str) -> AppResult<TaskState> {
+    /// Read now.
+    fn archived_task(&self, project: &Project<TasksKind>, task_id: &str) -> AppResult<TaskState> {
         let aiws = Self::aiws(project)?;
         match archive::archived_task(&aiws, Path::new(TASKS_DIR), task_id) {
             Ok(Some(Ok(state))) => Ok(state),
@@ -696,37 +450,23 @@ impl TasksCore {
         }
     }
 
-    /// Project `id`'s archived tasks (TASK-000050, the Tasks tab's Archived list): read now from `tasks/archive/`,
-    /// newest change first; a file that is not a valid task is left out. Blocks: call it off the async runtime.
+    /// Read now, newest change first; a file that is not a valid task is left out and logged.
+    /// Blocks.
     pub fn archived(&self, id: &str) -> AppResult<Vec<TaskEntry>> {
         let project = self.project(id).ok_or(AppError::UnknownProject)?;
         let aiws = Self::aiws(&project)?;
         match archive::archived(&aiws, Path::new(TASKS_DIR)) {
-            Ok(tasks) => Ok(tasks.iter().map(|t| entry_of(t, None)).collect()),
+            Ok((tasks, problems)) => {
+                for p in problems {
+                    let why = p.detail.unwrap_or_default();
+                    crate::diag_warn!("tasks", "kodare: tasks/{} is left out: {why}", p.name);
+                }
+                Ok(tasks.iter().map(|t| entry_of(t, None)).collect())
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(AppError::Io(format!("tasks/archive cannot be read: {e}"))),
+            Err(e) => Err(AppError::Io(e.to_string())),
         }
     }
-}
-
-impl Drop for TasksCore {
-    fn drop(&mut self) {
-        for (_, p) in lock(&self.shared.projects).drain() {
-            p.close();
-        }
-    }
-}
-
-// ---- The user's changes -----------------------------------------------------------------------------------------
-
-/// Where the project's files and Kodare's settings are, for a write: the project's canonical `root` and UUID,
-/// Kodare's config directory and `$HOME` (the AI workspace's resolver), and the lock set its gate uses.
-pub struct At<'a> {
-    pub locks: &'a Locks,
-    pub root: &'a Path,
-    pub project_id: &'a uuid::Uuid,
-    pub config_dir: Option<&'a Path>,
-    pub home: Option<&'a Path>,
 }
 
 fn app_error(e: TaskError) -> AppError {
@@ -738,16 +478,15 @@ fn app_error(e: TaskError) -> AppError {
     }
 }
 
-/// The AI workspace as it resolves now, through Kodare's write gate (the tasks folder made when missing and
-/// `create`); then `f` on it. With `create` the protocol's README is written too where it is missing
-/// ([`ensure_readme`], best effort: the task is what was asked for).
+/// Runs `f` through Kodare's write gate. With `create` the tasks folder is made when missing, and
+/// its README, best effort: the task is what was asked for.
 fn gated<T>(
     at: &At<'_>,
     create: bool,
     f: impl FnOnce(&Folder) -> Result<T, TaskError>,
 ) -> AppResult<T> {
-    let status = crate::aiws::resolve_at(at.root, at.project_id, at.config_dir, at.home);
-    let folder = folder::gate_with(at.locks, &status, at.project_id, at.root, create)
+    let status = crate::aiws::resolve_at(at);
+    let folder = folder::gate_with(at.locks, &status, &at.project_id, &at.root, create)
         .map_err(|r| r.into_error())?;
     let done = f(&folder).map_err(app_error)?;
     if create {
@@ -758,32 +497,39 @@ fn gated<T>(
     Ok(done)
 }
 
-/// Writes the task protocol `tasks/README.md` ([`templates::TASKS_README`]) into the AI workspace `aiws` (its
-/// canonical path) when its `tasks/` folder exists and nothing is at the README's path (T-TASK-f): `kodare-task new`
-/// and Kodare's quick-add make a missing `tasks/` without it, while "Initialize structure" makes both. Create-only,
-/// like every template: an existing file — the user's, an edited one, an older version — is never touched, and
-/// nothing beneath the folder is followed out of the AI workspace. Callers have passed the AI workspace's write gate
-/// (the worklog's ensure at project open and Claude start, the quick-add). Ok(false) when nothing was written: the
-/// file was there, or there is no `tasks/` folder.
+/// Writes the task protocol where `tasks/` came without it: `kodare-task new` and the quick-add
+/// make the folder alone. Create-only, like every template. The caller has passed the write gate.
+/// False when nothing was written.
 pub fn ensure_readme(aiws: &Path) -> std::io::Result<bool> {
     let path = aiws.join(templates::TASKS_README.rel());
     match templates::create_new(aiws, &path, templates::TASKS_README.content) {
-        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => Ok(false),
+        Err(e) if matches!(e.raw_os_error(), Some(sys::ENOENT | sys::ENOTDIR)) => Ok(false),
         other => other,
     }
 }
 
-/// Quick-add: a new todo task titled `title`, created by the user and assigned to Claude, at the bottom of the
-/// backlog (the top when `top`). Makes `tasks/` when it is missing.
-pub fn create_at(at: &At<'_>, title: &str, top: bool, now: SystemTime) -> AppResult<TaskState> {
+/// At the bottom of the backlog. Makes `tasks/` when it is missing.
+pub fn create_at(at: &At<'_>, title: &str, now: SystemTime) -> AppResult<TaskState> {
     let draft = Draft {
         title: title.to_owned(),
         ..Draft::default()
     };
-    gated(at, true, |f| ops::create(f, &draft, Actor::User, top, now))
+    gated(at, true, |f| {
+        ops::create(f, &draft, Actor::User, false, now)
+    })
+    .map(saved)
 }
 
-/// The user's edit of `task_id`'s fields, refused (`Changed`) unless the file still hashes to `expected_sha256`.
+/// A failed order write is only logged: the task is saved, and an error would make the user add it
+/// again.
+fn saved(s: ops::Saved) -> TaskState {
+    if let Some(w) = &s.warning {
+        crate::diag_warn!("tasks", "kodare: {w}");
+    }
+    s.state
+}
+
+/// `Changed` unless the file still hashes to `expected_sha256`.
 pub fn update_at(
     at: &At<'_>,
     task_id: &str,
@@ -797,7 +543,7 @@ pub fn update_at(
     })
 }
 
-/// The user moves `task_id` to `status` (a reason needed for `blocked`).
+/// `blocked` needs a reason.
 pub fn set_status_at(
     at: &At<'_>,
     task_id: &str,
@@ -807,21 +553,63 @@ pub fn set_status_at(
 ) -> AppResult<TaskState> {
     let change = Change::Set { status, reason };
     gated(at, false, |f| {
-        ops::change(f, task_id, &change, Actor::User, now)
+        ops::change(
+            f,
+            task_id,
+            &change,
+            Actor::User,
+            &TaskRules::default(),
+            &[],
+            now,
+        )
     })
+    .map(saved)
 }
 
-/// The user's comment on `task_id`: a log line by `user`.
+/// A log line by `user`.
 pub fn comment_at(at: &At<'_>, task_id: &str, text: &str, now: SystemTime) -> AppResult<TaskState> {
     let change = Change::Note {
         text: text.to_owned(),
     };
     gated(at, false, |f| {
-        ops::change(f, task_id, &change, Actor::User, now)
+        ops::change(
+            f,
+            task_id,
+            &change,
+            Actor::User,
+            &TaskRules::default(),
+            &[],
+            now,
+        )
     })
+    .map(saved)
 }
 
-/// The user moves `task_id` in the backlog's order; only `backlog.yaml` is written. Answers the new order.
+/// To in progress with the user's comment, in one write: both are there or neither.
+pub fn send_back_at(
+    at: &At<'_>,
+    task_id: &str,
+    comment: &str,
+    now: SystemTime,
+) -> AppResult<TaskState> {
+    let change = Change::SendBack {
+        comment: comment.to_owned(),
+    };
+    gated(at, false, |f| {
+        ops::change(
+            f,
+            task_id,
+            &change,
+            Actor::User,
+            &TaskRules::default(),
+            &[],
+            now,
+        )
+    })
+    .map(saved)
+}
+
+/// Only `backlog.yaml` is written.
 pub fn reorder_at(
     at: &At<'_>,
     task_id: &str,
@@ -833,13 +621,15 @@ pub fn reorder_at(
     })
 }
 
-/// The user moves done task `task_id` into the archive (TASK-000050).
 pub fn archive_at(at: &At<'_>, task_id: &str, now: SystemTime) -> AppResult<()> {
     gated(at, false, |f| ops::archive(f, task_id, now).map(drop))
 }
 
-/// The user deletes `task_id` (its ID never used again), refused (`Changed`) when `expected_sha256` is given and the
-/// file no longer hashes to it.
+pub fn unarchive_at(at: &At<'_>, task_id: &str) -> AppResult<()> {
+    gated(at, false, |f| ops::unarchive(f, task_id))
+}
+
+/// The ID is never used again. `Changed` when the file no longer hashes to `expected_sha256`.
 pub fn delete_at(
     at: &At<'_>,
     task_id: &str,
@@ -851,9 +641,7 @@ pub fn delete_at(
     })
 }
 
-// ---- The app's state and commands -------------------------------------------------------------------------------
-
-/// The managed tasks state: the core and the listening pages' channels (one per webview).
+/// The core and one channel per web view.
 pub struct Tasks {
     core: Arc<TasksCore>,
     listeners: Arc<Listeners<TasksUpdate>>,
@@ -876,23 +664,21 @@ impl Tasks {
         &self.core
     }
 
-    /// Webview `label`'s page is (re)loading or closed: its channel goes, the other windows' stay.
     pub fn page_loading(&self, label: &str) {
         self.listeners.page_loading(label);
     }
 
-    /// Keeps open project `id`'s tasks state from now on: its locator, and the watch's hook (after
-    /// `Watches::sync_decisions`, which places the tasks watch too, at project open).
+    /// Call it after `Watches::sync_decisions`, which places the tasks watch too.
     pub fn open(&self, registry: &Registry, watches: &Watches, id: &str) {
         let (Ok(root), Ok(project_id)) = (registry.root(id), registry.project_id(id)) else {
             return;
         };
         let hook = self.core.open(id, app_locator(root.clone(), project_id));
-        self.core.set_archiver(id, app_archiver(root, project_id));
+        self.core
+            .set_archiver(id, app_archiver(At::here(root, project_id)));
         watches.on_tasks(id, hook);
     }
 
-    /// Project `id` closed.
     pub fn close(&self, id: &str) {
         self.core.close(id);
     }
@@ -911,17 +697,9 @@ impl Tasks {
     }
 }
 
-async fn blocking<T: Send + 'static>(
-    f: impl FnOnce() -> AppResult<T> + Send + 'static,
-) -> AppResult<T> {
-    tauri::async_runtime::spawn_blocking(f)
-        .await
-        .map_err(|e| AppError::Io(format!("tasks: {e}")))?
-}
-
-/// Runs the write `f` for open project `id` off the main thread, then derives the project's tasks at once (the UI
-/// does not wait for inotify) and answers `then` of the result.
-async fn write<T: Send + 'static, R: Send + 'static>(
+/// Off the main thread; then derives the tasks at once, so the page does not wait for inotify, and
+/// answers `then` of the result.
+pub(crate) async fn write<T: Send + 'static, R: Send + 'static>(
     registry: &Registry,
     watches: &Watches,
     tasks: &Tasks,
@@ -930,18 +708,8 @@ async fn write<T: Send + 'static, R: Send + 'static>(
     then: impl FnOnce(&TasksCore, &str, T) -> AppResult<R> + Send + 'static,
 ) -> AppResult<R> {
     let core = tasks.ensure(registry, watches, &id)?;
-    let root = registry.root(&id)?;
-    let project_id = registry.project_id(&id)?;
-    blocking(move || {
-        let config_dir = crate::paths::config_dir();
-        let home = resolve::home();
-        let at = At {
-            locks: Locks::global(),
-            root: &root,
-            project_id: &project_id,
-            config_dir: config_dir.as_deref(),
-            home: home.as_deref(),
-        };
+    let at = registry.at(&id)?;
+    blocking_result(move || {
         let written = f(&at)?;
         core.refresh_now(&id)?;
         then(&core, &id, written)
@@ -949,28 +717,23 @@ async fn write<T: Send + 'static, R: Send + 'static>(
     .await
 }
 
-/// The written task as the state now shows it (the file written is the one derived, unless someone wrote again).
-fn detail_of(core: &TasksCore, id: &str, written: TaskState) -> AppResult<TaskDetail> {
+/// The file written is the one derived, unless someone wrote again.
+pub(crate) fn detail_of(core: &TasksCore, id: &str, written: TaskState) -> AppResult<TaskDetail> {
     let shown = core.show(id, &written.task.id);
-    Ok(shown.unwrap_or(TaskDetail {
-        revision: 0,
-        archived: false,
-        state: written,
-    }))
+    Ok(shown.unwrap_or_else(|_| TaskDetail::of(0, false, written)))
 }
 
-/// Registers the calling page's receiver for tasks updates (any open project's; no event permission). Each webview
-/// has its own (the main window, the Tasks window).
+/// Of any open project. Each web view has its own.
 #[tauri::command]
-pub fn tasks_listen<R: tauri::Runtime>(
-    webview: tauri::Webview<R>,
+pub fn tasks_listen(
+    webview: tauri::Webview,
     tasks: tauri::State<'_, Tasks>,
     on_change: Channel<TasksUpdate>,
 ) {
     tasks.listeners.listen(webview.label(), on_change);
 }
 
-/// Project `id`'s tasks summary: counts and entries in board order. `fresh`: the user's Refresh — derived now.
+/// `fresh`: the user's Refresh, derived now.
 #[tauri::command]
 pub async fn tasks_list(
     registry: tauri::State<'_, Registry>,
@@ -980,7 +743,7 @@ pub async fn tasks_list(
     fresh: Option<bool>,
 ) -> AppResult<TasksSummary> {
     let core = tasks.ensure(&registry, &watches, &id)?;
-    blocking(move || {
+    blocking_result(move || {
         if fresh == Some(true) {
             core.refresh_now(&id)
         } else {
@@ -990,8 +753,7 @@ pub async fn tasks_list(
     .await
 }
 
-/// Task `task_id` of project `id` in full: fields, description, done-when list, log, and its SHA-256 (passed back
-/// with `task_update`). `NotFound` when there is no such valid task.
+/// `NotFound` when there is no such valid task.
 #[tauri::command]
 pub async fn task_show(
     registry: tauri::State<'_, Registry>,
@@ -1001,12 +763,11 @@ pub async fn task_show(
     task_id: String,
 ) -> AppResult<TaskDetail> {
     let core = tasks.ensure(&registry, &watches, &id)?;
-    blocking(move || core.show(&id, &task_id)).await
+    blocking_result(move || core.show(&id, &task_id)).await
 }
 
-/// The user's edit of task `task_id`'s fields (title, assignee, labels, refs, blocked reason, description, done-when
-/// list), checked against `expected_sha256` — the version the edit started from: `Changed` when the file changed
-/// since (nothing written). Logged as `user`.
+/// `expected_sha256`: the version the edit started from. `Changed`, and nothing written, when the
+/// file changed since.
 #[tauri::command]
 pub async fn task_update(
     registry: tauri::State<'_, Registry>,
@@ -1028,30 +789,7 @@ pub async fn task_update(
     .await
 }
 
-/// The user moves task `task_id` to `status` (`reason`: needed for `blocked`, optional otherwise); logged as `user`.
-#[tauri::command]
-pub async fn task_set_status(
-    registry: tauri::State<'_, Registry>,
-    watches: tauri::State<'_, Watches>,
-    tasks: tauri::State<'_, Tasks>,
-    id: String,
-    task_id: String,
-    status: Status,
-    reason: Option<String>,
-) -> AppResult<TaskDetail> {
-    write(
-        &registry,
-        &watches,
-        &tasks,
-        id,
-        move |at| set_status_at(at, &task_id, status, reason, SystemTime::now()),
-        detail_of,
-    )
-    .await
-}
-
-/// The user moves open task `task_id` in the backlog's order (`position`: top, bottom, or an index in the Todo
-/// list); only `backlog.yaml` is written. Answers the new summary.
+/// Only `backlog.yaml` is written. Answers the new summary.
 #[tauri::command]
 pub async fn task_reorder(
     registry: tauri::State<'_, Registry>,
@@ -1072,7 +810,7 @@ pub async fn task_reorder(
     .await
 }
 
-/// The user's comment on task `task_id`: one log line by `user` (line breaks become spaces).
+/// One log line; line breaks become spaces.
 #[tauri::command]
 pub async fn task_comment(
     registry: tauri::State<'_, Registry>,
@@ -1093,8 +831,7 @@ pub async fn task_comment(
     .await
 }
 
-/// Quick-add: a new todo task `title` in project `id`, created by the user and assigned to Claude, at the bottom of
-/// the backlog (`top`: at the top). Makes `tasks/` when it is missing.
+/// At the bottom of the backlog.
 #[tauri::command]
 pub async fn task_create(
     registry: tauri::State<'_, Registry>,
@@ -1102,21 +839,19 @@ pub async fn task_create(
     tasks: tauri::State<'_, Tasks>,
     id: String,
     title: String,
-    top: Option<bool>,
 ) -> AppResult<TaskDetail> {
     write(
         &registry,
         &watches,
         &tasks,
         id,
-        move |at| create_at(at, &title, top == Some(true), SystemTime::now()),
+        move |at| create_at(at, &title, SystemTime::now()),
         detail_of,
     )
     .await
 }
 
-/// The user moves done task `task_id` into `tasks/archive/<year>/` (TASK-000050): the file unchanged; refused unless
-/// the task is done. Answers the new summary.
+/// Refused unless the task is done; with `undo` an archived one moves back. Answers the new summary.
 #[tauri::command]
 pub async fn task_archive(
     registry: tauri::State<'_, Registry>,
@@ -1124,21 +859,25 @@ pub async fn task_archive(
     tasks: tauri::State<'_, Tasks>,
     id: String,
     task_id: String,
+    undo: Option<bool>,
 ) -> AppResult<TasksSummary> {
     write(
         &registry,
         &watches,
         &tasks,
         id,
-        move |at| archive_at(at, &task_id, SystemTime::now()),
+        move |at| match undo {
+            Some(true) => unarchive_at(at, &task_id),
+            _ => archive_at(at, &task_id, SystemTime::now()),
+        },
         |core, id, ()| core.summary(id),
     )
     .await
 }
 
-/// The user deletes task `task_id` after confirming it (TASK-000050): its ID is recorded in `tasks/deleted.yaml` (never
-/// used again), its file removed and the ID taken out of the backlog's order. `expected_sha256`: the version the user
-/// confirmed — `Changed` when the file changed since (nothing deleted). Answers the new summary.
+/// After the user confirmed it: the ID is recorded in `tasks/deleted.yaml` and never used again.
+/// `expected_sha256`: the version confirmed; `Changed` when the file changed since. Answers the new
+/// summary.
 #[tauri::command]
 pub async fn task_delete(
     registry: tauri::State<'_, Registry>,
@@ -1159,7 +898,6 @@ pub async fn task_delete(
     .await
 }
 
-/// Project `id`'s archived tasks (TASK-000050), read now from `tasks/archive/`, newest change first (read-only).
 #[tauri::command]
 pub async fn tasks_archived(
     registry: tauri::State<'_, Registry>,
@@ -1168,5 +906,5 @@ pub async fn tasks_archived(
     id: String,
 ) -> AppResult<Vec<TaskEntry>> {
     let core = tasks.ensure(&registry, &watches, &id)?;
-    blocking(move || core.archived(&id)).await
+    blocking_result(move || core.archived(&id)).await
 }

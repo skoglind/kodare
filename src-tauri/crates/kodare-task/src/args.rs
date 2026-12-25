@@ -1,20 +1,25 @@
-//! The command line, parsed by hand (D-169, as `kodare-decision`'s): a command and its arguments, and `--dir <path>`
-//! anywhere. Anything else — an unknown command, an unknown flag, a missing or extra argument — is a usage error: exit
-//! 2 with the usage on stderr, nothing read or written.
+//! The command line, parsed by hand. Anything unknown, missing or extra is a usage error: nothing
+//! is read or written.
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-use kodare_core::tasks::model::{Actor, Status};
+pub use kodare_core::cli::args::Input;
+use kodare_core::cli::args::{input, positionals, scan, text, Flags, Scan};
+
+use kodare_core::tasks::model::{is_task_id, Actor, Status};
+use kodare_core::tasks::ops::Place;
 
 pub const USAGE: &str = "\
 usage: kodare-task [--dir <path>] <command> [<args>]
 
-Claude Code's side of the project's task list (Kodare's Tasks tab shows it live). One Markdown file per task in the
+The agent's side of the project's task list (Kodare's Tasks tab shows it live). One Markdown file per task in the
 AI workspace's tasks/ folder; the order of the backlog is the user's. The rules are tasks/README.md.
 
 commands:
-  list [--status <s>] [--json]           the backlog in order, grouped by status (s: todo, in_progress, in_review,
+  list [--status <s>] [--all] [--json]   by default the counts and the top 20 of the backlog (what is in progress,
+                                         blocked and in review is shown in full); --all: every task, grouped by
+                                         status; --status <s>: that status only (s: todo, in_progress, in_review,
                                          blocked, done)
   list --archived [--json]               the archived tasks (tasks/archive/), newest first
   next [--json]                          the top todo task: the next one to take (changes nothing)
@@ -23,7 +28,13 @@ commands:
   new <draft>|- [--top]                  create a task from a draft (front matter: title, and optionally labels,
                                          refs, assignee; body: ## Description, ## Done when); at the bottom of the
                                          backlog, or the top with --top; prints its ID and path
-  start <id>                             todo -> in_progress (refused while you have another task in progress)
+  move <id> --top                        change the task's place in the backlog, logged; refused unless the user lets
+       | --before <id> | --after <id>    the agent reorder it
+  start <id> [--agent <worktree>]        todo -> in_progress (refused when you have as many tasks in progress as the
+                                         user allows: one, unless set otherwise). The main session and each parallel
+                                         agent have that limit for themselves: with 3 per agent and 5 at work, up to
+                                         15 at the same time. --agent: the parallel agent that does the task, by the
+                                         folder name of the Git worktree it works in; without it the main session
   review <id> --summary <text>           in_progress -> in_review, the summary logged
   giveback <id> --reason <text>          in_progress -> todo, the reason logged
   block <id> --reason <text>             todo / in_progress / in_review -> blocked, with the reason
@@ -31,9 +42,9 @@ commands:
   done <id> [--summary <text>]           -> done (it leaves the backlog)
   note <id> <text>                       add a line to the task's log
   archive <id>                           move a done task to tasks/archive/<year>/ (Kodare also does this by itself
-                                         after the days set in Settings)
-  delete <id> --as user                  the user's: remove a task for good (its ID is never used again); Claude
-                                         Code does not delete tasks
+                                         after 30 days)
+  delete <id> --as user                  the user's: remove a task for good (its ID is never used again); an
+                                         agent does not delete tasks
   init [<state>] [--note <text>]         the AI workspace's initialization status (without a state: show it);
                                          state: running, waiting (for decisions), completed, failed — written only
                                          after Kodare delivered the initialization
@@ -47,24 +58,28 @@ examples:
   kodare-task new draft.md               # or `-` for standard input
 
 options:
-  --as <who>     who acts: claude (the default) or user; logged, and the agent of the one-task-in-progress rule
+  --as <who>     who acts: claude (the default: whichever agent it is) or user; logged
   --dir <path>   the tasks folder to use; otherwise that of the AI workspace of the project $KODARE_PROJECT names
                  (set in Kodare's terminals), otherwise $KODARE_AIWS/tasks, otherwise the tasks folder of the AI
                  workspace of the nearest Kodare project above the current folder
   --help         this text
   --version      the version
 
-The command never starts Kodare and never reorders the backlog (except new --top); only new creates a missing tasks
-folder. Every change is logged in the task's file; archive moves the file unchanged; archived tasks are read-only.
+Refused with the reason: what the user's settings do not let the agent do (tasks in progress per agent, changing a
+task in review, reordering the backlog; Kodare's Settings, for all projects or this one).
+
+The command never starts Kodare; only new creates a missing tasks folder. Every change is logged in the task's file;
+archive moves the file unchanged; archived tasks are read-only.
 
 exit status: 0 ok, 1 problems found or refused, 2 usage error";
 
-/// What to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     List {
         status: Option<Status>,
         archived: bool,
+        /// Every task, not the counts and the top 20.
+        all: bool,
         json: bool,
     },
     Next {
@@ -78,8 +93,14 @@ pub enum Command {
         draft: Input,
         top: bool,
     },
+    Move {
+        id: String,
+        to: Place,
+    },
     Start {
         id: String,
+        /// The parallel agent that does it.
+        agent: Option<String>,
     },
     Review {
         id: String,
@@ -120,11 +141,23 @@ pub enum Command {
 }
 
 impl Command {
-    /// The task ID the command names, if any.
+    /// Something in the folder.
+    pub fn changes(&self) -> bool {
+        !matches!(
+            self,
+            Command::List { .. }
+                | Command::Next { .. }
+                | Command::Show { .. }
+                | Command::Validate { .. }
+        )
+    }
+
+    /// That the command names, if any.
     pub fn id(&self) -> Option<&str> {
         match self {
             Command::Show { id, .. }
-            | Command::Start { id }
+            | Command::Move { id, .. }
+            | Command::Start { id, .. }
             | Command::Review { id, .. }
             | Command::GiveBack { id, .. }
             | Command::Block { id, .. }
@@ -138,14 +171,6 @@ impl Command {
     }
 }
 
-/// A file argument that may be `-` for standard input.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Input {
-    Stdin,
-    File(PathBuf),
-}
-
-/// The parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Invocation {
     Help,
@@ -163,115 +188,42 @@ const VALUED: &[&str] = &[
     "--summary",
     "--reason",
     "--as",
+    "--agent",
     "--note",
+    "--before",
+    "--after",
 ];
-const SWITCHES: &[&str] = &["--json", "--top", "--archived"];
+const SWITCHES: &[&str] = &["--json", "--top", "--archived", "--all"];
 
-/// Parses the arguments after the program name. `Err` is the reason for a usage error.
+/// Without the program name. `Err` is the reason for a usage error.
 pub fn parse<I>(args: I) -> Result<Invocation, String>
 where
     I: IntoIterator,
     I::Item: Into<OsString>,
 {
-    let mut dir: Option<PathBuf> = None;
-    let mut words: Vec<OsString> = Vec::new();
-    let mut flags: Vec<(String, Option<OsString>)> = Vec::new();
-    let mut it = args.into_iter().map(Into::into);
-    while let Some(arg) = it.next() {
-        let Some(text) = arg.to_str() else {
-            words.push(arg);
-            continue;
-        };
-        if text == "-" || !text.starts_with('-') {
-            words.push(arg);
-            continue;
-        }
-        let (name, inline) = match text.split_once('=') {
-            Some((n, v)) if n.starts_with("--") => (n.to_owned(), Some(OsString::from(v))),
-            _ => (text.to_owned(), None),
-        };
-        match name.as_str() {
-            "--help" | "-h" if inline.is_none() => return Ok(Invocation::Help),
-            "--version" | "-V" if inline.is_none() => return Ok(Invocation::Version),
-            n if VALUED.contains(&n) => {
-                let value = match inline {
-                    Some(v) => v,
-                    None => it.next().ok_or_else(|| format!("{name} needs a value"))?,
-                };
-                if value.is_empty() {
-                    return Err(format!("{name} needs a value"));
-                }
-                if name == "--dir" {
-                    if dir.replace(PathBuf::from(value)).is_some() {
-                        return Err("--dir given twice".into());
-                    }
-                } else {
-                    flags.push((name, Some(value)));
-                }
-            }
-            n if SWITCHES.contains(&n) && inline.is_none() => flags.push((name, None)),
-            _ => return Err(format!("unknown option {text}")),
-        }
-    }
-    let mut flags = Flags(flags);
+    let scanned = match scan(args, VALUED, SWITCHES)? {
+        Scan::Help => return Ok(Invocation::Help),
+        Scan::Version => return Ok(Invocation::Version),
+        Scan::Args(scanned) => scanned,
+    };
+    let dir = scanned.dir;
+    let mut flags = scanned.flags;
     let by = match flags.value("--as")?.as_deref() {
         None => Actor::Claude,
         Some(who) => {
             Actor::parse(who).ok_or_else(|| format!("--as takes claude or user, not {who}"))?
         }
     };
-    let mut words = words.into_iter();
+    let mut words = scanned.words.into_iter();
     let Some(name) = words.next() else {
         return Err("no command given".into());
     };
     let rest: Vec<OsString> = words.collect();
     let command = command(&name, rest, flags)?;
+    if by == Actor::User && matches!(command, Command::Start { agent: Some(_), .. }) {
+        return Err("--agent is a parallel agent, not the user".into());
+    }
     Ok(Invocation::Run { dir, by, command })
-}
-
-/// The flags given, taken out by the command that accepts them; any left over is a usage error.
-struct Flags(Vec<(String, Option<OsString>)>);
-
-impl Flags {
-    fn switch(&mut self, name: &str) -> bool {
-        let before = self.0.len();
-        self.0.retain(|(n, _)| n != name);
-        before != self.0.len()
-    }
-
-    fn value(&mut self, name: &str) -> Result<Option<String>, String> {
-        let mut found = None;
-        let mut error = None;
-        self.0.retain(|(n, v)| {
-            if n != name {
-                return true;
-            }
-            if found.is_some() {
-                error = Some(format!("{name} given twice"));
-            }
-            match v.as_ref().and_then(|v| v.to_str()) {
-                Some(v) => found = Some(v.to_owned()),
-                None => error = Some(format!("{name} must be UTF-8 text")),
-            }
-            false
-        });
-        match error {
-            Some(e) => Err(e),
-            None => Ok(found),
-        }
-    }
-
-    fn required(&mut self, name: &str, command: &str) -> Result<String, String> {
-        self.value(name)?
-            .ok_or_else(|| format!("{command} needs {name} <text>"))
-    }
-
-    fn done(self, command: &str) -> Result<(), String> {
-        match self.0.first() {
-            Some((n, _)) => Err(format!("{command} does not take {n}")),
-            None => Ok(()),
-        }
-    }
 }
 
 fn command(name: &OsStr, rest: Vec<OsString>, mut flags: Flags) -> Result<Command, String> {
@@ -292,9 +244,14 @@ fn command(name: &OsStr, rest: Vec<OsString>, mut flags: Flags) -> Result<Comman
             if archived && status.is_some() {
                 return Err("list takes --status or --archived, not both".into());
             }
+            let all = flags.switch("--all");
+            if all && (archived || status.is_some()) {
+                return Err("list takes --all alone".into());
+            }
             Command::List {
                 status,
                 archived,
+                all,
                 json: flags.switch("--json"),
             }
         }
@@ -339,9 +296,26 @@ fn command(name: &OsStr, rest: Vec<OsString>, mut flags: Flags) -> Result<Comman
                 top: flags.switch("--top"),
             }
         }
+        "move" => {
+            positionals(name, &rest, 1)?;
+            let to = match (
+                flags.switch("--top"),
+                flags.value("--before")?,
+                flags.value("--after")?,
+            ) {
+                (true, None, None) => Place::Top,
+                (false, Some(other), None) if is_task_id(&other) => Place::Before(other),
+                (false, None, Some(other)) if is_task_id(&other) => Place::After(other),
+                _ => return Err("move takes one of --top, --before <id> and --after <id>".into()),
+            };
+            Command::Move { id: id(&rest)?, to }
+        }
         "start" => {
             positionals(name, &rest, 1)?;
-            Command::Start { id: id(&rest)? }
+            Command::Start {
+                id: id(&rest)?,
+                agent: flags.value("--agent")?,
+            }
         }
         "review" => {
             positionals(name, &rest, 1)?;
@@ -397,153 +371,4 @@ fn command(name: &OsStr, rest: Vec<OsString>, mut flags: Flags) -> Result<Comman
     };
     flags.done(name)?;
     Ok(command)
-}
-
-fn positionals(command: &str, rest: &[OsString], want: usize) -> Result<(), String> {
-    match rest.len().cmp(&want) {
-        std::cmp::Ordering::Equal => Ok(()),
-        std::cmp::Ordering::Less => Err(format!("{command} needs {want} argument(s)")),
-        std::cmp::Ordering::Greater => Err(format!(
-            "{command} takes {want} argument(s), not {}",
-            rest.len()
-        )),
-    }
-}
-
-fn text(arg: &OsStr, what: &str) -> Result<String, String> {
-    arg.to_str()
-        .map(str::to_owned)
-        .ok_or_else(|| format!("{what} must be UTF-8 text"))
-}
-
-fn input(arg: &OsStr) -> Input {
-    if arg == "-" {
-        Input::Stdin
-    } else {
-        Input::File(PathBuf::from(arg))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn run(args: &[&str]) -> Result<Invocation, String> {
-        parse(args.iter().copied())
-    }
-
-    fn cmd(args: &[&str]) -> (Actor, Command) {
-        match run(args) {
-            Ok(Invocation::Run { by, command, .. }) => (by, command),
-            other => panic!("{args:?}: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn help_and_version_win_over_everything() {
-        assert_eq!(run(&["--help"]), Ok(Invocation::Help));
-        assert_eq!(run(&["list", "-h"]), Ok(Invocation::Help));
-        assert_eq!(run(&["-V", "nonsense"]), Ok(Invocation::Version));
-    }
-
-    #[test]
-    fn the_commands_and_their_arguments() {
-        assert_eq!(
-            cmd(&["list", "--status", "in_review", "--json"]).1,
-            Command::List {
-                status: Some(Status::InReview),
-                archived: false,
-                json: true
-            }
-        );
-        assert_eq!(
-            cmd(&["list", "--archived"]).1,
-            Command::List {
-                status: None,
-                archived: true,
-                json: false
-            }
-        );
-        assert_eq!(
-            cmd(&["archive", "TASK-000001"]).1,
-            Command::Archive {
-                id: "TASK-000001".into()
-            }
-        );
-        assert_eq!(
-            cmd(&["delete", "TASK-000001", "--as", "user"]),
-            (
-                Actor::User,
-                Command::Delete {
-                    id: "TASK-000001".into()
-                }
-            )
-        );
-        assert_eq!(cmd(&["next"]).1, Command::Next { json: false });
-        assert_eq!(
-            cmd(&["new", "-", "--top"]).1,
-            Command::New {
-                draft: Input::Stdin,
-                top: true
-            }
-        );
-        assert_eq!(
-            cmd(&["start", "TASK-000001", "--as", "user"]),
-            (
-                Actor::User,
-                Command::Start {
-                    id: "TASK-000001".into()
-                }
-            )
-        );
-        assert_eq!(
-            cmd(&["review", "TASK-000001", "--summary=ok"]).1,
-            Command::Review {
-                id: "TASK-000001".into(),
-                summary: "ok".into()
-            }
-        );
-        assert_eq!(
-            cmd(&["done", "TASK-000001"]).1,
-            Command::Done {
-                id: "TASK-000001".into(),
-                summary: None
-            }
-        );
-        assert_eq!(
-            cmd(&["note", "TASK-000001", "a note"]).1,
-            Command::Note {
-                id: "TASK-000001".into(),
-                text: "a note".into()
-            }
-        );
-        assert_eq!(cmd(&["start", "TASK-000001"]).0, Actor::Claude);
-    }
-
-    #[test]
-    fn usage_errors() {
-        for args in [
-            &[][..],
-            &["take"],
-            &["list", "extra"],
-            &["list", "--status", "doing"],
-            &["list", "--top"],
-            &["list", "--archived", "--status", "done"],
-            &["archive"],
-            &["archive", "TASK-000001", "--archived"],
-            &["delete", "TASK-000001", "TASK-000002"],
-            &["review", "TASK-000001"],
-            &["giveback", "TASK-000001"],
-            &["block", "TASK-000001"],
-            &["note", "TASK-000001"],
-            &["start", "TASK-000001", "--reason", "x"],
-            &["start", "TASK-000001", "--as", "bot"],
-            &["start"],
-            &["--dir", "", "list"],
-            &["--dir", "a", "--dir", "b", "list"],
-            &["-x"],
-        ] {
-            assert!(run(args).is_err(), "{args:?} must be a usage error");
-        }
-    }
 }

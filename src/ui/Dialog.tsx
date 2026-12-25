@@ -1,15 +1,32 @@
-// A modal dialog: backdrop, labelled container, Escape, and Tab kept inside (F-T-M3-07-08).
-import { useEffect, useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
+import { useFocusCatch } from "./useFocusCatch";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
+import { dialogToneClass, type DialogTone } from "./common/dialogTone";
 
-/** How many modal dialogs are open: app shortcuts that would act behind one wait (F-M3-A-10, F-M3-T-06). */
+/** App shortcuts that would act behind a modal dialog wait. */
 let openDialogs = 0;
 export const modalOpen = (): boolean => openDialogs > 0;
-/** Open dialogs, the newest last: only the newest keeps the focus. */
+export function useCountsAsModal(): void {
+  // A layout effect: no gap for a keydown.
+  useLayoutEffect(() => {
+    openDialogs++;
+    return () => {
+      openDialogs--;
+    };
+  }, []);
+}
+/** The newest last: only it keeps the focus. */
 const stack: RefObject<HTMLDivElement | null>[] = [];
 
 /**
- * Focuses `target()` once the dialog closing now is gone. A focus given while it is still in the page is taken back
- * by it (below), and when it then leaves, the focus falls to the page body: shortcuts such as Ctrl+S stop working.
+ * A focus given while the closing dialog is still in the page is taken back by it, and then falls
+ * to the page body: shortcuts such as Ctrl+S stop working.
  */
 export function focusAfterDialog(target: () => HTMLElement | null | undefined): void {
   setTimeout(() => {
@@ -18,20 +35,56 @@ export function focusAfterDialog(target: () => HTMLElement | null | undefined): 
   }, 0);
 }
 
-export interface DialogProps {
+/** By dialog: what had the focus when it opened, then what had it when that one's dialog did. */
+const openers = new WeakMap<Element, readonly HTMLElement[]>();
+
+/** Also inside a shadow root (a link in a rendered text). */
+function focused(): HTMLElement | null {
+  let at = document.activeElement;
+  while (at?.shadowRoot?.activeElement) at = at.shadowRoot.activeElement;
+  return at instanceof HTMLElement && at !== document.body ? at : null;
+}
+
+/** WebKit on macOS gives a clicked button no focus. */
+let clicked: HTMLElement | null = null;
+// Without a page: the state's own tests, which reach this file by way of a type or a rule beside a view.
+if (typeof document !== "undefined") {
+  const onClick = (e: MouseEvent) =>
+    (clicked = e.target instanceof Element ? e.target.closest("button") : null);
+  document.addEventListener("click", onClick, true);
+  document.addEventListener("focusin", () => (clicked = null), true);
+}
+
+function openersNow(): readonly HTMLElement[] {
+  const at = focused() ?? clicked;
+  if (at === null) return [];
+  const under = document.activeElement?.closest('[aria-modal="true"]');
+  return [at, ...((under && openers.get(under)) ?? [])];
+}
+
+/** Only a focus nobody has placed: a caller's own timer (`focusAfterDialog`) comes first. */
+function giveBack(to: readonly HTMLElement[]): void {
+  const place = () => {
+    for (const el of to) {
+      if (focused() !== null) return;
+      if (el.isConnected) el.focus();
+    }
+  };
+  setTimeout(() => setTimeout(place, 0), 0);
+}
+
+interface DialogProps {
   role: "dialog" | "alertdialog";
   labelId: string;
-  /** The accessible name when it is not the element `labelId` names. */
   label?: string;
-  /** The element holding the question's text (aria-describedby). */
   describedBy?: string;
   onEscape(): void;
+  tone?: DialogTone;
   className?: string;
   children: ReactNode;
 }
 
-/** What Tab reaches inside a dialog: links and selects too (UX-11, T-INV-46: the website link in About). A roving
- * group's other members (tabindex -1) are not stops. */
+/** A roving group's other members (tabindex -1) are not stops. */
 const FOCUSABLE = [
   "a[href]",
   "button:not([disabled])",
@@ -50,38 +103,58 @@ export function Dialog({
   label,
   describedBy,
   onEscape,
+  tone = "info",
   className,
   children,
 }: DialogProps) {
-  // Counted as soon as it is in the page (a layout effect: no gap for a keydown, F-T-M4-01-05).
-  useLayoutEffect(() => {
-    openDialogs++;
-    return () => {
-      openDialogs--;
-    };
-  }, []);
-  // The page behind is out of reach: focus that leaves the newest dialog (Tab from the page after a click outside,
-  // a program focusing something) comes back to it (F-T-M4-06-02).
+  // While rendering: an `autoFocus` inside takes the focus before any effect.
+  const [back] = useState(openersNow);
+  useCountsAsModal();
+  // Focus that leaves the newest dialog comes back to it.
   const box = useRef<HTMLDivElement>(null);
+  useFocusCatch(box, () => document.getElementById(labelId) ?? box.current);
+  useLayoutEffect(() => {
+    openers.set(box.current!, back);
+    return () => giveBack(back);
+  }, [back]);
   useEffect(() => {
     stack.push(box);
-    // Where the focus was in the dialog last (its `autoFocus` answer at first): the focus comes back there, not to the
-    // first button, so a question whose safe answer is not first keeps it focused (UX-21).
+    // Back to where the focus was, not to the first button: a question whose safe answer is not
+    // first keeps it focused.
     const now = document.activeElement;
     let lastInside: HTMLElement | null =
       now instanceof HTMLElement && box.current?.contains(now) ? now : null;
+    let pressed = false;
+    const onPress = (e: PointerEvent) => void (pressed = e.type === "pointerdown");
     const onFocusIn = (e: FocusEvent) => {
       const el = box.current;
       if (stack[stack.length - 1] !== box || !el) return;
+      if (
+        e.target === el &&
+        !pressed &&
+        lastInside &&
+        lastInside !== el &&
+        el.contains(lastInside)
+      ) {
+        // Orca gives a new alertdialog itself the focus, where Enter would do nothing.
+        lastInside.focus();
+        return;
+      }
       if (e.target instanceof Node && el.contains(e.target)) {
         if (e.target instanceof HTMLElement) lastInside = e.target;
         return;
       }
+      // A dialog that is opening takes its focus before it is on the stack.
+      const other = e.target instanceof Element && e.target.closest('[aria-modal="true"]');
+      if (other && !stack.some((d) => d.current === other)) return;
       const back = lastInside?.isConnected && el.contains(lastInside) ? lastInside : null;
       (back ?? el.querySelector<HTMLElement>(FOCUSABLE) ?? el).focus();
     };
     document.addEventListener("focusin", onFocusIn);
+    const presses = ["pointerdown", "pointerup", "pointercancel"] as const;
+    for (const p of presses) document.addEventListener(p, onPress, true);
     return () => {
+      for (const p of presses) document.removeEventListener(p, onPress, true);
       document.removeEventListener("focusin", onFocusIn);
       stack.splice(stack.indexOf(box), 1);
     };
@@ -89,7 +162,6 @@ export function Dialog({
   return (
     <div
       className="dialog__backdrop"
-      // A click beside the dialog does not take the focus out of it.
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) e.preventDefault();
       }}
@@ -97,8 +169,7 @@ export function Dialog({
       <div
         ref={box}
         tabIndex={-1}
-        // Every dialog has the card look (T-UI-01); a caller's `dialog-card--<tone>` picks another tone than info.
-        className={`dialog selectable${className?.includes("dialog-card") ? "" : " dialog-card dialog-card--info"}${className ? ` ${className}` : ""}`}
+        className={`dialog selectable ${dialogToneClass(tone)}${className ? ` ${className}` : ""}`}
         role={role}
         aria-modal="true"
         aria-label={label}

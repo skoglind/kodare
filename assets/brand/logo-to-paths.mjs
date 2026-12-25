@@ -1,5 +1,5 @@
-// Converts the kodare.se logo ("k_" set in a generic monospace <text>) into a path-only SVG so it
-// renders identically everywhere (AC-M0-04). One-off brand tool; not part of the app build.
+// Converts the website's logo ("k_" set in a generic monospace <text>) into a path-only SVG so it
+// renders identically everywhere. One-off brand tool; not part of the app build.
 //
 // Usage (opentype.js is intentionally not a project dependency — install it in a scratch directory):
 //   mkdir /tmp/logo && cd /tmp/logo && npm init -y && npm install opentype.js@1
@@ -8,7 +8,7 @@
 //     <repo>/assets/brand/kodare-paths.svg
 //   npx tauri icon assets/brand/kodare-paths.svg -o src-tauri/icons
 //   cp assets/brand/kodare-paths.svg src-tauri/icons/icon.svg
-//   # then delete the non-Linux outputs (android/, ios/, Square*.png, StoreLogo.png, icon.icns, icon.ico)
+//   # then delete what no build uses (android/, ios/, Square*.png, StoreLogo.png)
 //
 // Font: Noto Sans Mono Bold (SIL OFL 1.1), the heaviest weight of Fedora's default monospace font.
 import opentype from "opentype.js";

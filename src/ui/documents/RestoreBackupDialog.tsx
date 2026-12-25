@@ -1,24 +1,19 @@
-// "Restore backup…" (REQ-DOC-25, AC-M4-24, T-M4-16): the backups Kodare made of a file before each save, newest
-// first, with time and size; the chosen one is loaded into the tab as unsaved changes (Save writes it, and backs up
-// what it replaces). The backend keeps them in a private folder under /tmp (fs/backup.rs).
+// The chosen backup becomes the tab's unsaved changes: Save writes it.
 import { useEffect, useId, useState } from "react";
+import { Button } from "../common/Button";
 import type { Ipc } from "../../ipc/commands";
 import { toIpcError } from "../../ipc/errors";
 import type { BackupInfo, RootKind } from "../../ipc/types";
-import { rootArg } from "../../state/documents";
-import { Dialog } from "../Dialog";
+import { fileSize } from "../../text/fileSize";
+import { DialogCard } from "../common/DialogCard";
+import { useAction } from "../useAction";
+import { stampText } from "../../text/stamp";
+import { ErrorLine, Loading } from "../common/loadStates";
 
 type Listing =
   | { status: "loading" }
   | { status: "loaded"; list: BackupInfo[] }
   | { status: "error"; message: string };
-
-export const formatSize = (bytes: number): string =>
-  bytes < 1024
-    ? `${bytes} B`
-    : bytes < 1024 * 1024
-      ? `${(bytes / 1024).toFixed(1)} KB`
-      : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 
 export function RestoreBackupDialog({
   projectId,
@@ -32,24 +27,21 @@ export function RestoreBackupDialog({
 }: {
   projectId: string;
   path: string;
-  /** The root `path` is relative to: a file of the AI workspace outside the project has its own backups (T-M5-02). */
+  /** A file of the AI workspace outside the project has its own backups. */
   root?: RootKind;
   title: string;
-  /** The tab has unsaved changes: the restored version replaces them (F-T-M4-16-03). */
   dirty?: boolean;
   ipc: Pick<Ipc, "fsBackups" | "fsBackupRead">;
-  /** The chosen backup's text; the dialog closes after it. */
   onRestore(text: string): void;
   onClose(): void;
 }) {
-  const titleId = useId();
+  const group = useId();
   const [listing, setListing] = useState<Listing>({ status: "loading" });
   const [chosen, setChosen] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState<string | null>(null);
+  const { busy, error: failed, run } = useAction();
   useEffect(() => {
     let live = true;
-    ipc.fsBackups(projectId, path, ...rootArg(root)).then(
+    ipc.fsBackups(projectId, path, root).then(
       (list) => {
         if (!live) return;
         setListing({ status: "loaded", list });
@@ -63,70 +55,74 @@ export function RestoreBackupDialog({
   }, [ipc, projectId, path, root]);
 
   const restore = () => {
-    if (!chosen || busy) return;
-    setBusy(true);
-    setFailed(null);
-    ipc.fsBackupRead(projectId, path, chosen, ...rootArg(root)).then(
+    if (!chosen) return;
+    run(
+      () => ipc.fsBackupRead(projectId, path, chosen, root),
       (text) => {
         onRestore(text);
         onClose();
-      },
-      (e: unknown) => {
-        setBusy(false);
-        setFailed(`Could not read the backup: ${toIpcError(e).message}`);
       },
     );
   };
 
   const list = listing.status === "loaded" ? listing.list : [];
   return (
-    <Dialog role="dialog" labelId={titleId} onEscape={onClose}>
-      <p id={titleId} className="dialog__title">
-        Restore a backup of {title}
-      </p>
-      {listing.status === "loading" && <p className="dialog__note">Loading the backups…</p>}
+    <DialogCard
+      modal
+      role="dialog"
+      title={`Restore a backup of ${title}`}
+      onEscape={onClose}
+      error={failed && `Could not read the backup: ${failed}`}
+      actions={
+        <>
+          <Button
+            kind={dirty ? "danger" : "primary"}
+            busy={busy}
+            disabled={!chosen}
+            onClick={restore}
+          >
+            {dirty ? "Replace unsaved changes" : "Restore"}
+          </Button>
+          <Button autoFocus onClick={onClose}>
+            Cancel
+          </Button>
+        </>
+      }
+    >
+      {listing.status === "loading" && <Loading className="dialog__note" />}
       {listing.status === "error" && (
-        <p role="alert">Could not list the backups: {listing.message}</p>
+        <ErrorLine>Could not list the backups: {listing.message}</ErrorLine>
       )}
       {listing.status === "loaded" && list.length === 0 && (
-        <p>
-          No backups of {title}. Kodare keeps the last 10 versions of a file, made before each save,
-          until the computer restarts. They belong to the file&apos;s name: versions saved under an
-          earlier name are not listed here.
-        </p>
+        <p>No backups. They are made at each save and kept until the computer restarts.</p>
       )}
       {list.length > 0 && (
         <>
-          <p>Choose the version to load. It opens as unsaved changes; Save writes it.</p>
-          {dirty && (
-            <p role="alert">
-              {title} has unsaved changes. Restoring replaces them, and Undo cannot bring them back.
-            </p>
+          {dirty ? (
+            <ErrorLine>
+              The version replaces your unsaved changes; Undo cannot bring them back.
+            </ErrorLine>
+          ) : (
+            <p>The version opens as unsaved changes.</p>
           )}
+          <p className="dialog__note">
+            Backups are made at each save and kept until the computer restarts.
+          </p>
           <div className="dialog__list" role="radiogroup" aria-label="Backups">
             {list.map((b) => (
               <label key={b.name} className="dialog__choice">
                 <input
                   type="radio"
-                  name={`${titleId}-backup`}
+                  name={`${group}-backup`}
                   checked={chosen === b.name}
                   onChange={() => setChosen(b.name)}
                 />
-                {new Date(b.timeMs).toLocaleString()} — {formatSize(b.size)}
+                {stampText(b.timeMs)} · {fileSize(b.size)}
               </label>
             ))}
           </div>
         </>
       )}
-      {failed && <p role="alert">{failed}</p>}
-      <div className="dialog__buttons">
-        <button type="button" disabled={!chosen || busy} onClick={restore}>
-          {dirty ? "Replace unsaved changes" : "Restore"}
-        </button>
-        <button type="button" autoFocus onClick={onClose}>
-          Cancel
-        </button>
-      </div>
-    </Dialog>
+    </DialogCard>
   );
 }

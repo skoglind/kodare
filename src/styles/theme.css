@@ -1,17 +1,9 @@
-/*
- * Kodare theme tokens. Two palettes (T-THEME-b, TH-03, REQ-LAY-09 / AC-M0-05): the dark one on :root — the brand
- * tokens (--bg … --warning) verbatim from kodare.se (style.css) — and the light one under
- * :root[data-theme="light"], which redefines only what differs (one definition per colour per palette; a token it
- * leaves out keeps its dark value in both). tests/theme-contrast.test.ts checks the WCAG ratios of both.
- *
- * Single source of truth for colours; components reference these variables only (T-THEME-a, TH-01): every colour
- * under src/ is a token defined here, and tests/theme-literals.test.ts fails on a literal colour anywhere else.
- * TypeScript that needs a concrete value (xterm, the tab icons' data URIs) reads the computed token at runtime.
- * The one exception: the native window background while the page loads (`backgroundColor` in tauri.conf.json,
- * `LOADING_CANVAS` in src-tauri/src/page.rs, `Theme::canvas` in src-tauri/src/appearance.rs for both palettes;
- * T-THEME-c) is set before any CSS exists, so it repeats each palette's --bg; the guard tests (theme-literals,
- * src-tauri/tests/appearance.rs) check that they still equal --bg.
- */
+/* The single source of colours: components use these tokens only. `data-theme` is what the palette
+   counts as (dark or light), `data-palette` which one it is, `data-accent` the accent colour; each
+   redefines only what differs, and tests/theme-contrast.test.ts measures every combination. The
+   native window background while the page loads is set before any CSS exists, so each --bg is
+   repeated in src-tauri (tauri.conf.json, page.rs, appearance.rs); tests check that they are
+   equal. */
 :root {
   --bg: #0b1017;
   --panel: #111923;
@@ -19,48 +11,86 @@
   --border: #263443;
   --text: #e8edf3;
   --muted: #8795a6;
-  /* --muted on a selected (22 % accent) row: #8795a6 there is 3.98:1, this is 4.63:1 (DEC-000019 `muted_on_selection`:
-     lighter only on selection, the rest of the dark look unchanged). The selected rows' grey text uses it (shell.css). */
-  --muted-on-selection: #95a1b0;
-  --accent: #4ea1ff;
+  /* --muted is below 4.5:1 on a selected (22 % accent) row. */
+  --muted-on-selection: #a3afbd;
+  /* What is chosen, focused or pressed. A state (in progress, open, waiting) uses --info, which no
+     accent changes. */
+  --accent: var(--accent-blue);
   --accent-2: #77b9ff;
+  /* The accents to choose from. */
+  --accent-blue: #4ea1ff;
+  --accent-green: #3ecf8e;
+  --accent-violet: #b79cff;
+  --accent-orange: #ff9f5a;
+  --accent-pink: #ff8ac2;
+  --accent-grey: #b3bfcc;
+  --info: #4ea1ff;
+  --info-2: #77b9ff;
   --success: #39d98a;
   --danger: #ff626d;
   --warning: #f4b740;
+  /* A task that waits for the user's review: neither done nor in progress. */
+  --review: var(--accent-violet);
 
-  /* Text on a filled accent/status background (pills, chips, filled buttons, the focused menu item). */
   --on-fill: var(--bg);
 
-  /* The one keyboard focus ring (T-INV-46, UX-19, D-270): base.css draws it on every control; ≥ 3:1 on --bg,
-     --panel and --panel-2 in both palettes (WCAG 1.4.11, 2.4.7), checked in tests/theme-contrast.test.ts. */
+  /* ≥ 3:1 on --bg, --panel and --panel-2 in both palettes (WCAG 1.4.11, 2.4.7). */
   --focus-ring: var(--accent);
 
-  /* Semantic tokens (T-THEME-a, TH-01); the dark values are the literals they replaced. */
-  /* Outline of text fields and selects: ≥ 3:1 on --bg, --panel and --panel-2 (TH-06, WCAG 1.4.11). Panel
-     dividers keep --border. */
+  /* See-through, so the controls sit on any surface. */
+  --button-fill: color-mix(in srgb, var(--text) 9%, transparent);
+  --button-fill-hover: color-mix(in srgb, var(--text) 15%, transparent);
+  --button-fill-active: color-mix(in srgb, var(--text) 21%, transparent);
+  --control-height: 26px;
+
+  /* Text. */
+  --size-3xs: 9px;
+  --size-2xs: 10px;
+  --size-xs: 11px;
+  --size-s: 12px;
+  --size-m: 13px;
+  --size-l: 14px;
+  --size-xl: 15px;
+  --size-2xl: 16px;
+  --size-3xl: 18px;
+
+  /* Corners: a sign or a mark, a small box in a row, a control, a card, a count. */
+  --radius-s: 2px;
+  --radius-m: 3px;
+  --radius: 4px;
+  --radius-box: 6px;
+  --radius-pill: 10px;
+
+  /* What lies over what. Below 10 it is the order inside one part. */
+  --layer-bar: 10;
+  --layer-dialog: 20;
+  --layer-palette: 30;
+  --layer-popup: 100;
+
+  /* Of the lists that draw only the rows in view: ROW_HEIGHT in ui/common/useRowWindow.ts. */
+  --row-height: 22px;
+
+  /* Outline of text fields and selects: ≥ 3:1 on --bg, --panel and --panel-2 (WCAG 1.4.11). */
   --control-border: #5b6b7d;
-  --hover: rgb(255 255 255 / 0.03);
-  --active-row: rgb(78 161 255 / 0.12);
-  /* Mixed into a filled button's colour on hover. */
+  --hover: rgb(255 255 255 / 0.06);
+  --selected-row: color-mix(in srgb, var(--accent) 22%, transparent);
+  --active-row: color-mix(in srgb, var(--accent) 12%, transparent);
   --hover-mix: white;
   --backdrop: rgb(0 0 0 / 0.45);
   --backdrop-soft: rgb(0 0 0 / 0.25);
   --shadow: rgb(0 0 0 / 0.45);
   --shadow-soft: rgb(0 0 0 / 0.35);
   --shadow-paper: rgb(0 0 0 / 0.3);
-  /* A recessed block, e.g. the code samples in Settings. */
   --sunken: rgb(0 0 0 / 0.25);
-  --sync-warning: #d9a400;
   --decision-muted: #b9c3cf;
   --diff-add-bg: rgb(57 217 138 / 0.12);
   --diff-add-fg: #b9f5d5;
   --diff-del-bg: rgb(255 98 109 / 0.12);
   --diff-del-fg: #ffc9cd;
-  /* White in every theme: the HTML view's canvas and the PDF sheet (pages and paper assume white). */
+  /* White in every theme: pages and paper assume white. */
   --paper: #fff;
   --paper-selection: rgb(0 0 255 / 0.25);
 
-  /* Syntax highlighting: the code editor, the Markdown preview's fences, the JSON/YAML tree. */
   --syn-keyword: #c792ea;
   --syn-string: #c3e88d;
   --syn-number: #f78c6c;
@@ -70,7 +100,7 @@
   --syn-property: #89ddff;
   --syn-meta: #9aa5b4;
 
-  /* The Markdown preview, the WYSIWYG editor and decision text (custom properties reach the shadow roots). */
+  /* Custom properties reach the shadow roots of the Markdown preview and decision text. */
   --md-text: #d7dde6;
   --md-muted: #9aa5b4;
   --md-rule: #253041;
@@ -80,12 +110,10 @@
   --link: #82aaff;
 
   --terminal-selection: rgba(78, 161, 255, 0.35);
-  /* Find in the terminal (T-INV-58): every match, and the current one; opaque #rrggbb (xterm's decorations). About
-     --warning at 30 % and --accent at 45 % on --panel-2, like the document find panel's matches. */
+  /* Opaque #rrggbb: xterm's decorations take nothing else. */
   --terminal-match: #52462a;
   --terminal-match-active: #2a5483;
-  /* The terminals' 16 ANSI colours (T-THEME-d, TH-04, UX-08), each ≥ 4.5:1 on --panel-2 — "black" too, so text a
-     program prints in it stays readable (src/terminal/terminalTheme.ts reads them). */
+  /* Each ≥ 4.5:1 on --panel-2, "black" too, so text a program prints in it stays readable. */
   --ansi-black: #8b98ad;
   --ansi-red: #ff6b75;
   --ansi-green: #39d98a;
@@ -103,11 +131,10 @@
   --ansi-bright-cyan: #a8ecff;
   --ansi-bright-white: #ffffff;
 
-  /* Tab icons drawn as data URIs (src/ui/explorer/icons.ts reads these at runtime). */
   --icon-jira: #2684ff;
   --icon-jira-mark: #fff;
-  --icon-decision: var(--warning);
-  --icon-task: var(--accent);
+  --icon-decision: var(--info);
+  --icon-task: var(--info);
   --icon-pull-request: #3fb950;
 
   --font-ui: Inter, "Adwaita Sans", Cantarell, system-ui, sans-serif;
@@ -116,53 +143,46 @@
   color-scheme: dark;
 }
 
-/*
- * macOS's fonts (TASK-000122): WKWebView's generic `monospace` is Courier, so the system's monospace font (SF Mono
- * through `ui-monospace`, else Menlo) comes first; the UI takes the system font. `<html data-platform="mac">` is set
- * by the backend's initialization script on macOS only (src-tauri/src/appearance.rs): Linux keeps the lists above.
- */
+/* WKWebView's generic `monospace` is Courier, so the system's monospace font comes first. The
+   backend's initialization script sets `data-platform`. */
 :root[data-platform="mac"] {
   --font-ui: -apple-system, BlinkMacSystemFont, "Helvetica Neue", system-ui, sans-serif;
   --font-mono: ui-monospace, Menlo, monospace;
 }
 
-/*
- * Windows's fonts (TASK-000132): Windows Terminal's Cascadia Mono first (Windows 11; often installed on 10), else
- * Consolas; the UI takes Segoe UI (Variable on Windows 11). `<html data-platform="windows">` comes the same way.
- */
+/* Cascadia Mono comes with Windows 11, not always with 10. */
 :root[data-platform="windows"] {
   --font-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --font-mono: "Cascadia Mono", Consolas, monospace;
 }
 
-/*
- * The light palette (T-THEME-b, TH-03; values from .kodare/workspace/quality/inventory-2026-11-28/theme.md section 5,
- * accepted as a start in DEC-000017): kodare.se's hues darkened for a white page. Shown when the backend resolves
- * `appearance.theme` to light (src-tauri/src/appearance.rs, T-THEME-c). Shared with the dark palette:
- * --sync-warning, --paper, --paper-selection, --icon-jira, --icon-jira-mark, the fonts; --md-pre-bg (= --bg) and
- * --icon-decision (= --warning) and --icon-task (= --accent) follow the palette through var().
- */
 :root[data-theme="light"] {
   --bg: #f3f5f8;
   --panel: #ffffff;
   --panel-2: #f7f9fb;
   --border: #c9d1da;
   --text: #1b2430;
-  /* Darker than theme.md's #5a6878, which is 4.1:1 on a selected (22 % accent) row. */
+  /* A lighter grey is below 4.5:1 on a selected (22 % accent) row. */
   --muted: #4f5d6d;
-  --muted-on-selection: #4f5d6d;
-  --accent: #0b63c9;
+  --muted-on-selection: #4b5969;
   /* Darker, not lighter, than --accent: it marks hover and emphasis on a light page. */
   --accent-2: #0a4f9e;
+  --accent-blue: #0b63c9;
+  --accent-green: #13663a;
+  --accent-violet: #6338bd;
+  --accent-orange: #96410a;
+  --accent-pink: #a3246a;
+  --accent-grey: #46525f;
+  --info: #0b63c9;
+  --info-2: #0a4f9e;
   --success: #1a7f37;
   --danger: #c62832;
   --warning: #8a5a00;
 
   --on-fill: #ffffff;
-  /* Darker than theme.md's #8c959f, which is below 3:1 on --bg. */
+  /* A lighter grey is below 3:1 on --bg. */
   --control-border: #848d98;
-  --hover: rgb(0 0 0 / 0.04);
-  --active-row: rgb(11 99 201 / 0.12);
+  --hover: rgb(0 0 0 / 0.06);
   /* A filled button darkens on hover, so its white text keeps its contrast. */
   --hover-mix: black;
   --backdrop: rgb(0 0 0 / 0.3);
@@ -217,4 +237,183 @@
   --icon-pull-request: #1a7f37;
 
   color-scheme: light;
+}
+
+/* Between dark and light. */
+:root[data-palette="soft"] {
+  --bg: #1d242d;
+  --panel: #252d38;
+  --panel-2: #212932;
+  --border: #3b4756;
+  --text: #edf1f5;
+  --muted: #a3afbd;
+  --muted-on-selection: #bec8d2;
+  --control-border: #7a899a;
+  --decision-muted: #c3ccd6;
+  --info: #6db2ff;
+  --info-2: #92c7ff;
+  --danger: #ff838b;
+  --syn-comment: #a3afbd;
+  --syn-meta: #a9b4c1;
+  --md-muted: #a9b4c1;
+  --md-rule: #3b4756;
+  --md-code-bg: #303a47;
+  --md-error: #ff8f96;
+  --ansi-black: #a3afbd;
+  --ansi-red: #ff838b;
+  --ansi-bright-black: #a9b4c1;
+}
+
+/* Black surfaces and brighter text and outlines. */
+:root[data-palette="black"] {
+  --bg: #000000;
+  --panel: #0a0c0f;
+  --panel-2: #050607;
+  --border: #46525f;
+  --text: #ffffff;
+  --muted: #b4bfcb;
+  --muted-on-selection: #c3ccd6;
+  --control-border: #8b99a8;
+  --decision-muted: #d3dae2;
+  --syn-comment: #a9b4c1;
+  --md-text: #f3f6f9;
+  --md-muted: #b4bfcb;
+  --md-rule: #46525f;
+  --md-code-bg: #1a2129;
+}
+
+/* Dimmed and warm. */
+:root[data-palette="warm"] {
+  --bg: #e4ddcd;
+  --panel: #f1ebdd;
+  --panel-2: #ebe4d4;
+  --border: #c5bba4;
+  --text: #2a251d;
+  --muted: #595041;
+  --muted-on-selection: #4c4437;
+  --accent-blue: #0a57b0;
+  --accent-2: #08427f;
+  --link: #1a4c99;
+  --info: #0a57b0;
+  --info-2: #08427f;
+  --success: #17662c;
+  --danger: #ad1f29;
+  --warning: #734a00;
+  --on-fill: #ffffff;
+  --control-border: #7d745f;
+  --decision-muted: #453e32;
+  --diff-add-fg: #0c451d;
+  --diff-del-fg: #7a1014;
+  --syn-keyword: #7429ab;
+  --syn-string: #28600f;
+  --syn-number: #8a3e00;
+  --syn-comment: #5f5747;
+  --syn-function: #1a52a6;
+  --syn-type: #734a00;
+  --syn-property: #095b73;
+  --syn-meta: #595041;
+  --md-text: #332d24;
+  --md-muted: #595041;
+  --md-rule: #c5bba4;
+  --md-code-bg: #e4ddcd;
+  --md-error: #ad1f29;
+  --terminal-match: #cdb98f;
+  --ansi-black: #2a251d;
+  --ansi-red: #ad1f29;
+  --ansi-green: #17662c;
+  --ansi-yellow: #734a00;
+  --ansi-blue: #0a57b0;
+  --ansi-magenta: #7429ab;
+  --ansi-cyan: #095b73;
+  --ansi-white: #5f5747;
+  --ansi-bright-black: #4c4437;
+  --ansi-bright-red: #8f1a22;
+  --ansi-bright-green: #0f5323;
+  --ansi-bright-yellow: #5e3d00;
+  --ansi-bright-blue: #08427f;
+  --ansi-bright-magenta: #5d2089;
+  --ansi-bright-cyan: #074b5e;
+  --ansi-bright-white: #3a3429;
+  --icon-jira: #1763c7;
+  --icon-pull-request: #17662c;
+}
+
+:root[data-theme="dark"][data-accent="green"] {
+  --accent: var(--accent-green);
+  --accent-2: #74e0b0;
+  --link: #74e0b0;
+  --terminal-selection: rgba(62, 207, 142, 0.35);
+  --terminal-match-active: #246550;
+}
+
+:root[data-theme="dark"][data-accent="violet"] {
+  --accent: var(--accent-violet);
+  --accent-2: #cdbaff;
+  --link: #cdbaff;
+  --terminal-selection: rgba(183, 156, 255, 0.35);
+  --terminal-match-active: #57507f;
+}
+
+:root[data-theme="dark"][data-accent="orange"] {
+  --accent: var(--accent-orange);
+  --accent-2: #ffbd8c;
+  --link: #ffbd8c;
+  --terminal-selection: rgba(255, 159, 90, 0.35);
+  --terminal-match-active: #75513a;
+}
+
+:root[data-theme="dark"][data-accent="pink"] {
+  --accent: var(--accent-pink);
+  --accent-2: #ffafd5;
+  --link: #ffafd5;
+  --terminal-selection: rgba(255, 138, 194, 0.35);
+  --terminal-match-active: #754866;
+}
+
+:root[data-theme="dark"][data-accent="grey"] {
+  --accent: var(--accent-grey);
+  --accent-2: #d0d8e0;
+  --link: #d0d8e0;
+  --terminal-selection: rgba(179, 191, 204, 0.35);
+  --terminal-match-active: #555f6a;
+}
+
+:root[data-theme="light"][data-accent="green"] {
+  --accent: var(--accent-green);
+  --accent-2: #0d4d2b;
+  --link: #13663a;
+  --terminal-selection: rgba(19, 102, 58, 0.25);
+  --terminal-match-active: #9cbfac;
+}
+
+:root[data-theme="light"][data-accent="violet"] {
+  --accent: var(--accent-violet);
+  --accent-2: #4b2a91;
+  --link: #6338bd;
+  --terminal-selection: rgba(99, 56, 189, 0.25);
+  --terminal-match-active: #bdabe3;
+}
+
+:root[data-theme="light"][data-accent="orange"] {
+  --accent: var(--accent-orange);
+  --accent-2: #733106;
+  --link: #96410a;
+  --terminal-selection: rgba(150, 65, 10, 0.25);
+  --terminal-match-active: #d3af98;
+}
+
+:root[data-theme="light"][data-accent="pink"] {
+  --accent: var(--accent-pink);
+  --accent-2: #7d1a51;
+  --link: #a3246a;
+  --terminal-selection: rgba(163, 36, 106, 0.25);
+  --terminal-match-active: #d8a3c0;
+}
+
+:root[data-theme="light"][data-accent="grey"] {
+  --accent: var(--accent-grey);
+  --accent-2: #323c47;
+  --link: #46525f;
+  --terminal-selection: rgba(70, 82, 95, 0.25);
+  --terminal-match-active: #b1b6bc;
 }

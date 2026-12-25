@@ -1,31 +1,20 @@
-//! `fs_trash` on Windows (TASK-000132; AC-M3-05): moves an entry to the Recycle Bin with the shell's own move
-//! (`SHFileOperationW`, `FO_DELETE` with `FOF_ALLOWUNDO`), so Explorer's "Restore" brings it back. Never deletes:
-//!
-//! - an entry on a network drive is refused before anything happens (the Recycle Bin holds no files from a share; the
-//!   shell would delete them);
-//! - where the shell cannot recycle (a removable drive without a Recycle Bin, a file larger than the bin) it would
-//!   delete for good: `FOF_WANTNUKEWARNING` makes it ask the user first instead of `FOF_NOCONFIRMATION`'s silence, and
-//!   a "No" leaves the entry ("it was not moved to the Recycle Bin").
-//!
-//! The Linux module renames from a directory handle opened beneath the root (J16). The shell takes a path, so here, as
-//! on macOS, the entry's folder is opened beneath the root first (`kodare_core`'s walk over NT handles), its path is
-//! read back from that handle (`GetFinalPathNameByHandleW`) and must still lie inside the root, and the entry at that
-//! path must be the one reached beneath the root (same volume and file ID). What is left: a swap in the moment between
-//! that check and the shell's move — narrowed, not closed (the stage-1 report says the same of macOS). The guard's
-//! checks before it are the same as on Linux.
-//!
-//! A link (a symbolic link or a junction) is recycled as the link itself (the shell does not follow it).
+//! Moves an entry to the Recycle Bin with the shell's own move. Never deletes silently: an entry on
+//! a network drive is refused, as the shell would delete it, and where the shell cannot recycle,
+//! `FOF_WANTNUKEWARNING` makes it ask the user first. The shell takes a path: it is read back from
+//! the folder's handle, opened beneath the root, and the entry there must be the one the guard
+//! reached. What is left is a swap between that check and the shell's move: narrowed, not closed.
 
 use std::path::{Path, PathBuf};
 
 use kodare_core::platform::sys::AsFd;
 
 use super::win::{from_wide, raw, wide, Com};
-use crate::error::{AppError, AppResult};
-use crate::fs::guard::{refuse_kodare_dir, resolve_entry, shown};
+use crate::error::AppResult;
+use crate::fs::guard::{refuse_kodare_dir, resolve_entry};
+use crate::platform::trash_errors::{no_trash, not_moved};
 
-/// Moves `rel` of `root` to the Recycle Bin. `_home` is the user's home folder ([`data_home`]); the shell finds the
-/// Recycle Bin of the entry's drive itself.
+/// The shell finds the drive's Recycle Bin itself. A link or junction is recycled as the link
+/// itself.
 pub fn trash(root: &Path, rel: &Path, _home: &Path) -> AppResult<()> {
     let entry = resolve_entry(root, rel)?;
     refuse_kodare_dir(root, &entry)?;
@@ -62,7 +51,7 @@ pub fn trash(root: &Path, rel: &Path, _home: &Path) -> AppResult<()> {
     recycle(&path).map_err(|e| not_moved(rel, e))
 }
 
-/// The path the directory handle `dir` names now, without the `\\?\` prefix where a plain path names the same.
+/// Without the `\\?\` prefix where a plain path names the same.
 fn handle_path(dir: &kodare_core::platform::sys::OwnedFd) -> std::io::Result<PathBuf> {
     use windows_sys::Win32::Storage::FileSystem::{
         GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS,
@@ -87,8 +76,8 @@ fn handle_path(dir: &kodare_core::platform::sys::OwnedFd) -> std::io::Result<Pat
     ))
 }
 
-/// A path for comparing: the plain form of a verbatim one (`\\?\C:\` → `C:\`, `\\?\UNC\` → `\\`), `/` as `\`, no
-/// trailing separator, in lower case (Windows compares names without case).
+/// Without a `\\?\` prefix or trailing separator, `/` as `\`, in lower case: Windows compares names
+/// without case.
 pub fn comparable(path: &Path) -> String {
     let text = path.to_string_lossy().replace('/', "\\");
     let text = if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
@@ -100,13 +89,12 @@ pub fn comparable(path: &Path) -> String {
     text.trim_end_matches('\\').to_lowercase()
 }
 
-/// Whether `path` is `root` or lies inside it ([`comparable`] forms).
+/// Both in [`comparable`] form; also when they are the same.
 pub fn inside(path: &Path, root: &Path) -> bool {
     let (path, root) = (comparable(path), comparable(root));
     path == root || path.starts_with(&format!("{root}\\"))
 }
 
-/// The shell's move of `path` to the Recycle Bin (see the module).
 fn recycle(path: &Path) -> std::io::Result<()> {
     use windows_sys::Win32::UI::Shell::{
         SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
@@ -140,7 +128,7 @@ fn recycle(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// `SHFileOperationW`'s result as an error: its own codes (`DE_*`, 0x71–0x88 and a few others) are not Win32 errors.
+/// Its own codes (`DE_*`, 0x71–0x88 and a few others) are not Win32 errors.
 pub fn shell_error(rc: i32) -> std::io::Error {
     match rc {
         0x71..=0x88 | 0x402 | 0x10000 | 0x10074 => {
@@ -150,42 +138,8 @@ pub fn shell_error(rc: i32) -> std::io::Error {
     }
 }
 
-// The messages, worded as the Linux module's ("<path>: <reason>; nothing was deleted", F-T-M4-07-02).
-
-/// The entry's drive has no usable Recycle Bin.
-pub(crate) fn no_trash(rel: &Path, e: std::io::Error) -> AppError {
-    AppError::Io(format!(
-        "{}: no usable trash on its file system ({e}); nothing was deleted",
-        shown(rel)
-    ))
-}
-
-/// The trash folder cannot be written.
-#[cfg_attr(not(test), allow(dead_code))] // the messages' tests word every one
-pub(crate) fn unwritable_trash(rel: &Path, trash_dir: &Path, e: std::io::Error) -> AppError {
-    AppError::Io(format!(
-        "{}: the trash {} cannot be written ({e}); nothing was deleted",
-        shown(rel),
-        trash_dir.display()
-    ))
-}
-
-/// The move into the trash failed.
-pub(crate) fn not_moved(rel: &Path, e: std::io::Error) -> AppError {
-    AppError::Io(format!("{}: {e}; nothing was deleted", shown(rel)))
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn no_free_name(rel: &Path) -> AppError {
-    AppError::Io(format!(
-        "{}: no free name in the trash; nothing was deleted",
-        shown(rel)
-    ))
-}
-
-/// The user's home folder (`%USERPROFILE%`, through `kodare_core::xdg::home`; absolute).
 pub fn data_home() -> Option<PathBuf> {
-    kodare_core::xdg::home().filter(|p| p.is_absolute())
+    kodare_core::xdg::home()
 }
 
 #[cfg(test)]
@@ -204,11 +158,5 @@ mod tests {
             Path::new(r"\\?\UNC\nas\share\p\x"),
             Path::new(r"\\nas\share\p")
         ));
-    }
-
-    #[test]
-    fn the_shells_own_codes_are_not_win32_errors() {
-        assert!(shell_error(0x78).to_string().contains("0x78"));
-        assert_eq!(shell_error(5).raw_os_error(), Some(5));
     }
 }

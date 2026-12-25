@@ -1,57 +1,39 @@
-// TASK-000065 (D-326): which projects are offered the set-up, the dialog's two answers, and what "Set up" does.
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { aiwsStatus, managedFile } from "../../test/aiwsFixtures";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AiwsStatus, Baseline, BlockPlan } from "../../ipc/types";
-import type { ManagedFileServices } from "../integration/ClaudeMdSection";
+import { type AgentId, type AiwsStatus, type EffectiveSettings } from "../../ipc/types";
+import { createProjectSettingsStore, setProjectSettings } from "../../state/projectSettingsStore";
+import { createProjectTrust } from "../../state/projectTrust";
+import { CLOSED_GATE } from "../../state/terminalGate";
+import { TrustNotice } from "../documents/TrustNotice";
+import { integrationPaths } from "../integration/agentFiles";
 import { SetupDialog } from "./SetupDialog";
+import { resetKept } from "../../state/keptView";
 import { createSetupOffers, runSetup, setupOffer, type SetupServices } from "./setupOffer";
 
-afterEach(cleanup);
-
-const base: Baseline = { mtimeNs: "1", size: 1, sha256: "a" };
-
-const aiws = (patch: Partial<AiwsStatus> = {}): AiwsStatus => ({
-  configured: ".kodare",
-  source: "project",
-  path: "/p/.kodare",
-  wirePath: ".kodare",
-  homePath: null,
-  insideRoot: true,
-  state: "ok",
-  needsConfirmation: false,
-  caution: null,
-  owner: null,
-  previous: null,
-  heldBy: null,
-  ...patch,
+afterEach(() => {
+  cleanup();
+  resetKept();
 });
 
-function file(text: string | null): ManagedFileServices {
-  let now = text;
-  return {
-    read: vi.fn(async () => (now === null ? null : { text: now, baseline: base })),
-    write: vi.fn(async (_id: string, t: string) => {
-      now = t;
-      return { kind: "saved" as const, baseline: base };
-    }),
-    plan: vi.fn(async (): Promise<BlockPlan> => ({
-      state: now === null ? { kind: "notInstalled" } : { kind: "upToDate" },
-      next: "BLOCK\n",
-      refused: null,
-    })),
-  };
-}
+const aiws = (patch: Partial<AiwsStatus> = {}) => aiwsStatus({ owner: null, ...patch });
 
-function services(kodareMd = file(null), claudeMd = file("mine")): SetupServices {
+function services(
+  kodareMd = managedFile(null),
+  claudeMd = managedFile("mine"),
+  agentsMd = managedFile(null),
+): SetupServices {
   return {
     offers: createSetupOffers(),
     aiwsCreate: vi.fn(async () => undefined),
     aiwsInitStructure: vi.fn(async () => undefined),
     kodareMd,
-    claudeMd,
-    names: async () => ({ kodareMd: ".kodare/KODARE.md", claudeMd: ".claude/CLAUDE.md" }),
+    agentMd: { claude: claudeMd, codex: agentsMd },
+    names: async () => integrationPaths(true),
+    projectSettings: createProjectSettingsStore(),
     refresh: vi.fn(async () => undefined),
     notify: vi.fn(),
+    fillIn: vi.fn(),
   };
 }
 
@@ -68,52 +50,72 @@ describe("which projects are offered the set-up", () => {
     });
     expect(setupOffer(aiws(), ["tasks"])).toBeNull();
     expect(setupOffer(aiws(), ["decisions"])).toBeNull();
-    // Not the layout before (a workspace/ that exists), nor an AI workspace that cannot be used.
+    // Not the older layout (a workspace/ that exists), nor an AI workspace that cannot be used.
     expect(setupOffer(aiws({ wirePath: "workspace" }), [])).toBeNull();
     expect(setupOffer(aiws({ state: "unconfirmed" }), [])).toBeNull();
     expect(setupOffer(aiws(), null)).toBeNull();
   });
+});
 
-  it("asks once per session", () => {
-    const offers = createSetupOffers();
-    offers.getState().offer("p1", { kind: "new", path: "/p/.kodare" });
-    offers.getState().dismiss("p1");
-    offers.getState().offer("p1", { kind: "new", path: "/p/.kodare" });
-    expect(offers.getState().byProject.p1).toBeUndefined();
+describe("the questions about a new project", () => {
+  const questions = () => screen.queryAllByRole("group").map((g) => g.textContent);
+  const offer = { kind: "new" as const, path: "/p/.kodare" };
+  const SETUP = expect.stringContaining("Set up “p1” for Kodare?");
+  const TRUST = expect.stringContaining("Trust this project?");
+
+  it("come one at a time: trust, and the set-up once the project is trusted", async () => {
+    const s = services();
+    const trust = createProjectTrust({
+      status: async () => ({ trusted: false, root: "/p" }),
+      set: async (_id, trusted) => ({ trusted, root: "/p" }),
+    });
+    trust.getState().load("p1");
+    await act(async () =>
+      render(
+        <>
+          <TrustNotice projectId="p1" trust={trust} gate={CLOSED_GATE} />
+          <SetupDialog projectId="p1" name="p1" services={s} trust={trust} />
+        </>,
+      ),
+    );
+    const click = (name: string) =>
+      act(async () => void fireEvent.click(screen.getByRole("button", { name })));
+    act(() => s.offers.getState().offer("p1", offer));
+    expect(questions()).toEqual([TRUST]);
+    await click("Trust");
+    expect(questions()).toEqual([SETUP]);
+    expect(s.aiwsInitStructure).not.toHaveBeenCalled();
+    await click("Later");
+    expect(questions()).toEqual([]);
+    expect(s.aiwsInitStructure).not.toHaveBeenCalled();
   });
 });
 
 describe("the set-up", () => {
-  it("creates a missing AI workspace, its structure and the files that do not exist", async () => {
-    const s = services();
-    const done = await runSetup("p1", { kind: "missing", path: "/p/ws", shown: "ws" }, s);
-    expect(s.aiwsCreate).toHaveBeenCalledWith("p1", "/p/ws");
-    expect(s.aiwsInitStructure).toHaveBeenCalledWith("p1", "/p/ws");
-    expect(s.kodareMd.write).toHaveBeenCalledWith("p1", "BLOCK\n", null);
-    expect(s.claudeMd.write).not.toHaveBeenCalled();
-    expect(done).toBe("The AI workspace is set up; .kodare/KODARE.md created.");
-    expect(s.refresh).toHaveBeenCalledWith("p1");
-  });
-
-  it("the dialog: Set up runs it and closes; Later leaves everything", async () => {
-    const s = services();
-    s.offers.getState().offer("p1", { kind: "new", path: "/p/.kodare" });
-    render(<SetupDialog projectId="p1" name="alpha" services={s} />);
-    expect(screen.getByRole("group").textContent).toContain("This folder is new to Kodare");
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Set up" }));
+  const choose = (s: SetupServices, agent: AgentId) =>
+    setProjectSettings(s.projectSettings, "p1", {
+      settings: { terminal: { fontSize: 13, agent } } as EffectiveSettings,
+      version: null,
     });
-    expect(s.aiwsCreate).not.toHaveBeenCalled();
-    expect(s.aiwsInitStructure).toHaveBeenCalledWith("p1", "/p/.kodare");
-    expect(s.notify).toHaveBeenCalledWith("The AI workspace is set up; .kodare/KODARE.md created.");
-    expect(screen.queryByRole("group")).toBeNull();
+  const NEW = { kind: "new", path: "/p/.kodare" } as const;
 
-    cleanup();
-    const t = services();
-    t.offers.getState().offer("p2", { kind: "new", path: "/q/.kodare" });
-    render(<SetupDialog projectId="p2" name="beta" services={t} />);
-    fireEvent.click(screen.getByRole("button", { name: "Later" }));
-    expect(t.aiwsInitStructure).not.toHaveBeenCalled();
-    expect(screen.queryByRole("group")).toBeNull();
+  it("creates the file of the project's agent, and leaves the other's and the user's own", async () => {
+    const s = services();
+    choose(s, "codex");
+    expect(await runSetup("p1", NEW, s)).toContain(".kodare/KODARE.md and AGENTS.md created.");
+    expect(s.agentMd.codex!.write).toHaveBeenCalledWith("p1", "BLOCK\n", null);
+    expect(s.agentMd.claude!.write).not.toHaveBeenCalled();
+
+    const own = services(
+      managedFile(null),
+      managedFile(null),
+      managedFile("mine", { kind: "notInstalled" }),
+    );
+    choose(own, "codex");
+    expect(await runSetup("p1", NEW, own)).toBe(
+      "The AI workspace is set up; .kodare/KODARE.md created. AGENTS.md is your own: add Kodare's part to it in Settings › Project › Kodare in this project, or Codex does not read KODARE.md.",
+    );
+    expect(own.agentMd.codex!.write).not.toHaveBeenCalled();
+    expect(own.agentMd.claude!.write).not.toHaveBeenCalled();
   });
 });

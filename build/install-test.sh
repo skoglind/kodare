@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Install tests of the release packages (T-INV-23, PLAT-06, STAB-02, AC-M4-14): installs each package kind of one
-# architecture in clean containers of the distributions Kodare names, and runs what it installed without a display:
+# Install tests of the release packages: installs each package kind of one architecture in clean containers of the
+# distributions Kodare names, and runs what it installed without a display:
 #
 #   build/install-test.sh [--only <target>[,<target>...]] [--list] <package dir>
 #
@@ -8,40 +8,28 @@
 #   build/install-test.sh --only fedora-45-rpm,arch-appimage release-assets
 #   build/install-test.sh --only arch-aur release-assets  # the AUR package kodare-bin, from the .deb
 #
-# <package dir> holds the packages under build/release.sh's stable names for the machine's architecture
-# (kodare-x86_64.rpm, kodare-amd64.deb, kodare-x86_64.AppImage; aarch64 / arm64), or under the versioned names. The
-# release workflow runs it on the x86_64 and aarch64 packages after the build job, for a test-* tag too.
+# <package dir> holds the packages for the machine's architecture, under build/release.sh's stable or versioned names.
 #
-# Each target (the matrix below) starts a pinned image (by digest: the same image on every run) and:
-#   - installs the package as a user would: `dnf install ./kodare.rpm`, `zypper install`, `apt install ./kodare.deb`
-#     (the dependencies come from the distribution); the AUR package kodare-bin (kind `aur`, T-INV-83) as an AUR
-#     user builds it: its PKGBUILD from build/aur-pkgbuild.sh for the .deb, `makepkg` as a plain user (its .SRCINFO
-#     must equal `makepkg --printsrcinfo`), namcap (an error fails), then `pacman -U`; an AppImage is not installed: it runs with
-#     `--appimage-extract-and-run` (no FUSE in a container) after the libraries every graphical desktop has (the
-#     AppImage leaves them to the host: libGL, X11, fontconfig, ...) are installed;
-#   - checks an RPM's and a .deb's declared dependencies (T-INV-25: the D-Bus library and the glibc 2.34 floor);
-#   - checks the files: /usr/bin/{kodare,kodare-statusline,kodare-decision,kodare-task}, the desktop file, the icons,
-#     the AppStream MetaInfo with this version's <release> (the AppImage: the same in its usr/bin, its desktop file,
-#     icon and MetaInfo), and that the package manager lists them;
-#   - runs the binaries without a display: `kodare-decision --version` must name the package's version; `kodare
-#     statusline` — the app binary's headless mode (piped stdin; it loads GTK, WebKitGTK and every other library the
-#     app links, with LD_BIND_NOW=1 every symbol is resolved at start) — and `kodare-statusline` must write the usage
-#     snapshot of a statusline input to $XDG_RUNTIME_DIR; `ldd` must find every library of the four binaries.
-#     The app has no --version of its own yet (STAB-09); its window is not opened (no display in the container);
-#   - an RPM: `rpm -ql kodare` lists the four programs, the desktop file and the icon (AC-M4-14);
-#   - removes the package (dnf / zypper / apt / pacman) and checks that the programs, the desktop file, the icons and
-#     the MetaInfo went with it (AC-M4-14).
+# Each target (the matrix below) starts a pinned image and:
+#   - installs the package as a user would, with the dependencies from the distribution; the AUR package as an AUR user
+#     builds it (its .SRCINFO must equal `makepkg --printsrcinfo`; an error from namcap fails). An AppImage runs with
+#     `--appimage-extract-and-run` (no FUSE in a container), after the libraries it leaves to the host are installed;
+#   - checks an RPM's and a .deb's declared dependencies (the D-Bus library and the glibc floor);
+#   - checks the five binaries, the desktop file, the icons and the MetaInfo, and that the package manager lists them;
+#   - runs the binaries: `kodare-decision --version` must name the package's version, and `kodare statusline` (which
+#     loads every library the app links; LD_BIND_NOW=1 resolves every symbol) and `kodare-statusline` must write a usage
+#     snapshot; `ldd` must find every library. The app's window is not opened;
+#   - removes the package and checks that its files went with it.
 #
-# A target is expected to pass or to fail (with the reason: a known gap, kept as a test so the README is changed
-# when it starts to pass). The run fails when a result differs from the expectation, also an unexpected pass.
-# Prints a summary table at the end. Needs podman or docker (CONTAINER_ENGINE=docker|podman chooses) and network
-# access in the containers (the distributions' repositories). To move an image pin:
-# `skopeo inspect --raw docker://docker.io/<image>:<tag> | sha256sum` (the multi-architecture index's digest).
+# A target is expected to pass or to fail (with the reason: a known gap, kept as a test so the manual is changed when it
+# starts to pass). The run fails when a result differs from the expectation, also an unexpected pass.
+# Needs podman or docker (CONTAINER_ENGINE=docker|podman chooses) and network access in the containers. To move an image
+# pin: `skopeo inspect --raw docker://docker.io/<image>:<tag> | sha256sum` (the multi-architecture index's digest).
 set -euo pipefail
 
-# target | package kind | image (pinned by the digest of its multi-architecture index) | expect | reason | setup
-# (setup `epel`: EPEL and CRB are enabled before the install, as RHEL-like users add them).
-# Arch Linux publishes amd64 only: its targets are skipped on aarch64.
+# target | package kind | image (the digest of its multi-architecture index) | expect | reason |
+# setup (`epel`: EPEL and CRB, as RHEL-like users add them). Arch Linux publishes amd64 only: its
+# targets are skipped on aarch64.
 matrix=(
   "fedora-45-rpm|rpm|docker.io/library/fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c|pass|"
   "tumbleweed-rpm|rpm|docker.io/opensuse/tumbleweed:latest@sha256:d498aaf485f4ab9734c6325ce896351aac3eb76f44bad43f4b08999c28a22f77|pass|"
@@ -96,7 +84,7 @@ case "$arch" in
   *) echo "install-test: unsupported architecture $arch" >&2; exit 1 ;;
 esac
 
-# The package of a kind in $dir: the stable name, else the one versioned name.
+# The stable name, else the one versioned name.
 package() { # <kind>
   local stable glob found
   case "$1" in
@@ -110,13 +98,12 @@ package() { # <kind>
   echo "$found"
 }
 
-# Runs inside the container, as root: installs, checks and runs. Exits non-zero on the first failure. It is sent to
-# the container's bash as text (declare -f below).
+# Runs inside the container, as root; sent to its bash as text (declare -f below).
 # shellcheck disable=SC2329
 in_container() { # <kind> <package file, under /pkgs> <version from the file names, or empty> <setup, or empty>
   set -euo pipefail
   local kind=$1 pkg=/pkgs/$2 root="" version=$3 setup=$4 webkit=""
-  local bins=(kodare kodare-statusline kodare-decision kodare-task)
+  local bins=(kodare kodare-statusline kodare-service kodare-decision kodare-task)
   step() { echo "--- $*"; }
   fail() { echo "FAIL: $*" >&2; exit 1; }
   export DEBIAN_FRONTEND=noninteractive
@@ -125,14 +112,15 @@ in_container() { # <kind> <package file, under /pkgs> <version from the file nam
     shift
     if command -v apt-get >/dev/null; then
       apt-get update -qq
-      # The package as `apt install ./kodare.deb` installs it (with its recommends), the desktop base without.
+      # As `apt install ./kodare.deb` installs it (with its recommends), the desktop base without.
       if [ "$what" = install ]; then apt-get install -y -q "$@"; else apt-get install -y -q --no-install-recommends "$@"; fi
     elif command -v dnf >/dev/null; then
       dnf -y -q install "$@"
     elif command -v zypper >/dev/null; then
       zypper --non-interactive --quiet --no-gpg-checks install --allow-unsigned-rpm "$@"
     elif command -v pacman >/dev/null; then
-      # -Syu, not -Sy: Arch does not support partial upgrades (the pinned image is older than the repositories).
+      # -Syu, not -Sy: Arch does not support partial upgrades (the pinned image is older than the
+      # repositories).
       pacman -Syu --noconfirm --needed "$@"
     else
       fail "no package manager for $what"
@@ -150,9 +138,9 @@ in_container() { # <kind> <package file, under /pkgs> <version from the file nam
 
   case "$kind" in
     rpm | deb)
-      # The declared dependencies (T-INV-25, PLAT-15): the D-Bus library by its soname (each distribution names the
-      # package differently) and the glibc floor of the binaries, so a too-old system refuses the package instead of
-      # installing one that does not start.
+      # The D-Bus library by its soname (each distribution names the package differently) and the
+      # glibc floor, so a too-old system refuses the package instead of installing one that does not
+      # start.
       step "dependencies of $(basename "$pkg")"
       local deps need
       if [ "$kind" = rpm ]; then
@@ -169,7 +157,8 @@ in_container() { # <kind> <package file, under /pkgs> <version from the file nam
       fi
       echo "$deps" | paste -sd ' '
       step "install $(basename "$pkg") with its dependencies"
-      # A local file: rpm-based tools do not check its signature by default; zypper does (--no-gpg-checks above).
+      # A local file: rpm-based tools do not check its signature by default; zypper does
+      # (--no-gpg-checks above).
       pm install "$pkg"
       if [ "$kind" = rpm ]; then
         version=$(rpm -q --qf '%{VERSION}' kodare)
@@ -182,15 +171,14 @@ in_container() { # <kind> <package file, under /pkgs> <version from the file nam
       echo "installed: kodare $version; WebKitGTK: ${webkit:-?}"
       ;;
     aur)
-      # The AUR package kodare-bin (T-INV-83, PLAT-10): build/aur-pkgbuild.sh (mounted at /aur-pkgbuild.sh) writes
-      # its PKGBUILD for this .deb, makepkg builds it as a plain user (it refuses root) from the .deb under the
-      # source's local name (no download), and pacman installs it with its depends from Arch's repositories.
+      # makepkg refuses root, so a plain user builds it, from the .deb under the source's local name
+      # (no download).
       step "PKGBUILD and .SRCINFO for $(basename "$pkg")"
       pm install fakeroot namcap diffutils
       [ -n "$version" ] || version=$(bsdtar -xOf "$pkg" 'control.tar.*' | bsdtar -xOf - ./control | sed -n 's/^Version: //p')
       useradd -m builder
       install -d -o builder /build
-      # SHA256SUMS as the release has it; the arm64 line repeats this file's sum (only x86_64 is built here).
+      # As the release has it; the arm64 line repeats this file's sum (only x86_64 is built here).
       local sum
       sum=$(sha256sum "$pkg" | cut -d' ' -f1)
       printf '%s  kodare_%s_amd64.deb\n%s  kodare_%s_arm64.deb\n' "$sum" "$version" "$sum" "$version" >/build/SHA256SUMS
@@ -205,16 +193,15 @@ in_container() { # <kind> <package file, under /pkgs> <version from the file nam
       built=$(compgen -G "/build/kodare-bin-$version-1-*.pkg.tar.zst" | head -1) || fail "makepkg wrote no package"
       step "pacman -U $(basename "$built")"
       pacman -U --noconfirm "$built" || fail "pacman -U"
-      # After the install, so namcap sees the depends' libraries. Its warnings are printed (curl, which only
-      # Anthropic's installer runs, is one it cannot see); an error fails.
+      # After the install, so namcap sees the depends' libraries. Its warnings are only printed: it
+      # cannot see curl, which Anthropic's installer runs.
       step "namcap"
       lint=$(namcap /build/PKGBUILD "$built" 2>&1) || fail "namcap: $lint"
       echo "$lint"
       ! grep -q ' E: ' <<<"$lint" || fail "namcap: $(grep -m1 ' E: ' <<<"$lint")"
       version=$(pacman -Q kodare-bin | sed -E 's/^kodare-bin (.*)-[0-9]+$/\1/')
       webkit=$(pacman -Q webkit2gtk-4.1)
-      # The WebKit sandbox (D-248) needs bwrap and xdg-dbus-proxy: Arch's webkit2gtk-4.1 brings both, which is why
-      # the PKGBUILD names neither.
+      # The WebKit sandbox needs both; the PKGBUILD names neither.
       [ -x /usr/bin/bwrap ] && [ -x /usr/bin/xdg-dbus-proxy ] || fail "webkit2gtk-4.1 brought no bwrap / xdg-dbus-proxy"
       echo "installed: kodare-bin $version; WebKitGTK: $webkit"
       ;;
@@ -257,7 +244,7 @@ in_container() { # <kind> <package file, under /pkgs> <version from the file nam
     [ -s "$root/kodare.png" ] && [ -e "$root/.DirIcon" ] || fail "no kodare.png / .DirIcon at the AppImage's root"
     [ -s "$root/usr/share/icons/hicolor/128x128/apps/kodare.png" ] || fail "no hicolor 128x128 icon in the AppImage"
   else
-    # Named after the app id (TASK-000125: build/release.sh renames the bundler's Kodare.desktop), and only that one.
+    # Named after the app id, and only that one.
     local desktop=/usr/share/applications/app.kodare.Kodare.desktop size
     [ ! -e /usr/share/applications/Kodare.desktop ] || fail "the bundler's Kodare.desktop is installed too"
     [ -f "$desktop" ] || fail "no $desktop"
@@ -269,9 +256,8 @@ in_container() { # <kind> <package file, under /pkgs> <version from the file nam
     for size in 32x32 64x64 128x128 256x256@2 512x512; do
       [ -s "/usr/share/icons/hicolor/$size/apps/kodare.png" ] || fail "no $size icon"
     done
-    # The man pages of the four commands (TASK-000095). The AUR package: makepkg gzips them, and the Arch image's
-    # pacman.conf has `NoExtract = usr/share/man/*` (pacman leaves them out of a slim container), so its file list is
-    # checked instead of the disk.
+    # makepkg gzips them, and the Arch image has `NoExtract = usr/share/man/*`: there the package's
+    # file list is checked instead of the disk.
     for f in "${bins[@]}"; do
       if [ "$kind" = aur ]; then
         pacman -Qlq kodare-bin | grep -qE "^/usr/share/man/man1/$f\.1(\.gz)?\$" ||
@@ -283,7 +269,6 @@ in_container() { # <kind> <package file, under /pkgs> <version from the file nam
     if [ "$kind" = rpm ]; then
       rpm -qf /usr/bin/kodare-decision | grep -q '^kodare-' || fail "rpm does not own /usr/bin/kodare-decision"
       [ -s /usr/share/licenses/kodare/LICENSE ] || fail "no /usr/share/licenses/kodare/LICENSE"
-      # `rpm -ql kodare` lists the four programs, the desktop file and the icon (AC-M4-14, the packaged CLIs).
       local listed f
       listed=$(rpm -ql kodare)
       for f in "${bins[@]/#//usr/bin/}" "$desktop" /usr/share/icons/hicolor/128x128/apps/kodare.png; do
@@ -296,7 +281,7 @@ in_container() { # <kind> <package file, under /pkgs> <version from the file nam
       dpkg -S /usr/bin/kodare-decision | grep -q '^kodare:' || fail "dpkg does not own /usr/bin/kodare-decision"
     fi
   fi
-  # The AppStream MetaInfo (T-PUB-07g, PLAT-07), the same file in every kind (the AUR package unpacks the .deb's).
+  # The same file in every kind (the AUR package unpacks the .deb's).
   local metainfo="$root/usr/share/metainfo/app.kodare.Kodare.metainfo.xml"
   [ -s "$metainfo" ] || fail "no $metainfo"
   grep -q "<release version=\"$version\"" "$metainfo" 2>/dev/null || [ -z "$version" ] ||
@@ -319,15 +304,18 @@ in_container() { # <kind> <package file, under /pkgs> <version from the file nam
   [ -n "$version" ] || version=$(sed -nE 's/^kodare-decision ([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' <<<"$out")
   [ "$out" = "kodare-decision $version" ] || fail "kodare-decision --version says '$out', the package is $version"
   "$root/usr/bin/kodare-decision" --help >/dev/null || fail "kodare-decision --help"
+  LD_BIND_NOW=1 "$root/usr/bin/kodare-service" --version | grep -qxF "kodare-service $version" ||
+    fail "kodare-service --version"
 
-  # The statusline input Claude Code pipes; its rate limits become a snapshot in $XDG_RUNTIME_DIR/kodare.
+  # As Claude Code pipes it; its rate limits become a snapshot in $XDG_RUNTIME_DIR/kodare.
   local input='{"session_id":"install-test","rate_limits":{"five_hour":{"used_percentage":12,"resets_at":1999999999}}}'
   local run name
   for name in kodare-statusline "kodare statusline"; do
     export XDG_RUNTIME_DIR
     XDG_RUNTIME_DIR=$(mktemp -d)
     if [ "$kind" = appimage ] && [ "$name" = "kodare statusline" ]; then
-      # Through the AppImage's runtime and AppRun (its GTK environment), as a user starts it, without FUSE.
+      # Through the AppImage's runtime and AppRun (its GTK environment), as a user starts it,
+      # without FUSE.
       run=(/opt/kodare.AppImage --appimage-extract-and-run statusline)
     elif [ "$name" = kodare-statusline ]; then
       run=("$root/usr/bin/kodare-statusline")
@@ -340,8 +328,7 @@ in_container() { # <kind> <package file, under /pkgs> <version from the file nam
     echo "ok: $name (${run[*]})"
   done
 
-  # Removing the package takes its files with it (AC-M4-14: `dnf remove kodare`): the programs, the desktop file, the
-  # icons and the MetaInfo. An AppImage was never installed.
+  # Removing the package takes its files with it. An AppImage was never installed.
   if [ "$kind" != appimage ]; then
     step "remove"
     if [ "$kind" = aur ]; then
@@ -362,7 +349,7 @@ in_container() { # <kind> <package file, under /pkgs> <version from the file nam
   echo "PASS"
 }
 
-# The packages' version, from a versioned file name (the stable names have none).
+# From a versioned file name: the stable names have none.
 version=$(cd "$dir" && for g in "kodare-*-1.$arch.rpm" "kodare_*_$debarch.deb" "kodare_*_$arch.AppImage"; do compgen -G "$g"; done |
   sed -nE 's/^kodare[-_]([0-9]+\.[0-9]+\.[0-9]+)[-_].*/\1/p' | sort -u || true)
 [ "$(wc -l <<<"$version")" -le 1 ] || { echo "install-test: more than one version in $dir: $version" >&2; exit 1; }

@@ -1,33 +1,37 @@
-// KODARE.md's Kodare section (M8, REQ-INT-01 / -02, AC-M8-03; TASK-000069, D-315): the canonical template
-// (`src-tauri/templates/kodare-md.md`, general instructions only — H6) rendered with the project's AI-workspace folder
-// and two tables built from the code's own definitions, so they cannot drift: the default keyboard shortcuts
-// (`DEFAULT_SHORTCUTS`, not the user's overrides — the file is the project's, shared between machines; the table of
-// the platform Kodare runs on, so on macOS its Cmd keys as macOS writes them, "⇧⌘N", TASK-000122) and the file
-// types with their views (`FILE_KINDS`, checked against `modesOfName` by the tests). The section is a managed block
-// (`managed::block`, ADR-0008) named `kodare-md`, at the top of the file; the rest of the file is the user's.
-import TEMPLATE from "../../../src-tauri/templates/kodare-md.md?raw";
+// KODARE.md's text is the backend's (`managed/sections.rs`). IDE.md's tables are built from the
+// code's own definitions, so they cannot drift: the default shortcuts, not the user's overrides,
+// since the file is shared between machines.
+import CHANGES from "../../../src-tauri/templates/kodare-md-changes.json";
 import type { DocMode } from "../../state/documents";
-import { DEFAULT_SHORTCUTS, SHORTCUT_IDS, SHORTCUT_NAMES, shortcutLabel } from "../shortcuts";
+import {
+  DEFAULT_SHORTCUTS,
+  SHORTCUT_IDS,
+  shortcutLabel,
+  shortcutName,
+} from "../../state/shortcuts";
+import { versionsOf } from "./changeLists";
 
-/** The managed block's name in KODARE.md. */
-export const KODARE_MD_BLOCK = "kodare-md";
-/** The template's version: raise it with every change of the template's text (the block then offers an update). */
-export const KODARE_MD_VERSION = 2;
+/** Every change of KODARE.md's or IDE.md's text adds an entry to the change list. */
+export const KODARE_MD_VERSION = versionsOf(CHANGES).current;
+/** The later versions changed only IDE.md. */
+export const KODARE_MD_TEXT_VERSION = versionsOf(CHANGES).text;
+export const IDE_MD_BLOCK = "ide-md";
 
-/** A file type and its views as KODARE.md describes them; `samples` are checked against `modesOfName`. */
-export interface FileKind {
+/** `samples` are checked against `modesOfName` by the tests. */
+interface FileKind {
   kind: string;
   samples: readonly string[];
   modes: readonly DocMode[];
   views: string;
 }
 
-export const FILE_KINDS: readonly FileKind[] = [
+const FILE_KINDS: readonly FileKind[] = [
   {
     kind: "Markdown",
     samples: ["README.md", "notes.markdown"],
     modes: ["preview", "edit", "diff"],
-    views: "Preview (GitHub-flavoured, Mermaid diagrams; editable), Edit, Diff",
+    views:
+      "Preview (GitHub-flavoured, Mermaid diagrams; read-only, but its checkboxes can be ticked), Edit, Diff",
   },
   {
     kind: "HTML",
@@ -81,7 +85,7 @@ export const FILE_KINDS: readonly FileKind[] = [
   },
 ];
 
-/** A Markdown table cell: `|` escaped, one line. */
+/** `|` escaped, one line. */
 const cell = (s: string) => s.replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ");
 
 const table = (head: [string, string], rows: [string, string][]): string =>
@@ -91,43 +95,44 @@ const table = (head: [string, string], rows: [string, string][]): string =>
     ...rows.map(([a, b]) => `| ${cell(a)} | ${cell(b)} |`),
   ].join("\n");
 
-/** The default shortcuts as a table: what each does and its keys (off ones left out). */
-export function shortcutsTable(): string {
+/** Off ones are left out. */
+function shortcutsTable(): string {
   const rows = SHORTCUT_IDS.filter((id) => DEFAULT_SHORTCUTS[id] !== "").map(
     (id): [string, string] => [
-      id === "selectProject" ? "Project tab 1 … 9" : SHORTCUT_NAMES[id],
+      id === "selectProject" ? "Project tab 1 … 9" : shortcutName(id, "agent's"),
       shortcutLabel(id, DEFAULT_SHORTCUTS),
     ],
   );
   return table(["Action", "Keys"], rows);
 }
 
-export function fileKindsTable(): string {
+function fileKindsTable(): string {
   return table(
     ["Files", "Views"],
     FILE_KINDS.map((k) => [k.kind, k.views]),
   );
 }
 
-/**
- * The Kodare section's body for a project whose AI workspace is `aiws` (as seen from the project root: relative, or
- * absolute outside it); `layout`: the Kodare layout (`.kodare/` is the AI workspace and KODARE.md is in it,
- * TASK-000080). Lines end with `\n`; the managed block adds its markers.
- */
-export function renderKodareMd(aiws: string, layout = false): string {
-  const values: Record<string, string> = {
-    version: String(KODARE_MD_VERSION),
-    aiws: aiws.replace(/\/+$/, "") || "workspace",
-    shortcuts: shortcutsTable(),
-    file_kinds: fileKindsTable(),
-  };
-  // `{{#layout}}…{{/layout}}` is kept in the Kodare layout (TASK-000080), `{{^layout}}…{{/layout}}` outside it.
-  const sections = TEMPLATE.replace(
-    /\{\{([#^])layout\}\}([\s\S]*?)\{\{\/layout\}\}/g,
-    (_whole, kind: string, body: string) => ((kind === "#") === layout ? body : ""),
-  );
-  const out = sections.replace(/\{\{([a-z_]+)\}\}/g, (whole, key: string) =>
-    Object.hasOwn(values, key) ? values[key]! : whole,
-  );
-  return out.endsWith("\n") ? out : `${out}\n`;
+/** Not loaded in every session: KODARE.md sends the agent there. */
+export function renderIdeMd(): string {
+  return `# Kodare's window
+
+Read this only when the user asks about Kodare itself. Generated by Kodare (v${KODARE_MD_VERSION}); the file types and shortcuts follow the code.
+
+- **Projects.** Each project is a folder (the project root), a tab at the bottom of the window. Kodare restores the open projects, their layout, documents and terminal folders at the next start.
+- **Explorer** (left): the project's files, \`.kodare/\` last; what the project's exclude patterns (Settings) match is not shown there. Search and quick open leave out both. Changes on disk show at once.
+- **Documents** (right): files open as tabs that survive a restart, each with its views (below). A file changed on disk is reloaded when the tab has no unsaved changes, else flagged. Before every save Kodare keeps a backup ("Restore backup…" in the tab's menu).
+- **Two terminals** (middle), independent: the **agent's terminal** (upper) starts Claude Code, or the agent chosen in Settings, in the project root (the shell stays when it ends; hooks report its state: idle, busy, asking); the **personal terminal** (lower) is the user's, assume nothing about what runs there. Working folders are restored; panels can be resized, hidden, zoomed.
+- **Widgets** (a tab of the left panel): Claude, Usage, Pictures (what is saved in \`.kodare/pictures/\`), Git, GitHub. Jira, Tasks and Decisions are tabs beside it. The status bar shows the Git branch and the usage.
+
+## File types and their views
+
+${fileKindsTable()}
+
+## Keyboard shortcuts (defaults)
+
+The user can change or turn off any of them in Settings › Global › Keyboard shortcuts.
+
+${shortcutsTable()}
+`;
 }

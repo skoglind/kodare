@@ -1,45 +1,42 @@
-//! Where each answer version came from, as far as this machine can tell (T-INV-49, SEC-12, DEC-000013
-//! `cli_provenance`; D-159): "answered in Kodare" when this machine's authenticated `decision.answered` record matches
-//! the answer file's bytes, otherwise "external — no Kodare record on this machine". The same lookup as the decision
-//! UI's ([`kodare_core::activity::answer_records`]), so an answer file shipped with a repository, written by hand or
-//! by an agent no longer looks like the user's own in the CLI.
-//!
-//! Display only, and read-only: the key is read with [`Key::load`] (never created or made private), the records in
-//! `<root>/.kodare/` are read without following a link, nothing is written and no answer is refused. It is not a
-//! barrier against a process running as the user — such a process can read the key too (D-086) — but against content
-//! that arrives with a repository.
+//! Where each answer version came from, as far as this machine can tell, by the same lookup as the
+//! decision UI. Display only and read-only. No barrier against a process running as the user, which
+//! can read the key too, but against an answer file that arrives with a repository.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use kodare_core::activity::{self, AnsweredRecord, Key, Provenance};
 use kodare_core::decisions::status::{AnswerState, DecisionState, VersionStatus};
 
-/// How a version answered in Kodare on this machine is shown.
 pub const KODARE: &str = "answered in Kodare";
-/// How a version without a record here is shown (the decision UI's "External — no Kodare record on this machine").
+pub const CHAT: &str = "answered in the chat";
+/// As the decision UI words it.
 pub const EXTERNAL: &str = "external — no Kodare record on this machine";
-/// What an external answer may be (the decision UI's explanation), with what Claude does about it.
+/// With what Claude does about it.
 pub const EXTERNAL_WHY: &str = "written by hand or by an agent, or answered in Kodare on another machine or in \
      another copy of the project; ask the user to confirm it before acting on it (decisions/README.md)";
 
-/// This machine's verified answer records for one project.
+/// For one project, verified.
 pub struct Records {
     records: HashMap<String, AnsweredRecord>,
-    /// Why no record could be read (no project for the folder, no key): every answer then reads external.
+    /// Written by `kodare-decision answer` on this machine.
+    chat: HashSet<String>,
+    /// Why no record could be read (no project, no key): an answer given in Kodare then reads
+    /// external.
     pub note: Option<String>,
 }
 
 impl Records {
-    /// The records of the project at `project` (its root, canonical), checked with the key in `config_dir`.
-    /// `no_project`: why there is no project, when there is none.
+    /// `project`: the canonical root, or why there is none. `config_dir` holds the key.
     pub fn load(
         project: Option<&Path>,
         no_project: Option<&str>,
         config_dir: Option<&Path>,
     ) -> Self {
+        let chat = config_dir.map(activity::chat_answers).unwrap_or_default();
         let none = |note: String| Records {
             records: HashMap::new(),
+            chat: chat.clone(),
             note: Some(note),
         };
         let Some(root) = project else {
@@ -55,6 +52,7 @@ impl Records {
         match Key::load(config) {
             Ok(Some(key)) => Records {
                 records: activity::answer_records(root, &key),
+                chat,
                 note: None,
             },
             Ok(None) => none("Kodare has no activity key on this machine".into()),
@@ -62,15 +60,15 @@ impl Records {
         }
     }
 
-    /// The provenance of one answer version (an unreadable file is external).
+    /// An unreadable file is external.
     pub fn of(&self, a: &AnswerState) -> Provenance {
         match &a.sha256 {
-            Some(sha) => activity::provenance(&self.records, sha),
+            Some(sha) => activity::provenance(&self.records, sha).or_chat(&self.chat, sha),
             None => Provenance::External,
         }
     }
 
-    /// The provenance of a decision's active answer version, when it has one.
+    /// None without an active version.
     pub fn active(&self, d: &DecisionState) -> Option<Provenance> {
         d.answers
             .iter()
@@ -80,13 +78,13 @@ impl Records {
 
     /// `provenance: not checked (why); …` when the records could not be read.
     pub fn line(&self) -> Option<String> {
-        self.note
-            .as_ref()
-            .map(|n| format!("provenance: not checked ({n}); every answer reads external"))
+        self.note.as_ref().map(|n| {
+            format!("provenance: not checked ({n}); an answer given in Kodare reads external")
+        })
     }
 
-    /// Adds `provenance` (`kodare` | `external`) to each answer version of decision `d` serialised as `value`, and the
-    /// active version's to the decision (`null` without one).
+    /// To each answer version in `value`, and the active version's to the decision (`null` without
+    /// one).
     pub fn annotate(&self, value: &mut serde_json::Value, d: &DecisionState) {
         let Some(map) = value.as_object_mut() else {
             return;
@@ -106,18 +104,18 @@ impl Records {
     }
 }
 
-/// The JSON word.
 pub fn word(p: Provenance) -> &'static str {
     match p {
         Provenance::Kodare => "kodare",
+        Provenance::Chat => "chat",
         Provenance::External => "external",
     }
 }
 
-/// The text.
 pub fn text(p: Provenance) -> &'static str {
     match p {
         Provenance::Kodare => KODARE,
+        Provenance::Chat => CHAT,
         Provenance::External => EXTERNAL,
     }
 }

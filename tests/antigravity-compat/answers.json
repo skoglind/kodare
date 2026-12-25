@@ -1,0 +1,48 @@
+{
+  "tools": {
+    "DOECHO": [
+      "run_command",
+      { "CommandLine": "echo made", "toolSummary": "Echo", "WaitMsBeforeAsync": 5000 }
+    ],
+    "DOENV": [
+      "run_command",
+      {
+        "CommandLine": "echo pty=$KODARE_PTY_ID",
+        "toolSummary": "Environment",
+        "WaitMsBeforeAsync": 5000
+      }
+    ],
+    "DOTOUCH": [
+      "run_command",
+      { "CommandLine": "touch made", "toolSummary": "Touch", "WaitMsBeforeAsync": 5000 }
+    ],
+    "DOREFUSED": [
+      "run_command",
+      { "CommandLine": "touch refused", "toolSummary": "Touch", "WaitMsBeforeAsync": 5000 }
+    ],
+    "DOLATER": [
+      "run_command",
+      { "CommandLine": "sleep 5; echo over", "toolSummary": "Sleep", "WaitMsBeforeAsync": 500 }
+    ],
+    "DOSLEEP": [
+      "run_command",
+      { "CommandLine": "sleep 20; echo over", "toolSummary": "Sleep", "WaitMsBeforeAsync": 9000 }
+    ],
+    "DOASK": [
+      "ask_question",
+      { "questions": [{ "question": "Red or blue?", "options": ["Red", "Blue"] }] }
+    ],
+    "DOAGENT": [
+      "invoke_subagent",
+      { "TypeName": "self", "Role": "Helper", "Prompt": "Look around" }
+    ],
+    "DOHOOKS": [
+      "write_file",
+      { "Path": "HOOKS/.agents/hooks.json", "Content": "{}", "Overwrite": true }
+    ],
+    "DORULE": ["write_file", { "Path": "HOOKS/.agents/rules/new.md", "Content": "x" }]
+  },
+  "errors": {
+    "DOBROKEN": [403, { "code": 403, "status": "PERMISSION_DENIED", "message": "Key refused" }]
+  }
+}

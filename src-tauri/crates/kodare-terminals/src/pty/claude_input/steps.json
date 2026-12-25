@@ -1,0 +1,193 @@
+[
+  {
+    "name": "text in the prompt until its Enter",
+    "steps": [
+      { "claude": null, "expect": { "draft": "none" } },
+      { "input": "fix the b", "expect": { "draft": "unsent" } },
+      { "input": "ug\r", "expect": { "draft": "none" } }
+    ]
+  },
+  {
+    "name": "keys that answer a question leave the draft",
+    "steps": [
+      {
+        "claude": null,
+        "input": "fix the b",
+        "screen": " Do you want to run this command?\n ❯ 1. Yes\n   2. No",
+        "expect": { "blocked": "question", "draft": "unsent" }
+      },
+      { "input": "\u001b[B" },
+      { "input": "\r", "screen": "> fix the b", "expect": { "draft": "unsent" } },
+      { "input": "\r", "expect": { "draft": "none" } }
+    ]
+  },
+  {
+    "name": "an Enter that submits nothing: clean once the box is seen empty and the keys are a second old",
+    "steps": [
+      {
+        "claude": "idle",
+        "screen": " Done.\n\n────────────────────\n❯ \n────────────────────\n  ⏵⏵ auto mode on"
+      },
+      { "input": "\u001b[B" },
+      { "input": "\r", "expect": { "draft": "unsure" } },
+      { "at": 1999, "expect": { "draft": "unsure" } },
+      { "at": 2000, "expect": { "draft": "none" } },
+      {
+        "screen": " Done.\n\n────────────────────\n❯ x\n────────────────────\n  ⏵⏵ auto mode on",
+        "expect": { "draft": "none" }
+      }
+    ]
+  },
+  {
+    "name": "text in the box",
+    "steps": [
+      {
+        "claude": "idle",
+        "input": "fix the b",
+        "screen": " Done.\n\n────────────────────\n❯ fix the b\n────────────────────\n  ⏵⏵ auto mode on"
+      },
+      { "at": 9000, "expect": { "draft": "unsent" } }
+    ]
+  },
+  {
+    "name": "busy: an empty box says nothing until something is drawn after the key",
+    "steps": [
+      {
+        "claude": "busy",
+        "screen": " Done.\n\n────────────────────\n❯ \n────────────────────\n  ⏵⏵ auto mode on"
+      },
+      { "input": "\u001b[200~a paragraph\u001b[201~" },
+      { "at": 5000, "expect": { "draft": "unsure" } },
+      { "output": true, "expect": { "draft": "none" } }
+    ]
+  },
+  {
+    "name": "a screen that cannot be read: a question, and the draft stays",
+    "steps": [
+      { "claude": null, "input": "draft", "screen": null },
+      { "input": "\r", "expect": { "blocked": "question", "draft": "unsent" } },
+      { "screen": "> ", "expect": { "draft": "unsent" } }
+    ]
+  },
+  {
+    "name": "unsent text over a question, a shell and back",
+    "steps": [
+      {
+        "claude": "idle",
+        "input": "fix the",
+        "screen": " Do you want to run this command?\n ❯ 1. Yes\n   2. No"
+      },
+      { "input": "\r", "expect": { "blocked": "question", "draft": "unsent" } },
+      { "screen": "> " },
+      { "input": "\r", "expect": { "draft": "unsent" } },
+      {
+        "claude": { "state": "busy", "event": "UserPromptSubmit", "at": 1001 },
+        "expect": { "draft": "none" }
+      },
+      { "input": "more" },
+      { "foreground": "shell", "expect": { "blocked": "stopped", "draft": "unsent" } },
+      { "claude": null, "expect": { "draft": "unsent" } }
+    ]
+  },
+  {
+    "name": "`\\` and Enter: a new line, no hook confirms it",
+    "steps": [
+      { "claude": "idle", "input": "foo\\" },
+      { "input": "\r", "expect": { "draft": "unsent" } },
+      { "at": 6000, "claude": { "state": "idle", "at": 900 }, "expect": { "draft": "unsent" } },
+      { "input": "bar" },
+      { "input": "\r", "expect": { "draft": "unsent" } },
+      {
+        "claude": { "state": "busy", "event": "UserPromptSubmit", "at": 6040 },
+        "expect": { "draft": "none" }
+      }
+    ]
+  },
+  {
+    "name": "busy when typed: only a new prompt confirms",
+    "steps": [
+      { "claude": "busy", "input": "queued\r" },
+      { "claude": { "state": "idle", "at": 1500 }, "expect": { "draft": "unsent" } },
+      {
+        "claude": { "state": "busy", "event": "UserPromptSubmit", "at": 1600 },
+        "expect": { "draft": "none" }
+      }
+    ]
+  },
+  {
+    "name": "typing after the Enter cancels it; an event from before it never confirms",
+    "steps": [
+      { "claude": "idle", "input": "one\r" },
+      { "input": "tw" },
+      {
+        "claude": { "state": "busy", "event": "UserPromptSubmit", "at": 1010 },
+        "expect": { "draft": "unsent" }
+      },
+      { "input": "o\r" },
+      {
+        "claude": { "state": "busy", "event": "UserPromptSubmit", "at": 990 },
+        "expect": { "draft": "unsent" }
+      }
+    ]
+  },
+  {
+    "name": "commands and shell mode count at once",
+    "steps": [
+      { "claude": "idle", "input": "/" },
+      { "input": "help" },
+      { "input": "\r", "expect": { "draft": "none" } },
+      { "input": "!echo hi\r", "expect": { "draft": "none" } },
+      { "input": "\r", "expect": { "draft": "none" } }
+    ]
+  },
+  {
+    "name": "a question is answered once the user typed after it and it is off the screen",
+    "steps": [
+      {
+        "screen": " Do you want to run this command?\n ❯ 1. Yes\n   2. No",
+        "expect": { "answered": false }
+      },
+      { "input": "x" },
+      { "at": 1010, "claude": { "state": "asking", "at": 1010 } },
+      { "at": 1020, "expect": { "answered": false } },
+      { "input": "\u001b[B", "expect": { "answered": false, "lastInput": 1020 } },
+      { "screen": " Running…", "expect": { "answered": true } },
+      { "screen": null, "expect": { "answered": false } }
+    ]
+  },
+  {
+    "name": "ran before Kodare looked: text may be there until the prompt is seen empty",
+    "ranBefore": true,
+    "steps": [
+      { "screen": "❯ half a line" },
+      { "claude": "idle", "expect": { "draft": "unsent" } },
+      {
+        "screen": " Done.\n\n────────────────────\n❯ \n────────────────────\n  ⏵⏵ auto mode on",
+        "expect": { "draft": "none" }
+      }
+    ]
+  },
+  {
+    "name": "Codex: a question is its hooks' to tell, and whether it was answered is not known",
+    "agent": "codex",
+    "steps": [
+      { "claude": "busy", "screen": " ❯ 1. Yes\n   2. No", "expect": { "blocked": null } },
+      { "at": 5000, "claude": { "state": "asking", "at": 5000 } },
+      { "at": 6000, "input": "1", "expect": { "blocked": "question", "answered": false } }
+    ]
+  },
+  {
+    "name": "Copilot CLI: a text written before its prompt was drawn is seen in it",
+    "agent": "copilot",
+    "steps": [
+      {
+        "claude": { "state": "idle", "event": "SessionStart", "sessionId": "s" },
+        "screen": "Starting…"
+      },
+      { "input": "fix the b", "screen": "╻▄▄▄▄▄▄▄▄▄▄▄▄\n┃fix the b\n╹▀▀▀▀▀▀▀▀▀▀▀▀" },
+      { "at": 9000, "expect": { "draft": "unsent" } },
+      { "screen": "╻▄▄▄▄▄▄▄▄▄▄▄▄\n┃\n╹▀▀▀▀▀▀▀▀▀▀▀▀" },
+      { "at": 19000, "expect": { "draft": "none" } }
+    ]
+  }
+]

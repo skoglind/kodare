@@ -1,18 +1,37 @@
-//! Kodare's Tauri-free core (T-DEC-01, J7, C6): confined file access, the AI workspace (where it is, whose it is, its
-//! write gate and lock), atomic persistence, the settings readers and a read-only project lookup. The app
-//! (`kodare_lib`) re-exports these modules at their old paths; the `kodare-decision` binary links only this crate, so
-//! neither Tauri nor GTK/WebKit may enter its dependencies (`tests/no_gui_deps.rs`).
+//! Kodare's Tauri-free core, re-exported by the app under its own module names. The CLIs link only this
+//! crate, so neither Tauri nor GTK/WebKit may enter its dependencies (`tests/all/main.rs`).
 
 pub mod activity;
+pub mod agent;
 pub mod aiws;
+pub mod child_env;
+pub mod cli;
+pub mod computer;
 pub mod decisions;
 pub mod error;
+pub mod every;
+pub mod files;
 pub mod fs;
+pub mod git;
+pub mod gitdir;
+pub mod heavy;
+pub mod hex;
+pub mod line;
 pub mod paths;
+pub mod percent;
 pub mod persist;
+pub mod pictures;
 pub mod platform;
+pub mod process;
 pub mod project;
 pub mod project_trust;
+pub mod records;
 pub mod settings;
+pub mod shell;
+pub mod sync;
 pub mod tasks;
+pub mod text;
+pub mod time;
+pub mod usage_rules;
+pub mod warn;
 pub mod xdg;

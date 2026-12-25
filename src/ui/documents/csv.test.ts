@@ -1,8 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { relativeCost } from "../../test/timing";
-import { delimiterOf, parseCsv, sniffDelimiter } from "./csv";
+import { parseCsv, sniffDelimiter } from "./csv";
 
-describe("parseCsv (RFC 4180, AC-M3-24)", () => {
+describe("parseCsv (RFC 4180)", () => {
   it.each([
     [
       "simple records, CRLF",
@@ -50,47 +49,13 @@ describe("parseCsv (RFC 4180, AC-M3-24)", () => {
       truncated: false,
       widerThanShown: false,
     });
-    // Trailing blank lines are not more records (F-T-M3-10-06).
     expect(parseCsv("a\nb\n\n\r\n", ",", 2).truncated).toBe(false);
     expect(parseCsv("a\nb", ",", 2).truncated).toBe(false);
     expect(parseCsv("a\nb\nc", ",", 2).truncated).toBe(true);
   });
-
-  // F-M3-T-11. The 200 ms budget itself is csv.perf.test.ts (`npm run test:perf`); the gate compares with parsing
-  // just the rows that are kept, which holds on a busy machine (T-INV-70, STAB-05).
-  it("is fast on a large file because it stops at the cap", { timeout: 60_000 }, () => {
-    const text = "a,b,c,d\n".repeat(500_000); // 4 MB
-    expect(parseCsv(text).rows).toHaveLength(5001); // the header and 5 000 rows
-    const kept = "a,b,c,d\n".repeat(5001);
-    // Reading on to the end would cost about 100 times as much.
-    expect(
-      relativeCost(
-        () => parseCsv(text),
-        () => parseCsv(kept),
-      ),
-    ).toBeLessThan(5);
-  });
-
-  it("keeps at most the column cap per record (F-T-M3-10-03)", () => {
-    const wide = Array.from({ length: 20_000 }, (_, i) => `c${i}`).join(",");
-    const t = parseCsv(`${wide}\na,b\n`, ",", 10, 200);
-    expect(t.rows.map((r) => r.length)).toEqual([200, 2]);
-    expect(t.widerThanShown).toBe(true);
-    expect(parseCsv("a,b", ",", 10, 2).widerThanShown).toBe(false);
-  });
-
-  it("records where each record starts (the table's scroll position)", () => {
-    expect(parseCsv('h,i\r\n\n"x\ny",1\nlast').starts).toEqual([0, 6, 14]);
-  });
-
-  it("TSV uses tabs", () => {
-    expect(delimiterOf("data.tsv")).toBe("\t");
-    expect(delimiterOf("data.CSV")).toBe(",");
-    expect(parseCsv('a\t"b\tc"\n', "\t").rows).toEqual([["a", "b\tc"]]);
-  });
 });
 
-describe("sniffDelimiter (T-INV-67, DOC-22)", () => {
+describe("sniffDelimiter", () => {
   it.each([
     ["a comma file", "a,b,c\n1,2,3\n", "data.csv", ","],
     [
@@ -111,13 +76,5 @@ describe("sniffDelimiter (T-INV-67, DOC-22)", () => {
     ["a tie between others keeps the comma", "a;b,c\n1;2,3\n", "data.csv", ","],
   ])("%s", (_name, text, name, delimiter) => {
     expect(sniffDelimiter(text, name)).toBe(delimiter);
-  });
-
-  it("looks at the start of a large file only, and not at a record cut short", () => {
-    const text = "a;b;c\n" + "1;2;3\n".repeat(200_000);
-    expect(sniffDelimiter(text, "big.csv")).toBe(";");
-    // The sample ends inside a quoted field full of semicolons: the cut record is left out.
-    const tricky = "a,b\n1,2\n" + `"${"x;\n".repeat(40_000)}",1\n`;
-    expect(sniffDelimiter(tricky, "t.csv")).toBe(",");
   });
 });

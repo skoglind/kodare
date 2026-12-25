@@ -1,0 +1,82 @@
+{
+  "tools": {
+    "DOREAD": [
+      "read",
+      {
+        "path": "/box/project/a.txt"
+      }
+    ],
+    "DOENV": [
+      "shell",
+      {
+        "command": "env"
+      }
+    ],
+    "DOTOUCH": [
+      "shell",
+      {
+        "command": "touch made-by-fake.txt"
+      }
+    ],
+    "DOSLEEP": [
+      "shell",
+      {
+        "command": "sleep 4; echo slept"
+      }
+    ],
+    "DOBACK": [
+      "shell",
+      {
+        "command": "sleep 3; echo later",
+        "background": true
+      }
+    ],
+    "DOASK": [
+      "question",
+      {
+        "questions": [
+          {
+            "question": "Pick one?",
+            "header": "Pick",
+            "options": [
+              {
+                "label": "Alpha",
+                "description": "a"
+              },
+              {
+                "label": "Beta",
+                "description": "b"
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "DOAGENT": [
+      "subagent",
+      {
+        "agent": "general",
+        "description": "Look around",
+        "prompt": "look"
+      }
+    ]
+  },
+  "errors": {
+    "DOQUOTA": [
+      429,
+      {
+        "message": "You exceeded your current quota",
+        "type": "insufficient_quota",
+        "code": "insufficient_quota"
+      }
+    ],
+    "DOLOGIN": [
+      401,
+      {
+        "message": "Bad key",
+        "type": "invalid_request_error",
+        "code": "invalid_api_key"
+      }
+    ]
+  }
+}

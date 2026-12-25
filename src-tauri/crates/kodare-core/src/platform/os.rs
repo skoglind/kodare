@@ -1,76 +1,67 @@
-//! The core crate's other system calls, per platform (TASK-000132): advisory locks, a process's liveness, the owner
-//! and permission checks of Kodare's private files, and opening a file without following a link.
-//!
-//! Unix: `flock(2)`, `kill(pid, 0)`, `geteuid` and the mode bits — the calls the callers made before, moved here.
-//! Windows:
-//! - a file lock is `LockFileEx` on one byte far past the end of the file (offset 2^63), not on its contents: Windows
-//!   locks are mandatory for the bytes they cover, and other processes must still read the holder record in the lock
-//!   file. A directory cannot be locked: [`lock_dir`] takes a named mutex for the directory's identity (volume serial
-//!   and file ID) instead, released by the thread that took it or when its process ends;
-//! - liveness is `OpenProcess` + `GetExitCodeProcess`;
-//! - owner and mode checks pass: Kodare's private folders are under the user's own profile (`%LOCALAPPDATA%`), which
-//!   its ACL keeps private ([`private_owner_ok`] says so for every file);
-//! - a process group (killed as one with `kill(-pgid, …)`) is a job object, [`ProcessTree`]: its processes, and every
-//!   process they start, end together, at a kill or when the last handle to the job closes (Kodare's end too).
+//! Locks, processes, and the owner and mode of files, per platform. Windows has no owner or mode
+//! check: Kodare's private folders lie under the user's profile, which its ACL keeps private.
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
+use std::time::Duration;
 
 use super::sys::BorrowedFd;
 
-/// Takes a lock on `file` without waiting: `Ok(false)` when another holder has a conflicting one.
+pub mod bytes;
+
+/// Never waits: `Ok(false)` when another holder has a conflicting one.
 pub fn try_lock(file: &File, exclusive: bool) -> io::Result<bool> {
     imp::try_lock(file, exclusive)
 }
 
-/// Releases this file's lock (all copies of the handle at once).
+/// All copies of the handle at once.
 pub fn unlock(file: &File) {
     imp::unlock(file)
 }
 
-/// An exclusive lock on a directory, held while it lives.
+/// Held while it lives.
 #[must_use]
 pub struct DirLock<'a>(#[allow(dead_code)] imp::DirLock<'a>);
 
-/// Takes the exclusive lock on directory `dir`, waiting for another holder to release it.
-pub fn lock_dir(dir: BorrowedFd<'_>) -> io::Result<DirLock<'_>> {
-    imp::lock_dir(dir).map(DirLock)
+/// Waits up to `wait` for another holder to release it, then fails with [`io::ErrorKind::TimedOut`].
+pub fn lock_dir(dir: BorrowedFd<'_>, wait: Duration) -> io::Result<DirLock<'_>> {
+    imp::lock_dir(dir, wait).map(DirLock)
 }
 
-/// Whether process `pid` still runs (also when it belongs to another user).
+/// Also true when it belongs to another user.
 pub fn process_alive(pid: u32) -> bool {
     imp::process_alive(pid)
 }
 
-/// Options for a private file that is never opened through a link: a link at the name makes the open fail (Unix,
-/// `O_NOFOLLOW`) or opens the link itself, which a caller's `metadata().is_file()` check then refuses (Windows).
-/// `mode` is the file's permission bits where it is created (Unix).
+/// Never through a link: the open fails at one (Unix), or opens the link itself, which a caller's
+/// `metadata().is_file()` check then refuses (Windows). `mode` counts where the file is created, on
+/// Unix.
 pub fn nofollow(options: &mut OpenOptions, mode: u32) -> &mut OpenOptions {
     imp::nofollow(options, mode)
 }
 
-/// Whether `meta` (of a file or folder Kodare keeps private) belongs to this user. Always on Windows.
+/// Belongs to this user. Always on Windows.
 pub fn private_owner_ok(meta: &Metadata) -> bool {
     imp::private_owner_ok(meta)
 }
 
-/// The permission bits of `meta` (`0o600` …); on Windows `0o600` for a file and `0o700` for a folder (private).
+/// On Windows `0o600` for a file and `0o700` for a folder.
 pub fn mode_of(meta: &Metadata) -> u32 {
     imp::mode_of(meta)
 }
 
-/// Sets the permission bits of `path` (Unix); nothing on Windows.
+/// Does nothing on Windows.
 pub fn set_mode(path: impl AsRef<std::path::Path>, mode: u32) -> io::Result<()> {
     imp::set_mode(path.as_ref(), mode)
 }
 
-/// Sets the permission bits of an open file (Unix); nothing on Windows.
+/// Does nothing on Windows.
 pub fn set_file_mode(file: &File, mode: u32) -> io::Result<()> {
     imp::set_file_mode(file, mode)
 }
 
-/// The (device, inode) of `p` itself, a link not followed: the file's identity on its volume (Windows: the volume's
-/// serial number and the file ID, which `std::fs::Metadata` does not give there).
+/// (device, inode), a link not followed; on Windows the volume's serial number and the file ID,
+/// which `std::fs::Metadata` does not give.
 pub fn identity(p: &std::path::Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
@@ -90,9 +81,8 @@ pub fn identity(p: &std::path::Path) -> Option<(u64, u64)> {
     }
 }
 
-/// `std::fs::canonicalize`, with Windows' `\\?\` form simplified ([`simplify_verbatim`]): everything else in Kodare
-/// joins `/`-separated values onto its paths, compares them with paths the user typed, and shows them, none of which
-/// works with a verbatim path (`\\?\C:\p` joined with `a/b` is one name `a/b`).
+/// `std::fs::canonicalize` without Windows' `\\?\` form: a verbatim path joined with `a/b` is one
+/// name `a/b`, and cannot be compared with what the user typed.
 pub fn canonicalize(path: impl AsRef<std::path::Path>) -> io::Result<std::path::PathBuf> {
     let c = std::fs::canonicalize(path)?;
     #[cfg(windows)]
@@ -101,9 +91,8 @@ pub fn canonicalize(path: impl AsRef<std::path::Path>) -> io::Result<std::path::
     Ok(c)
 }
 
-/// [`canonicalize`] as a method, where a chain reads better (`path.parent()?.canonical()`).
+/// As a method, where a chain reads better.
 pub trait Canonical {
-    /// [`canonicalize`] of this path.
     fn canonical(&self) -> io::Result<std::path::PathBuf>;
 }
 
@@ -113,10 +102,9 @@ impl Canonical for std::path::Path {
     }
 }
 
-/// A verbatim Windows path (`\\?\C:\a\b`, `\\?\UNC\server\share\a`) as the plain path that names the same file
-/// (`C:\a\b`, `\\server\share\a`), or None when there is none: it is not one of those forms, or a plain path would
-/// read differently (a name Windows reserves such as `CON` or `nul.txt`, a name ending in `.` or a space, a `/`, a
-/// `.` or `..` name, or 260 characters or more). The logic of the `dunce` crate. Pure text: tested on every platform.
+/// `\\?\C:\a\b` as `C:\a\b`, `\\?\UNC\server\share\a` as `\\server\share\a`. None when a plain path
+/// would read differently: a reserved name, one ending in `.` or a space, a `/`, `.` or `..`, or
+/// 260 characters or more. The logic of the `dunce` crate.
 pub fn simplify_verbatim(path: &str) -> Option<String> {
     let (plain, rest) = if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
         (format!(r"\\{unc}"), unc)
@@ -137,9 +125,8 @@ pub fn simplify_verbatim(path: &str) -> Option<String> {
     ok.then_some(plain)
 }
 
-/// Whether Win32 reads `name` (one path component) as a device rather than a file: `CON`, `PRN`, `AUX`, `NUL`,
-/// `CONIN$`, `CONOUT$`, `COM1`–`COM9`, `LPT1`–`LPT9` (also `COM0`/`LPT0` and the superscript digits), with any
-/// extension and trailing spaces (`nul.txt`, `CON .md`), in any case. Pure text: tested on every platform.
+/// Win32 reads such a name as a device, in any case and with any extension and trailing spaces
+/// (`nul.txt`, `CON .md`); `COM0`, `LPT0` and the superscript digits too.
 pub fn reserved_name(name: &str) -> bool {
     let stem = name
         .split('.')
@@ -158,7 +145,7 @@ pub fn reserved_name(name: &str) -> bool {
             .is_some_and(|c| c.is_ascii_digit() || "¹²³".contains(c)))
 }
 
-/// Removes the symbolic link `link` itself — for tests (Windows removes a directory link as a directory).
+/// For tests. Windows removes a directory link as a directory.
 #[doc(hidden)]
 pub fn remove_symlink(link: impl AsRef<std::path::Path>) -> io::Result<()> {
     let link = link.as_ref();
@@ -169,10 +156,8 @@ pub fn remove_symlink(link: impl AsRef<std::path::Path>) -> io::Result<()> {
     std::fs::remove_file(link)
 }
 
-/// Makes `link` a symbolic link to `target` — for tests (Windows: a directory link when `target`, resolved from the
-/// link's folder, is a directory, else a file link; creating one needs the privilege a GitHub runner's admin has, or
-/// Developer Mode). Windows resolves a link's text only with `\` between names, so a `/` in `target` (as the tests
-/// write relative targets, `store/real`) is stored as `\`.
+/// For tests. Windows has a link type of its own for directories, needs a privilege or Developer
+/// Mode, and resolves a link's text only with `\` between names.
 #[doc(hidden)]
 pub fn symlink(
     target: impl AsRef<std::path::Path>,
@@ -203,8 +188,23 @@ pub fn symlink(
     }
 }
 
-/// The bytes free for this user on the volume of folder `dir` (`GetDiskFreeSpaceExW`: quotas count, as `f_bavail`
-/// does on Unix, where the app asks `statvfs` itself).
+/// Free for this user.
+#[cfg(unix)]
+pub fn free_bytes(dir: &std::path::Path) -> io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a NUL in the path"))?;
+    // SAFETY: statvfs is plain data; all zeroes is a valid value to be filled.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid C string and `st` a valid statvfs to fill.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Ok((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
+/// Free for this user: quotas count, as `f_bavail` does on Unix.
 #[cfg(windows)]
 pub fn free_bytes(dir: &std::path::Path) -> io::Result<u64> {
     use std::os::windows::ffi::OsStrExt;
@@ -232,9 +232,15 @@ pub fn free_bytes(dir: &std::path::Path) -> io::Result<u64> {
     Ok(free)
 }
 
-/// Whether `path` itself (a link not followed) is owned by the user this process runs as — on Windows its owner SID is
-/// the process's user, or the Administrators group while this process is a member (elevated), as Git's own check of a
-/// repository's owner accepts (`is_path_owned_by_current_sid`). False when it cannot be read.
+/// A link is not followed. False when it cannot be read.
+#[cfg(unix)]
+pub fn owned_by_me(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| private_owner_ok(&m))
+}
+
+/// A link is not followed. The process's user, or the Administrators group while this process is a
+/// member (elevated), as Git's own check of a repository's owner accepts. False when it cannot be
+/// read.
 #[cfg(windows)]
 pub fn owned_by_me(path: &std::path::Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt as WinOpenOptionsExt;
@@ -286,12 +292,9 @@ pub fn owned_by_me(path: &std::path::Path) -> bool {
         // SAFETY: a size query (fails with the size needed), then the call with a buffer of that size, u64-aligned.
         unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len) };
         let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        let into = buf.as_mut_ptr().cast();
         // SAFETY: as above.
-        if len > 0
-            && unsafe {
-                GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), len, &mut len)
-            } != 0
-        {
+        if len > 0 && unsafe { GetTokenInformation(token, TokenUser, into, len, &mut len) } != 0 {
             // SAFETY: the buffer holds a TOKEN_USER now.
             let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
             // SAFETY: two valid SIDs.
@@ -303,6 +306,7 @@ pub fn owned_by_me(path: &std::path::Path) -> bool {
     // SAFETY: a valid SID; a null token is this thread's (or process's) own.
     if !mine && unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) } != 0 {
         let mut member = 0;
+        // SAFETY: as above, and a local to answer in.
         mine = unsafe { CheckTokenMembership(std::ptr::null_mut(), owner, &mut member) } != 0
             && member != 0;
     }
@@ -311,13 +315,32 @@ pub fn owned_by_me(path: &std::path::Path) -> bool {
     mine
 }
 
-/// `std::os::unix::fs::OpenOptionsExt` on every platform (TASK-000132), for the files Kodare opens with a mode and
-/// `O_*` flags of [`super::sys`]: on Unix the standard trait's own calls, unchanged. On Windows `mode` does nothing
-/// (Kodare's private files are under the user's profile, which its ACL keeps private) and of the flags only
-/// `O_NOFOLLOW` means something: `FILE_FLAG_OPEN_REPARSE_POINT`, so a link at the name is opened itself, never followed
-/// (the callers' `metadata().is_file()` checks then refuse it where they read; a create with `create_new` fails at a
-/// link as at any file). `O_NONBLOCK` (no FIFO can stand in a Windows folder), `O_CLOEXEC` (std's handles are not
-/// inherited) and the rest are ignored.
+/// The kernel's own check: ACLs, read-only mounts and capabilities count.
+#[cfg(unix)]
+pub fn access(path: &std::path::Path, mode: super::sys::c_int) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c` is a valid NUL-terminated string that outlives the call; faccessat only reads it.
+    unsafe { libc::faccessat(libc::AT_FDCWD, c.as_ptr(), mode, 0) == 0 }
+}
+
+/// Only for a folder: one that can be listed is readable and enterable, and writable unless it is
+/// on a read-only volume or marked read-only. Its ACL's verdict on a write shows at the first
+/// write.
+#[cfg(windows)]
+pub fn access(path: &std::path::Path, mode: super::sys::c_int) -> bool {
+    use super::sys::{R_OK, W_OK, X_OK};
+    if mode & (R_OK | X_OK) != 0 && std::fs::read_dir(path).is_err() {
+        return false;
+    }
+    mode & W_OK == 0 || std::fs::metadata(path).is_ok_and(|m| !m.permissions().readonly())
+}
+
+/// `std::os::unix::fs::OpenOptionsExt` on every platform. On Windows `mode` does nothing and of the
+/// flags only `O_NOFOLLOW` means something: a link at the name is opened itself, which the callers'
+/// `metadata().is_file()` checks then refuse.
 pub trait OpenOptionsExt {
     fn mode(&mut self, mode: u32) -> &mut Self;
     fn custom_flags(&mut self, flags: super::sys::c_int) -> &mut Self;
@@ -346,8 +369,7 @@ impl OpenOptionsExt for OpenOptions {
     }
 }
 
-/// `std::os::unix::fs::DirBuilderExt` on every platform: the standard call on Unix; nothing on Windows (as
-/// [`OpenOptionsExt::mode`]).
+/// `std::os::unix::fs::DirBuilderExt` on every platform; nothing on Windows.
 pub trait DirBuilderExt {
     fn mode(&mut self, mode: u32) -> &mut Self;
 }
@@ -362,14 +384,9 @@ impl DirBuilderExt for std::fs::DirBuilder {
     }
 }
 
-/// The Windows stand-in for a process group (TASK-000132): a job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
-/// A process added with [`ProcessTree::add`] and every process it starts afterwards (they join their parent's job)
-/// end at [`ProcessTree::kill`], or when the tree is dropped — also when Kodare itself ends, however it ends (the
-/// system closes its handles), as `PR_SET_PDEATHSIG` ends a child on Linux.
-///
-/// One difference from a group: a process is added once it runs (std starts it, then hands over its id), so what it
-/// started in the first microseconds before that is not in the job. A process started with
-/// `CREATE_BREAKAWAY_FROM_JOB` leaves it only where the job allows that, which this one does not.
+/// The Windows stand-in for a process group: a job object. Its processes end together at
+/// [`ProcessTree::kill`] and when the tree is dropped, also when Kodare itself ends. A process is
+/// added once it runs, so what it started in the first microseconds before that is not in the job.
 #[cfg(windows)]
 pub struct ProcessTree {
     job: std::os::windows::io::OwnedHandle,
@@ -377,7 +394,7 @@ pub struct ProcessTree {
 
 #[cfg(windows)]
 impl ProcessTree {
-    /// A new, empty job that kills its processes when its last handle closes.
+    /// Kills its processes when its last handle closes.
     pub fn new() -> io::Result<Self> {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::System::JobObjects::{
@@ -409,7 +426,7 @@ impl ProcessTree {
         Ok(Self { job })
     }
 
-    /// Puts process `pid` (and what it starts from now on) into the job.
+    /// With what it starts from now on.
     pub fn add(&self, pid: u32) -> io::Result<()> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::CloseHandle;
@@ -430,13 +447,92 @@ impl ProcessTree {
         err.map_or(Ok(()), Err)
     }
 
-    /// Ends every process in the job at once (exit code 1), as `SIGKILL` to a group.
+    /// Exit code 1.
     pub fn kill(&self) {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::System::JobObjects::TerminateJobObject;
         // SAFETY: a valid job handle.
         unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) };
     }
+}
+
+/// A command and what it starts, ended together. Cheap to copy into the threads that kill it.
+#[derive(Clone)]
+pub(crate) struct Group {
+    #[cfg(unix)]
+    pgid: libc::pid_t,
+    #[cfg(windows)]
+    tree: std::sync::Arc<ProcessTree>,
+}
+
+impl Group {
+    /// Harmless when they are gone already.
+    pub fn kill(&self) {
+        #[cfg(unix)]
+        // SAFETY: a negative pid names the process group the child leads (`process_group(0)`).
+        unsafe {
+            libc::kill(-self.pgid, libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        self.tree.kill();
+    }
+}
+
+/// As the leader of its own group; on Windows without a console window. An error from the job
+/// object ends the child and has kind `Other`.
+pub(crate) fn spawn_grouped(
+    command: &mut std::process::Command,
+) -> io::Result<(std::process::Child, Group)> {
+    #[cfg(unix)]
+    {
+        std::os::unix::process::CommandExt::process_group(command, 0);
+        let child = command.spawn()?;
+        let pgid = child.id() as libc::pid_t;
+        Ok((child, Group { pgid }))
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(command, CREATE_NO_WINDOW);
+        let mut child = command.spawn()?;
+        match ProcessTree::new().and_then(|t| t.add(child.id()).map(|()| t)) {
+            Ok(tree) => Ok((
+                child,
+                Group {
+                    tree: std::sync::Arc::new(tree),
+                },
+            )),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(io::Error::other(format!("no job object for it: {e}")))
+            }
+        }
+    }
+}
+
+/// [`spawn_grouped`], also with a session of its own, and nothing of this process's open but its stdio.
+pub(crate) fn spawn_in_session(
+    command: &mut std::process::Command,
+) -> io::Result<(std::process::Child, Group)> {
+    #[cfg(unix)]
+    {
+        // SAFETY: both calls are async-signal-safe.
+        unsafe {
+            std::os::unix::process::CommandExt::pre_exec(command, || {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                crate::process::close_the_rest_at_exec();
+                Ok(())
+            });
+        }
+        let child = command.spawn()?;
+        let pgid = child.id() as libc::pid_t;
+        Ok((child, Group { pgid }))
+    }
+    #[cfg(windows)]
+    spawn_grouped(command)
 }
 
 #[cfg(unix)]
@@ -446,6 +542,7 @@ mod imp {
     use std::io;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::time::{Duration, Instant};
 
     pub fn try_lock(file: &File, exclusive: bool) -> io::Result<bool> {
         let op = if exclusive {
@@ -479,15 +576,21 @@ mod imp {
         }
     }
 
-    pub fn lock_dir(dir: BorrowedFd<'_>) -> io::Result<DirLock<'_>> {
+    pub fn lock_dir(dir: BorrowedFd<'_>, wait: Duration) -> io::Result<DirLock<'_>> {
+        let until = Instant::now() + wait;
         loop {
             // SAFETY: the descriptor is open for the borrow.
-            if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
                 return Ok(DirLock(dir));
             }
             let e = io::Error::last_os_error();
-            if e.raw_os_error() != Some(libc::EINTR) {
-                return Err(e);
+            match e.raw_os_error() {
+                Some(libc::EINTR) => {}
+                Some(libc::EWOULDBLOCK) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Some(libc::EWOULDBLOCK) => return Err(io::ErrorKind::TimedOut.into()),
+                _ => return Err(e),
             }
         }
     }
@@ -534,8 +637,10 @@ mod imp {
     use std::io;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::time::Duration;
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_LOCK_VIOLATION, STILL_ACTIVE, WAIT_ABANDONED, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         LockFileEx, UnlockFileEx, FILE_FLAG_OPEN_REPARSE_POINT, LOCKFILE_EXCLUSIVE_LOCK,
@@ -547,7 +652,8 @@ mod imp {
     };
     use windows_sys::Win32::System::IO::OVERLAPPED;
 
-    /// The byte the lock covers: far past any real end of file, so the file's contents stay readable.
+    /// Far past any real end of file: Windows locks are mandatory for the bytes they cover, and
+    /// other processes must still read the holder record in the lock file.
     fn overlapped() -> OVERLAPPED {
         // SAFETY: plain data; all zero is "offset 0, no event".
         let mut o: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -593,7 +699,7 @@ mod imp {
         }
     }
 
-    pub fn lock_dir(dir: BorrowedFd<'_>) -> io::Result<DirLock<'_>> {
+    pub fn lock_dir(dir: BorrowedFd<'_>, wait: Duration) -> io::Result<DirLock<'_>> {
         let st = beneath::fstat(dir.as_fd())?;
         let name: Vec<u16> = format!("Local\\kodare-dirlock-{:x}-{:x}", st.st_dev, st.st_ino)
             .encode_utf16()
@@ -606,13 +712,15 @@ mod imp {
         }
         // SAFETY: a handle CreateMutexW just returned.
         let mutex = unsafe { OwnedHandle::from_raw_handle(h) };
+        let ms = u32::try_from(wait.as_millis()).unwrap_or(INFINITE);
         // SAFETY: a valid mutex handle.
-        match unsafe { WaitForSingleObject(mutex.as_raw_handle(), INFINITE) } {
+        match unsafe { WaitForSingleObject(mutex.as_raw_handle(), ms) } {
             // Abandoned: its last holder ended without releasing it; the lock is ours now.
             WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(DirLock {
                 mutex,
                 _dir: std::marker::PhantomData,
             }),
+            WAIT_TIMEOUT => Err(io::ErrorKind::TimedOut.into()),
             _ => Err(io::Error::last_os_error()),
         }
     }
@@ -627,8 +735,9 @@ mod imp {
             return io::Error::last_os_error().raw_os_error() == Some(5); // ERROR_ACCESS_DENIED: it exists
         }
         let mut code = 0u32;
-        // SAFETY: a valid process handle, closed once below.
+        // SAFETY: a valid process handle.
         let ok = unsafe { GetExitCodeProcess(h, &mut code) } != 0;
+        // SAFETY: the handle OpenProcess gave, closed once.
         unsafe { CloseHandle(h) };
         ok && code == STILL_ACTIVE as u32
     }
@@ -668,7 +777,6 @@ mod tests {
         assert_eq!(s(r"\\?\c:\").as_deref(), Some(r"c:\"));
         assert_eq!(s(r"\\?\UNC\srv\share\a").as_deref(), Some(r"\\srv\share\a"));
         for keep in [
-            r"C:\plain",
             r"\\?\Volume{0b1d}\a",
             r"\\?\C:",
             r"\\?\C:\a\CON",
@@ -686,21 +794,6 @@ mod tests {
             s(r"\\?\C:\a\console\com10").as_deref(),
             Some(r"C:\a\console\com10")
         );
-        for name in [
-            "CON",
-            "con.txt",
-            "Nul",
-            "aux.tar.gz",
-            "COM1",
-            "lpt9.log",
-            "COM¹",
-            "CON .md",
-        ] {
-            assert!(super::reserved_name(name), "{name}");
-        }
-        for name in ["CONSOLE", "com10", "nully", "LPT", "a.con", "kodare"] {
-            assert!(!super::reserved_name(name), "{name}");
-        }
         let long = format!(r"\\?\C:\{}", "a".repeat(260));
         assert_eq!(s(&long), None);
     }

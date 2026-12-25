@@ -1,18 +1,21 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
   "plugins": ["react"],
-  "categories": {
-    "correctness": "off",
-    "suspicious": "off",
-    "pedantic": "off",
-    "perf": "off",
-    "style": "off",
-    "restriction": "off",
-    "nursery": "off"
-  },
+  "categories": { "correctness": "error" },
   "rules": {
     "react-hooks/rules-of-hooks": "error",
-    "react-hooks/exhaustive-deps": "warn"
+    "react-hooks/exhaustive-deps": "error",
+    // For code the React compiler rewrites, which Kodare does not use: refs read and state set where it cannot
+    // reorder them are right here.
+    "react/refs": "off",
+    "react/set-state-in-effect": "off",
+    "react/immutability": "off",
+    "react/purity": "off",
+    "react/use-memo": "off",
+    // The type check does it.
+    "no-unused-vars": "off",
+    // Terminal input and hostile text are matched by their control characters.
+    "no-control-regex": "off"
   },
-  "ignorePatterns": ["dist/**", "src-tauri/**", "node_modules/**", "e2e/**"]
+  "ignorePatterns": ["dist/**", "src-tauri/**", "node_modules/**"]
 }

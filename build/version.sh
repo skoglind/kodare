@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kodare's version, YY.Q.BBBB (T-UI-03, D-153), derived from git: the same on every machine and in CI, no commits.
+# Kodare's version, YY.Q.BBBB, derived from git: the same on every machine and in CI, no commits.
 #
 #   YY    the two-digit year of the commit's committer date, in UTC
 #   Q     the quarter (1-4) of that date
@@ -11,15 +11,13 @@
 #   build/version.sh display    the version as the app shows it: 26.4.0307
 #   build/version.sh build      the build number: 307
 #
-# A tree exported for publication has no history of its own to count: the export writes the version of the commit it
-# was made from to build/version-pin, and that file, when present, is the version (it is never committed in the
-# working repository). Without it, this fails (exit 1) outside a git checkout and in a shallow clone, where the
-# count would be wrong.
+# An exported tree has no history of its own to count: the export writes its version to build/version-pin, and that file,
+# when present, is the version (it is never committed in the working repository). Without it, this fails (exit 1) outside
+# a git checkout and in a shallow clone, where the count would be wrong.
 set -euo pipefail
 
-# The history before 2026-11-27 was squashed into this repository's root commit (4b9b5af): the old main branch had
-# 256 commits (kept in a git bundle of 2026-11-27), now one. They still count: 256 old commits - 1 root commit that
-# replaces them = 255 added to `git rev-list --count HEAD`. This is the only place the offset is kept.
+# The root commit stands for 256 earlier commits, so 255 more than the history shows. This is the
+# only place the offset is kept.
 HISTORY_OFFSET=255
 
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -27,8 +25,8 @@ pin="$repo/build/version-pin"
 g() { git -C "$repo" "$@"; }
 
 if [ -f "$pin" ]; then
-  # An empty pin (e.g. `build/version.sh >build/version-pin`, whose redirection creates the file first) is an error
-  # with a message, not a silent exit of `read` at end of file.
+  # An empty pin (`build/version.sh >build/version-pin`: the redirection creates the file first) is
+  # an error with a message, not a silent exit of `read` at end of file.
   IFS=. read -r yy quarter build <"$pin" || true
   if ! [[ "$yy" =~ ^[0-9]+$ && "$quarter" =~ ^[1-4]$ && "$build" =~ ^[0-9]+$ ]]; then
     echo "version: $pin does not hold a version YY.Q.B" >&2

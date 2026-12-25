@@ -1,0 +1,208 @@
+.terminal {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  outline: none;
+}
+
+.terminal__header {
+  flex: none;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 2px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  font-size: var(--size-xs);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.terminal__name {
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-weight: 600;
+}
+
+.terminal__dir {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text);
+  font-family: var(--font-mono);
+}
+
+.terminal__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+.terminal__xterm {
+  flex: 1;
+  min-height: 0;
+  /* 8 px keep xterm's text and scrollbar clear of the 6 px edge handles of a collapsed side panel. */
+  padding: 4px 8px 0 8px;
+  background: var(--panel-2);
+}
+
+/* The terminal that gets what you type. */
+.terminal:focus-within .terminal__header {
+  box-shadow: inset 0 2px 0 var(--focus-ring);
+}
+
+.terminal:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+/* Over the corner, like the find bar, so it never resizes the PTY. */
+.terminal-resume {
+  position: absolute;
+  top: 4px;
+  left: 8px;
+  z-index: 3;
+  min-width: 0;
+  max-width: calc(100% - 30px);
+  margin: 0;
+  padding: 4px 6px 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 2px 8px var(--shadow-soft);
+  font-family: var(--font-ui);
+  font-size: var(--size-s);
+}
+
+.terminal-resume__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.terminal-resume__text {
+  min-width: 0;
+}
+
+.terminal-find {
+  position: absolute;
+  top: 4px;
+  right: 22px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: calc(100% - 30px);
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 2px 8px var(--shadow-soft);
+  font-family: var(--font-ui);
+  font-size: var(--size-s);
+}
+
+.terminal-find__field {
+  flex: 1 1 14em;
+  min-width: 6em;
+  font-family: var(--font-mono);
+  background: var(--panel-2);
+  padding: 2px 6px;
+}
+
+.terminal-find__field:focus {
+  outline: 1px solid var(--accent);
+  border-color: var(--accent);
+}
+
+.terminal-find__status {
+  flex: none;
+  min-width: 6em;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.terminal-gate__host {
+  background: var(--panel-2);
+}
+
+.ai-tool {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px;
+  background: var(--panel-2);
+}
+
+.ai-tool__logo {
+  opacity: 0.9;
+}
+
+.ai-tool__text {
+  margin: 0;
+  color: var(--muted);
+}
+
+.ai-tool__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  max-width: 480px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-tool__item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-box);
+  background: var(--panel);
+}
+
+.ai-tool__head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.ai-tool__name {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ai-tool__state {
+  font-size: var(--size-xs);
+  color: var(--muted);
+}
+
+.ai-tool__about {
+  margin: 0;
+  color: var(--muted);
+}
+
+.ai-tool__actions {
+  display: flex;
+  gap: 8px;
+}
+
+.terminal-gate--waiting {
+  margin: 0;
+  color: var(--muted);
+}

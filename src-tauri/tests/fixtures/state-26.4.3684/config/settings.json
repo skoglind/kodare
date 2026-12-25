@@ -1,0 +1,121 @@
+{
+  "terminal": {
+    "fontSize": 15,
+    "service": true,
+    "onClose": "keep",
+    "agent": "codex"
+  },
+  "claude": {
+    "autoInstall": false,
+    "resumeFromWorklog": false,
+    "notifyWaiting": "all",
+    "news": true,
+    "maxAgents": 4,
+    "pauseAfterMinutes": 20,
+    "keepGoingAfterMinutes": 10,
+    "usageRules": {
+      "mode": "advise",
+      "computer": false,
+      "fiveHour": {
+        "rows": [
+          {
+            "from": 0,
+            "maxAgents": 6
+          },
+          {
+            "from": 60,
+            "maxAgents": 1
+          },
+          {
+            "from": 80,
+            "maxAgents": 0
+          },
+          {
+            "from": 95,
+            "maxAgents": 0
+          }
+        ],
+        "noNewAgents": 80,
+        "agentsFinish": 80,
+        "noNewTask": 80,
+        "mainStops": 95,
+        "afterReset": "ask"
+      },
+      "sevenDay": {
+        "rows": [
+          {
+            "from": 0,
+            "maxAgents": 6
+          },
+          {
+            "from": 60,
+            "maxAgents": 1
+          },
+          {
+            "from": 80,
+            "maxAgents": 0
+          },
+          {
+            "from": 95,
+            "maxAgents": 0
+          }
+        ],
+        "noNewAgents": 80,
+        "agentsFinish": 80,
+        "noNewTask": 80,
+        "mainStops": 95,
+        "afterReset": "ask"
+      }
+    }
+  },
+  "keyboard": {
+    "shortcuts": {
+      "quickOpen": "Ctrl+Shift+O"
+    }
+  },
+  "documents": {
+    "keepDrafts": true
+  },
+  "appearance": {
+    "theme": "dark",
+    "darkPalette": "soft",
+    "lightPalette": "warm",
+    "accent": "green",
+    "zoom": 110
+  },
+  "rendering": {
+    "safe": true
+  },
+  "pictures": {
+    "keepDays": 60
+  },
+  "workspace": {
+    "widgets": [
+      {
+        "id": "git",
+        "visible": true
+      },
+      {
+        "id": "jira",
+        "visible": false
+      },
+      {
+        "id": "github",
+        "visible": true
+      },
+      {
+        "id": "tasksTab",
+        "visible": false
+      }
+    ]
+  },
+  "jira": {
+    "url": "https://example.atlassian.net",
+    "email": "user@example.com"
+  },
+  "tasks": {
+    "inProgressPerAgent": 3,
+    "inReviewBy": "user",
+    "reorderBy": "claude"
+  }
+}

@@ -1,0 +1,71 @@
+[
+  {
+    "version": 3,
+    "rewritten": [
+      "`## At start`, `## Keep \"Current state\" current`, `## Append an entry after every significant step` and `## Asked to save status`: now `` ## Layout of `worklog.md` `` and `## Suggested use`, a convention the project can adapt",
+      "`## Undoing a step`"
+    ]
+  },
+  {
+    "version": 4,
+    "changes": [
+      {
+        "at": "in the list of `## Suggested use`, before the item about saving the status",
+        "added": "- When the AI workspace has a `decisions/` folder, questions for the user to decide become decisions there\n  (`kodare-decision`, see its `README.md`); `kodare-decision list --pending` shows the ones still waiting."
+      }
+    ]
+  },
+  {
+    "version": 5,
+    "changes": [
+      {
+        "from": "- When Kodare (or the user) asks to save the status — Kodare can do this before it closes — bring \"Current state\"\n  up to date and add an entry.",
+        "to": "- When Kodare (or the user) asks to save the status — Kodare can do this before it closes, and once when the\n  project has been idle — bring \"Current state\" up to date and add an entry that names what is not committed. A line that\n  starts with `Kodare: pause:` asks for this only: no commit, no push, no other work after it."
+      }
+    ]
+  },
+  {
+    "version": 6,
+    "changes": [
+      {
+        "at": "as a section of its own, before `## About this file`",
+        "added": "## Size: keep it small, compact when over\n\nAgents read these files at every start, so they stay small: `worklog.md` at most 64 kB (\"Current state\" at most 4 kB),\na document in `documentation/` or `workspace/` at most 32 kB, `CHANGELOG.md` at most 32 kB, an `INDEX.md` at most 1.5 kB,\na `memory/` file at most 1 kB. Kodare measures and types `Kodare: compact: <file> is <n> kB (limit <m>)` once per file.\nTo compact the worklog: keep \"Current state\" and the entries of the last 14 days; replace older ones by one summary\nper month in `worklog/<year>.md` (what was done and decided and why, task and decision ids, commits that matter,\nopen questions, how to undo). Never drop open questions, blocked work or a rule that still holds. Decisions and tasks\nare never compacted. Not in Git: copy the file beside it first. Do it as a commit of its own."
+      }
+    ]
+  },
+  {
+    "version": 7,
+    "changes": [
+      {
+        "from": "Kodare measures and types `Kodare: compact: <file> is <n> kB (limit <m>)` once per file.",
+        "to": "Kodare measures and tells you `Kodare: compact: <file> is <n> kB (limit <m>)` once per\nfile."
+      }
+    ]
+  },
+  {
+    "version": 8,
+    "changes": [
+      {
+        "from": "Kodare creates this file when it is missing and never changes it.",
+        "to": "Kodare creates this file when it is missing and changes it only when the user asks."
+      },
+      {
+        "from": "Kodare creates this file and an empty `worklog.md` when they are missing and never changes or deletes them\nafterwards. Kodare reports when a newer version of this file is bundled.",
+        "to": "Kodare creates this file and an empty `worklog.md` when they are missing. It reports a newer version of this file and\nchanges it only when the user asks; it never changes or deletes `worklog.md`."
+      }
+    ]
+  },
+  {
+    "version": 9,
+    "changes": [
+      {
+        "from": "This file describes a simple convention for it. Adapt it to your project: edit or replace this file freely.",
+        "to": "These are the rules for it. They are yours to change: edit or replace this file freely."
+      },
+      {
+        "from": "## Suggested use",
+        "to": "## Use"
+      }
+    ]
+  }
+]

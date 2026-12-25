@@ -1,41 +1,60 @@
-// A file's uncommitted change (source 14, F14-12): `git diff` of the working tree against HEAD (staged and unstaged
-// together; an untracked file shown as added, a staged move as a rename), read again when the file on disk changes
-// and when Git changes (a commit, a checkout: T-INV-33, WA-03). Lines are coloured by kind, read hunk by hunk; the
-// text is Git's, shown as text (never as HTML). Unsaved edits in Kodare are not in it: the note says so. It also
-// serves a file that is gone (a `gitdiff:` view, WA-04): no document of the file is needed.
-//
-// T-INV-34 (WA-05, DOC-23): old and new line numbers in a gutter; a click on the gutter, a double click on a line, or
-// Enter on the current line opens the file at that line; the arrows move the current line, N / P (and the bar's
-// buttons) go to the next / previous change; where the file has staged and unstaged changes, "All / Unstaged / Staged"
-// chooses which part is shown.
+// The diff is Git's text, never read as HTML. Unsaved edits in Kodare are not in it. The file
+// itself may be gone.
 import {
   memo,
+  useCallback,
   useEffect,
   useId,
   useMemo,
+  useRef,
   useState,
   type KeyboardEvent,
   type ReactNode,
 } from "react";
+import { Button } from "../common/Button";
+import { useTabPref } from "./useTabPref";
+import { useRead } from "../useRead";
+import { announce } from "../announce";
 import { toIpcError } from "../../ipc/errors";
 import type { DiffScope, FileDiff } from "../../ipc/types";
-import { visible } from "../../widgets/git/visible";
+import { visible } from "../../text/visible";
+import { useAgent } from "../../state/agents";
+import { MAX_CONTENT, type DiffLine as CommentLine, type DiffPlace } from "../../state/diffComment";
+import type { NoticeLevel } from "../../state/notices";
+import { exactPath, shownPath } from "../../state/wirePath";
+import { ContextMenu, isMenuKey, useRowMenu, type MenuItem } from "../ContextMenu";
+import { copyWithNotice } from "../notify";
+import { lineNumbers, selectedLines } from "./diffLines";
+import { GIT_MISSING_TEXT, NOT_REPOSITORY_TEXT } from "../../widgets/states";
+import { useViewFocus } from "./viewFocus";
+import { ErrorLine, Loading } from "../common/loadStates";
 
-export interface DiffViewProps {
+/** For the lines' menus and the read. */
+export type DiffServices = Pick<DiffViewProps, "gitDiff" | "copy" | "notify" | "comment">;
+
+interface DiffViewProps {
   projectId: string;
+  tabKey: string;
   path: string;
-  /** Changes when the file on disk changes (its baseline): the diff is read again. */
+  /** Changes when the file on disk changes: the diff is read again. */
   version: string;
   dirty: boolean;
   gitDiff(projectId: string, path: string, scope?: DiffScope): Promise<FileDiff>;
-  /** Git changed in the project (index, HEAD, refs): the diff is read again (T-INV-33, WA-03). */
   gitChanges?(projectId: string, listener: () => void): () => void;
-  /** Opens the file at a line (1-based) of its version on disk (T-INV-34); absent: lines open nothing. */
+  /** 1-based, in the version on disk; absent: lines open nothing. */
   onOpenLine?(line: number): void;
+  copy?(text: string): Promise<void>;
+  notify?(text: string, level?: NoticeLevel): void;
+  /** Absent: the lines cannot be commented. */
+  comment?(projectId: string, place: DiffPlace): void;
+  /** One of several on a page, which scrolls and has the focus. */
+  inPage?: boolean;
 }
 
-/** Lines drawn at most (F-M13-S-08): 2 MB of empty added lines would be a million elements. */
+/** 2 MB of empty added lines would be a million elements. */
 export const MAX_DIFF_LINES = 20_000;
+/** Drawn at a time: each line is three elements or more. */
+const DIFF_PART = 2_000;
 
 const LINE = "diff__line";
 const ADD = "diff__line diff__line--add";
@@ -45,34 +64,33 @@ const FILE = "diff__line diff__line--file";
 const META = "diff__line diff__line--meta";
 const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const META_LINE =
-  /^(diff |index |new file|deleted file|similarity|dissimilarity|rename |copy |old mode|new mode|Binary files )/;
+  /^(new file|deleted file|similarity|dissimilarity|rename |copy |old mode|new mode|Binary files )/;
 
-/** One line of a unified diff: its class, its line numbers on the old and new side, and the new-side line it opens. */
+/** They only repeat which file it is. */
+const GIT_LINE = /^(diff |index |--- |\+\+\+ )/;
+
 export interface DiffRow {
   cls: string;
-  /** The line's number in the old version (removed and context lines), else null. */
   old: number | null;
-  /** The line's number in the new version (added and context lines), else null. */
   new: number | null;
   /**
-   * The line of the new version (the file) it leads to: its own for an added or context line, the place it was
-   * removed from for a removed one, the hunk's first line for a hunk header; null for file headers and meta lines.
+   * A removed line leads to the place it was removed from, a hunk header to the hunk's first line;
+   * null for file headers and meta lines.
    */
   target: number | null;
 }
 
 /**
- * Each line of a unified diff, read as Git writes it (T-INV-33, WA-03): a hunk header `@@ -a,b +c,d @@` says where
- * the hunk starts on each side and how many old and new lines follow, and those are content whatever they start
- * with — a removed `-- comment` is a removal and an added `++i;` an addition, not file headers. Outside a hunk: the
- * file headers (`--- a/…`, `+++ b/…`) and Git's meta lines. A hunk cut short (a truncated diff, a review comment's
- * hunk) stays content. The line numbers count from the header (T-INV-34).
+ * A hunk header says how many old and new lines follow, and those are content whatever they start
+ * with: a removed `-- comment` is no file header. A hunk cut short stays content.
  */
 export function diffRows(lines: readonly string[]): DiffRow[] {
   let oldLeft = 0;
   let newLeft = 0;
   let oldNo = 0;
   let newNo = 0;
+  // A merge's combined diff is not counted: its `--- x` after `@@@` is content too.
+  let header = true;
   const meta = (cls: string): DiffRow => ({ cls, old: null, new: null, target: null });
   return lines.map((line) => {
     if (oldLeft > 0 || newLeft > 0) {
@@ -90,30 +108,33 @@ export function diffRows(lines: readonly string[]): DiffRow[] {
       newLeft -= 1;
       return { cls: LINE, old: oldNo++, new: newNo, target: newNo++ };
     }
+    if (line.startsWith("diff ")) header = true;
+    else if (line.startsWith("@@")) header = false;
     const hunk = HUNK_HEADER.exec(line);
     if (hunk) {
       oldLeft = hunk[2] === undefined ? 1 : Number(hunk[2]);
       newLeft = hunk[4] === undefined ? 1 : Number(hunk[4]);
-      // An empty side's start is the line before it (`-0,0`, `+5,0`): its first line would be the next one.
+      // An empty side's start is the line before it (`-0,0`, `+5,0`).
       oldNo = oldLeft === 0 ? Number(hunk[1]) + 1 : Number(hunk[1]);
       newNo = newLeft === 0 ? Number(hunk[3]) + 1 : Number(hunk[3]);
       return { cls: HUNK, old: null, new: null, target: Math.max(1, newNo) };
     }
     if (line.startsWith("\\")) return meta(META);
-    if (line.startsWith("--- ") || line.startsWith("+++ ")) return meta(FILE);
+    if (header && GIT_LINE.test(line)) return meta(FILE);
     if (META_LINE.test(line)) return meta(META);
     return meta(LINE);
   });
 }
 
-/** The class of each line of a unified diff (see [`diffRows`]). */
 export function lineClasses(lines: readonly string[]): string[] {
   return diffRows(lines).map((r) => r.cls);
 }
 
+/** The others are counted but not drawn. */
+const isDrawn = (r: DiffRow | undefined) => r !== undefined && r.cls !== FILE;
+
 const changed = (r: DiffRow | undefined) => r !== undefined && (r.cls === ADD || r.cls === DEL);
 
-/** The first line of each change: a run of added and removed lines (T-INV-34). */
 export function changeStarts(rows: readonly DiffRow[]): number[] {
   const starts: number[] = [];
   rows.forEach((r, i) => {
@@ -122,7 +143,35 @@ export function changeStarts(rows: readonly DiffRow[]): number[] {
   return starts;
 }
 
-/** The index of the diff line `target` is in (its `data-line`), else null. */
+const CHANGE: Partial<Record<string, CommentLine["change"]>> = { [ADD]: "added", [DEL]: "removed" };
+
+/** The lines from `from` to `to`, both included; null when they are all Git's own. */
+function commentLines(
+  lines: readonly string[],
+  rows: readonly DiffRow[],
+  from: number,
+  to: number,
+): CommentLine | null {
+  const chosen = rows.slice(from, to + 1).flatMap((row, i) => {
+    if (row.new === null && row.old === null) return [];
+    return [{ row, text: lines[from + i]!, change: CHANGE[row.cls] ?? "unchanged" }];
+  });
+  const [first] = chosen;
+  if (!first) return null;
+  const change = chosen.every((c) => c.change === first.change) ? first.change : "changed";
+  const numbers = chosen
+    .map(({ row }) => (change === "removed" ? row.old : row.new))
+    .filter((n) => n !== null);
+  const content =
+    chosen.length === 1 ? first.text.slice(1) : chosen.map(({ text }) => text).join("\n");
+  return {
+    line: numbers[0]!,
+    to: numbers.at(-1)!,
+    change,
+    content: content.slice(0, MAX_CONTENT),
+  };
+}
+
 function lineIndex(target: EventTarget | null): number | null {
   const el = target instanceof Element ? target.closest<HTMLElement>("[data-line]") : null;
   return el ? Number(el.dataset.line) : null;
@@ -130,18 +179,16 @@ function lineIndex(target: EventTarget | null): number | null {
 
 interface DiffLineProps {
   index: number;
-  /** The current line's id (`aria-activedescendant`); the others have none. */
   id: string | undefined;
   line: string;
   row: DiffRow;
   /** Digits of each number column. */
   width: number;
-  /** The file can be opened at a line. */
   opens: boolean;
   current: boolean;
 }
 
-/** One line: the old and new numbers (one gutter, padded), then the text. Drawn again only when it changes. */
+/** Drawn again only when it changes. */
 const DiffLine = memo(function DiffLine({
   index,
   id,
@@ -152,6 +199,7 @@ const DiffLine = memo(function DiffLine({
   current,
 }: DiffLineProps) {
   const opensHere = opens && row.target !== null;
+  const change = CHANGE[row.cls];
   const num = (n: number | null) => (n === null ? "" : String(n)).padStart(width);
   return (
     <span
@@ -159,6 +207,8 @@ const DiffLine = memo(function DiffLine({
       data-line={index}
       role="option"
       aria-selected={current}
+      // The colour and the sign say it to the eye only.
+      aria-label={change && `${change}, line ${row.new ?? row.old}: ${visible(line.slice(1))}`}
       className={current ? `${row.cls} diff__line--current` : row.cls}
     >
       <span
@@ -173,110 +223,103 @@ const DiffLine = memo(function DiffLine({
   );
 });
 
-const SCOPES: readonly { scope: DiffScope; label: string; title: string }[] = [
-  {
-    scope: "all",
-    label: "All",
-    title: "Staged and unstaged changes: the file against the last commit",
-  },
-  { scope: "unstaged", label: "Unstaged", title: "Changes not staged: the file against the index" },
-  { scope: "staged", label: "Staged", title: "Staged changes: the index against the last commit" },
+const SCOPES: readonly { scope: DiffScope; label: string }[] = [
+  { scope: "all", label: "All" },
+  { scope: "unstaged", label: "Unstaged" },
+  { scope: "staged", label: "Staged" },
 ];
 
 const NONE: Record<DiffScope, string> = {
-  all: "No uncommitted changes.",
-  unstaged: "No unstaged changes.",
-  staged: "No staged changes.",
+  all: "No uncommitted changes",
+  unstaged: "No unstaged changes",
+  staged: "No staged changes",
 };
 
 export function DiffView({
   projectId,
+  tabKey,
   path,
   version,
   dirty,
   gitDiff,
   gitChanges,
   onOpenLine,
+  copy,
+  notify,
+  comment,
+  inPage = false,
 }: DiffViewProps) {
-  const [diff, setDiff] = useState<FileDiff | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [tick, setTick] = useState(0);
-  const [scope, setScope] = useState<DiffScope>("all");
-  useEffect(() => {
-    if (!gitChanges) return;
-    return gitChanges(projectId, () => setTick((t) => t + 1));
-  }, [projectId, gitChanges]);
-  useEffect(() => {
-    let live = true;
-    gitDiff(projectId, path, scope).then(
-      (d) => {
-        if (!live) return;
-        setError(null);
-        setDiff(d);
-      },
-      (e: unknown) => live && setError(toIpcError(e).message),
-    );
-    return () => {
-      live = false;
-    };
-  }, [projectId, path, version, tick, gitDiff, scope]);
-  // Both parts or none: the choice is only offered while the file has both; it falls back to All when it no longer has.
+  const [chosen, setScope] = useTabPref(projectId, tabKey, "scope");
+  const scope = chosen ?? "all";
+  const subscribe = useCallback(
+    (listener: () => void) => gitChanges?.(projectId, listener),
+    [projectId, gitChanges],
+  );
+  const read = useRead(
+    () => gitDiff(projectId, path, scope),
+    [projectId, path, version, gitDiff, scope],
+    subscribe,
+  );
+  const diff = read.data ?? null;
+  const error = read.failed ? toIpcError(read.error).message : null;
+  useViewFocus(!inPage && (error !== null || diff !== null) ? path : null);
+  // Only offered while the file has both parts; falls back to All.
   const both = diff?.kind === "diff" && diff.staged && diff.unstaged;
   useEffect(() => {
     if (diff?.kind === "diff" && !both && scope !== "all") setScope("all");
-  }, [diff, both, scope]);
+  }, [diff, both, scope, setScope]);
   const text = diff?.kind === "diff" ? diff.text : "";
+  const agent = useAgent(projectId);
   const lines = useMemo(() => (text === "" ? [] : text.replace(/\n$/, "").split("\n")), [text]);
   if (error !== null)
     return (
-      <p className="documents__note" role="alert">
-        Could not show the change: {visible(error)}
-      </p>
+      <ErrorLine className="documents__note">Could not show the change: {visible(error)}</ErrorLine>
     );
-  if (diff === null)
-    return (
-      <p className="documents__note" role="status">
-        Reading the change…
-      </p>
-    );
+  if (diff === null) return <Loading className="documents__note" />;
   if (diff.kind === "notRepository")
-    return <p className="documents__note">This file is not in a Git repository.</p>;
-  if (diff.kind === "gitMissing")
-    return <p className="documents__note">Git was not found: no change to show.</p>;
+    return <p className="documents__note">{NOT_REPOSITORY_TEXT}</p>;
+  if (diff.kind === "gitMissing") return <p className="documents__note">{GIT_MISSING_TEXT}</p>;
   const cut = lines.length > MAX_DIFF_LINES;
-  // Git's own header line (never a content line, which starts with a space, `+` or `-`).
+  // Git's own header line: a content line starts with a space, `+` or `-`.
   const deleted = lines.some((l) => l.startsWith("deleted file mode"));
-  const stagedOnly = diff.staged && !diff.unstaged;
+  const notes = [
+    diff.untracked && "Not in Git yet",
+    deleted && "Deleted: the content of the last commit",
+    diff.staged && !diff.unstaged && "All staged",
+    dirty && "Unsaved changes are not included",
+    diff.truncated && TRUNCATED,
+    cut && cutNote(lines.length),
+  ].filter(Boolean);
   return (
-    <div className="diff">
-      {(dirty || diff.untracked || diff.truncated || cut || deleted || stagedOnly) && (
-        <p className="documents__note">
-          {diff.untracked && "Not in Git yet: the whole file is new. "}
-          {deleted && "The file was deleted: this is the content it had in the last commit. "}
-          {stagedOnly && "The whole change is staged. "}
-          {dirty && "Unsaved changes are not included: this is the file on disk. "}
-          {diff.truncated && "The change is larger than 2 MB and is cut. "}
-          {cut && cutNote(lines.length)}
-        </p>
-      )}
+    <div className={inPage ? undefined : "diff"} data-view-scrolls={inPage ? undefined : ""}>
+      {notes.length > 0 && <p className="documents__note">{notes.join(" · ")}</p>}
       <DiffLines
         lines={lines}
         label={`Changes in ${path}`}
         empty={diff.untracked ? NONE.all : NONE[scope]}
         onOpenLine={onOpenLine}
+        copying={copy && { path, copy, notify }}
+        comment={
+          comment && agent.abilities.told
+            ? {
+                agent: agent.name,
+                add: (line) =>
+                  comment(projectId, { ...line, path, was: null, of: { kind: "changes", scope } }),
+              }
+            : undefined
+        }
         tools={
           both && (
             <div className="diff__scopes" role="group" aria-label="Which changes">
               {SCOPES.map((s) => (
-                <button
+                <Button
+                  kind="quiet"
                   key={s.scope}
-                  type="button"
-                  title={s.title}
                   aria-pressed={scope === s.scope}
                   onClick={() => setScope(s.scope)}
                 >
                   {s.label}
-                </button>
+                </Button>
               ))}
             </div>
           )
@@ -286,42 +329,62 @@ export function DiffView({
   );
 }
 
-/** The note for a diff of `count` lines, more than are drawn. */
-export const cutNote = (count: number): string =>
-  `The change has ${count.toLocaleString("en")} lines: the first ${MAX_DIFF_LINES.toLocaleString("en")} are shown.`;
+export const TRUNCATED = "Cut at 2 MB";
 
-export interface DiffLinesProps {
-  /** The unified diff's lines (hunk headers and their lines; file headers and Git's meta lines may be among them). */
+export const cutNote = (count: number): string =>
+  `First ${MAX_DIFF_LINES.toLocaleString("en")} of ${count.toLocaleString("en")} lines`;
+
+const partNote = (shown: number, all: number): string =>
+  `${shown.toLocaleString("en")} of ${all.toLocaleString("en")} lines shown`;
+
+interface ChosenLines {
+  from: number;
+  to: number;
+  /** What is selected of them. */
+  text: string;
+}
+
+interface DiffLinesProps {
   lines: readonly string[];
-  /** The list's accessible name. */
   label: string;
-  /** Shown when there are no lines. */
   empty: string;
-  /** Opens the new version at a line (1-based); absent: lines open nothing. */
+  /** 1-based, in the new version; absent: lines open nothing. */
   onOpenLine?(line: number): void;
-  /** Controls shown first in the bar (Git's "All / Unstaged / Staged"). */
+  /** The file in the project, for "Copy path:line"; without it the lines have no menu. */
+  copying?: {
+    path: string;
+    copy(text: string): Promise<void>;
+    notify?(text: string, level?: NoticeLevel): void;
+  };
+  /** In the lines' menu, which `copying` gives them. */
+  comment?: { agent: string; add(line: CommentLine): void };
   tools?: ReactNode;
 }
 
-/**
- * The lines of a unified diff, keyboard-navigable (T-INV-34): the gutter with old and new numbers, the current line
- * (arrows, Page Up / Down, Home / End), N / P and the bar's buttons for the next / previous change; Enter, a click on
- * the gutter or a double click opens the new version at the line. Git's change (DiffView) and the comparison of a
- * document with the disk (CompareView, T-INV-65) both draw it.
- */
-export function DiffLines({ lines, label, empty, onOpenLine, tools }: DiffLinesProps) {
-  // The current line (an index into the shown lines): the arrows move it, Enter opens it.
+export function DiffLines({
+  lines,
+  label,
+  empty,
+  onOpenLine,
+  copying,
+  comment,
+  tools,
+}: DiffLinesProps) {
   const [current, setCurrent] = useState<number | null>(null);
   const ids = useId();
+  const pre = useRef<HTMLPreElement>(null);
   const shown = useMemo(() => lines.slice(0, MAX_DIFF_LINES), [lines]);
   const rows = useMemo(() => diffRows(shown), [shown]);
   const starts = useMemo(() => changeStarts(rows), [rows]);
+  const drawn = useMemo(() => rows.flatMap((r, i) => (isDrawn(r) ? [i] : [])), [rows]);
+  const [parts, setParts] = useState(1);
+  const count = Math.min(parts * DIFF_PART, drawn.length);
   // A shorter diff read again keeps the current line inside it.
-  const at = current !== null && current < rows.length ? current : null;
+  const at = current !== null && isDrawn(rows[current]) ? current : null;
   const lineId = (i: number) => `${ids}-line-${i}`;
   useEffect(() => {
     if (at === null) return;
-    document.getElementById(`${ids}-line-${at}`)?.scrollIntoView?.({ block: "nearest" });
+    document.getElementById(`${ids}-line-${at}`)?.scrollIntoView({ block: "nearest" });
   }, [at, ids]);
   const open = (i: number | null | undefined) => {
     const target = i === null || i === undefined ? null : rows[i]?.target;
@@ -330,18 +393,81 @@ export function DiffLines({ lines, label, empty, onOpenLine, tools }: DiffLinesP
   const next = (from: number | null) => starts.find((s) => from === null || s > from);
   const previous = (from: number | null) =>
     [...starts].reverse().find((s) => from === null || s < from);
-  const go = (i: number | undefined) => i !== undefined && setCurrent(i);
+  const go = (i: number | undefined) => {
+    if (i === undefined) return;
+    setCurrent(i);
+    const upTo = Math.ceil((drawn.indexOf(i) + 1) / DIFF_PART);
+    setParts((p) => Math.max(p, upTo));
+  };
+  const showMore = () => {
+    const now = Math.min(count + DIFF_PART, drawn.length);
+    setParts(parts + 1);
+    announce(partNote(now, drawn.length));
+    // The button goes with the last part.
+    if (now === drawn.length) pre.current?.focus();
+  };
+  /** From a button, which keeps the focus. */
+  const goToChange = (i: number | undefined) => {
+    if (i === undefined) return;
+    go(i);
+    const row = rows[i];
+    announce(
+      `Change ${starts.indexOf(i) + 1} of ${starts.length}, line ${row?.new ?? row?.old ?? ""}`,
+    );
+  };
+  const { menu, open: openMenu, close: closeMenu } = useRowMenu<ChosenLines>();
+  /** The chosen lines when `i` is one of them, else that line. */
+  const showMenu = (pre: HTMLElement, i: number, x: number, y: number) => {
+    const chosen = selectedLines(pre);
+    const inside = chosen !== null && i >= chosen[0] && i <= chosen[1];
+    setCurrent(i);
+    const [from, to] = inside ? chosen : [i, i];
+    openMenu({ from, to, text: inside ? String(window.getSelection()) : "" }, x, y, pre);
+  };
+  const menuOf = ({ from, to, text }: ChosenLines): { heading?: string; items: MenuItem[] } => {
+    if (!copying) return { items: [] };
+    const numbers = lineNumbers(rows, from, to);
+    const place = `${shownPath(copying.path)}:${numbers}`;
+    const line = from === to ? rows[from]?.target : null;
+    const items: MenuItem[] = [
+      {
+        label: "Copy path:line",
+        disabled: numbers === null,
+        onSelect: () => copyWithNotice(copying, `${exactPath(copying.path)}:${numbers}`, place),
+      },
+    ];
+    if (text !== "")
+      items.push({ label: "Copy", onSelect: () => copyWithNotice(copying, text, "the text") });
+    if (onOpenLine && line)
+      items.push({ label: `Open at line ${line}`, onSelect: () => onOpenLine(line) });
+    if (comment) {
+      const commented = commentLines(shown, rows, from, to);
+      items.push({
+        label: `Comment for ${comment.agent}…`,
+        disabled: commented === null,
+        onSelect: () => commented && comment.add(commented),
+      });
+    }
+    return { heading: numbers === null ? undefined : place, items };
+  };
   const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
-    if (e.altKey || e.ctrlKey || e.metaKey || rows.length === 0) return;
-    const last = rows.length - 1;
+    if (e.altKey || e.ctrlKey || e.metaKey || drawn.length === 0) return;
+    if (copying && at !== null && isMenuKey(e)) {
+      e.preventDefault();
+      const line = document.getElementById(lineId(at))?.getBoundingClientRect();
+      showMenu(e.currentTarget, at, line?.left ?? 0, line?.bottom ?? 0);
+      return;
+    }
+    const here = at === null ? 0 : drawn.indexOf(at);
+    const by = (step: number) => drawn[Math.max(0, Math.min(drawn.length - 1, here + step))];
     const page = 20;
     const moves: Record<string, () => number | undefined> = {
-      ArrowDown: () => (at === null ? 0 : Math.min(last, at + 1)),
-      ArrowUp: () => (at === null ? 0 : Math.max(0, at - 1)),
-      PageDown: () => Math.min(last, (at ?? 0) + page),
-      PageUp: () => Math.max(0, (at ?? 0) - page),
-      Home: () => 0,
-      End: () => last,
+      ArrowDown: () => by(at === null ? 0 : 1),
+      ArrowUp: () => by(-1),
+      PageDown: () => by(page),
+      PageUp: () => by(-page),
+      Home: () => drawn[0],
+      End: () => drawn.at(-1),
       n: () => next(at),
       p: () => previous(at),
     };
@@ -357,7 +483,6 @@ export function DiffLines({ lines, label, empty, onOpenLine, tools }: DiffLinesP
     go(move());
   };
   const target = at === null ? null : (rows[at]?.target ?? null);
-  // Digits of the largest line number shown: both columns are that wide.
   const width = Math.max(
     3,
     String(rows.reduce((m, r) => Math.max(m, r.old ?? 0, r.new ?? 0), 0)).length,
@@ -372,47 +497,59 @@ export function DiffLines({ lines, label, empty, onOpenLine, tools }: DiffLinesP
               <span className="documents__format-note">
                 {starts.length === 1 ? "1 change" : `${starts.length} changes`}
               </span>
-              <button
-                type="button"
-                title="Previous change (P)"
-                onClick={() => go(previous(at) ?? starts[starts.length - 1])}
-              >
-                Previous change
-              </button>
-              <button
-                type="button"
-                title="Next change (N)"
-                onClick={() => go(next(at) ?? starts[0])}
-              >
-                Next change
-              </button>
+              {starts.length > 1 && (
+                <>
+                  <Button
+                    title="Previous change (P)"
+                    onClick={() => goToChange(previous(at) ?? starts[starts.length - 1])}
+                  >
+                    Previous change
+                  </Button>
+                  <Button title="Next change (N)" onClick={() => goToChange(next(at) ?? starts[0])}>
+                    Next change
+                  </Button>
+                </>
+              )}
               {onOpenLine && (
-                <button
-                  type="button"
+                <Button
                   disabled={target === null}
-                  title="Open the file at the current line (Enter, or a double click on a line)"
+                  title="Open at line (Enter)"
                   onClick={() => open(at)}
                 >
                   {target === null ? "Open at line" : `Open at line ${target}`}
-                </button>
+                </Button>
+              )}
+              {comment && (
+                <Button
+                  disabled={at === null || commentLines(shown, rows, at, at) === null}
+                  title={`Comment for ${comment.agent}, on this line or the selected ones`}
+                  onClick={() => {
+                    const [from, to] = (pre.current && selectedLines(pre.current)) ?? [at!, at!];
+                    const commented = commentLines(shown, rows, from, to);
+                    if (commented) comment.add(commented);
+                  }}
+                >
+                  Comment…
+                </Button>
               )}
             </>
           )}
         </div>
       )}
-      {lines.length === 0 ? (
+      {drawn.length === 0 ? (
         <p className="documents__note">{empty}</p>
       ) : (
         <pre
+          ref={pre}
           className="diff__text"
+          data-view-place="keys"
           role="listbox"
           tabIndex={0}
           aria-label={label}
           aria-activedescendant={at === null ? undefined : lineId(at)}
           onKeyDown={onKeyDown}
-          onFocus={() => at === null && setCurrent(starts[0] ?? 0)}
-          // One handler for every line (20 000 lines): a click makes a line current, a click on its number or a
-          // double click opens the file there.
+          onFocus={() => at === null && go(starts[0] ?? drawn[0])}
+          // One handler for every line (20 000 lines).
           onClick={(e) => {
             const i = lineIndex(e.target);
             if (i === null) return;
@@ -420,13 +557,19 @@ export function DiffLines({ lines, label, empty, onOpenLine, tools }: DiffLinesP
             if ((e.target as Element).closest(".diff__gutter--opens")) open(i);
           }}
           onDoubleClick={(e) => open(lineIndex(e.target))}
+          onContextMenu={(e) => {
+            const i = lineIndex(e.target);
+            if (!copying || i === null) return;
+            e.preventDefault();
+            showMenu(e.currentTarget, i, e.clientX, e.clientY);
+          }}
         >
-          {shown.map((line, i) => (
+          {drawn.slice(0, count).map((i) => (
             <DiffLine
               key={i}
               index={i}
               id={i === at ? lineId(i) : undefined}
-              line={line}
+              line={shown[i]!}
               row={rows[i]!}
               width={width}
               opens={onOpenLine !== undefined}
@@ -434,6 +577,22 @@ export function DiffLines({ lines, label, empty, onOpenLine, tools }: DiffLinesP
             />
           ))}
         </pre>
+      )}
+      {count < drawn.length && (
+        <div className="diff__more">
+          {partNote(count, drawn.length)}
+          <Button onClick={showMore}>Show more</Button>
+        </div>
+      )}
+      {menu && (
+        <ContextMenu
+          x={menu.x}
+          y={menu.y}
+          label="Diff"
+          back={menu.back}
+          onClose={closeMenu}
+          {...menuOf(menu.item)}
+        />
       )}
     </>
   );

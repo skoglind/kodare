@@ -1,6 +1,5 @@
 # Makes an SSL.com code-signing certificate held in SSL.com's eSigner cloud HSM usable for signtool on a Windows CI
-# runner, through SSL.com's eSigner CKA (TASK-000132, DEC-000058: the owner signs as an individual, so an
-# Individual Validated certificate on eSigner; Microsoft Artifact Signing takes no individuals in the EU):
+# runner, through SSL.com's eSigner CKA:
 #
 #   pwsh build/windows-esigner.ps1 load      install eSigner CKA, log in, load the certificate into Cert:\CurrentUser\My
 #                                            and write KODARE_SIGN_THUMBPRINT to GITHUB_ENV (build/windows-sign.ps1's
@@ -9,7 +8,7 @@
 #
 # load reads ES_USERNAME, ES_PASSWORD and ES_TOTP_SECRET (the eSigner account and its TOTP secret: secrets of the
 # environment `release`, never printed). eSigner CKA is SSL.com's release from GitHub, pinned by version and SHA-256.
-# Steps from SSL.com's "How to integrate eSigner CKA with CI/CD tools" (updated 2026-01-16).
+# Steps from SSL.com's "How to integrate eSigner CKA with CI/CD tools".
 param([Parameter(Mandatory = $true)][ValidateSet("load", "unload")][string]$Action)
 $ErrorActionPreference = "Stop"
 $version = "1.1.2"

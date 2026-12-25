@@ -1,25 +1,14 @@
-// The AppStream MetaInfo of the RPM, the .deb, the AppImage, the Flatpak and the snap (T-PUB-07g, PLAT-07): fills in
-// the template src-tauri/desktop/app.kodare.Kodare.metainfo.xml for one version.
+// The AppStream MetaInfo of the RPM, the .deb and the AppImage: fills in the template
+// src-tauri/desktop/app.kodare.Kodare.metainfo.xml for one version.
 //
 //   node build/metainfo.ts [--version <v>] [--date <YYYY-MM-DD>] [--desktop-id <file>.desktop] <out file>
 //
-// --desktop-id names the package's desktop entry as the launchable instead of the template's
-// (app.kodare.Kodare.desktop, which the RPM and the .deb install): the Flatpak's build runs this with its own entry
-// (flatpak/app.kodare.Kodare.yml, so `flatpak info` shows the version that was built; TASK-000127), the snap's with
-// kodare.desktop (snap/snapcraft.yaml, TASK-000130).
-//
-// <v> is the package version (26.4.373; default: build/version.sh). The screenshot is docs/images/overview.png at the
-// release's tag (https://raw.githubusercontent.com/skoglind/kodare/v<v>/docs/images/overview.png): the tag is made
-// from the commit this runs on, so the picture is there when the file is. The releases are written from CHANGELOG.md,
-// newest first: this version (its own section `## <display version> … (…, <date>)`, as the release runbook renames
-// "Unreleased" before a release; without one — a test-* tag, a local build — the "Unreleased" section, dated --date,
-// default the commit's date in UTC), then every earlier version section with its date. A section's Markdown becomes
-// AppStream's description markup: paragraphs, its `###` headings as emphasised paragraphs, its bullets as one list
-// each, `code` as <code>, **bold** as <em>, links as their text.
-//
-// build/release.sh writes the file into every package (/usr/share/metainfo/app.kodare.Kodare.metainfo.xml);
-// build/metainfo-check.sh validates it with appstreamcli, locally and in CI (tests/metainfo.test.ts covers the rest).
-// Runs with Node.js 22.18 or newer as it is (type stripping), with no dependencies.
+// --desktop-id names the package's desktop entry as the launchable instead of the template's (the AppImage's is
+// Kodare.desktop). <v> is the package version (26.4.373; default: build/version.sh); the screenshot is
+// docs/images/overview.png at the release's tag. The releases are written from CHANGELOG.md, newest first: this version
+// (without a section of its own, as for a test-* tag or a local build, the "Unreleased" one, dated --date, default the
+// commit's date in UTC), then every earlier one. AppStream has no headings: a section's `###` headings become emphasised
+// paragraphs. Runs with Node.js 22.18 or newer as it is (type stripping), with no dependencies.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -29,12 +18,12 @@ export const TEMPLATE = "src-tauri/desktop/app.kodare.Kodare.metainfo.xml";
 export const SCREENSHOT = "docs/images/overview.png";
 const RELEASES_URL = "https://github.com/skoglind/kodare/releases/tag/v";
 
-export interface ChangelogSection {
-  /** The package version (26.4.373) of a version section; null for "Unreleased". */
+interface ChangelogSection {
+  /** Such as 26.4.373; null for "Unreleased". */
   version: string | null;
-  /** The release date in the heading (YYYY-MM-DD); null when it has none. */
+  /** YYYY-MM-DD; null when the heading has none. */
   date: string | null;
-  /** The Markdown below the heading. */
+  /** Markdown. */
   body: string;
 }
 
@@ -47,7 +36,9 @@ export interface Release {
 const VERSION = /^\d{1,6}\.\d{1,6}\.\d{1,6}$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
-/** The `## ` sections of CHANGELOG.md: "Unreleased" and the version headings (`## 26.4.0373 … (beta, 2026-11-28)`). */
+/**
+ * The `## ` sections: "Unreleased" and the version headings (`## 26.4.0373 … (beta, 2026-11-28)`).
+ */
 export function parseChangelog(markdown: string): ChangelogSection[] {
   const sections: ChangelogSection[] = [];
   let current: { heading: string; lines: string[] } | null = null;
@@ -74,7 +65,7 @@ export function parseChangelog(markdown: string): ChangelogSection[] {
   return sections;
 }
 
-/** Compares two package versions numerically (26.4.99 < 26.4.373). */
+/** Numerically (26.4.99 < 26.4.373). */
 export function compareVersions(a: string, b: string): number {
   const pa = a.split(".").map(Number);
   const pb = b.split(".").map(Number);
@@ -82,7 +73,7 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-/** The releases for <version>, newest first (see the top). */
+/** Newest first. */
 export function releasesFor(changelog: string, version: string, date: string): Release[] {
   if (!VERSION.test(version)) throw new Error(`'${version}' is not a package version (26.4.373)`);
   if (!DATE.test(date)) throw new Error(`'${date}' is not a date (YYYY-MM-DD)`);
@@ -110,7 +101,8 @@ const escapeXml = (s: string) =>
 
 /** One line of Markdown as AppStream inline markup (text, <code>, <em>). */
 export function inline(text: string): string {
-  // Links become their text and autolinks their address, before code spans are split off (a link text can hold one).
+  // Links become their text and autolinks their address, before code spans are split off: a link
+  // text can hold one.
   const plain = text
     .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, "$1")
     .replace(/<(https?:\/\/[^>\s]+)>/g, "$1")
@@ -126,7 +118,7 @@ export function inline(text: string): string {
     .join("");
 }
 
-/** A CHANGELOG section's Markdown as AppStream description markup (<p>, <ul>/<li>), one element per line. */
+/** A section's Markdown as <p> and <ul>/<li>, one element per line. */
 export function descriptionMarkup(markdown: string): string[] {
   const out: string[] = [];
   let para: string[] = [];
@@ -173,8 +165,8 @@ export function descriptionMarkup(markdown: string): string[] {
   return out;
 }
 
-/** The <release> elements, indented for the template's <releases>. */
-export function releasesXml(releases: Release[], indent = "    "): string {
+/** Indented for the template's <releases>. */
+function releasesXml(releases: Release[], indent = "    "): string {
   const lines: string[] = [];
   for (const r of releases) {
     const description = descriptionMarkup(r.body);
@@ -189,7 +181,7 @@ export function releasesXml(releases: Release[], indent = "    "): string {
 const LAUNCHABLE = /<launchable type="desktop-id">[^<]*<\/launchable>/g;
 const DESKTOP_ID = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.desktop$/;
 
-/** The template filled in for <version>: the screenshot's tag and the releases; `desktopId` replaces the launchable. */
+/** `desktopId` replaces the template's launchable. */
 export function renderMetainfo(
   template: string,
   changelog: string,
@@ -215,7 +207,7 @@ export function renderMetainfo(
     .replace("{{releases}}", releasesXml(releasesFor(changelog, version, date)));
 }
 
-/** The commit's date in UTC (YYYY-MM-DD); today's outside a git checkout. */
+/** In UTC (YYYY-MM-DD); today's outside a git checkout. */
 function commitDate(root: string): string {
   try {
     const d = execFileSync(

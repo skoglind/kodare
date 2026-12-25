@@ -1,9 +1,5 @@
-// Inline Git blame in the editor (user request 2026-11-27, D-097): the line with the caret ends with who last changed
-// it, when and the commit's subject, in dimmed text set off to the right. A click on it, or Ctrl+Alt+B, opens the
-// commit's document (T-INV-35, WA-08); `documents.inlineBlame` turns it off (the caller then sets no blame).
-//
-// The blame is of the file on disk. Edits after it was read move it with the text: lines an edit touched read
-// "Uncommitted change" until the file is saved and read again.
+// The blame is of the file on disk; edits after it was read move it with the text.
+import { keyText } from "../../state/shortcuts";
 import {
   ChangeSet,
   StateEffect,
@@ -15,9 +11,11 @@ import {
 } from "@codemirror/state";
 import { Decoration, EditorView, WidgetType, keymap, type DecorationSet } from "@codemirror/view";
 import type { BlameCommit } from "../../ipc/types";
-import { visible } from "../../widgets/git/visible";
+import { visible } from "../../text/visible";
+import { stampText } from "../../text/stamp";
+import { ageText } from "../common/age";
 
-/** A file's blame, as `git_blame` returns it, and the text (with "\n" breaks) it was read for. */
+/** `text` (with "\n" breaks) is what the blame was read for. */
 export interface BlameData {
   commits: BlameCommit[];
   /** Per line, an index into `commits`. */
@@ -31,17 +29,13 @@ interface BlameState {
   lines: number[];
 }
 
-/** Sets (or clears, with null) the blame; `text` is mapped onto the editor's current text. */
 export const setBlame = StateEffect.define<BlameData | null>();
 
 const EDITED = -1;
 /** A line Git has no entry for (the empty line after a final line break). */
 const NONE = -2;
 
-/**
- * The per-line entries after `changes` (made to `before`, giving `after`): lines outside every change keep their
- * entry, the lines a change wrote into are EDITED.
- */
+/** Lines outside every change keep their entry; the lines a change wrote into are EDITED. */
 export function mapLines(
   lines: number[],
   before: Text,
@@ -55,7 +49,8 @@ export function mapLines(
     const newStart = after.lineAt(fromB).number;
     const lastOld = before.lineAt(toA);
     const lastNew = after.lineAt(toB);
-    // A change that ends where a line starts (a whole line inserted or deleted) leaves that line as it was.
+    // A change that ends where a line starts (a whole line inserted or deleted) leaves that line as
+    // it was.
     const whole = toA === lastOld.from && toB === lastNew.from;
     const oldEnd = lastOld.number - (whole ? 1 : 0);
     const newEnd = lastNew.number - (whole ? 1 : 0);
@@ -68,7 +63,6 @@ export function mapLines(
   return out;
 }
 
-/** The blame read for `data.text`, placed on the editor's `doc`. */
 function place(data: BlameData, doc: Text): BlameState | null {
   if (data.lines.length === 0) return null;
   const a = data.text;
@@ -107,27 +101,8 @@ const field = StateField.define<BlameState | null>({
   },
 });
 
-/** "just now", "5 minutes ago", "3 days ago", "2 months ago", "4 years ago". */
-export function since(seconds: number, nowMs: number): string {
-  const s = Math.max(0, Math.floor(nowMs / 1000 - seconds));
-  const units: [number, string][] = [
-    [365 * 86_400, "year"],
-    [30 * 86_400, "month"],
-    [7 * 86_400, "week"],
-    [86_400, "day"],
-    [3_600, "hour"],
-    [60, "minute"],
-  ];
-  for (const [size, name] of units) {
-    const n = Math.floor(s / size);
-    if (n >= 1) return `${n} ${name}${n === 1 ? "" : "s"} ago`;
-  }
-  return "just now";
-}
-
-/** The text shown after the caret's line, its tooltip and the commit (null for an uncommitted line); null when the
- * line has no blame. */
-export function blameText(
+/** Null when the line has no blame. */
+function blameText(
   state: BlameState,
   line: number,
   nowMs: number,
@@ -137,18 +112,17 @@ export function blameText(
   const c = i === EDITED ? null : state.commits[i];
   if (!c || c.uncommitted || c.hash === "")
     return { text: "Uncommitted change", title: "Not committed yet", hash: null };
-  // Git data: shown with hidden characters made visible (F-M13-S-09).
+  // Git data: shown with hidden characters made visible.
   const author = visible(c.author);
   const summary = visible(c.summary);
-  const date = new Date(c.time * 1000).toLocaleString();
+  const date = stampText(c.time * 1000);
   return {
-    text: `${author}, ${since(c.time, nowMs)} · ${summary}`,
+    text: `${author}, ${ageText(Math.max(0, nowMs - c.time * 1000))} · ${summary}`,
     title: `${c.hash} · ${author} · ${date}\n${summary}`,
     hash: c.hash,
   };
 }
 
-/** The commit of the caret's line, when it has one. */
 function caretCommit(state: EditorState): string | null {
   const blame = state.field(field, false);
   if (!blame) return null;
@@ -177,7 +151,7 @@ class BlameWidget extends WidgetType {
     const { hash, open } = this;
     if (hash !== null && open) {
       span.classList.add("cm-inline-blame--link");
-      span.title = `${this.title}\nClick to open the commit (Ctrl+Alt+B)`;
+      span.title = `${this.title}\nClick to open the commit (${keyText("Mod+Alt+B")})`;
       span.addEventListener("click", (e) => {
         e.preventDefault();
         open(hash);
@@ -213,7 +187,6 @@ const theme = EditorView.baseTheme({
   ".cm-inline-blame": {
     marginLeft: "4em",
     color: "var(--muted)",
-    opacity: "0.75",
     fontStyle: "italic",
     whiteSpace: "pre",
     userSelect: "none",
@@ -223,13 +196,11 @@ const theme = EditorView.baseTheme({
   },
   ".cm-inline-blame--link:hover": {
     color: "var(--link)",
-    opacity: "1",
     textDecoration: "underline",
   },
 });
 
-/** The extension: the blame field and the caret line's text; with `open`, a click on the text and Ctrl+Alt+B open the
- * line's commit (T-INV-35, WA-08). `now` is for tests. */
+/** `now` is for tests. */
 export function inlineBlame(
   now: () => number = Date.now,
   open?: (hash: string) => void,

@@ -1,153 +1,23 @@
-// Settings › Project › Advanced › Where each value comes from (Q2, D-132, D-137, D-147; TASK-000112): which of the project's shareable settings
-// come from `.kodare/config.json` (committed, shared with everyone who clones the project) and which from this
-// machine's `.kodare/settings.json`, and the offer to move shareable values from the local file into config.json (never
-// moved silently). Read order: global < config.json < settings.json. What goes to Git is the step "Share in Git" of
-// Kodare in this project (TASK-000111, ShareStep below): in the Kodare layout (TASK-000078, the AI workspace is
-// `.kodare/`) nothing of `.kodare/` is in Git until the user ticks it, `config.json` among the items; in the older
-// layout, the `config.json` exception to `.kodare/.gitignore`, shown as a preview and written only on the user's click.
-import { Fragment, useRef, useState } from "react";
-import { focusAfterDialog } from "../Dialog";
+// In the Kodare layout nothing of `.kodare/` is in Git until the user ticks it; in the older
+// layout, the `config.json` exception to `.kodare/.gitignore` is written after its preview.
+import { useId, useState } from "react";
 import { useStore } from "zustand";
 import { toIpcError } from "../../ipc/errors";
-import type {
-  LayoutShareStatus,
-  ProjectSource,
-  ShareableSetting,
-  SharedConfig,
-} from "../../ipc/types";
-import { SHAREABLE_SETTINGS } from "../../ipc/types";
-import { visible } from "../../widgets/git/visible";
-import { DialogButton, DialogCard } from "../common/DialogCard";
-import { Note, Sub } from "./GeneralSettings";
+import type { LayoutShareStatus, SharedConfig } from "../../ipc/types";
+import { visible } from "../../text/visible";
+import { Button } from "../common/Button";
+import { BlockPreview } from "../integration/BlockPreview";
 import type { ProjectSettingsServices } from "./ProjectSettings";
 import { Step } from "./Step";
 import { useStatusNote } from "./statusNote";
+import { StatusLine } from "./StatusLine";
 
-/** How each shareable key is named in the list. */
-export const SHAREABLE_LABELS: Record<ShareableSetting, string> = {
-  "jira.url": "Jira site",
-  "jira.projects": "Jira project keys",
-  "jira.jql": "Jira search (JQL)",
-  "workspace.widgets": "Widgets and their order",
-  "aiWorkspace.directory": "AI workspace folder (inside the project)",
-  "explorer.exclude": "Excluded files",
-  "documents.indentWith": "Indent with (tabs or spaces)",
-  "documents.tabWidth": "Tab width",
-};
-
-/** Shareable keys a Global control also sets (TASK-000103): not set in the project, the global setting applies. */
-const GLOBAL_DEFAULT: ReadonlySet<ShareableSetting> = new Set<ShareableSetting>([
-  "documents.indentWith",
-  "documents.tabWidth",
-]);
-
-/** Where a value comes from, as the list says it. Not set in the project: the default — no Global control sets the
- * Jira site, keys or search, the widgets or the AI workspace folder (DEC-000051); the excluded files add to the global
- * list, which applies either way; the indentation (TASK-000103) is the global setting's. */
-export function sourceText(source: ProjectSource | undefined, globalDefault = false): string {
-  return source === "shared"
-    ? "Shared: .kodare/config.json"
-    : source === "local"
-      ? "This machine: .kodare/settings.json"
-      : globalDefault
-        ? "Not set in the project: the global setting"
-        : "Not set in the project: the default";
-}
-
-export function SharedConfigSection({
-  projectId,
-  services,
-}: {
-  projectId: string;
-  services: ProjectSettingsServices;
-}) {
-  const shared = useStore(services.store, (s) => s.byProject[projectId]?.shared ?? null);
-  const [busy, setBusy] = useState(false);
-  const [note, setNote] = useStatusNote<{ error: boolean; text: string }>();
-  if (!shared) return null;
-  const share = services.share;
-  const layout = shared.layout;
-  const baseline = () => services.store.getState().byProject[projectId]?.version ?? null;
-  const move = () => {
-    if (!share) return;
-    setBusy(true);
-    setNote(null);
-    share(projectId, shared.movable, baseline())
-      .then(
-        () => setNote({ error: false, text: "Moved to .kodare/config.json." }),
-        (e: unknown) => setNote({ error: true, text: refusal(e) }),
-      )
-      .finally(() => setBusy(false));
-  };
-  return (
-    <Sub
-      id="settings-project-shared"
-      title="Where each value comes from"
-      more={
-        "Everything else — the e-mail, tokens, absolute paths and folders outside the project — stays on this " +
-        "machine in .kodare/settings.json, which wins over config.json."
-      }
-    >
-      <p className="settings__note">
-        The Jira site and keys, the widgets, an AI workspace folder inside the project, the excluded
-        files and the indentation are kept in <code>.kodare/config.json</code>,{" "}
-        {layout
-          ? "committed when it is shared in Git (Kodare in this project, above)"
-          : "committed with the project"}
-        .
-      </p>
-      {/* TASK-000112: in Settings › Project › Advanced, so the list is no longer folded on its own. */}
-      <dl className="settings__values" aria-label="Where the shared settings come from">
-        {SHAREABLE_SETTINGS.map((key) => (
-          <Fragment key={key}>
-            <dt>{SHAREABLE_LABELS[key]}</dt>
-            <dd>{sourceText(shared.sources[key], GLOBAL_DEFAULT.has(key))}</dd>
-          </Fragment>
-        ))}
-      </dl>
-      {/* The standing state below is a settings row (TASK-000089); sharing in Git is the last step of Kodare in this
-          project (TASK-000111). */}
-      {share && shared.movable.length > 0 && (
-        <div
-          className="settings__row settings__row--attention"
-          role="group"
-          aria-label="Share these settings"
-        >
-          <span className="settings__label">
-            <span className="settings__label-line">On this machine only</span>
-            <span className="settings__hint">
-              {shared.movable.map((k) => SHAREABLE_LABELS[k]).join(", ")}: in{" "}
-              <code>.kodare/settings.json</code>, not shared with the project
-            </span>
-          </span>
-          <span className="settings__control">
-            <DialogButton kind="accent" disabled={busy} onClick={move}>
-              Move to config.json
-            </DialogButton>
-          </span>
-        </div>
-      )}
-      {note && (
-        <p
-          className={`settings__status${note.error ? " settings__status--error" : ""}`}
-          role={note.error ? "alert" : "status"}
-        >
-          {visible(note.text)}
-        </p>
-      )}
-    </Sub>
-  );
-}
-
-/** A refused write as the view says it: a file changed meanwhile is shown as it is now. */
+/** A file changed meanwhile is shown as it is now. */
 function refusal(e: unknown): string {
   const err = toIpcError(e);
-  return err.kind === "Changed"
-    ? `${err.message}. The view now shows the files as they are.`
-    : err.message;
+  return err.kind === "Changed" ? `${err.message}.` : err.message;
 }
 
-/** Whether the project offers a step "Share in Git": what of `.kodare/` (Kodare's layout), or config.json (older). */
 export function hasShareStep(
   services: ProjectSettingsServices,
   shared: SharedConfig | null,
@@ -157,11 +27,8 @@ export function hasShareStep(
 }
 
 /**
- * The step "Share in Git" of Kodare in this project (TASK-000078, TASK-000111, Q2, D-147): in Kodare's layout, each
- * item of `.kodare/` saying whether it goes to Git or stays here, and the button naming how many go ("Share 3 in
- * Git"), which rewrites `.kodare/.gitignore`; in the older layout, the `config.json` exception to `.kodare/.gitignore`,
- * shown as a preview and written only on the user's click. A choice, not a task: folded to its line unless Kodare
- * cannot change the file or Git does not see config.json.
+ * A choice, not a task: folded to its line unless Kodare cannot change the file or Git does not see
+ * config.json.
  */
 export function ShareStep({
   n,
@@ -175,13 +42,8 @@ export function ShareStep({
   const shared = useStore(services.store, (s) => s.byProject[projectId]?.shared ?? null);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useStatusNote<{ error: boolean; text: string }>();
-  /** The .gitignore question is open (modal, asked by the row's button; TASK-000089). */
   const [asking, setAsking] = useState(false);
-  const asker = useRef<HTMLButtonElement>(null);
-  const closeAsk = () => {
-    setAsking(false);
-    focusAfterDialog(() => asker.current);
-  };
+  const closeAsk = () => setAsking(false);
   if (!shared || !hasShareStep(services, shared)) return null;
   const run = (what: () => Promise<void>, done: string) => {
     setBusy(true);
@@ -194,24 +56,17 @@ export function ShareStep({
       .finally(() => setBusy(false));
   };
   const layout = shared.layout;
-  const outcome = note && (
-    <p
-      className={`settings__status${note.error ? " settings__status--error" : ""}`}
-      role={note.error ? "alert" : "status"}
-    >
-      {visible(note.text)}
-    </p>
-  );
+  const outcome = note && <StatusLine note={note} />;
   const props = { n, id: "settings-project-share", title: "Share in Git" };
   if (layout && services.layoutShare) {
     const save = services.layoutShare;
     const sharedNow = layout.items.filter((i) => i.shared);
     const state =
       layout.problem !== null
-        ? "What goes to Git cannot be changed here"
+        ? "Cannot be changed here"
         : sharedNow.length === 0
-          ? "Nothing of .kodare/ goes to Git: everything stays on this machine"
-          : `${sharedNow.length} of ${layout.items.length} go to Git: ${sharedNow.map((i) => i.name).join(", ")}`;
+          ? "Nothing shared"
+          : sharedNow.map((i) => i.name).join(", ");
     return (
       <Step {...props} state={visible(state)} done={layout.problem === null}>
         <LayoutShare
@@ -222,8 +77,8 @@ export function ShareStep({
             run(
               () => save(projectId, names, layout.current),
               names.length === 0
-                ? "Nothing in .kodare/ is shared in Git now."
-                : `Git now sees ${names.join(", ")} in .kodare/.`,
+                ? "Nothing is shared in Git now."
+                : `Shared in Git: ${names.join(", ")}.`,
             )
           }
         />
@@ -235,70 +90,38 @@ export function ShareStep({
   const gitignore = shared.gitignore;
   const state =
     gitignore.state === "shared"
-      ? "Git sees .kodare/config.json: the shared settings are committed with the project"
+      ? "config.json"
       : gitignore.state === "offer"
-        ? "Git does not see .kodare/config.json"
-        : "config.json cannot be shared from here";
+        ? "config.json is not shared"
+        : "Cannot be changed here";
   return (
     <Step {...props} state={state} done={gitignore.state === "shared"}>
       {gitignore.state === "offer" && (
-        <div className="settings__row" role="group" aria-label="Git and config.json">
-          <span className="settings__label">
-            <span className="settings__label-line">config.json stays here</span>
-            <span className="settings__hint">
-              <code>.kodare/.gitignore</code> hides it, so the shared settings are not committed
-            </span>
-          </span>
-          <span className="settings__control">
-            <DialogButton
-              ref={asker}
-              kind="accent"
-              disabled={busy || asking}
-              onClick={() => setAsking(true)}
-            >
-              Let Git see it…
-            </DialogButton>
-          </span>
+        <div className="settings__actions">
+          <Button busy={busy} disabled={asking} onClick={() => setAsking(true)}>
+            Share config.json…
+          </Button>
         </div>
       )}
       {gitignore.state === "offer" && asking && (
-        <DialogCard
-          modal
-          tone="info"
-          title="Let Git see .kodare/config.json?"
-          onEscape={closeAsk}
-          actions={
+        <BlockPreview
+          title="Share .kodare/config.json in Git?"
+          intro={
             <>
-              <DialogButton
-                kind="accent"
-                disabled={busy}
-                onClick={() => {
-                  closeAsk();
-                  run(
-                    () => gitignoreShare(projectId, gitignore.current),
-                    "Git now sees .kodare/config.json.",
-                  );
-                }}
-              >
-                Change .gitignore
-              </DialogButton>
-              <DialogButton disabled={busy} onClick={closeAsk}>
-                Cancel
-              </DialogButton>
+              Kodare {gitignore.current === null ? "creates" : "changes"}{" "}
+              <code>.kodare/.gitignore</code>.
             </>
           }
-        >
-          <p>
-            Kodare adds an exception for <code>config.json</code> to <code>.kodare/.gitignore</code>
-            ; nothing else in <code>.kodare/</code> changes.
-          </p>
-          <div className="settings__preview" aria-label="The change to .kodare/.gitignore">
-            <p className="settings__note">Now:</p>
-            <pre>{gitignore.current === null ? "(no file)" : visible(gitignore.current)}</pre>
-            <p className="settings__note">After:</p>
-            <pre>{visible(gitignore.proposed)}</pre>
-          </div>
-        </DialogCard>
+          before={gitignore.current}
+          after={gitignore.proposed}
+          confirmLabel="Change .gitignore"
+          busy={busy}
+          onConfirm={() => {
+            closeAsk();
+            run(() => gitignoreShare(projectId, gitignore.current), "Shared in Git: config.json.");
+          }}
+          onCancel={closeAsk}
+        />
       )}
       {gitignore.state === "unavailable" && (
         <p className="settings__note">
@@ -310,20 +133,12 @@ export function ShareStep({
   );
 }
 
-/** What each shareable item of `.kodare/` holds, as the list says it (TASK-000078). */
+/** Where the item's name does not say it. */
 const LAYOUT_HINTS: Record<string, string> = {
-  "KODARE.md": "the working method for Claude",
-  "config.json": "the settings shared with the project",
-  workspace: "requirements, plans and other documents",
-  decisions: "the decisions and their answers",
-  tasks: "the task list",
-  documentation: "the project's documentation for Claude",
-  worklog: "the worklog",
-  changelog: "the changelog",
+  "config.json": "project settings",
+  workspace: "requirements and plans",
 };
 
-/** The Kodare layout's items of `.kodare/`, each saying whether it goes to Git; the button names how many go and
- * rewrites `.kodare/.gitignore` (TASK-000078, DEC-000025, TASK-000111). */
 function LayoutShare({
   status,
   busy,
@@ -333,6 +148,7 @@ function LayoutShare({
   busy: boolean;
   save: (names: string[]) => void;
 }) {
+  const hintId = useId();
   const initial = status.items.filter((i) => i.shared).map((i) => i.name);
   const [chosen, setChosen] = useState<string[]>(initial);
   const changed =
@@ -341,12 +157,6 @@ function LayoutShare({
     setChosen((now) => (on ? [...now, name] : now.filter((n) => n !== name)));
   return (
     <div className="settings__layout-share" role="group" aria-label="Share in Git">
-      <Note
-        about="Share in Git"
-        more="This project uses the Kodare layout: its AI workspace and everything else of Kodare's is in .kodare/, which Git does not see. Kodare writes the exceptions for what you tick into .kodare/.gitignore (your project's own .gitignore is not touched). Memory, worktrees, builds and this machine's settings are never shared."
-      >
-        What of <code>.kodare/</code> the people you share the project with get.
-      </Note>
       {status.problem !== null ? (
         <p className="settings__note">
           Kodare cannot change <code>.kodare/.gitignore</code>: {visible(status.problem)}.
@@ -359,17 +169,17 @@ function LayoutShare({
               <label key={item.name} className="settings__row">
                 <span className="settings__label">
                   <code>{item.folder ? `${item.name}/` : item.name}</code>
-                  <span className="settings__hint">{LAYOUT_HINTS[item.name] ?? ""}</span>
+                  {LAYOUT_HINTS[item.name] && (
+                    <span className="settings__hint" id={`${hintId}-${item.name}`}>
+                      {LAYOUT_HINTS[item.name]}
+                    </span>
+                  )}
                 </span>
                 <span className="settings__control">
-                  <span
-                    className={`settings__share-where${on ? " settings__share-where--git" : ""}`}
-                  >
-                    {on ? "goes to Git" : "stays here"}
-                  </span>
                   <input
                     type="checkbox"
                     aria-label={`Share ${item.name} in Git`}
+                    aria-describedby={LAYOUT_HINTS[item.name] && `${hintId}-${item.name}`}
                     checked={on}
                     disabled={busy}
                     onChange={(e) => toggle(item.name, e.target.checked)}
@@ -378,13 +188,13 @@ function LayoutShare({
               </label>
             );
           })}
-          <DialogButton
-            kind="accent"
-            disabled={busy || !changed}
+          <Button
+            busy={busy}
+            disabled={!changed}
             onClick={() => save(status.items.map((i) => i.name).filter((n) => chosen.includes(n)))}
           >
-            {chosen.length === 0 ? "Share nothing in Git" : `Share ${chosen.length} in Git`}
-          </DialogButton>
+            {chosen.length === 0 ? "Share nothing" : `Share ${chosen.length}`}
+          </Button>
         </>
       )}
     </div>

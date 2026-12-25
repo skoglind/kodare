@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "roots": [
+    "/home/user/code/my-project",
+    "/home/user/code/other"
+  ],
+  "ids": {},
+  "bound": false
+}

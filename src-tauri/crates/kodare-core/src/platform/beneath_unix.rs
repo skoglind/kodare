@@ -1,6 +1,5 @@
-//! The Unix primitives of [`super::beneath`] (Linux and macOS): `openat`, `openat2`, `fstat`, the `*at` calls and
-//! `readdir` over raw descriptors. The resolution itself — the walk that keeps every step beneath the root — is
-//! `beneath`'s, shared with Windows (TASK-000132); moved here unchanged otherwise.
+//! The Unix primitives of [`super::beneath`]; the walk that keeps every step beneath the root is
+//! there.
 
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
@@ -17,20 +16,19 @@ use super::beneath::{Entries, Entry, O_PATH};
 #[cfg(target_os = "linux")]
 const MAX_EAGAIN: u32 = 16;
 
-/// Opens `/` and then `.` beneath it with the flags the module uses.
+/// With the flags the module uses.
 #[cfg(target_os = "linux")]
 pub(super) fn probe_openat2() -> io::Result<()> {
     let root = open_path(Path::new("/"), O_PATH | libc::O_DIRECTORY)?;
     openat2(root.as_fd(), OsStr::new("."), O_PATH | libc::O_DIRECTORY, 0).map(drop)
 }
 
-/// macOS has no `openat2`.
 #[cfg(target_os = "macos")]
 pub(super) fn probe_openat2() -> io::Result<()> {
     Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
-/// The `cwd` pseudo-descriptor, for the absolute side of a rename that leaves the root on purpose (the trash).
+/// For the absolute side of a rename that leaves the root on purpose (the trash).
 pub fn cwd() -> BorrowedFd<'static> {
     // SAFETY: AT_FDCWD is the kernel's name for the working directory, valid for the whole process; it is never
     // closed (a BorrowedFd does not close).
@@ -49,7 +47,7 @@ fn check(rc: libc::c_int) -> io::Result<libc::c_int> {
     }
 }
 
-/// Opens an absolute or working-directory path as it is (the root itself, a dropped item's folder).
+/// As it is, not beneath a root: for the root itself and a dropped item's folder.
 pub fn open_path(path: &Path, flags: libc::c_int) -> io::Result<OwnedFd> {
     let c = cstr(path.as_os_str())?;
     #[cfg(target_os = "macos")]
@@ -62,7 +60,7 @@ pub fn open_path(path: &Path, flags: libc::c_int) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// `openat(dir, name)`: `name` is one component, `.` or (macOS, `O_PATH`) as the walk passes it.
+/// `name` is one component, `.` or (macOS, `O_PATH`) as the walk passes it.
 pub(super) fn openat(
     dir: BorrowedFd,
     name: &OsStr,
@@ -105,7 +103,7 @@ pub(super) fn creates(flags: libc::c_int) -> bool {
     flags & libc::O_CREAT != 0
 }
 
-/// macOS has no `openat2` ([`resolver`] never selects it there; a test forcing it gets `ENOSYS`).
+/// macOS has no `openat2`; only a test forces it.
 #[cfg(target_os = "macos")]
 pub(super) fn openat2(
     _: BorrowedFd,
@@ -159,7 +157,6 @@ pub(super) fn openat2(
     }
 }
 
-/// `fstat` of an open descriptor (also an `O_PATH` one).
 pub fn fstat(fd: BorrowedFd) -> io::Result<libc::stat> {
     // SAFETY: plain data; filled by fstat.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -168,7 +165,7 @@ pub fn fstat(fd: BorrowedFd) -> io::Result<libc::stat> {
     Ok(st)
 }
 
-/// `lstat` of `name` in directory `dir` (a link is described itself).
+/// A link is described itself.
 pub fn lstat_at(dir: BorrowedFd, name: &OsStr) -> io::Result<libc::stat> {
     let c = cstr(name)?;
     // SAFETY: plain data; filled by fstatat.
@@ -185,13 +182,12 @@ pub fn lstat_at(dir: BorrowedFd, name: &OsStr) -> io::Result<libc::stat> {
     Ok(st)
 }
 
-/// Opens `name` in `dir` without following a link there (a child of a directory already held).
+/// Does not follow a link there.
 pub fn open_child(dir: BorrowedFd, name: &OsStr, flags: libc::c_int) -> io::Result<OwnedFd> {
     openat(dir, name, flags | libc::O_NOFOLLOW, 0)
 }
 
-/// Creates file `name` in `dir` exclusively (never through a link), with `flags` (e.g. `O_WRONLY`) and `mode` (the
-/// umask applies).
+/// Exclusively, never through a link. The umask applies to `mode`.
 pub fn create_new(
     dir: BorrowedFd,
     name: &OsStr,
@@ -207,15 +203,13 @@ pub fn create_new(
     .map(File::from)
 }
 
-/// `mkdirat(dir, name, mode)`.
 pub fn mkdir_at(dir: BorrowedFd, name: &OsStr, mode: libc::mode_t) -> io::Result<()> {
     let c = cstr(name)?;
     // SAFETY: valid descriptor and NUL-terminated name.
     check(unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), mode) }).map(drop)
 }
 
-/// Renames `from` in `from_dir` to `to` in `to_dir`; `noreplace` never replaces an existing `to`
-/// (`RENAME_NOREPLACE`; `EINVAL` where the file system lacks it). `to` may be absolute with [`cwd`].
+/// `EINVAL` where the file system lacks `RENAME_NOREPLACE`. `to` may be absolute with [`cwd`].
 pub fn rename_at(
     from_dir: BorrowedFd,
     from: &OsStr,
@@ -242,9 +236,8 @@ pub fn rename_at(
     .map(drop)
 }
 
-/// Makes `to` in `to_dir` a hard link to `from` in `from_dir` (`linkat` without `AT_SYMLINK_FOLLOW`: a link at
-/// `from` is linked itself). Never replaces: an existing `to` — a file, a folder, also a dangling link — is `EEXIST`.
-/// A file system without hard links answers `EPERM`, `EOPNOTSUPP` or `ENOSYS`.
+/// A link at `from` is linked itself. Never replaces: an existing `to`, also a dangling link, is
+/// `EEXIST`. A file system without hard links answers `EPERM`, `EOPNOTSUPP` or `ENOSYS`.
 pub fn link_at(
     from_dir: BorrowedFd,
     from: &OsStr,
@@ -265,7 +258,7 @@ pub fn link_at(
     .map(drop)
 }
 
-/// Removes `name` in `dir`: an empty directory when `is_dir`, else a file or link.
+/// An empty directory when `is_dir`, else a file or link.
 pub fn remove_at(dir: BorrowedFd, name: &OsStr, is_dir: bool) -> io::Result<()> {
     let c = cstr(name)?;
     let flags = if is_dir { libc::AT_REMOVEDIR } else { 0 };
@@ -273,19 +266,19 @@ pub fn remove_at(dir: BorrowedFd, name: &OsStr, is_dir: bool) -> io::Result<()> 
     check(unsafe { libc::unlinkat(dir.as_raw_fd(), c.as_ptr(), flags) }).map(drop)
 }
 
-/// Creates link `name` in `dir` with the text `target`.
 pub fn symlink_at(target: &Path, dir: BorrowedFd, name: &OsStr) -> io::Result<()> {
     let (t, n) = (cstr(target.as_os_str())?, cstr(name)?);
     // SAFETY: valid descriptor and NUL-terminated strings.
     check(unsafe { libc::symlinkat(t.as_ptr(), dir.as_raw_fd(), n.as_ptr()) }).map(drop)
 }
 
-/// The text of link `name` in `dir` (`""` with the link's own `O_PATH` descriptor).
+/// `name` may be `""` with the link's own `O_PATH` descriptor.
 pub fn readlink_at(dir: BorrowedFd, name: &OsStr) -> io::Result<std::path::PathBuf> {
     let c = cstr(name)?;
     let mut buf = vec![0u8; 256];
     loop {
-        // macOS cannot read a link through `readlinkat(fd, "")`: the link's own descriptor (`O_SYMLINK`) is read.
+        // macOS cannot read a link through `readlinkat(fd, "")`: the link's own descriptor
+        // (`O_SYMLINK`) is read.
         #[cfg(target_os = "macos")]
         let n = if name.is_empty() {
             super::beneath_macos::freadlink(dir, &mut buf)
@@ -325,7 +318,6 @@ pub fn readlink_at(dir: BorrowedFd, name: &OsStr) -> io::Result<std::path::PathB
     }
 }
 
-/// The type bits a `d_type` stands for.
 fn kind_of_dtype(d_type: u8) -> Option<libc::mode_t> {
     Some(match d_type {
         libc::DT_DIR => libc::S_IFDIR,
@@ -339,8 +331,7 @@ fn kind_of_dtype(d_type: u8) -> Option<libc::mode_t> {
     })
 }
 
-/// At most `max` entries of directory `dir` (a descriptor opened beneath the root; without `.` and `..`), in the
-/// directory's order, with their types. `stop` is polled every 1024 names (cancellation of a long listing).
+/// Without `.` and `..`, in the directory's order. `stop` is polled every 1024 names.
 pub fn entries(dir: BorrowedFd, max: usize, stop: &dyn Fn() -> bool) -> io::Result<Entries> {
     let fd = openat(dir, OsStr::new("."), libc::O_RDONLY | libc::O_DIRECTORY, 0)?.into_raw_fd();
     // SAFETY: fdopendir takes over `fd` on success (released below by closedir).
@@ -400,7 +391,7 @@ pub fn entries(dir: BorrowedFd, max: usize, stop: &dyn Fn() -> bool) -> io::Resu
     result.map(|()| out)
 }
 
-/// `fsync` of directory `dir` (after a rename in it); errors are the caller's to ignore.
+/// After a rename in it; errors are the caller's to ignore.
 pub fn sync_dir(dir: BorrowedFd) -> io::Result<()> {
     File::from(openat(
         dir,
@@ -411,7 +402,7 @@ pub fn sync_dir(dir: BorrowedFd) -> io::Result<()> {
     .sync_all()
 }
 
-/// `fchmod` of an open (not `O_PATH`) descriptor.
+/// `fd` must not be an `O_PATH` one.
 pub fn fchmod(fd: BorrowedFd, mode: libc::mode_t) -> io::Result<()> {
     // SAFETY: valid descriptor.
     check(unsafe { libc::fchmod(fd.as_raw_fd(), mode) }).map(drop)

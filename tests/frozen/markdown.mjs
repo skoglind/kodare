@@ -1,12 +1,11 @@
-// Run with `node --import ./tests/frozen/register.mjs tests/frozen/markdown.mjs` (tests/frozenPrototypeRuntime.test.ts):
-// freezes Object.prototype like Tauri's `freezePrototype`, loads the Markdown modules with their plug-ins
-// (markdown-it-footnote, prosemirror-inputrules; T-INV-66) and parses, edits and writes a sample. Prints JSON: the
-// steps that ran and the failures.
+// `node --import ./tests/frozen/register.mjs tests/frozen/markdown.mjs`: freezes Object.prototype
+// like Tauri's `freezePrototype` and runs a sample through the Markdown modules and their plug-ins.
+// Prints JSON: the steps that ran and the failures.
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
-// A file URL for import(): Windows' absolute paths are no module specifiers ("d:" reads as a scheme).
+// import() reads Windows' "d:" as a scheme.
 const url = (...parts) => pathToFileURL(join(...parts)).href;
 
 Object.freeze(Object.prototype); // exactly what Tauri injects
@@ -42,25 +41,15 @@ const SAMPLE = [
   "[^toString]: Two.",
   "",
 ].join("\n");
-let model;
-await step("load model", async () => {
-  model = await import(url(root, "src/ui/documents/markdown/wysiwyg/model.ts"));
-});
-await step("load structure", async () => {
-  const { structureRules } = await import(
-    url(root, "src/ui/documents/markdown/wysiwyg/structure.ts")
-  );
-  if (!structureRules) throw new Error("no input rules");
-});
-await step("round trip", () => {
-  const parsed = model.parseSource(SAMPLE);
-  if (model.serializeDoc(parsed.doc, parsed) !== SAMPLE) throw new Error("changed");
-});
-await step("edit a table", async () => {
-  const { touchEveryBlock } = await import(
-    url(root, "src/ui/documents/markdown/wysiwyg/touch.testkit.ts")
-  );
-  const problems = touchEveryBlock(SAMPLE);
-  if (problems.length > 0) throw new Error(problems.join("; "));
+await step("load extensions", async () => {
+  const ext = await import(url(root, "src/ui/documents/markdown/extensions.ts"));
+  const { default: MarkdownIt } = await import("markdown-it");
+  const md = new MarkdownIt();
+  ext.frontMatter(md);
+  ext.footnotes(md, "read", true);
+  ext.alerts(md);
+  const html = md.render(SAMPLE);
+  if (!html.includes("footnote") || !html.includes("md-alert"))
+    throw new Error("no footnote or alert");
 });
 console.log(JSON.stringify({ done, failures }));

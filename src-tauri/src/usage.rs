@@ -1,10 +1,10 @@
-//! `usage_read` (T-M13-03): the statusbar's read of the usage snapshot `kodare statusline` writes.
+//! `usage_read`: the usage an agent has told of its account, for the statusbar.
 
-use crate::statusline::{read_snapshot, snapshot_path, UsageSnapshot};
+use crate::agent::{self, AgentId};
+use crate::statusline::UsageSnapshot;
 
-/// The latest usage snapshot (`usage_read`); null without one.
+/// The agent's latest usage snapshot (`usage_read`); null without one.
 #[tauri::command(async)]
-pub fn usage_read() -> Option<UsageSnapshot> {
-    let runtime = crate::platform::runtime_dir();
-    snapshot_path(runtime.as_deref()).and_then(|p| read_snapshot(&p))
+pub fn usage_read(agent: AgentId) -> Option<UsageSnapshot> {
+    agent::usage(agent, crate::platform::runtime_dir().as_deref())
 }

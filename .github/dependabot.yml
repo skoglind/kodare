@@ -1,42 +1,34 @@
-# Keeps the dependencies current (PR-B-10, T-INV-10). Runs only in the public repository.
-# - GitHub Actions: the workflows pin every action to a full commit SHA with its release in a comment; Dependabot
-#   proposes the new SHA and comment as a pull request.
-# - npm (package.json) and cargo (src-tauri, the Cargo workspace): version updates once a week, minor and patch
-#   releases grouped into one pull request per ecosystem, a major release on its own. Security updates are not
-#   grouped and not scheduled: Dependabot opens one as soon as an advisory affects a locked version (they need
-#   "Dependabot security updates" turned on in the repository's settings). The rule for how fast a security release
-#   of a rendering library is taken: SECURITY.md.
-# - The Rust toolchain pinned in rust-toolchain.toml: the next stable release as a pull request.
+# Security updates only: `open-pull-requests-limit: 0` turns the version updates off and leaves the security updates on
+# (they have a limit of their own). Everything else is raised in one sweep before a release (`npm run deps`; the
+# actions' SHAs and rust-toolchain.toml with it). Runs only in the public repository.
+# - A security update is a pull request as soon as an advisory affects a locked version; it needs "Dependabot security
+#   updates" turned on in the repository's settings. How fast a security release of a rendering library is taken:
+#   SECURITY.md.
+# - `schedule` is a required key; with the limit at 0 nothing follows it.
 version: 2
 updates:
   - package-ecosystem: github-actions
-    directory: /
+    directories:
+      - /
+      - /.github/actions/*
     schedule:
-      interval: weekly
+      interval: monthly
+    open-pull-requests-limit: 0
 
   - package-ecosystem: npm
     directory: /
     schedule:
-      interval: weekly
-    groups:
-      npm-minor-patch:
-        applies-to: version-updates
-        update-types: [minor, patch]
-    # The workflows build with Node 22: its types follow that release line, not the newest Node.
-    ignore:
-      - dependency-name: "@types/node"
-        update-types: ["version-update:semver-major"]
+      interval: monthly
+    open-pull-requests-limit: 0
 
   - package-ecosystem: cargo
     directory: /src-tauri
     schedule:
-      interval: weekly
-    groups:
-      cargo-minor-patch:
-        applies-to: version-updates
-        update-types: [minor, patch]
+      interval: monthly
+    open-pull-requests-limit: 0
 
   - package-ecosystem: rust-toolchain
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
+    open-pull-requests-limit: 0

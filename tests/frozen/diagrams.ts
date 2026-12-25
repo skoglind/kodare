@@ -1,5 +1,5 @@
-// One diagram of each common Mermaid type, for the frozen-prototype checks (F-T-M3-09-02): parsed in Node with
-// Object.prototype frozen (tests/frozenPrototypeRuntime.test.ts) and drawn in the app (e2e/specs/m3.e2e.ts).
+// One diagram of each common Mermaid type, drawn with Object.prototype frozen: in Node
+// (tests/frozenPrototypeRuntime.test.ts).
 export const DIAGRAMS: Record<string, string> = {
   flowchart: "graph TD; A-->B",
   sequence: "sequenceDiagram\n  Alice->>Bob: Hi\n  Bob-->>Alice: Hello",

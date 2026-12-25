@@ -1,0 +1,6 @@
+{
+  "@xterm/xterm": "6.0.0",
+  "@xterm/addon-unicode11": "0.9.0",
+  "alacritty_terminal in the app": "0.26.0",
+  "alacritty_terminal in the comparison": "0.26.0"
+}

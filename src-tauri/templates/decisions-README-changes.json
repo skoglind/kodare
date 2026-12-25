@@ -1,0 +1,78 @@
+[
+  {
+    "version": 5,
+    "rewritten": [
+      "`## Rules in short`: now `## Rules`, much shorter",
+      "`## Files` as a table: now one paragraph",
+      "`## The command` with its list of commands: `kodare-decision --help` says it",
+      "`## When to create a decision, and blocking` and `## Withdrawing and superseding`: now items of `## Rules`",
+      "`## Writing a decision` with its long example and the table of question types: now `` ## A draft for `new` ``, shorter",
+      "`## Statuses` and `` ## When you have acted on an answer: `used`, and the archive ``: now in `## Reading answers`",
+      "`## Auto mode: proposing an answer`: Kodare has no auto mode any more",
+      "`## About this file`"
+    ]
+  },
+  {
+    "version": 6,
+    "changes": [
+      {
+        "from": "answer for the user, even when asked: point to the Inbox. Only in auto mode (below) may you _propose_ one.",
+        "to": "answer for the user, even when asked: point to the Inbox."
+      },
+      {
+        "from": "- `requires_human: true` for what is the user's alone (security, money, data loss): auto mode never applies.",
+        "to": "- `requires_human: true` marks what is the user's alone (security, money, data loss)."
+      },
+      {
+        "from": "`.closed.yaml` (you: `withdraw`, `supersede`), `.proposed.yaml` (you: `answer`, auto mode), `.used.yaml` (you: `used`),",
+        "to": "`.closed.yaml` (you: `withdraw`, `supersede`), `.used.yaml` (you: `used`),"
+      },
+      {
+        "removed": "## Auto mode\n\n`kodare-decision list` shows `auto: off`, `normal` (propose for `priority: normal`) or `all_except_locked`. Never for\n`requires_human: true`. Propose with `kodare-decision answer DEC-… proposal.yaml` (`answers:` as in an answer file, and\na `rationale`), never by hand. Kodare shows it with a countdown and writes the answer if the user does not interrupt.\nA proposal is not an answer: the decision stays pending until the answer file exists."
+      }
+    ]
+  },
+  {
+    "version": 7,
+    "changes": [
+      {
+        "from": "You write a **decision**; the user answers it in Kodare's Decision Inbox;\nKodare writes the **answer**.",
+        "to": "You write a **decision**; the user **answers** it in Kodare's Decision Inbox,\nor in the chat when they ask to."
+      },
+      {
+        "from": "You never write, edit or delete an answer and never\n  answer for the user, even when asked: point to the Inbox.",
+        "to": "You never write, edit or delete an answer by hand\n  and never answer for the user."
+      },
+      {
+        "from": "`.answer.yaml` and `.answer.<n>.yaml` (corrections; Kodare),",
+        "to": "`.answer.yaml` (Kodare, or `answer`) and `.answer.<n>.yaml` (corrections; Kodare),"
+      },
+      {
+        "from": "- `list` and `show` mark an answer **answered in Kodare** or **external",
+        "to": "- `list` and `show` mark an answer **answered in Kodare**, **answered in the chat** (the user's too: act on it)\n  or **external"
+      },
+      {
+        "at": "as a section before `## Two machines`",
+        "added": "## Answering in the chat\n\nOnly when the user asks for it. Read out one decision at a time, with its options and the recommendation, and record\nexactly what the user said with `kodare-decision answer DEC-… <file>|-`: never on your own initiative, never a guess,\nnever several from one vague answer (ask again). It counts at once; the user corrects it in the Inbox.\n\n```yaml\nanswers:\n  - { question_id: format, option_ids: [json] } # or other_text, text; comment\nsaid: \"JSON, but keep CSV for later\" # the user's own words\n```"
+      }
+    ]
+  },
+  {
+    "version": 8,
+    "changes": [
+      {
+        "from": "when Kodare types `Kodare: DEC-… answered — read it with kodare-decision show`",
+        "to": "when Kodare tells you `Kodare: DEC-… answered — read it with kodare-decision show`"
+      }
+    ]
+  },
+  {
+    "version": 9,
+    "changes": [
+      {
+        "from": "Kodare creates this file when it is missing and never changes it.",
+        "to": "Kodare creates this file when it is missing and changes it only when the user asks."
+      }
+    ]
+  }
+]

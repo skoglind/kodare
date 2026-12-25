@@ -1,8 +1,8 @@
-// File-type icons (REQ-EXP-09, AC-M3-33, D-036): a bundled subset of Material Icon Theme (MIT, see
-// src/assets/file-icons/LICENSE). Resolution: exact file name, then the longest matching extension, then a generic
-// icon. Every icon is a local asset; nothing is fetched.
+// A subset of Material Icon Theme (MIT, see src/assets/file-icons/LICENSE).
 import { useStore } from "zustand";
+import { fileTypeField } from "../../state/fileTypes";
 import { themeStore } from "../appearance";
+import { LEFT_TAB } from "../../widgets/leftTabs";
 
 const ASSETS = import.meta.glob<string>("../../assets/file-icons/*.svg", {
   eager: true,
@@ -10,18 +10,15 @@ const ASSETS = import.meta.glob<string>("../../assets/file-icons/*.svg", {
   import: "default",
 });
 
-/** Icon name → asset URL. `<name>_light` is the variant of `<name>` for the light theme (below). */
+/** Icon name → asset URL. `<name>_light` is the variant of `<name>` for the light theme. */
 export const ICONS: ReadonlyMap<string, string> = new Map(
   Object.entries(ASSETS).map(([file, url]) => [file.replace(/^.*\/(.*)\.svg$/, "$1"), url]),
 );
 
-/** The suffix of an icon's light-theme variant (T-THEME-e, TH-04): the Material icons whose shape is near-white
- * (deno, next, toml, pnpm, webpack, bun) are recoloured for a light background; editorconfig needs none (its black
- * outline carries the shape on white). */
-export const LIGHT_SUFFIX = "_light";
+/** For the Material icons whose shape is near-white, recoloured for a light background. */
+const LIGHT_SUFFIX = "_light";
 
-/** The asset of icon `name` for the theme `<html data-theme>` shows now: its light variant when there is one. A
- * component showing icons re-renders on a theme switch (it subscribes to `themeStore`). */
+/** A component showing icons re-renders on a theme switch only through `useIconTheme`. */
 function asset(name: string): string | undefined {
   if (typeof document !== "undefined" && document.documentElement.dataset.theme === "light") {
     const light = ICONS.get(name + LIGHT_SUFFIX);
@@ -30,12 +27,12 @@ function asset(name: string): string | undefined {
   return ICONS.get(name);
 }
 
-/** Re-renders the calling component on a theme switch, so the icons it shows follow (the light variants). */
 export function useIconTheme(): void {
   useStore(themeStore, (s) => s.theme);
+  useStore(themeStore, (s) => s.colours);
 }
 
-/** Exact file names (lower case). */
+/** Lower case. */
 export const BY_NAME: Readonly<Record<string, string>> = {
   "package.json": "nodejs",
   "package-lock.json": "npm",
@@ -75,7 +72,7 @@ export const BY_NAME: Readonly<Record<string, string>> = {
   "deno.json": "deno",
 };
 
-/** Name prefixes for config files with varying extensions (`vite.config.ts`, `.env.local`). */
+/** For config files with varying extensions (`vite.config.ts`, `.env.local`). */
 const BY_PREFIX: readonly [string, string][] = [
   ["vite.config.", "vite"],
   ["vitest.config.", "vitest"],
@@ -90,8 +87,9 @@ const BY_PREFIX: readonly [string, string][] = [
   [".eslintrc.", "eslint"],
 ];
 
-/** Extensions (lower case, without the leading dot); longer ones win (`test.ts` before `ts`). */
+/** Lower case, without the leading dot; longer ones win (`test.ts` before `ts`). */
 export const BY_EXTENSION: Readonly<Record<string, string>> = {
+  ...fileTypeField("icon"),
   "test.ts": "test-ts",
   "spec.ts": "test-ts",
   "test.tsx": "test-jsx",
@@ -123,16 +121,9 @@ export const BY_EXTENSION: Readonly<Record<string, string>> = {
   php: "php",
   html: "html",
   htm: "html",
-  css: "css",
   scss: "sass",
   sass: "sass",
   less: "less",
-  json: "json",
-  jsonc: "json",
-  json5: "json",
-  yaml: "yaml",
-  yml: "yaml",
-  toml: "toml",
   xml: "xml",
   md: "markdown",
   markdown: "markdown",
@@ -172,8 +163,6 @@ export const BY_EXTENSION: Readonly<Record<string, string>> = {
   cer: "certificate",
   key: "key",
   txt: "document",
-  csv: "table",
-  tsv: "table",
   lua: "lua",
   kt: "kotlin",
   kts: "kotlin",
@@ -201,15 +190,14 @@ export const BY_EXTENSION: Readonly<Record<string, string>> = {
   cmake: "cmake",
 };
 
-/** The icon name for an entry. */
 export function iconName(name: string, kind: "dir" | "file" | "other", open = false): string {
   if (kind === "dir") return open ? "folder-open" : "folder";
   const lower = name.toLowerCase();
-  // Own properties only: "constructor" or "__proto__" are file names, not map keys (F-T-M3-05-10).
+  // Own properties only: "constructor" or "__proto__" are file names, not map keys.
   if (Object.hasOwn(BY_NAME, lower)) return BY_NAME[lower]!;
   const prefixed = BY_PREFIX.find(([prefix]) => lower.startsWith(prefix));
   if (prefixed) return prefixed[1];
-  // Extensions from the longest: "a.test.ts" tries "test.ts", then "ts". A leading dot is no extension (".env").
+  // "a.test.ts" tries "test.ts", then "ts". A leading dot is no extension (".env").
   const parts = lower.split(".");
   for (let i = parts[0] === "" ? 2 : 1; i < parts.length; i++) {
     const ext = parts.slice(i).join(".");
@@ -218,24 +206,25 @@ export function iconName(name: string, kind: "dir" | "file" | "other", open = fa
   return "file";
 }
 
-/** The bundled asset URL for an entry's icon. */
 export function iconFor(name: string, kind: "dir" | "file" | "other", open = false): string {
   return asset(iconName(name, kind, open)) ?? ICONS.get("file")!;
 }
 
-/** A bundled icon by its name ("settings", "console", …); the plain file icon when there is none. */
+/** The plain file icon when there is none. */
 export function iconNamed(name: string): string {
   return asset(name) ?? ICONS.get("file")!;
 }
 
-/** A theme token's computed value (T-THEME-a, TH-01): the tab icons below are data URIs, where `var()` does not
- * work, so their colours are read from theme.css at runtime. Remembered per palette (`<html data-theme>`, T-THEME-b),
- * so an icon drawn after a palette switch has the new colours; DocumentsPanel redraws its tabs on a switch
- * (T-THEME-d, TH-04). */
+/**
+ * The tab icons below are data URIs, where `var()` does not work, so their colours are read from
+ * theme.css at runtime. Remembered per palette, so an icon drawn after a switch has the new
+ * colours.
+ */
 const tokens = new Map<string, string>();
 function token(name: string): string {
   if (typeof document === "undefined") return "";
-  const key = `${document.documentElement.dataset.theme ?? "dark"} ${name}`;
+  const { theme = "dark", palette = theme } = document.documentElement.dataset;
+  const key = `${theme} ${palette} ${name}`;
   let value = tokens.get(key);
   if (value === undefined) {
     value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -246,29 +235,25 @@ function token(name: string): string {
 
 const svgUrl = (svg: string) => `data:image/svg+xml,${encodeURIComponent(svg)}`;
 
-/** The Jira mark for Jira tabs (F14-17): a blue diamond, drawn here (no bundled icon). */
 export function jiraIcon(): string {
   return svgUrl(
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M8 1l7 7-7 7-7-7z" fill="${token("--icon-jira")}"/><path d="M8 5l3 3-3 3-3-3z" fill="${token("--icon-jira-mark")}" opacity=".85"/></svg>`,
   );
 }
 
-/** A fork in the road for decision tabs (T-M7-01), drawn here in the theme's warning amber. */
 export function decisionIcon(): string {
   return svgUrl(
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><g fill="none" stroke="${token("--icon-decision")}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 15V9.5L3.5 5M8 9.5L12.5 5"/><path d="M3 8V4.5h3.5M13 8V4.5H9.5"/></g></svg>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><g fill="none" stroke="${token("--icon-decision")}" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="${LEFT_TAB.decisions.icon}"/></g></svg>`,
   );
 }
 
-/** A checked box for task tabs (T-TASK-e), drawn here in the theme's accent. */
 export function taskIcon(): string {
   return svgUrl(
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><g fill="none" stroke="${token("--icon-task")}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M5.5 8.25l1.75 1.75 3.5-4"/></g></svg>`,
   );
 }
 
-/** A pull request for GitHub pull-request tabs (T-CHG-13): two commits and a merge arrow, drawn here (not GitHub's
- * logo). */
+/** Drawn here: not GitHub's logo. */
 export function pullRequestIcon(): string {
   return svgUrl(
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><g fill="none" stroke="${token("--icon-pull-request")}" stroke-width="1.5" stroke-linecap="round"><circle cx="4" cy="3.5" r="1.75"/><circle cx="4" cy="12.5" r="1.75"/><circle cx="12" cy="12.5" r="1.75"/><path d="M4 5.25v5.5M12 10.75V6.5a2 2 0 0 0-2-2H7.5M9 3L7.5 4.5 9 6"/></g></svg>`,

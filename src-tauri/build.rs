@@ -1,218 +1,45 @@
-// The application's own commands are gated like plugin commands (F-T-M2-05-05, T-M2-08): each one needs an
-// `allow-<command>` permission in a capability. A command missing here is not callable from the page at all;
-// `tests/config.test.ts` checks that this list, `generate_handler!` in `src/lib.rs` and the capability agree.
-const COMMANDS: &[&str] = &[
-    "project_open",
-    "project_save",
-    "project_close",
-    "app_state_load",
-    "app_state_save",
-    "recent_projects",
-    "guide_status",
-    "guide_done",
-    "settings_load",
-    "settings_set_font_size",
-    "settings_write_global",
-    "settings_write_project",
-    "appearance_listen",
-    "settings_share_project",
-    "settings_files",
-    "settings_reveal",
-    "project_gitignore_share",
-    "project_layout_share",
-    "git_status",
-    "activity_read",
-    "changelog_read",
-    "statusline_status",
-    "usage_read",
-    "git_diff",
-    "git_blame",
-    "git_commit",
-    "git_commit_diff",
-    "git_history",
-    "git_worktrees",
-    "git_worktree_reveal",
-    "github_inbox",
-    "github_pr",
-    "github_reply",
-    "github_resolve",
-    "github_comment",
-    "github_mark_read",
-    "github_mark_all_read",
-    "github_repositories",
-    "statusline_install",
-    "statusline_uninstall",
-    "init_prompt_status",
-    "init_prompt_customize",
-    "init_prompt_reset",
-    "init_prompt_reveal",
-    "init_prompt_render",
-    "init_status",
-    "init_delivered",
-    "rebuild_prompt_render",
-    "claude_info",
-    "claude_test",
-    "agents_list",
-    "jira_token_set",
-    "jira_token_delete",
-    "jira_token_status",
-    "jira_site_confirm",
-    "project_trust_status",
-    "project_trust_set",
-    "terminal_gate_status",
-    "terminal_gate_start",
-    "ai_tool_status",
-    "jira_search",
-    "jira_test",
-    "jira_issue",
-    "jira_comments",
-    "jira_transitions",
-    "jira_transition",
-    "jira_comment",
-    "jira_comment_preview",
-    "window_close_listen",
-    "window_close_ready",
-    "window_close_hold",
-    "window_close_cancel",
-    "window_heartbeat",
-    "cli_listen",
-    "clipboard_read",
-    "clipboard_write",
-    "pty_spawn",
-    "pty_write",
-    "pty_write_binary",
-    "pty_write_claude",
-    "pty_resize",
-    "pty_kill",
-    "pty_busy",
-    "pty_cwd",
-    "pty_status",
-    "pty_ack",
-    "fs_list_dir",
-    "fs_read_file",
-    "fs_read_image",
-    "fs_stat",
-    "fs_write_file",
-    "fs_create_file",
-    "fs_create_dir",
-    "worklog_ensure",
-    "worklog_resume_line",
-    "aiws_status",
-    "managed_block_plan",
-    "aiws_confirm",
-    "aiws_take_ownership",
-    "aiws_create",
-    "aiws_dismiss_previous",
-    "aiws_init_structure",
-    "decisions_listen",
-    "decisions_list",
-    "decision_show",
-    "decisions_archived",
-    "tasks_listen",
-    "tasks_list",
-    "task_show",
-    "task_update",
-    "task_set_status",
-    "task_reorder",
-    "task_comment",
-    "task_create",
-    "task_archive",
-    "task_delete",
-    "tasks_archived",
-    "fs_backups",
-    "fs_editorconfig",
-    "page_token",
-    "page_open_external",
-    "fs_backup_read",
-    "drafts_write",
-    "drafts_list",
-    "drafts_delete",
-    "drafts_clear",
-    "run_status",
-    "run_unsaved_lost",
-    "run_drafts_offered",
-    "fs_rename",
-    "fs_trash",
-    "fs_move",
-    "fs_copy",
-    "fs_duplicate",
-    "fs_list_files",
-    "search_start",
-    "search_cancel",
-    "drop_listen",
-    "drop_discard",
-    "fs_import_drop",
-    "watch_listen",
-    "watch_set",
-    "reveal_in_file_manager",
-    "terminal_cd",
-    "open_url",
-    "diagnostics_log",
-    "diagnostics_report",
-    "update_check",
-    "decision_answer",
-    "decision_commit_proposal",
-    "decision_auto_status",
-    "decision_auto_set",
-    "decision_proposal_pause",
-    "decision_proposals_paused",
-    "decision_desktop_notify",
-    "claude_waiting_notify",
-    "inbox_open",
-    "inbox_sync",
-    "inbox_listen",
-    "inbox_options_set",
-    "inbox_close",
-    "inbox_main_listen",
-    "inbox_drafts",
-    "inbox_open_file",
-    "inbox_open_settings",
-    "tasks_window_open",
-    "tasks_window_listen",
-    "tasks_window_options_set",
-    "tasks_window_close",
-    "tasks_window_open_task",
-    "documents_window_open",
-    "documents_window_send",
-    "documents_window_panel_tabs",
-    "documents_window_main_listen",
-    "documents_window_return",
-    "documents_window_listen",
-    "documents_window_watch_listen",
-    "documents_window_tabs",
-    "documents_window_to_main",
-    "documents_window_returned",
-    "documents_window_options_set",
-    "documents_window_close",
-    "documents_window_terminal_set",
-    "documents_terminal_spawn",
-    "documents_terminal_write",
-    "documents_terminal_write_binary",
-    "documents_terminal_resize",
-    "documents_terminal_ack",
-    "documents_terminal_kill",
-    "documents_terminal_status",
-    "documents_terminal_cd",
-    "pty_documents_status",
-];
-
 fn main() {
-    // Windows (TASK-000132): tauri-build gives the app the manifest that selects Common Controls 6, but not the test
-    // programs; one that pulls in an import only version 6 has (TaskDialogIndirect, through the dialog plugin) then
-    // fails to start with STATUS_ENTRYPOINT_NOT_FOUND (tests/appearance.rs, run 47516899453). The linker embeds the
-    // same dependency into the tests.
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
-        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
-    {
-        println!("cargo:rustc-link-arg-tests=/MANIFEST:EMBED");
-        println!(
-            "cargo:rustc-link-arg-tests=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' \
-             version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
-        );
-    }
     tauri_build::try_build(
         tauri_build::Attributes::new()
-            .app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)),
+            .app_manifest(tauri_build::AppManifest::new().commands(commands())),
     )
     .expect("failed to run tauri-build");
+}
+
+/// The application's own commands are gated like plugin commands: each one needs an `allow-<command>` permission in a
+/// capability, and a command missing here is not callable from the page at all. So anything but plain paths in
+/// `generate_handler!` stops the build.
+fn commands() -> &'static [&'static str] {
+    const LIB: &str = "src/lib.rs";
+    println!("cargo:rerun-if-changed={LIB}");
+    let source = std::fs::read_to_string(LIB)
+        .unwrap_or_else(|e| panic!("the command list: cannot read {LIB}: {e}"))
+        .leak();
+    let [_, rest] = source.split("generate_handler![").collect::<Vec<_>>()[..] else {
+        panic!("the command list: {LIB} must have exactly one `generate_handler![`");
+    };
+    let (list, _) = rest
+        .split_once(']')
+        .unwrap_or_else(|| panic!("the command list: `generate_handler![` in {LIB} has no `]`"));
+    let list = list.trim().trim_end_matches(',');
+    assert!(
+        !list.is_empty(),
+        "the command list: `generate_handler![]` in {LIB} is empty"
+    );
+    let names = list.split(',').map(|entry| {
+        let path = entry.trim();
+        assert!(
+            path.split("::").all(is_identifier),
+            "the command list: {path:?} in {LIB} is not a plain path such as `git::git_status` (no comments or \
+             attributes in `generate_handler!`)"
+        );
+        path.rsplit("::").next().unwrap_or(path)
+    });
+    names.collect::<Vec<_>>().leak()
+}
+
+fn is_identifier(name: &str) -> bool {
+    !name.starts_with(|c: char| c.is_ascii_digit())
+        && !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }

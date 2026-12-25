@@ -1,12 +1,10 @@
-//! `fs_list_dir` (AC-M3-06, AC-M3-02): one directory level, never recursive.
-//!
-//! The guard names the directory; its names are then read from a descriptor opened beneath the root
-//! ([`super::beneath`], J16, D-146), and a link's target is described the same way, so a directory swapped for a link
-//! meanwhile never shows names from outside the root.
+//! One folder level. The names are read from a descriptor opened beneath the root, and a link's
+//! target is described the same way, so a folder swapped for a link never shows names from outside.
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
+use kodare_core::paths::KODARE_DIR;
 use kodare_core::platform::sys::{self, AsFd, BorrowedFd};
 use serde::Serialize;
 
@@ -16,10 +14,9 @@ use super::guard::{beneath_error, resolve_in_root, shown};
 use super::relpath;
 use crate::error::{AppError, AppResult};
 
-/// At most this many entries are returned for one directory, the first ones in display order (D-028); `limited`
-/// says more exist.
+/// The first ones in display order; `limited` says more exist.
 pub const MAX_DIR_ENTRIES: usize = 10_000;
-/// At most this many directory entries are looked at (bounds time and memory on a pathological directory).
+/// Bounds time and memory on a pathological folder.
 const MAX_SCANNED: usize = 200_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -27,47 +24,39 @@ const MAX_SCANNED: usize = 200_000;
 pub enum EntryKind {
     Dir,
     File,
-    /// Anything else: FIFO, socket, device, or a link that does not resolve.
+    /// A FIFO, socket, device, or a link that does not resolve.
     Other,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DirEntry {
-    /// Display name (lossy for non-UTF-8 names).
+    /// Lossy for a name that is not UTF-8.
     pub name: String,
-    /// Wire path relative to the root (see `relpath`); what every other fs command takes.
+    /// A wire path relative to the root (see `relpath`).
     pub path: String,
-    /// For a symbolic link: what it points to (`other` when it points outside the root or does not resolve).
+    /// For a link: what it points to; `other` when that is outside the root or does not resolve.
     pub kind: EntryKind,
     pub symlink: bool,
-    /// A link whose target lies outside the root: never opened or expanded (REQ-EXP-05).
+    /// Never opened or expanded.
     pub outside_root: bool,
-    /// A link that does not resolve (missing target or a loop).
+    /// The target is missing, or a loop.
     pub broken: bool,
-    /// Matches an exclude glob (itself or a directory above it).
-    pub excluded: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DirListing {
     pub entries: Vec<DirEntry>,
-    /// True when the directory had more than [`MAX_DIR_ENTRIES`] entries to show.
     pub limited: bool,
 }
 
-/// Lists directory `rel` of `root` (canonical). Excluded entries are left out unless `show_excluded`.
-pub fn list_dir(
-    root: &Path,
-    rel: &Path,
-    exclude: &Exclude,
-    show_excluded: bool,
-) -> AppResult<DirListing> {
+/// `root` is canonical.
+pub fn list_dir(root: &Path, rel: &Path, exclude: &Exclude) -> AppResult<DirListing> {
     let dir = resolve_in_root(root, rel)?;
-    // Entry paths extend the requested path, so a linked directory lists under the link's own name. A request with
-    // `.` or `..` (the frontend never sends one) is based on the canonical location instead, so every entry has one
-    // key and exclude globs see a plain path (F-T-M3-01-03).
+    // The requested path is extended, so a linked folder lists under the link's own name. With a
+    // `.` or `..` in it the canonical location is used, so every entry has one key and exclude
+    // globs see a plain path.
     let plain = rel.components().all(|c| matches!(c, Component::Normal(_)));
     let base: PathBuf = if plain {
         rel.to_path_buf()
@@ -110,12 +99,11 @@ pub fn list_dir(
         } else {
             (kind_of_mode(mode), false, false, false)
         };
-        let excluded = exclude.is_excluded(&entry_rel, kind == EntryKind::Dir);
-        if excluded && !show_excluded {
+        if exclude.is_excluded(&entry_rel, kind == EntryKind::Dir) {
             continue;
         }
         entries.push((
-            name.as_encoded_bytes().to_vec(),
+            crate::os_bytes::bytes(&name).to_vec(),
             DirEntry {
                 name: name.to_string_lossy().into_owned(),
                 path: relpath::encode(&entry_rel),
@@ -123,12 +111,15 @@ pub fn list_dir(
                 symlink,
                 outside_root,
                 broken,
-                excluded,
             },
         ));
     }
-    // Directories first, then case-insensitively by name; equal names (case only) by their bytes, so the order is
-    // stable.
+    // The root's own `.kodare/` comes last, also when the list is cut off.
+    let kodare = entries
+        .iter()
+        .position(|(_, e)| e.path == KODARE_DIR && e.kind == EntryKind::Dir)
+        .map(|i| entries.swap_remove(i));
+    // Equal names (case only) by their bytes, so the order is stable.
     entries.sort_by(|(a_bytes, a), (b_bytes, b)| {
         (a.kind != EntryKind::Dir)
             .cmp(&(b.kind != EntryKind::Dir))
@@ -139,13 +130,13 @@ pub fn list_dir(
         entries.truncate(MAX_DIR_ENTRIES);
         limited = true;
     }
+    entries.extend(kodare);
     Ok(DirListing {
         entries: entries.into_iter().map(|(_, e)| e).collect(),
         limited,
     })
 }
 
-/// A directory being read: the canonical root and directory, and their descriptors (opened beneath the root).
 pub(crate) struct Place<'a> {
     pub root: &'a Path,
     pub root_fd: BorrowedFd<'a>,
@@ -153,11 +144,9 @@ pub(crate) struct Place<'a> {
     pub dir_fd: BorrowedFd<'a>,
 }
 
-/// What link `name` (in the directory of `place`) points to: `(kind, outsideRoot, broken)`, decided by the guard so
-/// listing and opening agree (F-T-M3-01-04). A target that leaves the root on its face (an absolute path outside, or
-/// `..` above the root) is not touched at all — no automount or stale network mount is triggered by listing; its kind
-/// is `other`. The link is read from the directory's descriptor and the target described through a descriptor opened
-/// beneath the root (J16), so a race never describes something outside.
+/// `(kind, outsideRoot, broken)` of link `name`, decided by the guard so listing and opening agree.
+/// A target outside the root on its face is not touched at all: listing must not trigger an
+/// automount or a stale network mount.
 pub(crate) fn link_target(
     place: &Place<'_>,
     name: &OsStr,
@@ -184,7 +173,7 @@ pub(crate) fn link_target(
     }
 }
 
-/// Whether `target` (a link's text, relative to `dir`) names a place outside `root` before any link is resolved.
+/// Before any link is resolved; `target` is the link's text, relative to `dir`.
 fn lexically_outside(root: &Path, dir: &Path, target: &Path) -> bool {
     let mut path = if target.is_absolute() {
         PathBuf::from("/")
@@ -203,7 +192,6 @@ fn lexically_outside(root: &Path, dir: &Path, target: &Path) -> bool {
     !path.starts_with(root)
 }
 
-/// The kind for `S_IFMT` bits.
 pub(crate) fn kind_of_mode(mode: sys::mode_t) -> EntryKind {
     match mode {
         sys::S_IFDIR => EntryKind::Dir,

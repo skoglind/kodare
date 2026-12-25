@@ -2,7 +2,7 @@
 
 # tasks/ — the work
 
-Only through `kodare-task`; never reorder `backlog.yaml` (the user's priority). Rules: `README.md`.
+Only through `kodare-task`, `backlog.yaml` (the user's priority) too. Rules: `README.md`.
 Done tasks move to `archive/<year>/`.
 
 ## Index

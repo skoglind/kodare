@@ -1,6 +1,6 @@
 .TH KODARE\-TASK 1 "" "Kodare" "User Commands"
 .SH NAME
-kodare\-task \- Claude Code's side of a project's task list in Kodare
+kodare\-task \- the agent's side of a project's task list in Kodare
 .SH SYNOPSIS
 .nf
 kodare\-task [\-\-dir <path>] <command> [<args>]
@@ -11,11 +11,13 @@ The text of \fBkodare\-task \-\-help\fR:
 .nf
 usage: kodare\-task [\-\-dir <path>] <command> [<args>]
 
-Claude Code's side of the project's task list (Kodare's Tasks tab shows it live). One Markdown file per task in the
+The agent's side of the project's task list (Kodare's Tasks tab shows it live). One Markdown file per task in the
 AI workspace's tasks/ folder; the order of the backlog is the user's. The rules are tasks/README.md.
 
 commands:
-  list [\-\-status <s>] [\-\-json]           the backlog in order, grouped by status (s: todo, in_progress, in_review,
+  list [\-\-status <s>] [\-\-all] [\-\-json]   by default the counts and the top 20 of the backlog (what is in progress,
+                                         blocked and in review is shown in full); \-\-all: every task, grouped by
+                                         status; \-\-status <s>: that status only (s: todo, in_progress, in_review,
                                          blocked, done)
   list \-\-archived [\-\-json]               the archived tasks (tasks/archive/), newest first
   next [\-\-json]                          the top todo task: the next one to take (changes nothing)
@@ -24,7 +26,13 @@ commands:
   new <draft>|\- [\-\-top]                  create a task from a draft (front matter: title, and optionally labels,
                                          refs, assignee; body: ## Description, ## Done when); at the bottom of the
                                          backlog, or the top with \-\-top; prints its ID and path
-  start <id>                             todo \-> in_progress (refused while you have another task in progress)
+  move <id> \-\-top                        change the task's place in the backlog, logged; refused unless the user lets
+       | \-\-before <id> | \-\-after <id>    the agent reorder it
+  start <id> [\-\-agent <worktree>]        todo \-> in_progress (refused when you have as many tasks in progress as the
+                                         user allows: one, unless set otherwise). The main session and each parallel
+                                         agent have that limit for themselves: with 3 per agent and 5 at work, up to
+                                         15 at the same time. \-\-agent: the parallel agent that does the task, by the
+                                         folder name of the Git worktree it works in; without it the main session
   review <id> \-\-summary <text>           in_progress \-> in_review, the summary logged
   giveback <id> \-\-reason <text>          in_progress \-> todo, the reason logged
   block <id> \-\-reason <text>             todo / in_progress / in_review \-> blocked, with the reason
@@ -32,9 +40,9 @@ commands:
   done <id> [\-\-summary <text>]           \-> done (it leaves the backlog)
   note <id> <text>                       add a line to the task's log
   archive <id>                           move a done task to tasks/archive/<year>/ (Kodare also does this by itself
-                                         after the days set in Settings)
-  delete <id> \-\-as user                  the user's: remove a task for good (its ID is never used again); Claude
-                                         Code does not delete tasks
+                                         after 30 days)
+  delete <id> \-\-as user                  the user's: remove a task for good (its ID is never used again); an
+                                         agent does not delete tasks
   init [<state>] [\-\-note <text>]         the AI workspace's initialization status (without a state: show it);
                                          state: running, waiting (for decisions), completed, failed — written only
                                          after Kodare delivered the initialization
@@ -48,19 +56,22 @@ examples:
   kodare\-task new draft.md               # or `\-` for standard input
 
 options:
-  \-\-as <who>     who acts: claude (the default) or user; logged, and the agent of the one\-task\-in\-progress rule
+  \-\-as <who>     who acts: claude (the default: whichever agent it is) or user; logged
   \-\-dir <path>   the tasks folder to use; otherwise that of the AI workspace of the project $KODARE_PROJECT names
                  (set in Kodare's terminals), otherwise $KODARE_AIWS/tasks, otherwise the tasks folder of the AI
                  workspace of the nearest Kodare project above the current folder
   \-\-help         this text
   \-\-version      the version
 
-The command never starts Kodare and never reorders the backlog (except new \-\-top); only new creates a missing tasks
-folder. Every change is logged in the task's file; archive moves the file unchanged; archived tasks are read\-only.
+Refused with the reason: what the user's settings do not let the agent do (tasks in progress per agent, changing a
+task in review, reordering the backlog; Kodare's Settings, for all projects or this one).
+
+The command never starts Kodare; only new creates a missing tasks folder. Every change is logged in the task's file;
+archive moves the file unchanged; archived tasks are read\-only.
 
 exit status: 0 ok, 1 problems found or refused, 2 usage error
 .fi
 .SH SEE ALSO
-kodare(1), kodare\-decision(1), kodare\-statusline(1)
+kodare(1), kodare\-decision(1), kodare\-statusline(1), kodare\-service(1)
 .PP
 The manual: https://kodare.app/manual

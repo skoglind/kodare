@@ -1,23 +1,22 @@
-//! The system clipboard on Windows (TASK-000132): the Win32 clipboard (`OpenClipboard`, text as `CF_UNICODETEXT`).
-//! Windows has no primary selection: reading it gives no text and writing it does nothing, which is what
-//! select-to-copy and middle-click paste amount to there (as on macOS). Both run on the main thread (`clipboard.rs`
-//! posts them there). The clipboard is opened by one program at a time: a busy one is tried again for a moment.
+//! The Win32 clipboard, on the main thread only. One program at a time has it open, so a busy one
+//! is tried again for a moment. Windows has no primary selection: reading it gives no text, writing
+//! it does nothing.
 
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    SetClipboardData,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 
-use crate::clipboard::Selection;
+use crate::platform::Selection;
 
-/// How often, and how far apart, a clipboard another program holds is tried again.
+/// For a clipboard another program holds.
 const TRIES: u32 = 10;
 const RETRY: Duration = Duration::from_millis(10);
 
@@ -44,7 +43,7 @@ impl Drop for Open {
     }
 }
 
-/// The text of `which` to `done` (None: no text, the clipboard is busy, or the primary selection). On the main thread.
+/// `done` gets None when there is no text or the clipboard is busy.
 pub fn request_text(which: Selection, done: impl FnOnce(Option<String>) + 'static) {
     let text = match which {
         Selection::Clipboard => read(),
@@ -53,8 +52,22 @@ pub fn request_text(which: Selection, done: impl FnOnce(Option<String>) + 'stati
     done(text);
 }
 
+/// `done` gets a PNG, or None when there is none: a picture that is only a bitmap is not taken.
+pub fn request_picture(done: impl FnOnce(Option<Vec<u8>>) + 'static) {
+    let name: Vec<u16> = "PNG\0".encode_utf16().collect();
+    // SAFETY: a NUL-terminated name.
+    let format = unsafe { RegisterClipboardFormatW(name.as_ptr()) };
+    done(contents::<u8>(format).filter(|bytes| !bytes.is_empty()));
+}
+
 fn read() -> Option<String> {
-    let format = u32::from(CF_UNICODETEXT);
+    let units = contents::<u16>(u32::from(CF_UNICODETEXT))?;
+    let end = units.iter().position(|c| *c == 0).unwrap_or(units.len());
+    Some(String::from_utf16_lossy(&units[..end]))
+}
+
+/// A copy of what the clipboard has in that format; None also for a busy one. `T`: plain numbers.
+fn contents<T: Copy>(format: u32) -> Option<Vec<T>> {
     // SAFETY: a plain query.
     if unsafe { IsClipboardFormatAvailable(format) } == 0 {
         return None;
@@ -66,23 +79,20 @@ fn read() -> Option<String> {
         return None;
     }
     // SAFETY: a global memory handle of the clipboard; locked for the copy, unlocked below.
-    let ptr = unsafe { GlobalLock(data) }.cast::<u16>();
+    let ptr = unsafe { GlobalLock(data) }.cast::<T>();
     if ptr.is_null() {
         return None;
     }
     // SAFETY: a locked clipboard block; its size in bytes.
-    let units = unsafe { GlobalSize(data) } / 2;
-    // SAFETY: the block holds `units` UTF-16 units; the text ends at its NUL or the block's end.
-    let slice = unsafe { std::slice::from_raw_parts(ptr, units) };
-    let end = slice.iter().position(|c| *c == 0).unwrap_or(units);
-    let text = String::from_utf16_lossy(&slice[..end]);
+    let units = unsafe { GlobalSize(data) } / std::mem::size_of::<T>();
+    // SAFETY: the block holds that many numbers.
+    let copy = unsafe { std::slice::from_raw_parts(ptr, units) }.to_vec();
     // SAFETY: balances the GlobalLock above.
     unsafe { GlobalUnlock(data) };
-    Some(text)
+    Some(copy)
 }
 
-/// Puts `text` into the clipboard (the primary selection: nothing, see the module). On the main thread. A clipboard
-/// another program keeps busy leaves the text uncopied.
+/// A clipboard another program keeps busy leaves the text uncopied.
 pub fn set_text(which: Selection, text: &str) {
     if let Selection::Clipboard = which {
         write(text);

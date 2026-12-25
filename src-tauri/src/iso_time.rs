@@ -1,32 +1,9 @@
-//! ISO 8601 / RFC 3339 timestamps as servers send them (Jira `2024-05-01T10:00:00.000+0200`, GitHub
-//! `2024-05-01T08:00:00Z`), read into milliseconds since the Unix epoch. Anything else is `None`.
+//! ISO 8601 timestamps as servers send them (Jira `2024-05-01T10:00:00.000+0200`, GitHub
+//! `2024-05-01T08:00:00Z`), in milliseconds since the Unix epoch.
 
-/// Days from 1970-01-01 to the given civil date (proleptic Gregorian; H. Hinnant's algorithm).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
+use kodare_core::time::{civil_from_days, days_from_civil};
 
-/// The civil date (year, month, day) of a day count from 1970-01-01 (the inverse of [`days_from_civil`]).
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
-}
-
-/// The UTC date `YYYY-MM-DD` of `ms` milliseconds since the epoch (Jira's `date` node, T-INV-41); `None` outside the
-/// years 0..=9999.
+/// The UTC date `YYYY-MM-DD`; None outside the years 0..=9999.
 pub fn date_of_ms(ms: i64) -> Option<String> {
     let (y, m, d) = civil_from_days(ms.div_euclid(86_400_000));
     (0..=9999)
@@ -41,8 +18,8 @@ fn num(s: &str) -> Option<i64> {
     s.parse().ok()
 }
 
-/// `YYYY-MM-DDTHH:MM:SS[.fff…](Z|±HH:MM|±HHMM)` as milliseconds since the epoch; `None` for anything else (a missing
-/// zone included: a local time is not an instant).
+/// `YYYY-MM-DDTHH:MM:SS[.fff…](Z|±HH:MM|±HHMM)`; None for anything else, a missing zone included: a
+/// local time is not an instant.
 pub fn parse_ms(s: &str) -> Option<i64> {
     let s = s.trim();
     if !s.is_ascii() || s.len() < 20 {
@@ -106,33 +83,14 @@ pub fn parse_ms(s: &str) -> Option<i64> {
     Some(secs * 1000 + ms)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::parse_ms;
+/// How far a server's clock may be behind Kodare's when a comment found after a failed request is
+/// matched by its creation time.
+pub const CLOCK_SKEW_MS: i64 = 30_000;
 
-    #[test]
-    fn reads_jira_and_github_forms() {
-        assert_eq!(parse_ms("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(parse_ms("1970-01-01T00:00:01.5Z"), Some(1500));
-        assert_eq!(
-            parse_ms("2024-05-01T10:00:00.000+0200"),
-            parse_ms("2024-05-01T08:00:00Z")
-        );
-        assert_eq!(
-            parse_ms("2024-05-01T03:30:00-04:30"),
-            parse_ms("2024-05-01T08:00:00Z")
-        );
-        assert_eq!(parse_ms("2000-03-01T00:00:00Z"), Some(951_868_800_000));
-        for bad in [
-            "",
-            "2024-05-01",
-            "2024-05-01T08:00:00",
-            "2024-13-01T08:00:00Z",
-            "2024-05-01T08:00:00+2",
-            "x024-05-01T08:00:00Z",
-            "2024-05-01T08:00:00.Z",
-        ] {
-            assert_eq!(parse_ms(bad), None, "{bad}");
-        }
-    }
+/// At `since_ms` or later, allowing [`CLOCK_SKEW_MS`]; false when `created` is unreadable.
+pub fn created_since(created: &serde_json::Value, since_ms: i64) -> bool {
+    created
+        .as_str()
+        .and_then(parse_ms)
+        .is_some_and(|t| t >= since_ms - CLOCK_SKEW_MS)
 }

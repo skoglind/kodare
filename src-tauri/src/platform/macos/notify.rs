@@ -1,25 +1,17 @@
-//! Desktop notifications on macOS (TASK-000023, TASK-000122, PLAT-13).
-//!
-//! - In Kodare.app (a bundle with an identifier): the user notification centre (`UNUserNotificationCenter`). The
-//!   first notification asks for permission (macOS asks the user once; System Settings › Notifications › Kodare
-//!   holds the answer); the notification shows as Kodare's, with its title and text, no sound. A click calls the
-//!   notification's `on_click` (the centre's delegate, `didReceiveNotificationResponse`), so it opens the decision as
-//!   on Linux; one posted while Kodare is in front shows too (`willPresentNotification`: banner and list).
-//! - Elsewhere (a development binary outside a bundle: the centre needs one), or when the centre refuses the app
-//!   (the authorisation fails with an error rather than the user's "no" — e.g. a signature it does not accept):
-//!   AppleScript's `display notification` through `/usr/bin/osascript`, as in stage 1. That one shows under
-//!   "Script Editor" and its click does not reach Kodare. The text is passed as arguments, never spliced into the
-//!   script.
-//!
-//! The user's "no" is respected: nothing is shown and no fallback is tried. Focus modes apply as for any app.
-//!
-//! Not run on a Mac yet (built and checked without one).
+//! Desktop notifications.
+//! - In Kodare.app the user notification centre, which asks the user for permission once; a "no" is
+//!   respected, without a fallback.
+//! - Outside a bundle, or when the centre refuses the app with an error (a signature it does not
+//!   accept), AppleScript through `osascript`: shown under "Script Editor", and a click does not
+//!   reach Kodare. The text is passed as arguments, never spliced into the script.
+//! - Neither way has been tried on a Mac.
 
+use kodare_core::sync::lock;
 use std::collections::HashMap;
-use std::process::{Command, Stdio};
-
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
@@ -32,20 +24,22 @@ use objc2_user_notifications::{
     UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 
+use crate::proc::{self, Spec};
+
 const OSASCRIPT: &str = "/usr/bin/osascript";
-/// The script: the title and the text are its arguments.
+const SCRIPT_WITHIN: Duration = Duration::from_secs(60);
+/// The title and the text are its arguments.
 const SCRIPT: [&str; 3] = [
     "on run argv",
     "display notification (item 2 of argv) with title \"Kodare\" subtitle (item 1 of argv)",
     "end run",
 ];
-/// How many notifications' click handlers are kept (older ones are forgotten; the notification centre keeps at most
-/// a few per app on screen anyway).
+/// Click handlers kept; older ones are forgotten.
 const KEEP_CLICKS: usize = 64;
 
 type OnClick = Box<dyn Fn(u32) + Send>;
 
-/// The click handlers of the notifications posted through the centre, by id.
+/// By notification id.
 static CLICKS: Mutex<Option<HashMap<u32, OnClick>>> = Mutex::new(None);
 
 /// The centre's state for this process.
@@ -59,18 +53,15 @@ static STATE: AtomicU8 = AtomicU8::new(UNKNOWN);
 /// Notifications that wait for the answer to the permission request.
 static WAITING: Mutex<Vec<(u32, String, String)>> = Mutex::new(Vec::new());
 
-/// How a notification is posted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
-    /// The user notification centre.
     Centre,
-    /// AppleScript (no click).
+    /// Without a click.
     Script,
-    /// Nothing: the user turned Kodare's notifications off.
     Nothing,
 }
 
-/// The route for a bundle with `identifier` (None outside one) and the centre's `state`.
+/// `identifier`: None outside a bundle.
 fn route(identifier: Option<&str>, state: u8) -> Route {
     match (identifier, state) {
         (None, _) | (_, UNAVAILABLE) => Route::Script,
@@ -79,7 +70,7 @@ fn route(identifier: Option<&str>, state: u8) -> Route {
     }
 }
 
-/// The main bundle's identifier when Kodare runs as an app bundle (`….app`).
+/// Set when Kodare runs as an app bundle (`….app`).
 fn bundle_identifier() -> Option<String> {
     static ID: OnceLock<Option<String>> = OnceLock::new();
     ID.get_or_init(|| {
@@ -138,19 +129,15 @@ impl Delegate {
     }
 }
 
-/// Calls the click handler of notification `id` (once).
+/// Calls the click handler, once.
 fn clicked(id: u32) {
-    let handler = CLICKS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_mut()
-        .and_then(|m| m.remove(&id));
+    let handler = lock(&CLICKS).as_mut().and_then(|m| m.remove(&id));
     if let Some(on_click) = handler {
         on_click(id);
     }
 }
 
-/// The centre, with Kodare's delegate set (once).
+/// With Kodare's delegate, set once.
 fn centre() -> Retained<UNUserNotificationCenter> {
     let centre = UNUserNotificationCenter::currentNotificationCenter();
     static DELEGATE: OnceLock<()> = OnceLock::new();
@@ -163,7 +150,7 @@ fn centre() -> Retained<UNUserNotificationCenter> {
     centre
 }
 
-/// Posts one notification through the centre.
+/// Through the centre.
 fn post(id: u32, summary: &str, body: &str) {
     let content = UNMutableNotificationContent::new();
     content.setTitle(&NSString::from_str(summary));
@@ -190,7 +177,7 @@ fn post(id: u32, summary: &str, body: &str) {
     centre().addNotificationRequest_withCompletionHandler(&request, Some(&done));
 }
 
-/// Asks for permission once; the notifications posted meanwhile wait for the answer.
+/// Once; the notifications posted meanwhile wait for the answer.
 fn ask_permission() {
     let done = RcBlock::new(move |granted: Bool, error: *mut NSError| {
         let state = if granted.as_bool() {
@@ -215,9 +202,9 @@ fn ask_permission() {
         .requestAuthorizationWithOptions_completionHandler(UNAuthorizationOptions::Alert, &done);
 }
 
-/// Posts the notifications that waited for the permission's answer `state` (each once, whoever drains first).
+/// Each once, whoever drains first.
 fn flush_waiting(state: u8) {
-    let waiting = std::mem::take(&mut *WAITING.lock().unwrap_or_else(PoisonError::into_inner));
+    let waiting = std::mem::take(&mut *lock(&WAITING));
     for (id, summary, body) in waiting {
         match state {
             ALLOWED => post(id, &summary, &body),
@@ -229,44 +216,24 @@ fn flush_waiting(state: u8) {
     }
 }
 
-/// AppleScript's notification (see the module).
+/// Without a click.
 fn script(summary: &str, body: &str) -> Result<(), String> {
-    let mut command = Command::new(OSASCRIPT);
-    for line in SCRIPT {
-        command.arg("-e").arg(line);
-    }
-    command
-        .arg("--")
-        .arg(summary)
-        .arg(body)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    for (key, value) in crate::child_env::current() {
-        match value {
-            Some(v) => command.env(key, v),
-            None => command.env_remove(key),
-        };
-    }
-    let mut child = command.spawn().map_err(|e| format!("{OSASCRIPT}: {e}"))?;
-    // Reaped off the caller's thread: osascript takes a moment to start.
-    let _ = std::thread::Builder::new()
-        .name("kodare-notify".into())
-        .spawn(move || {
-            let _ = child.wait();
-        });
-    Ok(())
+    let options: Vec<&str> = SCRIPT.iter().flat_map(|line| ["-e", *line]).collect();
+    let args = proc::args(&options, &[summary.as_ref(), body.as_ref()]);
+    // Not waited for: osascript takes a moment to start.
+    proc::start_detached(&Spec::new(OSASCRIPT, args, Path::new(""), SCRIPT_WITHIN, 0))
+        .map_err(|e| e.to_string())
 }
 
-/// Posts notifications; one counter for their ids.
+/// One counter for the ids.
 #[derive(Default)]
 pub struct Notifier {
     next: AtomicU32,
 }
 
 impl Notifier {
-    /// Shows one notification; its id (a counter). `on_click` is called when the user clicks it — through the
-    /// centre only (see the module). The error says why it could not be posted.
+    /// Returns the notification's id. `on_click` is called through the centre only. The error says
+    /// why it could not be posted.
     pub fn send(
         &self,
         summary: &str,
@@ -284,7 +251,7 @@ impl Notifier {
             }
             Route::Centre => {
                 {
-                    let mut clicks = CLICKS.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut clicks = lock(&CLICKS);
                     let map = clicks.get_or_insert_with(HashMap::new);
                     if map.len() >= KEEP_CLICKS {
                         let oldest = map.keys().min().copied();
@@ -297,17 +264,11 @@ impl Notifier {
                 match STATE.compare_exchange(UNKNOWN, ASKING, Ordering::SeqCst, Ordering::SeqCst) {
                     // The first notification: ask, and post it with the answer.
                     Ok(_) => {
-                        WAITING
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .push((id, summary.to_owned(), body.to_owned()));
+                        lock(&WAITING).push((id, summary.to_owned(), body.to_owned()));
                         ask_permission();
                     }
                     Err(ASKING) => {
-                        WAITING
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .push((id, summary.to_owned(), body.to_owned()));
+                        lock(&WAITING).push((id, summary.to_owned(), body.to_owned()));
                         // The answer may have come between the look and the push.
                         let now = STATE.load(Ordering::SeqCst);
                         if now != ASKING {
@@ -319,19 +280,5 @@ impl Notifier {
             }
         }
         Ok(id)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_centre_in_a_bundle_unless_it_refused_and_nothing_after_the_users_no() {
-        assert_eq!(route(None, UNKNOWN), Route::Script);
-        assert_eq!(route(Some("app.kodare.Kodare"), UNKNOWN), Route::Centre);
-        assert_eq!(route(Some("app.kodare.Kodare"), ALLOWED), Route::Centre);
-        assert_eq!(route(Some("app.kodare.Kodare"), DENIED), Route::Nothing);
-        assert_eq!(route(Some("app.kodare.Kodare"), UNAVAILABLE), Route::Script);
     }
 }

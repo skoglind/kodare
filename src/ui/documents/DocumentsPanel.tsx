@@ -1,27 +1,27 @@
-// The Documents panel (REQ-DOC-02..05, -14; AC-M3-16..18, -43): tab bar with dirty dots, "+", close, "Close others"
-// and Close all / Save all (to the left / right, D-066), "Restore backup…" (REQ-DOC-25), the active document, Ctrl+S, the Save / Discard / Cancel question and the save dialog.
-// The panel's own header is a tab row, "Documents | Settings" (D-095), as the left panel's "Files | Workspace":
-// Settings is a tab of the panel, not one in the documents' tab row.
-// Text is shown in CodeMirror (T-M3-08); the Markdown preview (T-M3-09) and the CSV / log views (T-M3-10) add modes.
-import { useEffect, useRef, useState, type KeyboardEvent, useId } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useElementSize } from "../useElementSize";
+import { usePointerDrag } from "../usePointerDrag";
+import { sidewaysWheel } from "../sidewaysWheel";
 import { shownPath } from "../../state/wirePath";
 import { useStore } from "zustand";
 import * as D from "../../state/documents";
+import { parseView } from "../../state/viewKinds";
 import type { DocumentsStoreApi } from "../../state/documentsStore";
 import type { NoticeLevel } from "../../state/notices";
 import { parentOf } from "../../state/explorer";
-import { ContextMenu } from "../ContextMenu";
-import { matchDocumentShortcut, shortcutLabel, shortcutStore } from "../shortcuts";
-import { commandKey, otherModifier } from "../platform";
+import { ContextMenu, isMenuKey } from "../ContextMenu";
+import { matchDocumentShortcut, shortcutLabel, shortcutStore } from "../../state/shortcuts";
+import { commandKey, otherModifier } from "../../state/platform";
 import { runDocumentCommand, saveAll } from "./documentCommands";
-import { focusAfterDialog } from "../Dialog";
-import { DialogButton, DialogCard } from "../common/DialogCard";
+import { TabList } from "../common/TabList";
+import { ConfirmCard } from "../common/DialogCard";
+import { SaveQuestion } from "../common/SaveQuestion";
 import type { DocumentsServices } from "./DocumentsHost";
 import { createGlobalSettingsStore } from "../../state/settingsStore";
 import type { EditorCache } from "./CodeView";
 import { DocumentView } from "./DocumentView";
 import { DocumentsPlace } from "./editorPrefs";
-import { pruneEditors } from "./viewState";
+import { pruneEditors } from "../../state/viewState";
 import { RestoreBackupDialog } from "./RestoreBackupDialog";
 import logoUrl from "../../../assets/brand/kodare-paths.svg";
 import {
@@ -35,43 +35,45 @@ import {
 import { themeStore } from "../appearance";
 import { ErrorBoundary } from "../ErrorBoundary";
 import { SaveDialog } from "./SaveDialog";
-import {
-  decisionTitle,
-  MARKER_TEXT,
-  markerOf,
-  NO_DECISIONS,
-  type DecisionMarker,
-} from "../../state/decisions";
+import { decisionTitle, MARKER_TEXT, markerOf, NO_DECISIONS } from "../../state/decisions";
 import type { DecisionsSummary, TasksSummary } from "../../ipc/types";
-import { NO_TASKS, STATUS_LABEL } from "../../state/tasks";
-import { hasTaskEdits, taskEdits } from "./task/taskEdits";
+import { NO_TASKS, STATUS_LABEL, hasTaskEdits, taskEdits } from "../../features/tasks";
 import { remoteTab, remoteTitles } from "../../state/remoteTitles";
+import { itemState, useArchivedItems, type ArchivedItems } from "./archivedItems";
 
-export interface DocumentsPanelProps {
+interface DocumentsPanelProps {
   projectId: string;
   store: DocumentsStoreApi;
   services: DocumentsServices;
-  /** The Documents window (TASK-000090) shows the tab row without the panel's "Documents | Settings" header. */
   place?: "panel" | "window";
 }
 
 const NO_SETTINGS = createGlobalSettingsStore();
 
-/** What a tab shows before its title (F14-17): Jira, Settings, an agent's output, or the file's type icon. */
 function tabIcon(doc: D.Doc): string {
   if (doc.kind === "view") {
-    const view = D.viewOf(doc) ?? "";
-    if (view === "settings") return iconNamed("settings");
-    if (view.startsWith("jira:")) return jiraIcon();
-    if (view.startsWith("github:")) return pullRequestIcon();
-    if (view.startsWith("decision:") || view === D.DECISION_HISTORY_VIEW) return decisionIcon();
-    if (view.startsWith("task:")) return taskIcon();
-    // A file's change (T-INV-33): the file's type icon.
-    const diffPath = D.gitDiffPathOf(view);
-    if (diffPath !== null) return iconFor(diffPath, "file");
-    // A commit or a history (T-INV-36).
-    if (D.commitOf(view) !== null || D.gitHistoryPathOf(view) !== null) return iconNamed("git");
-    return iconNamed("console");
+    const view = parseView(D.viewOf(doc));
+    if (view === null) return iconNamed("console");
+    switch (view.kind) {
+      case "settings":
+      case "usage-rules":
+        return iconNamed("settings");
+      case "jira":
+        return jiraIcon();
+      case "github":
+        return pullRequestIcon();
+      case "decision":
+      case "decision-history":
+        return decisionIcon();
+      case "task":
+        return taskIcon();
+      case "gitdiff":
+        return iconFor(view.path, "file");
+      case "commit":
+      case "githistory":
+      case "git-changes":
+        return iconNamed("git");
+    }
   }
   return iconFor(doc.path ?? doc.title, "file");
 }
@@ -87,47 +89,49 @@ export function DocumentsPanel({
   const pendingClose = useStore(store, (s) => s.pendingClose);
   const saveAs = useStore(store, (s) => s.saveAs);
   const backupFailed = useStore(store, (s) => s.backupFailed);
-  // The drawn tab icons (Jira, decision, pull request) read the theme's colours: a switch redraws the tab row
-  // (T-THEME-d, TH-04; icons.ts keeps one value per theme).
+  // The drawn tab icons read the theme's colours: a switch redraws the tab row.
   useStore(themeStore, (s) => s.theme);
-  // The Settings tab's unsaved choices (one draft for the app, F-M9-A-01): shown on its tab like a dirty file.
+  useStore(themeStore, (s) => s.colours);
   const settingsDraft = useStore(
     services.settingsView?.store ?? NO_SETTINGS,
     (s) => s.widgetsDraft !== null,
   );
-  // Decision tabs' titles and status markers (T-M7-01).
   const decisionsOfProject = useStore(
     services.decisions ?? NO_DECISIONS,
     (s) => s.byProject[projectId],
   );
   const decisionSummary = decisionsOfProject?.kind === "ready" ? decisionsOfProject.summary : null;
-  // Task tabs' titles and states (T-TASK-e), and whether a task holds unsaved edits (the tab's dot).
   const tasksOfProject = useStore(services.tasks ?? NO_TASKS, (s) => s.byProject[projectId]);
   const tasksSummary = tasksOfProject?.kind === "ready" ? tasksOfProject.summary : null;
   const edits = useStore(taskEdits, (s) => s);
-  // Pull-request and Jira issue tabs' titles once read (T-INV-38, WA-23).
   const remote = useStore(remoteTitles, (s) => s.byProject[projectId]);
   const actions = store.getState();
   const active = docs.find((d) => d.id === activeId) ?? null;
   const settingsShown = active !== null && D.isSettings(active);
-  // The documents' tab row: Settings is the panel's own tab (D-095).
   const row = D.fileTabs({ docs });
-  /** Unsaved changes, or a task document's held edits (T-TASK-g): the tab's dot. */
+  /** Unsaved changes, or a task document's held edits. */
   const isDirtyTab = (doc: D.Doc) => {
     const taskId = doc.kind === "view" ? D.taskOf(D.viewOf(doc)!) : null;
     return D.isDirty(doc) || (taskId !== null && hasTaskEdits(edits, projectId, taskId));
   };
-  const closedCount = useStore(store, (s) => s.closedTabs.length);
-  // Each tab's title, and for tabs of the same title the folder that tells them apart (T-INV-64, DOC-10).
-  const shownTabs = new Map(
-    row.map((d) => [d.id, shownTab(d, decisionSummary, tasksSummary, remote)] as const),
+  const idsIn = (idOf: (view: D.ViewId) => string | null) =>
+    row.flatMap((d) => (d.kind === "view" ? (idOf(D.viewOf(d)!) ?? []) : []));
+  const archive = useArchivedItems(
+    projectId,
+    {
+      store: services.decisions ?? NO_DECISIONS,
+      summary: decisionSummary,
+      ids: idsIn(D.decisionOf),
+    },
+    { store: services.tasks ?? NO_TASKS, summary: tasksSummary, ids: idsIn(D.taskOf) },
   );
+  const shownOf = (d: D.Doc) => shownTab(d, decisionSummary, tasksSummary, remote, archive);
+  const shownTabs = new Map(row.map((d) => [d.id, shownOf(d)] as const));
   const hints = D.folderHints(
     row.map((d) => ({ id: d.id, title: shownTabs.get(d.id)!.title, folders: D.foldersOf(d) })),
   );
-  /** A tab's title with its folder ("commands.rs — fs"): its accessible name, tooltip and close question say it. */
   const fullTitle = (d: D.Doc) => {
-    const title = shownTabs.get(d.id)?.title ?? shownTab(d, decisionSummary, tasksSummary).title;
+    const title = (shownTabs.get(d.id) ?? shownOf(d)).title;
     const hint = hints.get(d.id);
     return hint ? `${title} — ${hint}` : title;
   };
@@ -135,38 +139,47 @@ export function DocumentsPanel({
   const lastDoc = useRef<string | null>(null);
   if (active !== null && !settingsShown) lastDoc.current = active.id;
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
-  /** The tab whose backups are shown (REQ-DOC-25). */
   const [restoring, setRestoring] = useState<string | null>(null);
   const restoringDoc = docs.find((d) => d.id === restoring && d.kind === "file" && d.path !== null);
-  // The tab closed (or was renamed) while its backups were shown: the dialog ends, the focus stays in Documents
-  // (F-T-M4-16-08).
+  // The tab closed (or was renamed) while its backups were shown: the dialog ends.
   useEffect(() => {
     if (restoring !== null && !restoringDoc) setRestoring(null);
   }, [restoring, restoringDoc]);
   const tabRefs = useRef(new Map<string, HTMLDivElement>());
-  // Editor states of open documents (undo history, caret), dropped when their tab closes (F-T-M3-08-05).
-  // Kept by the host per project when it provides one, so hiding Documents keeps them (F-M3-A-04).
-  // The host prunes its cache itself; this panel only prunes its own fallback (tests without a host cache).
+  // The host's cache outlives the panel and is pruned by the host; this one is the fallback for
+  // tests without a host.
   const ownEditors = useRef<EditorCache>(new Map());
   const hostEditors = services.editorsFor?.(projectId);
   const editors = hostEditors ?? ownEditors.current;
   useEffect(() => {
     if (!hostEditors) pruneEditors(ownEditors.current, docs);
   }, [docs, hostEditors]);
-  // The active tab is scrolled into view in an overflowing tab bar (a file opened from the Explorer, a closed
-  // neighbour).
+  const [measured, { width: stripWidth }] = useElementSize<HTMLDivElement>();
+  const strip = useCallback(
+    (el: HTMLDivElement) => {
+      measured(el);
+      const still = sidewaysWheel(el);
+      return () => {
+        measured(null);
+        still?.();
+      };
+    },
+    [measured],
+  );
+  /** What sets the active tab's width. */
+  const activeText = active ? `${fullTitle(active)}\n${isDirtyTab(active)}` : "";
   useEffect(() => {
-    if (activeId)
-      tabRefs.current.get(activeId)?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-  }, [activeId]);
+    if (!activeId) return;
+    // The whole tab: its × is beside the label.
+    const whole = tabRefs.current.get(activeId)?.parentElement;
+    whole?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [activeId, activeText, stripWidth]);
   const tabId = (d: D.Doc) => `doc-tab-${projectId}-${D.domId(d)}`;
-  // The keys in force (D-108): the tooltips and menus show them.
   const bindings = useStore(shortcutStore, (s) => s.bindings);
   const keysOf = (id: Parameters<typeof shortcutLabel>[0]) =>
     shortcutLabel(id, bindings) || undefined;
   const rootRef = useRef<HTMLDivElement>(null);
-  const listButton = useRef<HTMLButtonElement>(null);
-  // A tab that takes the focus once the row has rendered (a keyboard move or switch, T-INV-64).
+  // A tab that takes the focus once the row has rendered.
   const focusTab = useRef<string | null>(null);
   useEffect(() => {
     const id = focusTab.current;
@@ -175,10 +188,10 @@ export function DocumentsPanel({
     tabRefs.current.get(id)?.focus();
   });
   /**
-   * The focus stays in Documents (T-UX-01): after a closed tab or a switched view took the focused element with it, the
-   * active tab (or "+") gets it — not the page.
+   * After a closed tab, menu or switched view took the focused element with it, `prefer`, the active
+   * tab or "+" gets the focus, not the page.
    */
-  const keepFocus = () =>
+  const keepFocus = (prefer?: string) =>
     setTimeout(() => {
       const root = rootRef.current;
       if (!root?.isConnected) return;
@@ -186,14 +199,14 @@ export function DocumentsPanel({
       if (now && now !== document.body && root.contains(now)) return;
       if (now && now !== document.body && now.isConnected) return; // moved elsewhere on purpose
       const id = store.getState().activeId;
-      (id !== null ? tabRefs.current.get(id) : undefined)?.focus();
+      const tab = (of: string | null | undefined) => (of ? tabRefs.current.get(of) : undefined);
+      (tab(prefer) ?? tab(id))?.focus();
       if (!root.contains(document.activeElement))
         root.querySelector<HTMLElement>(".documents__new")?.focus();
     }, 0);
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    // The document keys (Ctrl+S, Ctrl+W, Ctrl+PageDown …; T-INV-64, D-197) act only while the focus is in Documents:
-    // in a terminal they are the shell's. Configurable in Settings › Keyboard.
+    // Only while the focus is in Documents: in a terminal these keys are the shell's.
     const action = matchDocumentShortcut(e, bindings);
     if (action === null) return;
     e.preventDefault();
@@ -209,8 +222,6 @@ export function DocumentsPanel({
     keepFocus();
   };
 
-  // Tab bar keyboard (WAI-ARIA tabs, F-T-M3-07-07): arrows / Home / End move and activate, Delete closes,
-  // the context menu key or Shift+F10 opens "Close / Close others"; Ctrl+Shift+←/→ move the tab (T-INV-64, DOC-11).
   const onTabKey = (e: KeyboardEvent<HTMLDivElement>, doc: D.Doc) => {
     const i = row.indexOf(doc);
     const to = (j: number) => {
@@ -219,7 +230,6 @@ export function DocumentsPanel({
       actions.activate(next.id);
       tabRefs.current.get(next.id)?.focus();
     };
-    // Cmd+Shift+←/→ on macOS (TASK-000122).
     const moveKey = commandKey(e) && e.shiftKey && !e.altKey && !otherModifier(e);
     if (moveKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
       actions.move(doc.id, i + (e.key === "ArrowRight" ? 1 : -1));
@@ -231,19 +241,14 @@ export function DocumentsPanel({
     else if (e.key === "Home") to(0);
     else if (e.key === "End") to(row.length - 1);
     else if (e.key === "Delete") void actions.requestClose([doc.id]);
-    // Enter keeps a preview tab, as a double click does (F-T-M4-10-03).
     else if (e.key === "Enter" && doc.preview) actions.pin(doc.id);
-    else if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
+    else if (isMenuKey(e)) {
       const r = e.currentTarget.getBoundingClientRect();
       setMenu({ id: doc.id, x: r.left, y: r.bottom });
     } else return;
     e.preventDefault();
   };
 
-  /**
-   * The tab menu's items for a file tab (T-INV-65): "Save as…" (also an untitled document's), "Compare with disk"
-   * while it holds unsaved changes, and "Reload from disk" — the re-check the watcher would make (DOC-28).
-   */
   const fileItems = (doc: D.Doc | undefined) => {
     if (!doc || doc.kind === "view") return [];
     const items = [];
@@ -271,9 +276,6 @@ export function DocumentsPanel({
     return items;
   };
 
-  // Dragging a tab to another place in the row (T-INV-64, DOC-11; pointer events, as the Explorer's moves, D-032):
-  // it starts after 5 px, a line shows where the tab lands.
-  const drag = useRef<{ id: string; x: number; pointer: number; moving: boolean } | null>(null);
   const [drop, setDrop] = useState<{ id: string; slot: number } | null>(null);
   /** The gap the pointer is nearest to: 0 before the first tab … row.length after the last. */
   const slotAt = (x: number) =>
@@ -281,74 +283,53 @@ export function DocumentsPanel({
       const r = tabRefs.current.get(d.id)?.parentElement?.getBoundingClientRect();
       return r && x > r.left + r.width / 2 ? i + 1 : slot;
     }, 0);
-  const endDrag = (x: number | null) => {
-    const d = drag.current;
-    drag.current = null;
-    setDrop(null);
-    if (!d?.moving || x === null) return;
-    const from = row.findIndex((t) => t.id === d.id);
-    const slot = slotAt(x);
-    if (from >= 0) actions.move(d.id, slot > from ? slot - 1 : slot);
-  };
-  const [listMenu, setListMenu] = useState<{ x: number; y: number } | null>(null);
+  const { begin: beginDrag, suppressClick } = usePointerDrag<string>({
+    onStart: () => undefined,
+    onMove: (id, e) => setDrop({ id, slot: slotAt(e.clientX) }),
+    onDrop: (id, e) => {
+      const from = row.findIndex((t) => t.id === id);
+      const slot = slotAt(e.clientX);
+      if (from >= 0) actions.move(id, slot > from ? slot - 1 : slot);
+    },
+    onEnd: () => setDrop(null),
+  });
 
   const asking = pendingClose ? docs.find((d) => d.id === pendingClose.queue[0]) : undefined;
   const savingAs = saveAs ? docs.find((d) => d.id === saveAs) : undefined;
 
-  const panelTabs: [string, string, boolean, () => void][] = [
-    ["documents", "Documents", !settingsShown, () => actions.showDocuments(lastDoc.current)],
-    ["settings", "Settings", settingsShown, () => actions.openView("settings")],
-  ];
-  const panelTabId = (t: string) => `right-tab-${projectId}-${t}`;
-  // The keys in force for a new document (D-108): changed in Settings, or none.
+  const panelTabId = (t: "documents" | "settings") => `right-tab-${projectId}-${t}`;
   const newKeys = shortcutLabel("newDocument");
 
   return (
     <div className="documents" ref={rootRef} onKeyDown={onKeyDown}>
-      <header
+      <TabList
         className="panel__header panel__tabs"
-        role="tablist"
-        aria-label="Right panel"
-        // The Documents window (TASK-000090) has no Settings tab.
+        label="Right panel"
         hidden={place === "window"}
-      >
-        {panelTabs.map(([t, label, selected, show], index) => (
-          <button
-            key={t}
-            type="button"
-            role="tab"
-            id={panelTabId(t)}
-            className="panel__tab"
-            aria-selected={selected}
-            aria-controls={`doc-panel-${projectId}`}
-            tabIndex={selected ? 0 : -1}
-            onClick={show}
-            onKeyDown={(e) => {
-              if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
-              const [next, , , showNext] = panelTabs[(index + 1) % panelTabs.length]!;
-              showNext();
-              document.getElementById(panelTabId(next))?.focus();
-            }}
-          >
-            {label}
-            {t === "settings" && settingsDraft && (
-              <span className="documents__dirty" title="Unsaved settings" />
-            )}
-          </button>
-        ))}
-      </header>
+        tabClass="panel__tab"
+        tabs={[
+          { id: "documents", label: "Documents" },
+          {
+            id: "settings",
+            label: (
+              <>
+                Settings
+                {settingsDraft && <span className="documents__dirty" title="Unsaved settings" />}
+              </>
+            ),
+          },
+        ]}
+        selected={settingsShown ? "settings" : "documents"}
+        onSelect={(tab) =>
+          tab === "settings" ? actions.openView("settings") : actions.showDocuments(lastDoc.current)
+        }
+        tabId={panelTabId}
+        panelId={() => `doc-panel-${projectId}`}
+      />
       <div className="documents__panel">
         {!settingsShown && (
           <div className="documents__bar">
-            <div
-              className="documents__tabs"
-              role="tablist"
-              aria-label="Open documents"
-              onWheel={(e) => {
-                // A vertical wheel scrolls the tab row sideways (F-USER-02).
-                if (e.deltaX === 0 && e.deltaY !== 0) e.currentTarget.scrollLeft += e.deltaY;
-              }}
-            >
+            <div ref={strip} className="documents__tabs" role="tablist" aria-label="Open documents">
               {row.map((doc, index) => {
                 const shown = shownTabs.get(doc.id)!;
                 const hint = hints.get(doc.id);
@@ -367,26 +348,8 @@ export function DocumentsPanel({
                       doc.preview ? " documents__tab--preview" : ""
                     }${dropClass}`}
                     onPointerDown={(e) => {
-                      if (e.button !== 0) return;
-                      drag.current = {
-                        id: doc.id,
-                        x: e.clientX,
-                        pointer: e.pointerId,
-                        moving: false,
-                      };
+                      if (e.button === 0) beginDrag(doc.id, e);
                     }}
-                    onPointerMove={(e) => {
-                      const d = drag.current;
-                      if (!d || d.pointer !== e.pointerId) return;
-                      if (!d.moving) {
-                        if (Math.abs(e.clientX - d.x) < 5) return;
-                        d.moving = true;
-                        e.currentTarget.setPointerCapture?.(e.pointerId);
-                      }
-                      setDrop({ id: d.id, slot: slotAt(e.clientX) });
-                    }}
-                    onPointerUp={(e) => endDrag(e.clientX)}
-                    onPointerCancel={() => endDrag(null)}
                   >
                     <div
                       ref={(el) => {
@@ -408,8 +371,11 @@ export function DocumentsPanel({
                           : shownPath(doc.path)
                       }
                       data-doc-id={D.domId(doc)}
-                      onClick={() => actions.activate(doc.id)}
-                      // A double click keeps a preview tab (REQ-DOC-18).
+                      onClick={() => {
+                        if (suppressClick.current) return;
+                        actions.activate(doc.id);
+                        if (doc.id !== activeId && isWork(doc)) actions.requestFocus(doc.id);
+                      }}
                       onDoubleClick={() => actions.pin(doc.id)}
                       onKeyDown={(e) => onTabKey(e, doc)}
                       onAuxClick={(e) => {
@@ -434,12 +400,6 @@ export function DocumentsPanel({
                         </span>
                       )}
                       {dirty && <span className="documents__dirty" aria-hidden="true" />}
-                      {shown.marker && (
-                        <span
-                          className={`documents__decision documents__decision--${shown.marker}`}
-                          aria-hidden="true"
-                        />
-                      )}
                     </div>
                     <button
                       type="button"
@@ -455,7 +415,6 @@ export function DocumentsPanel({
                 );
               })}
             </div>
-            {/* Right of the last tab, as a tab of its own (F14-05); it stays in view when the tabs scroll. */}
             <button
               type="button"
               className="documents__new"
@@ -465,23 +424,6 @@ export function DocumentsPanel({
             >
               +
             </button>
-            {/* At the row's end: every open tab in a list, and the last closed one back (T-INV-64, DOC-11). */}
-            <button
-              ref={listButton}
-              type="button"
-              className="documents__list"
-              aria-label="List of open documents"
-              aria-haspopup="menu"
-              aria-expanded={listMenu !== null}
-              title="List of open documents"
-              onClick={(e) => {
-                const r = e.currentTarget.getBoundingClientRect();
-                setListMenu({ x: r.right, y: r.bottom });
-              }}
-            >
-              ▾
-            </button>
-            {/* The Documents window (TASK-000090): the same tabs in a window of their own. */}
             {services.openWindow && (
               <button
                 type="button"
@@ -508,9 +450,7 @@ export function DocumentsPanel({
           }
         >
           {active ? (
-            // A view that throws shows its error here; the tabs and the other documents keep working (T-INV-08).
             <ErrorBoundary key={active.id} area="This document's view">
-              {/* The Documents window's editors have a minimap (TASK-000096). */}
               <DocumentsPlace.Provider value={place}>
                 <DocumentView
                   projectId={projectId}
@@ -526,8 +466,7 @@ export function DocumentsPanel({
             <div className="documents__empty">
               <img className="documents__logo" src={logoUrl} alt="" width={96} height={96} />
               <p>
-                No open documents. Open a file in the Explorer
-                {newKeys ? `, or press ${newKeys}` : ""}.
+                No open documents{keysOf("quickOpen") && `. ${keysOf("quickOpen")} finds a file.`}
               </p>
             </div>
           )}
@@ -537,25 +476,26 @@ export function DocumentsPanel({
         <ContextMenu
           x={menu.x}
           y={menu.y}
-          onClose={() => setMenu(null)}
+          back={() => tabRefs.current.get(menu.id)}
+          onClose={() => {
+            setMenu(null);
+            keepFocus(menu.id);
+          }}
           items={[
             ...(docs.find((d) => d.id === menu.id)?.preview
               ? [{ label: "Keep open", onSelect: () => actions.pin(menu.id) }]
               : []),
             {
               label: "Close",
-              // The keys act on the active tab (T-INV-64).
               hint: menu.id === activeId ? keysOf("closeDocument") : undefined,
               onSelect: () => void actions.requestClose([menu.id]),
             },
             {
               label: "Close others",
-              // Settings is never closed by it: only the tab row counts (DOC-13).
               disabled: D.othersOf({ docs, activeId }, menu.id).length === 0,
               onSelect: () =>
                 void actions.requestClose(D.othersOf(store.getState(), menu.id).map((d) => d.id)),
             },
-            // "… to the left / right" include the tab itself (D-066).
             ...SIDES.map(([side, words]) => ({
               label: `Close all${words}`,
               onSelect: () =>
@@ -570,11 +510,10 @@ export function DocumentsPanel({
               onSelect: () => void saveAll(store, D.tabsOf(store.getState(), menu.id, side)),
             })),
             ...fileItems(docs.find((d) => d.id === menu.id)),
-            // Only a file that was read as text can take a backup's text (REQ-DOC-25).
+            // Only a file that was read as text can take a backup's text.
             ...(isRestorable(docs.find((d) => d.id === menu.id))
               ? [{ label: "Restore backup…", onSelect: () => setRestoring(menu.id) }]
               : []),
-            // The other place (TASK-000090): the tab goes there with its unsaved changes.
             ...(services.otherPlace && docs.some((d) => d.id === menu.id && D.isMovable(d))
               ? [
                   {
@@ -586,41 +525,6 @@ export function DocumentsPanel({
           ]}
         />
       )}
-      {listMenu && (
-        <ContextMenu
-          x={listMenu.x}
-          y={listMenu.y}
-          label="Open documents"
-          onClose={() => {
-            setListMenu(null);
-            // Escape or a click elsewhere: back to the button (a chosen tab takes the focus itself).
-            setTimeout(() => {
-              const now = document.activeElement;
-              if (!now || now === document.body) listButton.current?.focus();
-            }, 0);
-          }}
-          items={[
-            ...row.map((d) => ({
-              label: `${fullTitle(d)}${isDirtyTab(d) ? " (unsaved)" : ""}${
-                d.id === activeId ? " (shown)" : ""
-              }`,
-              onSelect: () => {
-                actions.activate(d.id);
-                focusTab.current = d.id;
-              },
-            })),
-            {
-              label: "Reopen the last closed tab",
-              hint: keysOf("reopenDocument"),
-              disabled: closedCount === 0,
-              onSelect: () => {
-                actions.reopenClosed();
-                keepFocus();
-              },
-            },
-          ]}
-        />
-      )}
       {restoringDoc && (
         <RestoreBackupDialog
           projectId={projectId}
@@ -629,18 +533,15 @@ export function DocumentsPanel({
           title={restoringDoc.title}
           dirty={D.isDirty(restoringDoc)}
           ipc={services.ipc}
-          onClose={() => {
-            setRestoring(null);
-            const id = restoringDoc.id;
-            focusAfterDialog(() => tabRefs.current.get(id));
-          }}
+          onClose={() => setRestoring(null)}
           onRestore={(text) => {
             const id = restoringDoc.id;
-            // Edits the editor has not handed over yet would otherwise land on top of the restored text.
+            // Edits the editor has not handed over yet would otherwise land on top of the restored
+            // text.
             actions.flushEdits();
             const doc = store.getState().docs.find((d) => d.id === id);
             if (!isRestorable(doc)) {
-              services.notify(`${restoringDoc.title} cannot take the backup now.`);
+              services.notify(`${restoringDoc.title} cannot take the backup now`);
               return;
             }
             actions.activate(id);
@@ -648,19 +549,22 @@ export function DocumentsPanel({
             const after = store.getState().docs.find((d) => d.id === id);
             services.notify(
               after && D.isDirty(after)
-                ? `Loaded the backup into ${restoringDoc.title} as unsaved changes; Save writes it.`
-                : `The backup is the same as ${restoringDoc.title} on disk.`,
+                ? `Loaded the backup into ${restoringDoc.title} as unsaved changes`
+                : `The backup is the same as ${restoringDoc.title} on disk`,
             );
           }}
         />
       )}
       {asking && !savingAs && (
-        <CloseQuestion
+        <SaveQuestion
           key={asking.id}
-          // A task document's held edits (T-TASK-g) are asked about by the tab's shown title.
-          title={fullTitle(asking)}
-          deleted={D.holdsUnsaved(asking) && !D.isDirty(asking)}
-          onAnswer={(answer) => void actions.answerClose(answer)}
+          title={
+            D.holdsUnsaved(asking) && !D.isDirty(asking)
+              ? // The tab holds the only copy.
+                `${fullTitle(asking)} was deleted on disk. Save it again?`
+              : `Save the changes to ${fullTitle(asking)}?`
+          }
+          onAnswer={(answer) => actions.answerClose(answer)}
         />
       )}
       {backupFailed && !asking && !savingAs && (
@@ -676,7 +580,6 @@ export function DocumentsPanel({
         <SaveDialog
           projectId={projectId}
           title={savingAs.title}
-          // A file tab's "Save as…" (T-INV-65) starts at its own folder and name.
           {...(savingAs.kind === "file" && savingAs.path !== null
             ? {
                 saveAs: true,
@@ -693,11 +596,8 @@ export function DocumentsPanel({
   );
 }
 
-/**
- * "Reload from disk" (T-INV-65, DOC-28): the tab is checked against the file as the watcher would. A changed file
- * shows itself (reloaded, a conflict, deleted); when nothing changed, a notice says so.
- */
-export async function reloadFromDisk(
+/** As the watcher would check it; when nothing changed, a notice says so. */
+async function reloadFromDisk(
   store: DocumentsStoreApi,
   id: string,
   notify: (text: string, level?: NoticeLevel) => void,
@@ -706,19 +606,19 @@ export async function reloadFromDisk(
   if (!before) return;
   const checked = await store.getState().recheck([id]);
   const after = store.getState().docs.find((d) => d.uid === before.uid);
-  // A failed read is said by the check; a change shows in the tab (reloaded, a conflict, deleted).
+  // A failed read is said by the check; a change shows in the tab.
   if (!after || checked.get(before.uid) !== true) return;
   if (after.sync !== before.sync || after.load !== before.load || after.sync.kind === "deleted")
     return;
-  notify(
-    D.isDirty(after)
-      ? `${after.title} has not changed on disk; your unsaved changes are kept.`
-      : `${after.title} is the same as on disk.`,
-    "info",
-  );
+  notify(`${after.title} has not changed on disk`, "info");
 }
 
-/** A file tab whose text is loaded and editable: a backup's text can replace it. */
+/** A task or a decision: a click on its tab moves into it, so that Esc leads back to its row. */
+function isWork(doc: D.Doc): boolean {
+  const kind = parseView(D.viewOf(doc))?.kind;
+  return kind === "task" || kind === "decision";
+}
+
 const isRestorable = (d: D.Doc | undefined): d is D.Doc =>
   !!d &&
   d.kind === "file" &&
@@ -733,54 +633,6 @@ const SIDES: [D.TabSide, string][] = [
   ["right", " to the right"],
 ];
 
-function CloseQuestion({
-  title,
-  deleted,
-  onAnswer,
-}: {
-  title: string;
-  /** Deleted on disk, no edits: the tab holds the only copy (F-M4-R-07). */
-  deleted: boolean;
-  onAnswer(answer: "save" | "discard" | "cancel"): void;
-}) {
-  const saveRef = useRef<HTMLButtonElement>(null);
-  const [busy, setBusy] = useState(false);
-  useEffect(() => saveRef.current?.focus(), []);
-  const titleId = useId(); // unique per dialog (F-M3-Q-09)
-  return (
-    <DialogCard
-      modal
-      tone="warning"
-      titleId={titleId}
-      title={
-        deleted ? `${title} was deleted on disk. Save it again?` : `Save the changes to ${title}?`
-      }
-      onEscape={() => onAnswer("cancel")}
-      actions={
-        <>
-          <DialogButton
-            ref={saveRef}
-            kind="accent"
-            disabled={busy}
-            onClick={() => {
-              setBusy(true);
-              onAnswer("save");
-            }}
-          >
-            Save
-          </DialogButton>
-          <DialogButton onClick={() => onAnswer("discard")}>Discard</DialogButton>
-          <DialogButton onClick={() => onAnswer("cancel")}>Cancel</DialogButton>
-        </>
-      }
-    />
-  );
-}
-
-/**
- * The backup before a save failed (J15, D-144): the reason, and the one way past it — saving once without a backup,
- * after a question that says what that costs. Cancel (focused, Escape) keeps the unsaved changes.
- */
 function BackupFailedQuestion({
   title,
   message,
@@ -793,72 +645,63 @@ function BackupFailedQuestion({
   onCancel(): void;
 }) {
   return (
-    <DialogCard
+    <ConfirmCard
       modal
       tone="danger"
       title={`Save ${title} without a backup?`}
-      onEscape={onCancel}
-      actions={
-        <>
-          <DialogButton kind="danger" onClick={onSave}>
-            Save without backup
-          </DialogButton>
-          <DialogButton autoFocus onClick={onCancel}>
-            Cancel
-          </DialogButton>
-        </>
-      }
+      confirm="Save without backup"
+      onConfirm={onSave}
+      onCancel={onCancel}
     >
       <p>{message}</p>
-      <p>
-        If you save without a backup, the file on disk is overwritten and Kodare keeps no copy of
-        what it held before: Restore backup cannot bring it back. This applies to this save only.
-      </p>
-    </DialogCard>
+      <p>The version on disk is overwritten and cannot be brought back.</p>
+    </ConfirmCard>
   );
 }
 
-/** What a tab shows: its title, tooltip and (a decision's) status marker. */
 interface ShownTab {
   title: string;
   tooltip: string;
-  marker: DecisionMarker;
-  /** A decision's state in words ("waiting for you", "no longer exists"). */
   state: string | null;
 }
 
-/** A decision tab's title ("DEC-000012 · Title") and marker come from the project's decisions summary (T-M7-01); a
- * task tab's title ("TASK-000003 · Title") and status from its tasks summary (T-TASK-e); a pull request's ("#12 ·
- * Title") and a Jira issue's ("ABC-123 · Summary") once the document has read them (`remote`, T-INV-38, WA-23). */
 export function shownTab(
   doc: D.Doc,
   summary: DecisionsSummary | null,
   tasks: TasksSummary | null = null,
   remote?: Readonly<Record<string, string>>,
+  archive: ArchivedItems = { decisions: null, tasks: null },
 ): ShownTab {
   const view = D.viewOf(doc);
   const read = view !== null ? remoteTab(view, remote) : null;
-  if (read) return { ...read, marker: null, state: null };
+  if (read) return { ...read, state: null };
   const taskId = view !== null ? D.taskOf(view) : null;
   if (taskId !== null) {
-    const entry = tasks?.entries.find((e) => e.id === taskId) ?? null;
+    const { entry, place } = itemState(taskId, tasks, archive.tasks);
     const title = entry?.title ? `${taskId} · ${entry.title}` : taskId;
-    const gone = tasks !== null && !tasks.unavailable && entry === null;
-    const state = gone ? "no longer exists" : entry ? STATUS_LABEL[entry.status] : null;
-    return { title, tooltip: state ? `${title} — ${state}` : title, marker: null, state };
+    return withState(title, PLACE_TEXT[place] ?? (entry && STATUS_LABEL[entry.status]));
   }
   const decisionId = view !== null ? D.decisionOf(view) : null;
-  if (decisionId === null)
-    return { title: doc.title, tooltip: doc.title, marker: null, state: null };
-  const entry = summary?.entries.find((e) => e.id === decisionId) ?? null;
-  const title = decisionTitle(decisionId, entry);
+  if (decisionId === null) return { title: doc.title, tooltip: doc.title, state: null };
+  const { entry, place } = itemState(decisionId, summary, archive.decisions);
   const marker = markerOf(entry);
-  const gone = summary !== null && !summary.unavailable && entry === null;
-  const state = gone ? "no longer exists" : marker && MARKER_TEXT[marker];
-  return { title, tooltip: state ? `${title} — ${state}` : title, marker, state };
+  return withState(
+    decisionTitle(decisionId, entry),
+    PLACE_TEXT[place] ?? (marker && MARKER_TEXT[marker]),
+  );
 }
 
-/** The tab's accessible name: the title, a decision's state, and whether it is a preview or has unsaved changes. */
+const PLACE_TEXT: Partial<Record<ReturnType<typeof itemState>["place"], string>> = {
+  archived: "archived",
+  gone: "no longer exists",
+};
+
+const withState = (title: string, state: string | null): ShownTab => ({
+  title,
+  tooltip: state ? `${title} — ${state}` : title,
+  state,
+});
+
 function tabLabel(doc: D.Doc, shown: ShownTab, dirty = D.isDirty(doc)): string {
   if (dirty) return `${shown.title}, unsaved changes`;
   if (shown.state) return `${shown.title}, ${shown.state}`;

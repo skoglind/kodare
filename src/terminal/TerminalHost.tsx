@@ -1,5 +1,4 @@
-// Lets the app supply live terminals to ProjectView without ProjectView depending on xterm or Tauri: tests render
-// ProjectView without a host (placeholders); main.tsx provides one that renders TerminalPane.
+// Lets the app supply live terminals without ProjectView depending on xterm or Tauri; tests render it without a host.
 import { createContext, type ReactNode } from "react";
 import type { TerminalRole } from "../state/layout";
 
@@ -8,11 +7,9 @@ export interface TerminalSlot {
   role: TerminalRole;
   title: string;
   active: boolean;
-  /** Recorded working directory (relative to the root) from project.json. */
+  /** Relative to the root, from project.json. */
   cwd: string | null;
-  /** The project's root directory. */
   root: string;
-  /** Whether this pane is zoomed to fill the terminal area. */
   zoomed: boolean;
   toggleZoom(): void;
 }

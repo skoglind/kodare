@@ -1,41 +1,33 @@
-// The tree view's model (REQ-DOC-19, -21; AC-M4-17, -19; D-057): a parsed file as nodes, which nodes are expanded,
-// the rows a filter keeps, and what "Copy value" / "Copy path" give. Pure; parsing is in parse.ts and css.ts, the
-// view in TreeView.tsx.
 import type { TreeState } from "../../../state/documents";
 
 export type { TreeState };
 
-export type ScalarType = "string" | "number" | "boolean" | "null" | "date" | "alias";
+type ScalarType = "string" | "number" | "boolean" | "null" | "date" | "alias";
 export type NodeType = "object" | "array" | ScalarType | "atrule" | "rule" | "decl";
 
 export interface TreeNode {
-  /** An object key, an array index, or (CSS) the rule's selectors / the at-rule's prelude / the property. */
+  /** In CSS the rule's selectors, the at-rule's prelude or the property. */
   key: string | number;
   type: NodeType;
-  /** A scalar as shown: a string's text, a number's source text, a date in ISO form; a declaration's value. */
+  /** As shown: a number's source text, a date in ISO form. */
   value?: string;
   children?: TreeNode[];
-  /** 1-based line in the file, where known (not for TOML). */
+  /** 1-based; not known for TOML. */
   line?: number;
-  /** CSS: `[start, end)` of the node's source text (Copy value). */
+  /** CSS: `[start, end)` of the node's source text. */
   range?: [number, number];
-  /** CSS declarations: `!important`. */
   important?: boolean;
-  /** CSS colours in the value (swatches). */
   colors?: string[];
 }
 
-/** The parsed file: a root container whose children are the top-level rows. */
 export interface Tree {
   root: TreeNode;
-  /** "data" (JSON, JSON Lines, YAML, TOML) or "css". */
   kind: "data" | "css";
 }
 
 import { MAX_FLIPS } from "../../../state/restore";
 
-/** A tree opens fully expanded (D-064); `kind` is kept for callers. */
-export const defaultTreeState = (_kind: Tree["kind"]): TreeState => ({
+export const defaultTreeState = (): TreeState => ({
   all: true,
   flip: [],
   top: 0,
@@ -45,25 +37,27 @@ export const isContainer = (n: TreeNode): boolean => n.children !== undefined;
 
 const IDENT = /^[A-Za-z_$][\w$]*$/;
 
-/** One step of a data path: `.key`, `["odd key"]` or `[2]`; `first` omits the dot of a leading key. */
-export function pathStep(key: string | number, first: boolean): string {
+/** `.key`, `["odd key"]` or `[2]`; `first` omits the dot of a leading key. */
+function pathStep(key: string | number, first: boolean): string {
   if (typeof key === "number") return `[${key}]`;
   if (IDENT.test(key)) return first ? key : `.${key}`;
   return `[${JSON.stringify(key)}]`;
 }
 
-/** Joins CSS labels in a row id: a character no selector holds, so `.a > .b` and `.b` nested in `.a` differ
- * (F-T-M4-11-07). Shown and copied as " > " (`Row.path`). */
+/**
+ * A character no selector holds, so `.a > .b` and `.b` nested in `.a` differ. Shown and copied as "
+ * > ".
+ */
 const CSS_SEP = "\u001f";
 
-/** A row's id: its data path (`a.b[2]`), or for CSS the labels (with an occurrence suffix) joined by `CSS_SEP`. */
-export function childId(parentId: string, node: TreeNode, kind: Tree["kind"], nth: number): string {
+/** The data path (`a.b[2]`), or for CSS the labels joined by `CSS_SEP`. */
+function childId(parentId: string, node: TreeNode, kind: Tree["kind"], nth: number): string {
   if (kind === "data") return parentId + pathStep(node.key, parentId === "");
   const label = String(node.key) + (nth > 0 ? ` #${nth + 1}` : "");
   return parentId === "" ? label : parentId + CSS_SEP + label;
 }
 
-/** The ids of a container's children, in order (CSS labels repeated among siblings get " #2", " #3", …). */
+/** CSS labels repeated among siblings get " #2", " #3", …. */
 function childIds(parentId: string, node: TreeNode, kind: Tree["kind"]): string[] {
   const seen = new Map<string, number>();
   return (node.children ?? []).map((c) => {
@@ -77,33 +71,30 @@ function childIds(parentId: string, node: TreeNode, kind: Tree["kind"]): string[
 
 export interface Row {
   node: TreeNode;
-  /** Identifies the row (expanded state). */
   id: string;
-  /** What "Copy path" gives: the data path, or the CSS labels joined by " > ". */
   path: string;
-  /** 1-based nesting level (top-level rows are 1). */
+  /** 1-based. */
   level: number;
   expanded: boolean;
-  /** Whether the row itself matches the filter. */
   match: boolean;
-  /** Shown open by the filter (it leads to a match), whatever its own state: it cannot be collapsed then. */
+  /** It leads to a match, whatever its own state: it cannot be collapsed then. */
   forced: boolean;
-  /** 1-based position among its parent's children, and their number (aria-posinset / -setsize). */
+  /** 1-based, for aria-posinset / -setsize. */
   pos: number;
   size: number;
 }
 
 const lower = (s: string) => s.toLowerCase();
 
-/** Whether a node's own key or value contains `q` (lower case). */
+/** `q` is lower case. */
 export function matches(node: TreeNode, q: string): boolean {
   if (lower(String(node.key)).includes(q)) return true;
   return node.value !== undefined && lower(node.value).includes(q);
 }
 
 /**
- * The visible rows. Without a filter: the expanded containers' children. With a filter: the matching rows and their
- * parents (opened to show them); below a matching container its children follow the expanded state.
+ * With a filter: the matching rows and their parents; below a matching container the children
+ * follow the expanded state.
  */
 export function visibleRows(
   tree: Tree,
@@ -134,7 +125,6 @@ export function visibleRows(
     size: parent.children!.length,
     ...extra,
   });
-  // Rows for a subtree as the expanded state has it (marking matches when filtering).
   const plain = (node: TreeNode, id: string, level: number, out: Row[]) => {
     const ids = childIds(id, node, tree.kind);
     node.children!.forEach((c, i) => {
@@ -149,7 +139,6 @@ export function visibleRows(
     plain(tree.root, "", 1, rows);
     return rows;
   }
-  // Returns the rows of `node`'s children that match or lead to a match.
   const search = (node: TreeNode, id: string, level: number): Row[] => {
     const out: Row[] = [];
     const ids = childIds(id, node, tree.kind);
@@ -172,19 +161,17 @@ export function visibleRows(
   return search(tree.root, "", 1);
 }
 
-/** The state after a container's row was toggled. */
 export function toggled(state: TreeState, id: string): TreeState {
   const flip = state.flip.includes(id) ? state.flip.filter((f) => f !== id) : [...state.flip, id];
   return { ...state, flip: flip.slice(-MAX_FLIPS) };
 }
 
-/** The state with a row expanded or collapsed. */
 export function setOpen(state: TreeState, id: string, open: boolean): TreeState {
   const isOpen = state.all !== state.flip.includes(id);
   return isOpen === open ? state : toggled(state, id);
 }
 
-/** A data node as JSON text (numbers as written in the file, so large ones keep their digits). */
+/** Numbers as written in the file, so large ones keep their digits. */
 function toJson(node: TreeNode, indent: string): string {
   switch (node.type) {
     case "object":
@@ -209,7 +196,6 @@ function toJson(node: TreeNode, indent: string): string {
   }
 }
 
-/** "Copy value": a scalar's text as is, a container as JSON, a CSS node as its source text. */
 export function copyValue(node: TreeNode, kind: Tree["kind"], source: string): string {
   if (kind === "css") {
     if (node.type === "decl") return node.value ?? "";
@@ -218,26 +204,10 @@ export function copyValue(node: TreeNode, kind: Tree["kind"], source: string): s
   return isContainer(node) ? toJson(node, "") : (node.value ?? "");
 }
 
-/** The size hint of a container: `{3}` for an object, `[3]` for an array, a count of rules for CSS. */
 export function sizeHint(node: TreeNode): string | null {
   const n = node.children?.length;
   if (n === undefined) return null;
   if (node.type === "object") return `{${n}}`;
   if (node.type === "array") return `[${n}]`;
   return String(n);
-}
-
-/** Every container id below the root (tests). */
-export function containerIds(tree: Tree): string[] {
-  const out: string[] = [];
-  const walk = (node: TreeNode, id: string) => {
-    const ids = childIds(id, node, tree.kind);
-    node.children!.forEach((c, i) => {
-      if (!isContainer(c)) return;
-      out.push(ids[i]!);
-      walk(c, ids[i]!);
-    });
-  };
-  walk(tree.root, "");
-  return out;
 }

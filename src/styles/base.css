@@ -1,4 +1,3 @@
-/* Global base and app-shell layout. Colours come from theme.css tokens only. */
 *,
 *::before,
 *::after {
@@ -15,16 +14,15 @@ body,
 body {
   background: var(--bg);
   color: var(--text);
+  accent-color: var(--accent);
   font-family: var(--font-ui);
-  font-size: 13px;
+  font-size: var(--size-m);
   overflow: hidden;
   user-select: none;
 }
 
-/* Text that can be selected and copied (T-INV-13; WA-35, WB-37, UX-13): widget bodies, notices, the documents
-   (diff, decisions, pull requests, Settings), dialogs and the statusbar carry `.selectable`. Controls in them keep
-   their labels unselectable (buttons, tabs, editor gutters); a row that opens something opts back in with
-   `data-selectable-row`, and its click is ignored after a drag-selection (`src/ui/selection.ts`). */
+/* Buttons inside stay unselectable; a row that opens something opts back in with
+   `data-selectable-row` (src/ui/selection.ts). */
 .selectable {
   -webkit-user-select: text;
   user-select: text;
@@ -44,17 +42,73 @@ body {
   display: none !important;
 }
 
+/* A raw <button> is a tab, a row, a link…, and draws itself; a button that looks like one is
+   ui/common/Button. */
 button {
-  font: inherit;
+  padding: 0;
+  border: 0;
+  background: none;
   color: inherit;
+  font: inherit;
+  cursor: pointer;
 }
 
-/* One keyboard focus ring (T-INV-46; UX-19, WA-36, WB-38; D-270): every control focused from the keyboard — buttons,
-   links, fields, tabs, rows, splitters — shows the same 2 px --focus-ring outline (≥ 3:1 on every panel in both
-   themes). `:where()` keeps it at zero specificity, so a component sets only what differs: the offset where the
-   control sits in a bar that clips (tabs, the bottom bar, widget headers: drawn inside), or `outline: none` where it
-   shows the keyboard's place otherwise (a list's container whose current row is outlined, a menu's filled item, the
-   terminal's inset line). */
+/* The system's own box can hardly be seen unticked. The Markdown preview has the same
+   (previewStyle.ts), as these rules do not reach it. */
+:where(input[type="checkbox"]) {
+  display: inline-grid;
+  flex: none;
+  place-content: center;
+  width: 14px;
+  height: 14px;
+  margin-block: 0;
+  vertical-align: -2px;
+  appearance: none;
+  background: var(--panel);
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-m);
+}
+
+:where(input[type="checkbox"]):checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+:where(input[type="checkbox"]):checked::before {
+  content: "";
+  width: 5px;
+  height: 9px;
+  border: solid var(--on-fill);
+  border-width: 0 2px 2px 0;
+  transform: translateY(-1px) rotate(45deg);
+}
+
+:where(input[type="checkbox"]):disabled {
+  opacity: 0.5;
+}
+
+/* A text field. Any class outdoes it, so the terminal's, the editor's and the small ones keep their own. */
+:where(input:not([type="checkbox"], [type="radio"], [type="range"])) {
+  padding: 4px 8px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+
+:where(input)[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+/* An example, not a value: weaker than what is typed, and still readable. */
+::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+/* The one keyboard focus ring. `:where()` keeps it at zero specificity, so a component sets only
+   what differs: the offset, or `outline: none` where it shows the keyboard's place otherwise. */
 :where(:focus-visible) {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;

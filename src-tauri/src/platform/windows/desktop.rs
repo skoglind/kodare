@@ -1,50 +1,15 @@
-//! The desktop's own handlers on Windows (TASK-000132): opening a URI with its default application
-//! (`ShellExecuteExW`, the "open" verb — what a double click in Explorer does) and showing an entry selected in an
-//! Explorer window (`SHOpenFolderAndSelectItems`). Both are shell calls Kodare makes itself; no process is spawned by
-//! Kodare. A `file://` URI is opened as its path.
-//!
-//! The handler inherits Kodare's environment: the shell takes no environment of the caller's, so
-//! [`crate::child_env`]'s changes are not applied — on Windows they are always empty (they undo an AppImage's, a
-//! snap's and WebKitGTK's variables, none of which Kodare has there).
-//!
-//! Blocking calls run on a thread of their own; the caller waits at most `timeout`.
+//! Opening a URI (`ShellExecuteExW`) and showing an entry in Explorer. The shell takes no
+//! environment of the caller's, so [`crate::child_env`]'s changes are not applied: on Windows they
+//! are always empty.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use super::win::{hresult, wide, Com};
+use crate::percent::uri_path;
 
-/// The path a `file://` URI names (`reveal::file_uri` percent-encodes every byte outside `A-Za-z0-9-_.~/`): the
-/// drive form (`file:///C:/a%20b` or `file://C:%5Ca`) and a share (`file:////server/share/a`, or with encoded
-/// backslashes), with `/` read as `\`. None for any other URI, or a path that is not absolute.
-pub fn uri_path(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
-    let bytes = rest.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    let text = String::from_utf8(out).ok()?.replace('/', "\\");
-    // `\C:\…` (from `file:///C:/…`): the drive form without its leading separator.
-    let b = text.as_bytes();
-    let text = if b.len() >= 3 && b[0] == b'\\' && b[1].is_ascii_alphabetic() && b[2] == b':' {
-        text[1..].to_owned()
-    } else {
-        text
-    };
-    let path = PathBuf::from(text);
-    path.is_absolute().then_some(path)
-}
+const SHOW_WITHIN: Duration = Duration::from_secs(10);
 
-/// Runs `work` on a thread of its own with COM, waiting at most `timeout` for its answer.
+/// On a thread of its own with COM; the caller waits at most `timeout`.
 fn on_thread(
     work: impl FnOnce() -> Result<(), String> + Send + 'static,
     timeout: Duration,
@@ -61,10 +26,10 @@ fn on_thread(
         .unwrap_or_else(|_| Err("it did not answer in time".into()))
 }
 
-/// Shows the entry at `uri` (a `file://` URI) selected in an Explorer window. Blocking: call it on the blocking pool.
+/// Selected in an Explorer window. `uri` is a `file://` URI. Blocking.
 pub fn show_items(uri: &str) -> Result<(), String> {
     let path = uri_path(uri).ok_or_else(|| format!("not a file URI: {uri}"))?;
-    on_thread(move || select_in_explorer(&path), Duration::from_secs(10))
+    on_thread(move || select_in_explorer(&path), SHOW_WITHIN)
 }
 
 fn select_in_explorer(path: &std::path::Path) -> Result<(), String> {
@@ -85,7 +50,7 @@ fn select_in_explorer(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Opens `uri` with its default application; the error text names what went wrong.
+/// The error names what went wrong.
 pub async fn launch_uri(uri: String, timeout: Duration) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let target = match uri_path(&uri) {
@@ -117,28 +82,4 @@ fn shell_open(target: &std::ffi::OsStr) -> Result<(), String> {
         return Err(std::io::Error::last_os_error().to_string());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_file_uri_names_its_path() {
-        assert_eq!(
-            uri_path("file:///C:/Users/a/My%20Project/x%C3%A5.md"),
-            Some(PathBuf::from(r"C:\Users\a\My Project\xå.md"))
-        );
-        assert_eq!(
-            uri_path("file://C:%5CUsers%5Ca"),
-            Some(PathBuf::from(r"C:\Users\a"))
-        );
-        assert_eq!(
-            uri_path("file:////server/share/a"),
-            Some(PathBuf::from(r"\\server\share\a"))
-        );
-        assert_eq!(uri_path("https://example.com"), None);
-        assert_eq!(uri_path("file://rel"), None);
-        assert_eq!(uri_path("file:///a%2"), None);
-    }
 }

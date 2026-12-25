@@ -1,11 +1,6 @@
-//! Wire form of a path relative to a project root (D-026).
-//!
-//! IPC strings are UTF-8, but Linux file names are bytes. A path travels as its components joined by `/` (`""` = the
-//! root). A component that is valid UTF-8 travels as itself; any other travels as NUL + the lower-case hex of its bytes.
-//! A real name never contains NUL, so the forms cannot be confused and every file stays reachable (AC-M3-02).
-//! Because the encoding is per component, a directory's wire path is a prefix of its children's (`dir/` + child), so
-//! the frontend can join a listed directory's path with a typed name and compare subtrees by prefix
-//! (F-T-M3-01-02). The frontend shows the lossy `name` from the listing.
+//! The wire form of a path relative to a root. File names are bytes, IPC strings UTF-8: a component
+//! that is not UTF-8 travels as NUL + the lower-case hex of its bytes, which no real name can look
+//! like. Encoded per component, so a folder's wire path is a prefix of its children's.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
@@ -14,7 +9,7 @@ use crate::error::{AppError, AppResult};
 
 const BYTES_PREFIX: char = '\0';
 
-/// The wire form of `rel` (relative; `.` components are dropped).
+/// `.` components are dropped.
 pub fn encode(rel: &Path) -> String {
     let mut out = String::new();
     for c in rel.components() {
@@ -30,19 +25,17 @@ pub fn encode(rel: &Path) -> String {
             Some(s) => out.push_str(s),
             None => {
                 out.push(BYTES_PREFIX);
-                for b in raw_name(name) {
-                    out.push_str(&format!("{b:02x}"));
-                }
+                out.push_str(&crate::hex::hex(&raw_name(name)));
             }
         }
     }
     out
 }
 
-/// The path a wire string names. Rejects NUL except as a component's first character, and malformed hex
-/// (`Invalid`); does not check where the path leads — that is [`crate::fs::guard`]'s job.
+/// `Invalid`: a NUL that does not begin a component, or malformed hex. Where the path leads is
+/// [`crate::fs::guard`]'s to check.
 pub fn decode(wire: &str) -> AppResult<PathBuf> {
-    let invalid = || AppError::Invalid("malformed path".into());
+    let invalid = || AppError::Invalid("not a path Kodare can use".into());
     let mut path = PathBuf::new();
     if wire.is_empty() {
         return Ok(path);
@@ -51,8 +44,8 @@ pub fn decode(wire: &str) -> AppResult<PathBuf> {
         match component.strip_prefix(BYTES_PREFIX) {
             Some(hex) => {
                 let bytes = hex_bytes(hex).ok_or_else(invalid)?;
-                // Only names that are not UTF-8 have this form (one wire form per name), and never `.` or `..`
-                // (F-M3-S-05).
+                // One wire form per name: only names that are not UTF-8 have this one, and never
+                // `.` or `..`.
                 path.push(name_from_raw(bytes).ok_or_else(invalid)?);
             }
             None if component.contains('\0') => return Err(invalid()),
@@ -62,8 +55,8 @@ pub fn decode(wire: &str) -> AppResult<PathBuf> {
     Ok(path)
 }
 
-/// A name that is not Unicode, as bytes for the wire: its bytes on Unix; on Windows its UTF-16 code units (an
-/// unpaired surrogate is what makes such a name), little-endian.
+/// On Windows its UTF-16 code units, little-endian: an unpaired surrogate is what makes such a
+/// name.
 fn raw_name(name: &OsStr) -> Vec<u8> {
     #[cfg(unix)]
     {
@@ -77,8 +70,7 @@ fn raw_name(name: &OsStr) -> Vec<u8> {
     }
 }
 
-/// The name [`raw_name`] gave `bytes`, or None when they are not one: empty, a NUL or a separator in it, or Unicode
-/// (such a name has its plain wire form instead).
+/// None when [`raw_name`] gives no such bytes: empty, with a NUL or a separator, or Unicode.
 fn name_from_raw(bytes: Vec<u8>) -> Option<OsString> {
     #[cfg(unix)]
     {
@@ -93,12 +85,14 @@ fn name_from_raw(bytes: Vec<u8>) -> Option<OsString> {
     }
     #[cfg(windows)]
     {
-        if bytes.is_empty() || bytes.len() % 2 != 0 {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
             return None;
         }
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .as_chunks()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b))
             .collect();
         if units
             .iter()
@@ -111,7 +105,7 @@ fn name_from_raw(bytes: Vec<u8>) -> Option<OsString> {
     }
 }
 
-/// Strict lower-case hex (the only form [`encode`] produces), so each name has exactly one wire form.
+/// The only form [`encode`] produces, so each name has exactly one wire form.
 fn hex_bytes(hex: &str) -> Option<Vec<u8>> {
     let digit = |c: u8| match c {
         b'0'..=b'9' => Some(c - b'0'),
@@ -119,7 +113,7 @@ fn hex_bytes(hex: &str) -> Option<Vec<u8>> {
         _ => None,
     };
     let raw = hex.as_bytes();
-    if raw.len() % 2 != 0 {
+    if !raw.len().is_multiple_of(2) {
         return None;
     }
     raw.chunks(2)

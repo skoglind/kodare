@@ -6,9 +6,8 @@ export interface Size {
 }
 
 /**
- * Tracks an element's size. Starts at 0×0 until first measured. A 0×0 measurement (element hidden with
- * `display: none`, e.g. an inactive project) is ignored, so the last real size is kept while hidden.
- * Changing `remeasureKey` (e.g. when the element is shown again) re-measures synchronously before paint.
+ * A 0×0 measurement (hidden, e.g. an inactive project) is ignored, so the last real size is kept. A
+ * changed `remeasureKey` measures again before paint.
  */
 export function useElementSize<T extends HTMLElement>(
   remeasureKey?: unknown,
@@ -27,7 +26,6 @@ export function useElementSize<T extends HTMLElement>(
       );
     };
     measure();
-    if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();

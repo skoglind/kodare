@@ -1,12 +1,12 @@
-// Node module hooks (also for require()): apply build/frozenPrototypeFix.ts's rewrites to dependencies as they load,
-// like the Vite build does. Used by tests/frozenPrototypeRuntime.test.ts.
+// Node module hooks, also for require(): build/frozenPrototypeFix.ts's rewrites on dependencies as
+// they load, as the Vite build does.
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
 import { fixForFrozenPrototype } from "../../build/frozenPrototypeFix.ts";
 
 registerHooks({
-  // Kodare's own modules import each other without the `.ts` extension, as Vite allows (tests/frozen/markdown.mjs).
+  // Kodare's own modules import each other without the `.ts` extension, as Vite allows.
   resolve(specifier, context, nextResolve) {
     try {
       return nextResolve(specifier, context);
