@@ -33,13 +33,14 @@ The [manual](docs/manual.md#requirements) has the details.
 
 ## Install
 
-| System                                     | Download                                                                                                                   | Install                                      |
-| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
-| Fedora, openSUSE, RHEL 10-like             | [`kodare-x86_64.rpm`](https://github.com/skoglind/kodare/releases/latest/download/kodare-x86_64.rpm)                       | `sudo dnf install ./kodare-x86_64.rpm`       |
-| Ubuntu, Debian, Mint, Pop!\_OS             | [`kodare-amd64.deb`](https://github.com/skoglind/kodare/releases/latest/download/kodare-amd64.deb)                         | `sudo apt install ./kodare-amd64.deb`        |
-| Other Linux, Silverblue, Bazzite           | [`kodare-x86_64.AppImage`](https://github.com/skoglind/kodare/releases/latest/download/kodare-x86_64.AppImage)             | `chmod +x kodare-x86_64.AppImage` and run it |
-| [Windows](docs/manual.md#windows-unsigned) | [`kodare-windows-x64-setup.exe`](https://github.com/skoglind/kodare/releases/latest/download/kodare-windows-x64-setup.exe) | run it; not signed, so Windows warns         |
-| [macOS](docs/manual.md#macos-unsigned)     | [`kodare-macos-x86_64.dmg`](https://github.com/skoglind/kodare/releases/latest/download/kodare-macos-x86_64.dmg)           | drag it to Applications; not signed          |
+| System                                                | Download                                                                                                                   | Install                                      |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
+| Fedora, openSUSE, RHEL 10-like                        | [`kodare-x86_64.rpm`](https://github.com/skoglind/kodare/releases/latest/download/kodare-x86_64.rpm)                       | `sudo dnf install ./kodare-x86_64.rpm`       |
+| Ubuntu, Debian, Mint, Pop!\_OS                        | [`kodare-amd64.deb`](https://github.com/skoglind/kodare/releases/latest/download/kodare-amd64.deb)                         | `sudo apt install ./kodare-amd64.deb`        |
+| Other Linux, Silverblue, Bazzite                      | [`kodare-x86_64.AppImage`](https://github.com/skoglind/kodare/releases/latest/download/kodare-x86_64.AppImage)             | `chmod +x kodare-x86_64.AppImage` and run it |
+| [Windows](docs/manual.md#windows-unsigned)            | [`kodare-windows-x64-setup.exe`](https://github.com/skoglind/kodare/releases/latest/download/kodare-windows-x64-setup.exe) | run it; not signed, so Windows warns         |
+| [macOS](docs/manual.md#macos-unsigned), Apple silicon | [`kodare-macos-arm64.dmg`](https://github.com/skoglind/kodare/releases/latest/download/kodare-macos-arm64.dmg)             | drag it to Applications; not signed          |
+| [macOS](docs/manual.md#macos-unsigned), Intel         | [`kodare-macos-x86_64.dmg`](https://github.com/skoglind/kodare/releases/latest/download/kodare-macos-x86_64.dmg)           | drag it to Applications; not signed          |
 
 For Linux on ARM64 there are `kodare-aarch64.rpm`, `kodare-arm64.deb` and `kodare-aarch64.AppImage` on the
 [release page](https://github.com/skoglind/kodare/releases). The manual shows how to get updates with your system's own from

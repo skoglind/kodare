@@ -107,20 +107,18 @@ documentation treats layered packages as a last resort; prefer the AppImage ther
 
 ### macOS (unsigned)
 
-A native macOS build for macOS 13 and newer, Intel: `kodare-macos-x86_64.dmg` (or the zipped app,
-`kodare-macos-x86_64.zip`). The Apple silicon build is held back until it starts
-([#26](https://github.com/skoglind/kodare/issues/26)); the Intel build runs on Apple silicon through Rosetta 2. Open
-the .dmg and drag Kodare to Applications. It is **not signed** with an Apple Developer ID and not notarized, so macOS
+A native macOS build for macOS 13 and newer: `kodare-macos-arm64.dmg` for Apple silicon, `kodare-macos-x86_64.dmg` for Intel
+(or the zipped apps, `.zip`). Open the .dmg and drag Kodare to Applications. It is **not signed** with an Apple Developer ID and not notarized, so macOS
 refuses the first start ("Apple could not verify …"): open System Settings › Privacy & Security, find Kodare under
-Security and choose **Open Anyway** (once). [Check the download](#verify-a-download) first instead (on the Mac
+Security and choose **Open Anyway** (once). [Check the download](#verify-a-download) first (on the Mac
 `shasum -a 256 -c --ignore-missing SHA256SUMS` in the place of `sha256sum`).
 
 ```sh
-curl -LO https://github.com/skoglind/kodare/releases/latest/download/kodare-macos-x86_64.dmg
+curl -LO https://github.com/skoglind/kodare/releases/latest/download/kodare-macos-arm64.dmg   # Intel: kodare-macos-x86_64.dmg
 ```
 
 The terminals run your login shell (zsh by default) with its `PATH`; the Jira token goes to the login
-Keychain. Updates are not installed for you: install the new release's .dmg over the old app. To remove Kodare, move it to the
+Keychain. Known limit: files cannot be dropped onto the Explorer from Finder. Updates are not installed for you: install the new release's .dmg over the old app. To remove Kodare, move it to the
 trash; [SECURITY.md](../SECURITY.md#remove-everything) says what else there is.
 
 ### Windows (unsigned)
@@ -201,12 +199,12 @@ The same goes for the Windows and macOS files (in 26.4.1101 and before, they hav
 
 ```bash
 gh attestation verify kodare-windows-x64-setup.exe --repo skoglind/kodare
-gh attestation verify kodare-macos-x86_64.dmg --repo skoglind/kodare
+gh attestation verify kodare-macos-arm64.dmg --repo skoglind/kodare
 ```
 
 ## Requirements
 
-- **Windows 10 22H2 or 11, x64**, or **macOS 13 or newer** (Intel; Apple silicon through Rosetta 2): see
+- **Windows 10 22H2 or 11, x64**, or **macOS 13 or newer** (Apple silicon or Intel): see
   [Windows](#windows-unsigned) and [macOS](#macos-unsigned) above. The rest of this list is about Linux, except Claude
   Code and the optional tools.
 - **Linux** with a graphical desktop. Developed and tested on Fedora (KDE Plasma on Wayland, x86_64 and aarch64).

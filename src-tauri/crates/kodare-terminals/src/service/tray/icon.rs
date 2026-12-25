@@ -46,9 +46,13 @@ const GREEN: Rgb = [46, 160, 67];
 const AMBER: Rgb = [240, 173, 38];
 const RED: Rgb = [218, 54, 51];
 
+fn from_middle(x: f32, y: f32) -> f32 {
+    (x * x + y * y).sqrt()
+}
+
 /// The badge's colour at a point, from its middle and in its radius. None: the icon is seen there.
 fn at(doing: Doing, x: f32, y: f32) -> Option<Rgb> {
-    let from = x.hypot(y);
+    let from = from_middle(x, y);
     if from > 1.0 {
         return None;
     }
@@ -63,7 +67,7 @@ fn at(doing: Doing, x: f32, y: f32) -> Option<Rgb> {
         Doing::Waits => (from > 0.5).then_some(AMBER),
         // An exclamation mark.
         Doing::Asks => {
-            let on = x.abs() < 0.17 && (-0.65..0.15).contains(&y) || x.hypot(y - 0.48) < 0.2;
+            let on = x.abs() < 0.17 && (-0.65..0.15).contains(&y) || from_middle(x, y - 0.48) < 0.2;
             Some(if on { WHITE } else { RED })
         }
     }
@@ -93,7 +97,7 @@ fn badge((width, height, pixels): &mut Pixmap, doing: Doing) {
                     for (sum, part) in colour.iter_mut().zip(rgb) {
                         *sum += u32::from(part);
                     }
-                } else if x.hypot(y) < gap {
+                } else if from_middle(x, y) < gap {
                     cut += 1;
                 }
             }

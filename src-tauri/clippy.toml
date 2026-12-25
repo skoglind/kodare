@@ -1,0 +1,5 @@
+# They need glibc 2.35; Kodare runs from 2.34 (build/glibc-floor.sh).
+disallowed-methods = [
+    { path = "f32::hypot", reason = "needs glibc 2.35", replacement = "f32::sqrt" },
+    { path = "f64::hypot", reason = "needs glibc 2.35", replacement = "f64::sqrt" },
+]

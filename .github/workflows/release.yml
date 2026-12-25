@@ -33,9 +33,8 @@ permissions:
   contents: read
 
 env:
-  # In this release besides Linux: windows, macos-x86_64, macos-arm64. macos-arm64 once the .dmg has been opened on an
-  # Apple silicon Mac (https://github.com/skoglind/kodare/issues/26).
-  OTHER_SYSTEMS: windows macos-x86_64
+  # In this release besides Linux: windows, macos-x86_64, macos-arm64.
+  OTHER_SYSTEMS: windows macos-x86_64 macos-arm64
   # An optional label added to the release title ("Kodare <version> (<label>)"). Never a GitHub pre-release:
   # releases/latest/download/<name> skips those.
   RELEASE_LABEL: ""
